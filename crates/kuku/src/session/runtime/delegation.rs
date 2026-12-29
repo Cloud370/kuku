@@ -22,14 +22,86 @@ pub(super) struct DelegatedPreview {
 }
 
 impl Session {
+    /// Return the Agent addresses in each live delegation tree with at least
+    /// one active worker. Hosts can share one execution slot within a group.
+    /// An assignment counts only while both ends identify the same request.
+    /// A queued task behind other work never joins the current group.
+    /// A stopped sender cannot reuse the slot retained by its workers.
+    pub fn active_execution_groups(&self) -> Vec<Vec<String>> {
+        let state = self.inner.state.lock().unwrap();
+        let mut children = std::collections::HashMap::<&str, Vec<&str>>::new();
+        let mut roots = Vec::new();
+        for (address, agent) in &state.agents {
+            let parent = agent
+                .snapshot
+                .assignment
+                .as_ref()
+                .map(|task| (&task.sender, &task.request))
+                .or_else(|| {
+                    // The worker owns the head delivery from scheduling up to
+                    // first admission. Nothing later in the inbox is assigned.
+                    if agent.active_epoch.is_none() || agent.continuing_turn() {
+                        return None;
+                    }
+                    match &agent.inbox.front()?.input.source {
+                        InputSource::Delegation { agent, request } => Some((agent, request)),
+                        _ => None,
+                    }
+                });
+            if let Some((sender, request)) = parent
+                && state
+                    .agents
+                    .get(sender)
+                    .and_then(|a| a.snapshot.pending_delegations.get(request))
+                    == Some(address)
+            {
+                children.entry(sender).or_default().push(address);
+            } else {
+                roots.push(address.as_str());
+            }
+        }
+        let mut groups = Vec::new();
+        for root in roots {
+            let mut group = vec![root];
+            let mut running = false;
+            let mut index = 0;
+            while index < group.len() {
+                let address = group[index];
+                running |= state.agents[address].active_epoch.is_some();
+                if let Some(children) = children.remove(address) {
+                    group.extend(children);
+                }
+                index += 1;
+            }
+            if running {
+                // Cancel retains outstanding requests for late replies, but
+                // resuming the sender starts unrelated work and retires them.
+                if group.len() > 1 && state.agents[root].stopped_at.is_some() {
+                    group.remove(0);
+                }
+                groups.push(group.into_iter().map(str::to_owned).collect());
+            }
+        }
+        groups
+    }
+
     pub(crate) fn delegate_from_tool(
         &self,
         input: Input,
         values: &[OutputReference],
         turn: u64,
         create: Option<super::AgentConfig>,
+        title: Option<String>,
     ) -> Result<Receipt> {
-        self.send_input(input, create, values, None, Some(turn))
+        if let Some(title) = &title {
+            if create.is_none() {
+                return Err(Error::InvalidArgument(
+                    "a delegation can only title a new Agent".into(),
+                ));
+            }
+            super::validate_agent_title(title)?;
+        }
+        self.send_input(input, create, values, None, Some((turn, title)))
     }
 
     pub(super) fn validate_delegation(
@@ -96,15 +168,6 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn has_pending_delegations(&self, address: &str) -> Result<bool> {
-        let state = self.inner.state.lock().unwrap();
-        Ok(!state
-            .agent(address)?
-            .snapshot
-            .pending_delegations
-            .is_empty())
-    }
-
     fn delegation_limit(&self) -> usize {
         let limits = &self.inner.options.limits;
         limits.max_input_bytes.min(limits.max_preview_bytes)
@@ -130,7 +193,7 @@ impl Session {
         {
             let state = self.inner.state.lock().unwrap();
             let agent = state.agent(address)?;
-            if agent.snapshot.assignment.is_none() || agent.snapshot.question.is_some() {
+            if agent.snapshot.assignment.is_none() {
                 return Ok((None, None));
             }
         }
@@ -172,6 +235,13 @@ impl DelegatedPreview {
 }
 
 impl State {
+    fn awaits_result(&self, assignment: &AgentAssignment, recipient: &str) -> bool {
+        self.agents
+            .get(&assignment.sender)
+            .and_then(|sender| sender.snapshot.pending_delegations.get(&assignment.request))
+            .is_some_and(|target| target == recipient)
+    }
+
     pub(super) fn settle_delegations(
         &mut self,
         event: u64,
@@ -189,10 +259,7 @@ impl State {
                 turn,
                 ..
             } => {
-                // A prompt answer may already be queued when the question's turn settles.
-                if *status == AgentStatus::Idle
-                    && (turn.is_none() || self.agent(address)?.last_question_turn == *turn)
-                {
+                if *status == AgentStatus::Idle && turn.is_none() {
                     return Ok(wake);
                 }
                 let (outcome, text) = match status {
@@ -219,12 +286,27 @@ impl State {
                     *status == AgentStatus::Interrupted,
                 )
             }
-            Record::HistoryJump { address, .. }
-            | Record::MessageRewind {
+            // Steering can be rewound without ending the assignment. Removing
+            // the request itself ends it even if a torn admission has survivors.
+            Record::MessageRewind {
                 address,
-                abandoned_turn: Some(_),
+                removed_receipt_ids,
+                abandoned_turn: None,
                 ..
-            } => (
+            } if self
+                .agent(address)?
+                .snapshot
+                .assignment
+                .as_ref()
+                .is_none_or(|assignment| {
+                    self.commands
+                        .get(&assignment.request)
+                        .is_none_or(|(_, receipt)| !removed_receipt_ids.contains(&receipt.event_id))
+                }) =>
+            {
+                return Ok(wake);
+            }
+            Record::HistoryJump { address, .. } | Record::MessageRewind { address, .. } => (
                 address,
                 DelegationStatus::Cancelled,
                 "Execution abandoned by a history change.",
@@ -255,6 +337,9 @@ impl State {
                         sender: agent.clone(),
                         request: request.clone(),
                     };
+                    if !self.awaits_result(&assignment, address) {
+                        return Ok(wake);
+                    }
                     let input = assignment.result(
                         address,
                         DelegationStatus::Withdrawn,
@@ -268,10 +353,40 @@ impl State {
             _ => return Ok(wake),
         };
         let owner = self.agent_mut(address)?;
-        if status != DelegationStatus::Completed {
+        // Closing the originating Turn releases optional dependencies. A child
+        // keeps its own durable result even when its sender has already moved on.
+        owner.waiting_for = None;
+        // An interrupt or history switch retires requests here. A later
+        // cancellation or settlement cannot recreate a cleared dependency.
+        let keep_stopped = matches!(
+            record,
+            Record::AgentStopped {
+                mode: StopMode::Cancel,
+                ..
+            } | Record::TurnSettled {
+                status: AgentStatus::Stopped,
+                ..
+            }
+        );
+        if !keep_stopped {
             owner.snapshot.pending_delegations.clear();
         }
+        let mut released = Vec::new();
+        owner.inbox.retain(|entry| {
+            if !keep_stopped
+                && entry.accepted_turn.is_none()
+                && matches!(entry.input.source, InputSource::Result { .. })
+            {
+                released.push(entry.input.command_id.clone());
+                return false;
+            }
+            true
+        });
+        if !released.is_empty() {
+            owner.update_inbox();
+        }
         let assignment = owner.snapshot.assignment.take();
+        owner.snapshot.assignment_task = None;
         let mut cancelled = Vec::new();
         if cancel_queue {
             owner.inbox.retain(|entry| {
@@ -291,8 +406,19 @@ impl State {
             });
             owner.update_inbox();
         }
-        if let Some(assignment) = assignment {
-            let input = assignment.result(address, status, text);
+        let stopped = |text: &str| match record {
+            Record::AgentStopped { stop_source, .. } => {
+                format!("{text} Stop source: {}.", stop_source.as_str())
+            }
+            _ => text.to_string(),
+        };
+        for id in released {
+            self.deliveries.insert(id, InputStatus::Withdrawn);
+        }
+        if let Some(assignment) =
+            assignment.filter(|assignment| self.awaits_result(assignment, address))
+        {
+            let input = assignment.result(address, status, stopped(text));
             wake.push(input.target.clone());
             self.deliver(
                 event,
@@ -305,10 +431,13 @@ impl State {
         for queued in cancelled {
             self.deliveries
                 .insert(queued.request.clone(), InputStatus::Withdrawn);
+            if !self.awaits_result(&queued, address) {
+                continue;
+            }
             let input = queued.result(
                 address,
                 DelegationStatus::Cancelled,
-                "Recipient stopped before accepting the task.",
+                stopped("Recipient stopped before accepting the task."),
             );
             wake.push(input.target.clone());
             self.deliver(event, ts, String::new(), input, vec![])?;
@@ -318,7 +447,7 @@ impl State {
 }
 
 impl AgentAssignment {
-    fn result(self, address: &str, status: DelegationStatus, text: &str) -> Input {
+    fn result(self, address: &str, status: DelegationStatus, text: impl Into<String>) -> Input {
         let mut input = Input::new(
             format!("{RESULT_PREFIX}{}", self.request),
             self.sender,
@@ -331,5 +460,89 @@ impl AgentAssignment {
         };
         input.timing = InputTiming::NextStep;
         input
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{Action, AgentConfig, Harness, SessionOptions, Turn};
+
+    #[tokio::test]
+    async fn delegation_only_titles_a_new_agent_and_binds_the_title_to_its_receipt() {
+        #[derive(Debug)]
+        struct Answer;
+
+        impl Harness for Answer {
+            fn next(&self, _: &Turn<'_>) -> Result<Action> {
+                Ok(Action::Deliver("done".into()))
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut options =
+            SessionOptions::new(root.path(), root.path(), crate::config::test_config())
+                .with_harness("worker", Arc::new(Answer));
+        let session = Session::open(options.clone()).await.unwrap();
+        options.session_id = Some(session.id().into());
+        let (_, turn) = session.begin_test_turn("sender");
+        let task = |id: &str, text: &str| Input {
+            source: InputSource::Delegation {
+                agent: "sender".into(),
+                request: id.into(),
+            },
+            timing: InputTiming::NextTurn,
+            ..Input::new(id, "worker", text)
+        };
+        let create = |session: &Session, title: &str| {
+            session.delegate_from_tool(
+                task("first", "find the cause"),
+                &[],
+                turn,
+                Some(AgentConfig::default()),
+                Some(title.into()),
+            )
+        };
+        assert!(matches!(
+            create(&session, " "),
+            Err(Error::InvalidArgument(_))
+        ));
+        let receipt = create(&session, "故障排查").unwrap();
+        let first = session.wait_for_agent("worker").await.unwrap();
+        assert_eq!(first.status, AgentStatus::Idle);
+        assert_eq!(first.creation_event_id, receipt.event_id);
+        assert_eq!(first.title.as_deref(), Some("故障排查"));
+        assert_eq!(first.assignment_task, None);
+
+        let next = task("next", "verify the fix");
+        assert!(matches!(
+            session.delegate_from_tool(next.clone(), &[], turn, None, Some("other".into())),
+            Err(Error::InvalidArgument(_))
+        ));
+        session
+            .delegate_from_tool(next, &[], turn, None, None)
+            .unwrap();
+        let second = session.wait_for_agent("worker").await.unwrap();
+        assert_eq!(second.status, AgentStatus::Idle);
+        assert_eq!(second.title, first.title);
+        assert_eq!(second.admitted_task.as_deref(), Some("verify the fix"));
+        assert_eq!(second.assignment_task, None);
+        session.close().await.unwrap();
+
+        let session = Session::open(options).await.unwrap();
+        assert_eq!(session.agent("worker").unwrap().title, first.title);
+        session
+            .rename_agent("rename", "worker", "检查修复")
+            .unwrap();
+        let before = session.agent_with_cursor("worker").unwrap();
+        assert_eq!(create(&session, "故障排查").unwrap(), receipt);
+        assert!(matches!(
+            create(&session, "检查修复"),
+            Err(Error::CommandConflict(_))
+        ));
+        assert_eq!(before, session.agent_with_cursor("worker").unwrap());
+        session.close().await.unwrap();
     }
 }

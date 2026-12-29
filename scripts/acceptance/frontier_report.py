@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 
 from benchmark_resources import (CPU_THROTTLING_FIELDS, EXTERNAL_PROCESS_IO, FINAL_PROCESS_IO,
                                  complete_process_io, peak_rss_kib)
-from evidence import SessionCapacityEvidence, session_events, session_journal
+from evidence import SessionCapacityEvidence, is_completed_turn, session_events, session_journal
 from paid_model import upstream_json, usd
 from run import load_secrets, locked, write_json
 
@@ -36,7 +36,7 @@ FINISH_REASONS = {'stop', 'length', 'tool_calls', 'function_call', 'content_filt
 FAILURE_KINDS = {'runtime', 'infrastructure', 'sdk_evidence', 'artifact_retention', 'agent_task', 'cleanup',
                  'provider_boundary', 'resource_evidence', 'agent_evidence'}
 TOOL_STATUSES = {'ok', 'error', 'blocked', 'cancelled'}
-TURN_EVENTS = {'turn.completed', 'turn.interrupted', 'turn.cancelled'}
+TURN_EVENTS = {'turn.interrupted', 'turn.cancelled'}
 PROVIDER_ERROR_KINDS = {'authentication', 'rate_limited', 'context_too_large', 'invalid_request',
                         'provider_unavailable', 'transport', 'internal', 'unknown'}
 INTERRUPT_REASONS = FINISH_REASONS | PROVIDER_ERROR_KINDS | {'cancelled', 'canceled', 'timeout', 'step_limit', 'request_limit'}
@@ -633,7 +633,7 @@ def session_summary(live, sdk):
     pending_scripts = set()
     pending_script_jobs = set()
     script_evidence_complete = True
-    observed = {**result, 'durable_turn_settled': False}
+    observed = {**result, 'terminal_event': None, 'durable_turn_settled': False}
     agent = sdk.get('agent') or 'main'
     capacity = SessionCapacityEvidence(agent)
     provider_error_turn, provider_error_kind = None, None
@@ -694,6 +694,10 @@ def session_summary(live, sdk):
                     else:
                         script_actions += action_count
             if operation.get('operation') == 'turn_settled' and operation.get('address') == agent:
+                if operation.get('status') == 'idle' and operation.get('turn') is None:
+                    continue
+                if is_completed_turn(operation):
+                    observed.update(terminal_event='turn.completed', interrupt_reason=None)
                 error = operation.get('error')
                 error_kind = None
                 if isinstance(error, str):

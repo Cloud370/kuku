@@ -671,7 +671,7 @@ fn footer_workspace_uses_the_resolved_service_path_and_active_agent_override() {
     loaded(&mut app, active, Vec::new());
     app.update(Update::WatchReconnecting(
         app.selection(),
-        "disconnected".into(),
+        kuku_client::Error::ObservationEnded,
     ));
     assert_eq!(
         Some(Path::new("/host-workspace/active")),
@@ -777,7 +777,7 @@ fn usage_reloads_on_reconnect_and_old_updates_stay_with_their_target_generation(
 
     app.update(Update::WatchReconnecting(
         original.clone(),
-        "disconnected".into(),
+        kuku_client::Error::ObservationEnded,
     ));
     assert_eq!(Some(62), input_tokens(&app));
     app.update(Update::WatchConnected(original.clone()));
@@ -896,7 +896,7 @@ fn reconnect_preserves_dispatches_and_reconciles_active_tools_for_the_same_execu
     app.update(Update::Refreshed(app.selection(), Ok(plain)));
     app.update(Update::WatchReconnecting(
         app.selection(),
-        "connection lost".into(),
+        kuku_client::Error::ObservationEnded,
     ));
     app.update(Update::WatchConnected(app.selection()));
     assert_eq!(Activity::RunningTools, app.pane().activity());
@@ -975,7 +975,7 @@ fn pending_question_does_not_mask_active_sibling_tools() {
         );
     }
     let question = json!({"id":"q-1","agent":"main","turn":5,
-        "tool_call_id":"ask","text":"Which branch?"});
+        "tool_call_id":"ask","text":"Which branch?","options":["main"],"required":true});
     committed(
         &mut app,
         11,
@@ -989,18 +989,43 @@ fn pending_question_does_not_mask_active_sibling_tools() {
     assert_eq!(None, app.pane().waiting_kind(&[]));
     assert_eq!(Activity::RunningTools, app.pane().activity());
     let mut current = snapshot(&app, 12, "running", Some(5), 0, Value::Null, None);
-    current.agent.question = Some(serde_json::from_value(question.clone()).unwrap());
+    current
+        .agent
+        .questions
+        .push(serde_json::from_value(question.clone()).unwrap());
     app.update(Update::Refreshed(app.selection(), Ok(current)));
-    assert!(app.pane().question().is_some());
+    assert!(app.open_questions().next().is_some());
     assert_eq!(None, app.pane().waiting_kind(&[]));
     assert_eq!(Activity::RunningTools, app.pane().activity());
     tool_result(&mut app, 13, "sibling");
-    assert_eq!(Some(WaitKind::Question), app.pane().waiting_kind(&[]));
+    assert_eq!(None, app.pane().waiting_kind(&[]));
     let mut waiting = snapshot(&app, 15, "waiting", None, 0, Value::Null, None);
-    waiting.agent.question = Some(serde_json::from_value(question).unwrap());
-    app.update(Update::Refreshed(app.selection(), Ok(waiting)));
+    waiting
+        .agent
+        .questions
+        .push(serde_json::from_value(question).unwrap());
+    app.update(Update::Refreshed(app.selection(), Ok(waiting.clone())));
     assert_eq!(Activity::Waiting, app.pane().activity());
     assert_eq!(Some(WaitKind::Question), app.pane().waiting_kind(&[]));
+
+    // Retrying the work changes the Turn but keeps the original question.
+    waiting.cursor = 17;
+    waiting.agent.turn = Some(16);
+    app.update(Update::Refreshed(app.selection(), Ok(waiting.clone())));
+    assert_eq!(Some(WaitKind::Question), app.pane().waiting_kind(&[]));
+
+    waiting.cursor += 1;
+    waiting.agent.questions[0].agent = "other".into();
+    app.update(Update::Refreshed(app.selection(), Ok(waiting.clone())));
+    assert_eq!(None, app.pane().waiting_kind(&[]));
+
+    // A different wait must not be attributed to an optional question.
+    waiting.cursor += 1;
+    waiting.agent.questions[0].agent = "main".into();
+    waiting.agent.questions[0].required = false;
+    app.update(Update::Refreshed(app.selection(), Ok(waiting)));
+    assert!(app.open_questions().next().is_some());
+    assert_eq!(None, app.pane().waiting_kind(&[]));
 }
 
 #[test]
@@ -1213,7 +1238,7 @@ fn script_wait_is_bound_to_active_call_and_individual_request() {
         );
     };
     let approval: kuku_client::PendingApproval = serde_json::from_value(json!({
-        "job_id":null,
+        "job_id":null, "blocks_turn":true,
         "request":{"id":"script:one","conversation":"main","turn":5,
             "tool_call_id":"foreground","tool":"run_js","risk":"write",
             "summary":"write file","candidate":"path","source":"script"}
@@ -1238,11 +1263,31 @@ fn script_wait_is_bound_to_active_call_and_individual_request() {
         app.pane().waiting_kind(std::slice::from_ref(&unobserved))
     );
     unobserved.job_id = Some("job-23".into());
-    assert_eq!(None, app.pane().waiting_kind(&[unobserved]));
+    unobserved.blocks_turn = false;
+    assert_eq!(
+        None,
+        app.pane().waiting_kind(std::slice::from_ref(&unobserved))
+    );
     permission(&mut app, 18, 5, "foreground", "script:three");
     assert_eq!(Some(WaitKind::Permission), app.pane().waiting_kind(&[]));
     tool_result(&mut app, 19, "foreground");
     assert_eq!(None, app.pane().waiting_kind(&[]));
     permission(&mut app, 20, 5, "foreground", "script:detached-now");
     assert_eq!(None, app.pane().waiting_kind(&[]));
+    let mut promoted = snapshot(&app, 21, "running", Some(5), 0, Value::Null, None);
+    promoted.progress = Some(kuku_client::AgentProgress::WaitingForJob {
+        job_id: "job-23".into(),
+    });
+    loaded(&mut app, promoted, vec![]);
+    assert_eq!(
+        None,
+        app.pane().waiting_kind(std::slice::from_ref(&unobserved))
+    );
+    unobserved.blocks_turn = true;
+    assert_eq!(
+        Some(WaitKind::Permission),
+        app.pane().waiting_kind(std::slice::from_ref(&unobserved))
+    );
+    unobserved.job_id = Some("job-24".into());
+    assert_eq!(None, app.pane().waiting_kind(&[unobserved]));
 }

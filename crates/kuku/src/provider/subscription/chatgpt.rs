@@ -20,6 +20,8 @@ use crate::{Error, Result};
 use super::store::{AccountRecord, AccountStore, HostRegistration, Tokens, now};
 use super::{SubscriptionAccountInfo, account_info, is_email_suffix};
 
+mod loopback;
+
 const ISSUER: &str = "https://auth.openai.com";
 const AUTH_ENDPOINT: &str = "https://auth.openai.com/api/accounts/authorize";
 const TOKEN_ENDPOINT: &str = "https://auth.openai.com/api/accounts/oauth/token";
@@ -33,7 +35,7 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_AUTH_BYTES: usize = 64 * 1024;
 
-/// A short-lived authorization attempt tied to one account and one manual callback.
+/// A short-lived authorization attempt tied to one account and one browser callback.
 pub struct SubscriptionLogin {
     data_dir: PathBuf,
     channel: SubscriptionChannel,
@@ -92,7 +94,7 @@ impl SubscriptionLogin {
         self.browser.authorization_url.as_str()
     }
 
-    /// Accept the complete pasted callback, validate the grant, and publish the new token set.
+    /// Accept the complete callback URL, validate the grant, and publish the new token set.
     pub async fn complete(self, pasted: &str) -> Result<SubscriptionLoginResult> {
         match self.complete_or_retry(pasted).await? {
             SubscriptionLoginProgress::Completed(login) => Ok(login),
@@ -103,16 +105,15 @@ impl SubscriptionLogin {
     /// Exchange the callback, preparing a fresh link for the same registration if OpenAI rejects the code.
     pub async fn complete_or_retry(mut self, pasted: &str) -> Result<SubscriptionLoginProgress> {
         if self.browser.started.elapsed() >= LOGIN_TIMEOUT {
-            return Err(Error::InvalidArgument(
-                "ChatGPT sign-in expired; start a new attempt".into(),
-            ));
+            return Err(expired());
         }
         let callback = parse_callback(
             pasted.trim(),
             &self.browser.redirect,
             &self.browser.state,
             self.pending.client_id.as_deref(),
-        )?;
+        )?
+        .ok_or_else(|| Error::InvalidArgument("ChatGPT authorization did not complete".into()))?;
         let client = proxy_client(&self.proxy)?;
         let exchange = token_request(
             &client,
@@ -193,6 +194,10 @@ impl SubscriptionLogin {
             },
         ))
     }
+}
+
+fn expired() -> Error {
+    Error::InvalidArgument("ChatGPT sign-in expired. Start a new attempt.".into())
 }
 
 struct BrowserAuthorization {
@@ -496,12 +501,14 @@ pub(super) async fn revoke(proxy: &ProviderProxy, client_id: &str, refresh_token
     false
 }
 
+// A denial belongs to the current attempt too. Only invalid or stale callbacks
+// should leave the listener waiting for the browser.
 fn parse_callback(
     pasted: &str,
     redirect: &Url,
     state: &str,
     prior_client_id: Option<&str>,
-) -> Result<Callback> {
+) -> Result<Option<Callback>> {
     if pasted.len() > MAX_AUTH_BYTES {
         return Err(callback_error());
     }
@@ -526,9 +533,7 @@ fn parse_callback(
         ));
     }
     if params.contains_key("error") {
-        return Err(Error::InvalidArgument(
-            "ChatGPT authorization did not complete".into(),
-        ));
+        return Ok(None);
     }
     let code = params
         .remove("code")
@@ -545,10 +550,10 @@ fn parse_callback(
             ));
         }
     };
-    Ok(Callback {
+    Ok(Some(Callback {
         code: code.into_owned(),
         client_id: client_id.to_owned(),
-    })
+    }))
 }
 
 fn valid_client_id(value: &str) -> bool {
@@ -744,7 +749,9 @@ mod tests {
         let redirect = url::Url::parse("http://127.0.0.1:52914/auth/callback").unwrap();
         let callback =
             format!("{redirect}?code=secret%2Bcode&state=pending&client_id=oaiapp_sample");
-        let accepted = parse_callback(&callback, &redirect, "pending", None).unwrap();
+        let accepted = parse_callback(&callback, &redirect, "pending", None)
+            .unwrap()
+            .unwrap();
         assert_eq!("secret+code", accepted.code);
         assert_eq!("oaiapp_sample", accepted.client_id);
         let callback_without_client = format!("{redirect}?code=secret%2Bcode&state=pending");
@@ -755,6 +762,7 @@ mod tests {
             "pending",
             Some("oaiapp_sample"),
         )
+        .unwrap()
         .unwrap();
         assert_eq!("oaiapp_sample", returning.client_id);
         assert!(parse_callback(&callback, &redirect, "pending", Some("oaiapp_other")).is_err());
@@ -771,7 +779,11 @@ mod tests {
         let different_port = callback.replace("52914", "52915");
         assert!(parse_callback(&different_port, &redirect, "pending", None).is_err());
         let denied = format!("{redirect}?error=access_denied&state=pending");
-        assert!(parse_callback(&denied, &redirect, "pending", None).is_err());
+        assert!(
+            parse_callback(&denied, &redirect, "pending", None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

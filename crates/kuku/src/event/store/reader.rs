@@ -3,12 +3,36 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 
-use super::{MAX_RECORD_BYTES, StoredEvent};
+use super::{EventPayload, MAX_RECORD_BYTES, SKILL_CATALOG_CHUNK, StoredEvent};
 
 pub(super) struct EventRecord {
     pub(super) event: StoredEvent,
     pub(super) offset: u64,
     pub(super) bytes: usize,
+    pub(super) skill_chunk: Option<String>,
+}
+
+impl EventRecord {
+    pub(super) fn new(mut event: StoredEvent, offset: u64, bytes: usize) -> Self {
+        // The catalog belongs to storage. Neither a journal observer nor a
+        // history query may see instructions the Agent never loaded.
+        let skill_chunk = match &mut event.payload {
+            EventPayload::Unknown(value) if value["kind"] == SKILL_CATALOG_CHUNK => match value
+                .as_object_mut()
+                .and_then(|object| object.remove("data"))
+            {
+                Some(serde_json::Value::String(data)) => Some(data),
+                _ => None,
+            },
+            _ => None,
+        };
+        Self {
+            event,
+            offset,
+            bytes,
+            skill_chunk,
+        }
+    }
 }
 
 pub(super) struct EventReader<'a, R> {
@@ -78,11 +102,7 @@ impl<'a, R: BufRead> EventReader<'a, R> {
             }
             self.previous_id = event.id;
             self.committed_len = self.offset;
-            return Ok(Some(EventRecord {
-                event,
-                offset,
-                bytes: line.bytes as usize,
-            }));
+            return Ok(Some(EventRecord::new(event, offset, line.bytes as usize)));
         }
     }
 

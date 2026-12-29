@@ -1,8 +1,7 @@
 mod config {
     pub use kuku::config::{
         ApiKey, CustomServiceTier, MediaAdapterSupport, ModelThinkingTest, ProviderFormat,
-        ProviderOptions, ProviderProfile, RequestFields, RequestedOutput, ResolvedThinking,
-        SubscriptionChannel, ThinkLevel,
+        ProviderOptions, ProviderProfile, RequestFields, RequestedOutput, SubscriptionChannel,
     };
 }
 
@@ -11,7 +10,7 @@ mod error {
 }
 
 mod context {
-    pub use kuku::context::{CanonicalMessage, ContextAssembly};
+    pub use kuku::context::{CanonicalMessage, ToolSchema};
 }
 
 mod prompt {

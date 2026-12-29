@@ -44,6 +44,15 @@ pub struct Target {
     pub agent: String,
 }
 
+/// Editable documents and the exact project they were read from.
+#[derive(Debug, Deserialize)]
+pub struct MemoryDocuments {
+    /// Effective Agent workspace to send back when editing or changing mode.
+    pub workspace: PathBuf,
+    /// Current files, independent of the Agent's frozen context.
+    pub documents: Vec<crate::MemoryDocument>,
+}
+
 /// An immutable command, kept intact until its durable receipt is confirmed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
@@ -77,6 +86,10 @@ pub struct ImageAttachment {
     /// Whether the source includes visible transparency.
     #[serde(default)]
     pub transparent: bool,
+    /// Known workspace-relative parent directory for project instructions.
+    /// Use slash-separated components without the filename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_dir: Option<String>,
 }
 
 impl std::fmt::Debug for ImageAttachment {
@@ -102,6 +115,8 @@ pub struct MessageDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
+    /// Manage memory without sending another model input.
+    Memory { action: kuku::memory::MemoryAction },
     /// Deliver one input and optionally establish the Session and its initial Agent.
     Send {
         /// Original user input.
@@ -137,6 +152,14 @@ pub enum Action {
     CreateAgent {
         /// Agent-local initial configuration.
         config: Box<AgentConfig>,
+        /// Optional conversation title, independent of the Agent's address and configuration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Change the target Agent's conversation title without changing its address.
+    RenameAgent {
+        /// New title supplied by the user.
+        title: String,
     },
     /// Set a new Agent configuration for a safe execution boundary.
     Configure {
@@ -221,11 +244,15 @@ pub enum Action {
     Cancel {
         /// Opaque execution identity from the Agent snapshot or a progress event.
         execution_id: u64,
+        /// Origin of this action, independent of authorization.
+        requester: crate::StopRequester,
     },
     /// Interrupt the observed execution, then continue queued work after cleanup.
     Interrupt {
         /// Opaque execution identity from the Agent snapshot or a progress event.
         execution_id: u64,
+        /// Origin of this action, independent of authorization.
+        requester: crate::StopRequester,
     },
 }
 
@@ -255,13 +282,16 @@ pub struct Acknowledgement {
     pub warnings: Vec<String>,
 }
 
-/// Service error code and user-facing explanation.
+/// Machine-readable service failure and diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {
     /// Stable error code from the service protocol.
     pub code: String,
-    /// Explanation supplied by the service.
+    /// Diagnostic supplied by the service. Clients present known codes in their own language.
     pub message: String,
+    /// Named arguments for this code, such as the requested Job and its Agent.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parameters: std::collections::BTreeMap<String, String>,
 }
 
 /// An Agent's brief state, preserving the execution identity used to interrupt it.
@@ -269,6 +299,10 @@ pub struct ApiError {
 pub struct AgentSummary {
     /// Stable Session-local address.
     pub address: String,
+    /// Conversation title, independent of the current assignment.
+    pub title: Option<String>,
+    /// Exact model ID from the currently effective configuration, when known.
+    pub model: Option<String>,
     /// Durable journal event identity of the Agent's creation.
     pub creation_event_id: u64,
     /// Current execution state.
@@ -281,6 +315,8 @@ pub struct AgentSummary {
     pub pending_inputs: usize,
     /// The incoming request this Agent is handling.
     pub assignment: Option<crate::AgentAssignment>,
+    /// Task excerpt for that request, independent of later inputs.
+    pub assignment_task: Option<String>,
     /// Outstanding delegation request IDs and their recipients.
     #[serde(default)]
     pub pending_delegations: BTreeMap<String, String>,
@@ -288,8 +324,9 @@ pub struct AgentSummary {
     pub admitted_task: Option<String>,
     /// Excerpt of the most recent task input still in the queue.
     pub queued_task: Option<String>,
-    /// Matching durable question if the Agent is awaiting an answer.
-    pub question: Option<QuestionRequest>,
+    /// Outstanding questions, including optional ones after delivery.
+    #[serde(default)]
+    pub questions: Vec<QuestionRequest>,
     /// Matching authorization if the Agent is awaiting a decision.
     pub permission: Option<PermissionRequest>,
     /// Short excerpt of the most recent durable reply, when available.
@@ -302,6 +339,7 @@ pub struct AgentSummary {
 
 /// State and output recorded when one Agent's turn settles.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 pub struct AgentSettlement {
     /// Status after the turn ends or reaches a durable wait.
     pub status: AgentStatus,
@@ -380,7 +418,7 @@ pub enum RetrySource {
     /// A provider request retry decision.
     #[serde(rename = "runtime.model_retry")]
     Provider,
-    /// A model-output recovery.
+    /// Model-output recovery in a client preview or recording.
     #[serde(rename = "model.recovery")]
     Recovery,
     /// An event source introduced by a newer runtime.
@@ -439,7 +477,7 @@ pub enum RetryStopReason {
     Unknown,
 }
 
-/// Structured metadata from a durable model retry or recovery event.
+/// Provider retry metadata shared by progress snapshots and history entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryMetadata {
     /// The source event kind, when known.
@@ -454,13 +492,13 @@ pub struct RetryMetadata {
     pub max_attempts: Option<u64>,
     /// Authoritative provider failure kind.
     pub failed_kind: Option<RetryFailureKind>,
-    /// Recovery reason, when this is a model recovery event.
+    /// Recovery reason carried by a client preview.
     pub reason: Option<String>,
     /// Request associated with a provider retry.
     pub request_id: Option<String>,
-    /// Request that triggered a model recovery.
+    /// Request that triggered recovery in a client preview.
     pub from_request_id: Option<String>,
-    /// Request created by a model recovery.
+    /// Request created by recovery in a client preview.
     pub to_request_id: Option<String>,
     /// Policy-selected wait duration in milliseconds.
     pub delay_ms: Option<u64>,
@@ -478,6 +516,7 @@ pub struct RetryMetadata {
 
 /// State at one committed Session cursor, suitable for race-free subscription.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 pub struct Snapshot {
     /// Stable Session identity.
     pub session_id: String,
@@ -526,6 +565,7 @@ impl Snapshot {
 
 /// A bounded prefix of the selected Agent's active reply.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 pub struct ReplyPreview {
     /// Identity of the execution currently producing the preview.
     pub execution_id: u64,
@@ -618,7 +658,9 @@ pub enum HistoryKind {
     Status,
     /// Persisted execution failure.
     Error,
-    /// A durable provider retry or model recovery decision.
+    /// Changes to the selected Agent's available tools or Skills.
+    CatalogChanged,
+    /// A durable provider retry decision.
     Retry,
     /// Progress or a terminal outcome of context compaction.
     Compaction,
@@ -629,6 +671,7 @@ pub enum HistoryKind {
 
 /// One bounded page of displayable entries in ascending event order.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 pub struct HistoryPage {
     /// Entries within the requested Session boundary.
     pub entries: Vec<HistoryEntry>,

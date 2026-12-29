@@ -261,7 +261,7 @@ async fn same_route_reopen_keeps_snapshot_segment_and_admitted_prefix() {
     assert_eq!("compatible", segments_before[0]["capabilities"]["profile"]);
     assert_eq!(
         "compatible",
-        segments_before[0]["route_selectors"]["query_connection"]
+        segments_before[0]["route_selectors"]["connection"]
     );
     session.close().await.unwrap();
     let bytes_before = std::fs::read(&events_path).unwrap();
@@ -866,10 +866,7 @@ async fn explicit_distinct_native_connection_creates_successor_without_unsigned_
         segments_after[1]["configuration"].as_u64()
     );
     assert_eq!("anthropic", segments_after[1]["capabilities"]["profile"]);
-    assert_eq!(
-        "native",
-        segments_after[1]["route_selectors"]["query_connection"]
-    );
+    assert_eq!("native", segments_after[1]["route_selectors"]["connection"]);
     assert_prefix(&admissions_before, &admissions_after);
 
     let bodies = common::take_http_requests(&native_endpoint);

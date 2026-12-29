@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use httpmock::prelude::{GET, MockServer, POST};
+use httpmock::prelude::{GET, MockServer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,7 +18,7 @@ use kuku::event::{EventPayload, ModelStopReason};
 use kuku::permission::{AuthorizationDecision, ToolAuthorization, ToolAuthorizer};
 use kuku::{
     AdapterFuture, AgentConfig, AgentStatus, Error, Input, ModelAdapter, ModelEvent, ModelRequest,
-    ModelStream, OutputRead, Provider, Session, SessionOptions, UiEvent, query,
+    ModelStream, OutputChunk, OutputRead, Session, SessionOptions,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -198,10 +198,12 @@ async fn download_hint_supports_local_json_extraction_under_read_output_authorit
     let (_, receipt, facts) = tool_result(&session, "download");
     let output_id = &facts["output_ref"]["id"];
     let selector = json!({"id":output_id});
-    assert!(receipt.contains(&format!("JSON.parse(await tools.output_text({selector}))")));
+    assert!(receipt.contains(&format!(
+        "await (await tools.read_output({selector})).json()"
+    )));
     assert!(!script_step.request.body.to_string().contains(TEXT_MARKER));
     let code = format!(
-        "const body = JSON.parse(await tools.output_text({selector})); return {{ count: body.count, suffix: body.padding.slice(-{}) === '中{TEXT_MARKER}' }};",
+        "const body = await (await tools.read_output({selector})).json(); return {{ count: body.count, suffix: body.padding.slice(-{}) === '中{TEXT_MARKER}' }};",
         TEXT_MARKER.len() + 1
     );
     script_step.tools(&[("extract", "run_js", json!({"code":code}))]);
@@ -256,7 +258,7 @@ async fn download_hint_supports_local_json_extraction_under_read_output_authorit
     let (status, metadata, _) = tool_result(&session, "metadata");
     assert_eq!("ok", status);
     assert!(metadata.contains("retained with output ID"));
-    assert!(!metadata.contains("tools.output_text") && !metadata.contains("read_output"));
+    assert!(!metadata.contains("read_output"));
     final_step.done();
     idle(&session).await;
     session.close().await.unwrap();
@@ -340,19 +342,30 @@ async fn fetch_body_is_model_readable_and_agent_scoped_after_reopen() {
     );
     third.tools(&[(
         "search",
+        "search_output",
+        json!({"id":text_id,"offset":first["next_offset"],"text":TEXT_MARKER}),
+    )]);
+    let fourth = next_call(&mut calls).await;
+    let (status, _, hits) = tool_result(&session, "search");
+    assert_eq!("ok", status);
+    let offset = text.find(TEXT_MARKER).unwrap();
+    assert_eq!(
+        hits["matches"],
+        json!([{
+            "stream":"stdout","offset":offset,"end_offset":offset+TEXT_MARKER.len()
+        }])
+    );
+    fourth.tools(&[(
+        "match",
         "read_output",
-        json!({"id":text_id,"offset":first["next_offset"],"search":TEXT_MARKER}),
+        json!({"id":text_id,"offset":hits["matches"][0]["offset"],"limit":TEXT_MARKER.len()}),
     )]);
     let last = next_call(&mut calls).await;
-    assert!(last.request.body.to_string().contains(TEXT_MARKER));
-    let (status, _, matches) = tool_result(&session, "search");
+    let (status, _, page) = tool_result(&session, "match");
     assert_eq!("ok", status);
-    assert!(
-        matches["segments"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains(TEXT_MARKER)
-    );
+    assert_eq!(page["segments"][0]["text"], TEXT_MARKER);
+    assert_eq!(page["next_offset"], hits["matches"][0]["end_offset"]);
+    assert!(last.request.body.to_string().contains(TEXT_MARKER));
     last.done();
     idle(&session).await;
     session
@@ -372,14 +385,7 @@ async fn fetch_body_is_model_readable_and_agent_scoped_after_reopen() {
     let page = reopened
         .read_agent_output("main", &binary_id, &OutputRead::default())
         .unwrap();
-    let bytes: Vec<u8> = page
-        .segments
-        .iter()
-        .flat_map(|segment| segment.as_bytes())
-        .copied()
-        .collect();
-    assert_eq!(BINARY, bytes);
-    assert!(page.complete && !page.has_more && !page.capture_truncated);
+    assert_complete_page(&page, BINARY);
     assert!(
         page.segments
             .iter()
@@ -389,6 +395,16 @@ async fn fetch_body_is_model_readable_and_agent_scoped_after_reopen() {
     reopened.close().await.unwrap();
     txt.assert_hits_async(1).await;
     bin.assert_hits_async(1).await;
+}
+
+fn assert_complete_page(page: &OutputChunk, expected: &[u8]) {
+    assert!(page.complete && !page.has_more && !page.capture_truncated);
+    assert!(
+        page.segments
+            .iter()
+            .flat_map(|segment| segment.as_bytes())
+            .eq(expected)
+    );
 }
 
 fn assert_download(
@@ -417,68 +433,45 @@ fn assert_download(
 }
 
 #[tokio::test]
-async fn standalone_query_downloads_with_the_same_filename_are_independent() {
+async fn downloads_with_the_same_filename_have_independent_output_references() {
     let server = MockServer::start_async().await;
     let download = server
         .mock_async(|when, then| {
             when.method(GET).path("/document.bin");
-            then.status(200).body(BINARY);
-        })
-        .await;
-    let args = json!({"url":server.url("/document.bin")});
-    let tool_calls: Vec<_> = ["first-download", "second-download"]
-        .into_iter()
-        .map(|id| json!({"id":id,"function":{"name":"fetch_url","arguments":args.to_string()}}))
-        .collect();
-    server
-        .mock_async(|when, then| {
-            when.method(POST).path("/v1/chat/completions");
             then.status(200)
-                .header("content-type", "text/event-stream")
-                .body(common::openai_sse_response(json!({
-                    "id": "fixture", "model": "fixture-model", "choices": [{
-                        "message": {"tool_calls": tool_calls}, "finish_reason": "tool_calls",
-                    }]
-                })));
+                .header("content-type", "application/octet-stream")
+                .body(BINARY);
         })
         .await;
     let workspace = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let mut run = query("retrieve the response body twice")
-        .provider(Provider::OpenAiCompatible)
-        .model("fixture-model")
-        .base_url(server.url("/v1"))
-        .api_key("fixture-key")
-        .workspace(workspace.path())
-        .kuku_home(home.path())
-        .start()
-        .await
-        .unwrap();
-    let paths = tokio::time::timeout(WAIT, async {
-        let mut paths = Vec::new();
-        while paths.len() < 2 {
-            if let UiEvent::ToolEnd {
-                status,
-                result: Some(facts),
-                ..
-            } = run.next().await.unwrap().unwrap()
-            {
-                assert_eq!("ok", status);
-                assert_eq!("document.bin", facts["filename"]);
-                assert!(facts.get("output_ref").is_none());
-                let path = PathBuf::from(facts["file_path"].as_str().unwrap());
-                assert_eq!(BINARY, fs::read(&path).unwrap());
-                paths.push(path);
-            }
-        }
-        paths
-    })
-    .await
-    .unwrap();
-    assert_ne!(paths[0], paths[1]);
-    for path in paths {
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
+    let data = tempfile::tempdir().unwrap();
+    let (options, mut calls) = options(workspace.path(), data.path());
+    let session = open(options).await;
+    let args = json!({"url":server.url("/document.bin")});
+    next_call(&mut calls).await.tools(&[
+        ("first-download", "fetch_url", args.clone()),
+        ("second-download", "fetch_url", args),
+    ]);
+    let continuation = next_call(&mut calls).await;
+    let [first, second] = ["first-download", "second-download"].map(|call| {
+        let id = assert_download(
+            &session,
+            call,
+            200,
+            "application/octet-stream",
+            "document.bin",
+            BINARY,
+        );
+        let page = session
+            .read_agent_output("main", &id, &OutputRead::default())
+            .unwrap();
+        assert_complete_page(&page, BINARY);
+        id
+    });
+    assert_ne!(first, second);
+    continuation.done();
+    idle(&session).await;
+    session.close().await.unwrap();
     download.assert_hits_async(2).await;
 }
 
@@ -518,14 +511,7 @@ async fn fragmented_download_fits_the_exact_framed_quota() {
             },
         )
         .unwrap();
-    let stored: Vec<_> = page
-        .segments
-        .iter()
-        .flat_map(|segment| segment.as_bytes())
-        .copied()
-        .collect();
-    assert_eq!(payload, stored);
-    assert!(page.complete && !page.has_more && !page.capture_truncated);
+    assert_complete_page(&page, &payload);
     last.done();
     idle(&session).await;
     session.close().await.unwrap();
@@ -582,7 +568,7 @@ async fn incomplete_download_discards_partial_body() {
 #[tokio::test]
 async fn declared_body_above_the_hard_limit_is_rejected_before_capture() {
     let response = b"HTTP/1.1 200 OK\r\nContent-Length: 52428801\r\nConnection: close\r\n\r\n";
-    let (url, server) = response_fixture(response.to_vec(), false).await;
+    let (url, server) = response_fixture(response.to_vec(), ChunkedEnding::Disconnect).await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let (mut options, mut calls) = options(workspace.path(), data.path());
@@ -606,22 +592,11 @@ async fn declared_body_above_the_hard_limit_is_rejected_before_capture() {
     server.await.unwrap();
 }
 
-#[tokio::test]
-async fn active_download_is_unreadable_and_cancelled_draft_stays_unavailable_after_reopen() {
-    let payload = vec![b'x'; 2 * 8192];
-    let (url, server) = chunked_response(&payload, 8192, ChunkedEnding::Stall).await;
-    let workspace = tempfile::tempdir().unwrap();
-    let data = tempfile::tempdir().unwrap();
-    let (mut options, mut calls) = options(workspace.path(), data.path());
-    let session = open(options.clone()).await;
-    options.session_id = Some(session.id().into());
-    next_call(&mut calls)
-        .await
-        .tools(&[("fetch", "fetch_url", json!({"url":url}))]);
+async fn active_draft(session: &Session) -> (String, PathBuf) {
     tokio::time::timeout(WAIT, async {
         loop {
             // NOTE: Windows directory entries can retain stale lengths while the writer is open.
-            let has_payload = fs::read_dir(outputs(&session))
+            let has_payload = fs::read_dir(outputs(session))
                 .into_iter()
                 .flatten()
                 .filter_map(Result::ok)
@@ -638,8 +613,89 @@ async fn active_download_is_unreadable_and_cancelled_draft_stays_unavailable_aft
     })
     .await
     .unwrap();
-    let id = claimed_output_id(&session);
-    let draft = outputs(&session).join(format!("{id}.output-draft"));
+    let id = claimed_output_id(session);
+    let draft = outputs(session).join(format!("{id}.output-draft"));
+    (id, draft)
+}
+
+#[tokio::test]
+async fn competing_process_cannot_discard_an_active_download() {
+    const TEST: &str = "competing_process_cannot_discard_an_active_download";
+    const CHILD_DATA: &str = "KUKU_TEST_DOWNLOAD_DATA";
+    if let Some(data) = std::env::var_os(CHILD_DATA) {
+        let (mut options, _) = options(&std::env::current_dir().unwrap(), Path::new(&data));
+        options.session_id = Some(TEST.into());
+        assert!(matches!(
+            Session::open(options).await,
+            Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock
+        ));
+        return;
+    }
+
+    let (finish, release) = oneshot::channel();
+    let payload = vec![b'x'; 2 * 8192];
+    let (url, server) = chunked_response(&payload, 8192, ChunkedEnding::FinishAfter(release)).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(workspace.path(), data.path());
+    options.session_id = Some(TEST.into());
+    let session = open(options).await;
+    next_call(&mut calls)
+        .await
+        .tools(&[("fetch", "fetch_url", json!({"url":url}))]);
+    let (id, draft) = active_draft(&session).await;
+    let journal = fs::read(session.events_path()).unwrap();
+    let child = tokio::time::timeout(
+        WAIT,
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(workspace.path())
+            .env(CHILD_DATA, data.path())
+            .args(["--exact", TEST])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        child.status.success() && String::from_utf8_lossy(&child.stdout).contains(TEST),
+        "{child:?}"
+    );
+    assert_eq!(journal, fs::read(session.events_path()).unwrap());
+    assert!(draft.is_file());
+    finish.send(()).unwrap();
+    let last = next_call(&mut calls).await;
+    assert_eq!("ok", tool_result(&session, "fetch").0);
+    let page = session
+        .read_agent_output(
+            "main",
+            &id,
+            &OutputRead {
+                offset: 0,
+                limit: payload.len(),
+            },
+        )
+        .unwrap();
+    assert_complete_page(&page, &payload);
+    last.done();
+    idle(&session).await;
+    session.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn active_download_is_unreadable_and_cancelled_draft_stays_unavailable_after_reopen() {
+    let payload = vec![b'x'; 2 * 8192];
+    let (url, server) = chunked_response(&payload, 8192, ChunkedEnding::Stall).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut options, mut calls) = options(workspace.path(), data.path());
+    let session = open(options.clone()).await;
+    options.session_id = Some(session.id().into());
+    next_call(&mut calls)
+        .await
+        .tools(&[("fetch", "fetch_url", json!({"url":url}))]);
+    let (id, draft) = active_draft(&session).await;
     assert_output_unavailable(&session, &id);
     assert!(matches!(
         Session::open(options.clone()).await,
@@ -695,6 +751,7 @@ enum ChunkedEnding {
     Complete,
     Disconnect,
     Stall,
+    FinishAfter(oneshot::Receiver<()>),
 }
 
 async fn chunked_response(
@@ -712,10 +769,13 @@ async fn chunked_response(
     if matches!(ending, ChunkedEnding::Complete) {
         response.extend_from_slice(b"0\r\n\r\n");
     }
-    response_fixture(response, matches!(ending, ChunkedEnding::Stall)).await
+    response_fixture(response, ending).await
 }
 
-async fn response_fixture(response: Vec<u8>, stall: bool) -> (String, tokio::task::JoinHandle<()>) {
+async fn response_fixture(
+    response: Vec<u8>,
+    ending: ChunkedEnding,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/fixture", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -728,12 +788,17 @@ async fn response_fixture(response: Vec<u8>, stall: bool) -> (String, tokio::tas
             request.extend_from_slice(&buffer[..size]);
         }
         socket.write_all(&response).await.unwrap();
-        if stall {
-            match socket.read(&mut buffer).await {
+        match ending {
+            ChunkedEnding::FinishAfter(release) => {
+                release.await.unwrap();
+                socket.write_all(b"0\r\n\r\n").await.unwrap();
+            }
+            ChunkedEnding::Stall => match socket.read(&mut buffer).await {
                 Ok(0) => {}
                 Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
                 result => panic!("fetch connection remained open: {result:?}"),
-            }
+            },
+            ChunkedEnding::Complete | ChunkedEnding::Disconnect => {}
         }
     });
     (url, task)

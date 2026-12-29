@@ -1,41 +1,59 @@
+use crate::i18n::ui;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::markup::render_literal;
 use crate::text::shorten;
-use crate::theme::{CardFrame, MUTED, SURFACE_TEXT, WARNING, emphasis};
+use crate::theme::{CardFrame, MUTED, WARNING, emphasis};
 
 use super::window::TurnHeading;
 use super::{MAX_VISUAL_ROWS, Row, render_rows};
 
-pub(super) fn render_user(
-    title: &str,
-    text: &str,
-    width: usize,
-    turn: Option<TurnHeading>,
-) -> Vec<Row> {
+pub(super) fn from_agent(source: &kuku_client::InputSource) -> bool {
+    use kuku_client::InputSource;
+    matches!(
+        source,
+        InputSource::Agent(_) | InputSource::Delegation { .. } | InputSource::Result { .. }
+    )
+}
+
+pub(super) fn render_user(text: &str, width: usize) -> Vec<Row> {
     let frame = CardFrame::timeline(width);
-    let width = frame.content_width();
-    let title = turn.map_or_else(
-        || Line::styled(shorten(title, width), emphasis(SURFACE_TEXT)),
-        |turn| user_turn_title(turn, width),
-    );
-    let mut rows = vec![Row::plain(title)];
-    rows.extend(render_rows(
-        render_literal(text, Style::new()),
-        width,
+    let mut rows: Vec<_> = render_rows(
+        render_literal(text, emphasis(crate::theme::USER)),
+        frame.content_width(),
         MAX_VISUAL_ROWS,
         0,
-    ));
-    Row::card(rows, &frame)
+    )
+    .map(|row| row.marked(&frame, "▎ "))
+    .collect();
+    if frame.content_inset() == 0 {
+        rows.insert(
+            0,
+            Row::plain(Line::styled(
+                shorten(ui().shell_you(), width),
+                emphasis(crate::theme::USER),
+            )),
+        );
+    }
+    rows.push(Row::plain(Line::default()));
+    rows
 }
 
 pub(super) fn render_assistant_source(text: &str, width: usize, interrupted: bool) -> Vec<Row> {
     let (title, short_title, color) = if interrupted {
-        ("Interrupted · source", "Interrupted", WARNING)
+        (
+            ui().history_source_interrupted(),
+            ui().activity_interrupted(),
+            WARNING,
+        )
     } else {
-        ("Assistant · source", "Source", MUTED)
+        (
+            ui().history_assistant_source(),
+            ui().action_source(),
+            crate::theme::ASSISTANT,
+        )
     };
     render_activity_record(
         if width >= title.width() + 2 {
@@ -49,14 +67,9 @@ pub(super) fn render_assistant_source(text: &str, width: usize, interrupted: boo
     )
 }
 
-pub(super) fn render_markdown_record(
-    title: &str,
-    color: Color,
-    text: &str,
-    width: usize,
-) -> Vec<Row> {
+pub(super) fn render_markdown_record(title: Line<'static>, text: &str, width: usize) -> Vec<Row> {
     let frame = CardFrame::timeline(width);
-    let mut rows = vec![Row::caption(title, "", color, frame.content_width())];
+    let mut rows = vec![Row::plain(Row::fit(title, frame.content_width()))];
     rows.extend(markdown_body(text, frame.content_width()));
     Row::card(rows, &frame)
 }
@@ -91,16 +104,11 @@ pub(super) fn render_compact_status(title: &str, color: Color, width: usize) -> 
         0
     };
     let available = width.saturating_sub(usize::from(inset));
-    let title = match title {
-        "Reply interrupted" => interruption_title(available, true),
-        "Execution interrupted" => interruption_title(available, false),
-        title => title,
-    };
     vec![Row::plain(Line::styled(shorten(title, available), emphasis(color))).indented(inset)]
 }
 
 pub(super) fn render_execution_interruption(reason: &str, color: Color, width: usize) -> Vec<Row> {
-    let mut rows = render_compact_status("Execution interrupted", color, width);
+    let mut rows = render_compact_status(interruption_title(width, false), color, width);
     let reason = reason.trim();
     if reason.is_empty() {
         return rows;
@@ -123,14 +131,24 @@ pub(super) fn render_execution_interruption(reason: &str, color: Color, width: u
 
 pub(super) fn interruption_title(width: usize, reply: bool) -> &'static str {
     let captions = if reply {
-        ["Reply interrupted", "Reply stopped", "Reply cut", "Stopped"]
+        [
+            ui().history_reply_cut(),
+            ui().history_reply_stopped(),
+            ui().history_reply_short(),
+            ui().activity_stopped(),
+        ]
     } else {
-        ["Execution interrupted", "Run stopped", "Run cut", "Stopped"]
+        [
+            ui().history_interrupted(),
+            ui().history_run_stop(),
+            ui().history_run_cut(),
+            ui().activity_stopped(),
+        ]
     };
     captions
         .into_iter()
         .find(|caption| caption.width() <= width)
-        .unwrap_or("Stopped")
+        .unwrap_or(ui().activity_stopped())
 }
 
 pub(super) fn render_question(
@@ -139,6 +157,7 @@ pub(super) fn render_question(
     text: &str,
     color: Color,
     width: usize,
+    context: Option<&str>,
 ) -> Vec<Row> {
     let frame = CardFrame::timeline(width);
     let agent = agent.map(crate::text::single_line);
@@ -154,12 +173,21 @@ pub(super) fn render_question(
     if !title_fits {
         if let Some(agent) = agent {
             rows.extend(render_rows(
-                render_literal(&format!("Agent: {agent}"), Style::new().fg(MUTED)),
+                render_literal(
+                    &ui().history_target(agent.to_string()),
+                    Style::new().fg(MUTED),
+                ),
                 frame.content_width(),
                 2,
                 0,
             ));
         }
+    }
+    if let Some(question) = context {
+        rows.push(Row::plain(Line::styled(
+            shorten(&crate::text::single_line(question), frame.content_width()),
+            Style::new().fg(MUTED),
+        )));
     }
     rows.extend(render_rows(
         render_literal(text, Style::default()),
@@ -186,35 +214,14 @@ pub(super) fn activity_rows(title: &str, color: Color, text: &str, width: usize)
 fn turn_label(turn: TurnHeading, width: usize) -> String {
     match turn {
         TurnHeading::Numbered(number) if width < 6 => format!("T{number}"),
-        TurnHeading::Numbered(number) => format!("Turn {number}"),
-        TurnHeading::Unnumbered => "Turn".to_owned(),
+        TurnHeading::Numbered(number) => ui().shell_turn(number),
+        TurnHeading::Unnumbered => ui().history_turn().to_owned(),
     }
-}
-
-fn user_turn_title(turn: TurnHeading, width: usize) -> Line<'static> {
-    let label = turn_label(turn, width);
-    let separator = if width >= "You  ·  ".width() + label.width() + 2 {
-        "  ·  "
-    } else {
-        " · "
-    };
-    let mut title = Line::from(vec![
-        Span::styled("You", emphasis(crate::theme::SURFACE_TEXT)),
-        Span::styled(separator, Style::new().fg(MUTED)),
-    ]);
-    title.push_span(Span::styled(
-        shorten(&label, width.saturating_sub(title.width())),
-        emphasis(crate::theme::USAGE),
-    ));
-    title
 }
 
 pub(super) fn render_turn(turn: TurnHeading, width: usize) -> Line<'static> {
     let label = turn_label(turn, width);
-    let mut line = Line::from(Span::styled(
-        shorten(&label, width),
-        emphasis(crate::theme::SURFACE_TEXT).bg(crate::theme::TURN_RULE),
-    ));
+    let mut line = Line::from(Span::styled(shorten(&label, width), Style::new().fg(MUTED)));
     line.style = Style::new().bg(crate::theme::TURN_CARD);
     if width >= line.width() + 6 {
         let length = width - line.width() - 2;

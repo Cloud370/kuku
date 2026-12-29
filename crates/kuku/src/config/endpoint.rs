@@ -1,8 +1,27 @@
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::{Error, Result};
 
 use super::{ProviderFormat, ProviderOptions};
+
+/// Hash the exact destination used by the transport, including any query.
+pub(crate) fn request_url_hash(url: &str) -> String {
+    format!("{:x}", Sha256::digest(url.as_bytes()))
+}
+
+/// Explicit overrides can carry private paths and arbitrary query parameters.
+/// Keep the display URL separate from the identity used for replay.
+pub(crate) fn journal_url(url: &str, explicit: bool) -> String {
+    let Ok(parsed) = http_url(url.trim()) else {
+        // An unused Base URL is not validated when a full URL is configured.
+        return String::new();
+    };
+    if explicit || parsed.query().is_some() {
+        return format!("{}/[redacted]", parsed.origin().ascii_serialization());
+    }
+    url.to_owned()
+}
 
 /// Resolve the exact request destination for a Base URL or an explicit endpoint.
 pub fn resolve_request_url(

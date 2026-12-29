@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::borrow::Cow;
 
 use ratatui::style::{Color, Style};
@@ -46,7 +47,7 @@ impl Row {
                     row
                 }
             })
-            .chain(Self::frame_end(frame))
+            .chain([Self::plain(Line::default())])
             .collect()
     }
 
@@ -108,9 +109,9 @@ impl Row {
 
     pub(super) fn arguments_label(open: bool) -> &'static str {
         if open {
-            "Hide arguments"
+            ui().history_hide_args()
         } else {
-            "View arguments"
+            ui().history_show_args()
         }
     }
 
@@ -122,13 +123,19 @@ impl Row {
     pub(super) fn metric(
         label: impl Into<Cow<'static, str>>,
         value: String,
-        unit: &'static str,
+        unit: impl Into<Cow<'static, str>>,
         tone: TranscriptTone,
     ) -> Line<'static> {
         let muted = TranscriptTone::Label.style();
         Line::from(vec![
             Span::styled(label, muted),
-            Span::styled(value, tone.emphasized()),
+            Span::styled(
+                value,
+                match tone {
+                    TranscriptTone::Label => muted,
+                    _ => tone.emphasized(),
+                },
+            ),
             Span::styled(unit, muted),
         ])
     }
@@ -211,8 +218,14 @@ impl Row {
     }
 
     pub(super) fn read(path: &str, summary: Line<'static>, width: usize) -> Self {
-        Self::action("Read ", path, "", tool_operation_color("read_file"), width)
-            .with_summary(summary, width)
+        Self::action(
+            &format!("{} ", ui().history_read()),
+            path,
+            "",
+            tool_operation_color("read_file"),
+            width,
+        )
+        .with_summary(summary, width)
     }
 
     pub(super) fn with_summary(mut self, summary: Line<'static>, width: usize) -> Self {
@@ -234,36 +247,6 @@ impl Row {
         self
     }
 
-    pub(super) fn padding(line: Line<'static>, width: usize) -> Self {
-        Self {
-            line,
-            inset: width as u16,
-            right_inset: 0,
-            links: Vec::new(),
-            script_detail: None,
-            output: None,
-            command_arguments: None,
-            inline_output: None,
-            turn_summary: false,
-        }
-    }
-
-    pub(super) fn frame_padding(frame: &CardFrame) -> Option<Self> {
-        frame.padding_line().map(|line| {
-            let width = line.width();
-            Self::padding(line, width)
-        })
-    }
-
-    pub(super) fn pad_framed_body(rows: &mut Vec<Self>, frame: &CardFrame) {
-        if rows.len() > 1 {
-            if let Some(padding) = Self::frame_padding(frame) {
-                rows.insert(1, padding.clone());
-                rows.push(padding);
-            }
-        }
-    }
-
     pub(super) fn framed_title(self, frame: &CardFrame) -> Self {
         self.framed_caption(frame, CardFrame::title_line)
     }
@@ -278,11 +261,25 @@ impl Row {
         render: fn(&CardFrame, Line<'static>) -> Line<'static>,
     ) -> Self {
         let text_width = self.line.width();
-        let inset = frame.content_inset() + usize::from(frame.bordered());
+        let inset = frame.content_inset();
         self.line = render(frame, self.line);
         self.inset += inset as u16;
         self.right_inset = self.line.width().saturating_sub(text_width + inset) as u16;
         self
+    }
+
+    pub(super) fn marked(self, frame: &CardFrame, mark: &'static str) -> Self {
+        let mut row = self.framed(frame);
+        if frame.content_inset() != 0 {
+            let prefix = if frame.content_inset() == 1 {
+                mark.trim_end()
+            } else {
+                mark
+            };
+            row.line.spans[0] =
+                Span::styled(prefix, crate::theme::transcript_background().fg(ACCENT));
+        }
+        row
     }
 
     pub(super) fn framed(self, frame: &CardFrame) -> Self {
@@ -290,7 +287,6 @@ impl Row {
         let inset = frame.content_inset();
         row.line = frame.line(row.line);
         row.inset += inset as u16;
-        row.right_inset += inset as u16;
         for link in &mut row.links {
             link.columns = link.columns.start + inset..link.columns.end + inset;
         }
@@ -332,17 +328,6 @@ impl Row {
 
     fn detail_rule(width: usize) -> &'static str {
         if body_inset(width) > 0 { "│ " } else { "" }
-    }
-
-    pub(super) fn frame_end(frame: &CardFrame) -> Vec<Self> {
-        let mut rows: Vec<_> = Self::frame_padding(frame).into_iter().collect();
-        if frame.bordered() {
-            let line = frame.border('╰', '╯');
-            let width = line.width();
-            rows.push(Self::padding(line, width));
-        }
-        rows.push(Self::plain(Line::default()));
-        rows
     }
 
     pub(super) fn text_insets(&self) -> TextInsets {

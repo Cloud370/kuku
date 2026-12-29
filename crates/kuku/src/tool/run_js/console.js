@@ -36,6 +36,13 @@
         if (delta) publish(delta, truncated);
     }
 
-    Object.defineProperty(globalThis, "console", {value: Object.freeze({log})});
+    const console = Object.freeze({
+        log,
+        info: log.bind(null, "[info]"),
+        debug: log.bind(null, "[debug]"),
+        warn: log.bind(null, "[warn]"),
+        error: log.bind(null, "[error]"),
+    });
+    Object.defineProperty(globalThis, "console", {value: console});
     return () => logged ? text + (truncated ? suffix : "") : undefined;
 })

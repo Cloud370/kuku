@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -36,17 +37,42 @@ pub(in crate::setup) struct Enrollment {
     next_poll: Option<Instant>,
 }
 
+type CallbackListener = std::pin::Pin<Box<dyn Future<Output = kuku::Result<String>> + Send + Sync>>;
+
 #[derive(Default)]
 enum Stage {
     #[default]
     Settings,
     Preparing(ProviderProxy, JoinHandle<kuku::Result<SubscriptionLogin>>),
-    Authorizing(ProviderProxy, Box<SubscriptionLogin>),
+    Authorizing {
+        proxy: ProviderProxy,
+        attempt: Box<SubscriptionLogin>,
+        listener: Option<CallbackListener>,
+    },
     Verifying(
         ProviderProxy,
         JoinHandle<kuku::Result<SubscriptionLoginProgress>>,
     ),
+    // A callback can still be in the terminal's input queue when the attempt ends.
+    Retry,
     Registered(ProviderProxy, SubscriptionLoginResult),
+}
+
+impl Stage {
+    fn authorize(
+        proxy: ProviderProxy,
+        mut attempt: Box<SubscriptionLogin>,
+    ) -> Result<Self, String> {
+        let listener = attempt
+            .listen_for_callback()
+            .map_err(|err| err.to_string())?
+            .map(|listener| Box::pin(listener) as CallbackListener);
+        Ok(Self::Authorizing {
+            proxy,
+            attempt,
+            listener,
+        })
+    }
 }
 
 impl Drop for Enrollment {
@@ -117,11 +143,10 @@ impl Enrollment {
         Ok(())
     }
 
-    fn submit(&mut self) {
-        let Stage::Authorizing(proxy, attempt) = std::mem::take(&mut self.stage) else {
+    fn submit(&mut self, callback: String) {
+        let Stage::Authorizing { proxy, attempt, .. } = std::mem::take(&mut self.stage) else {
             unreachable!("submitting an authorization callback");
         };
-        let callback = self.callback.take_text();
         let task = tokio::spawn(async move { attempt.complete_or_retry(&callback).await });
         self.stage = Stage::Verifying(proxy, task);
         self.next_poll = Some(Instant::now());
@@ -134,17 +159,17 @@ impl Enrollment {
         }
         let stage = match &mut self.stage {
             Stage::Preparing(proxy, task) => {
-                ready(task)?.map(|attempt| Stage::Authorizing(proxy.clone(), Box::new(attempt)))
+                ready(task)?.and_then(|attempt| Stage::authorize(proxy.clone(), Box::new(attempt)))
             }
-            Stage::Verifying(proxy, task) => ready(task)?.map(|progress| match progress {
+            Stage::Verifying(proxy, task) => ready(task)?.and_then(|progress| match progress {
                 SubscriptionLoginProgress::Completed(login) => {
-                    Stage::Registered(proxy.clone(), login)
+                    Ok(Stage::Registered(proxy.clone(), login))
                 }
                 SubscriptionLoginProgress::Retry(attempt) => {
                     self.url_first_row = 0;
                     self.url_copy_sent = false;
                     self.url_retry = true;
-                    Stage::Authorizing(proxy.clone(), attempt)
+                    Stage::authorize(proxy.clone(), attempt)
                 }
             }),
             Stage::Registered(..) => return Some(Ok(())),
@@ -157,7 +182,11 @@ impl Enrollment {
                 Some(Ok(()))
             }
             Err(error) => {
-                self.stage = Stage::Settings;
+                self.stage = if self.verifying() {
+                    Stage::Retry
+                } else {
+                    Stage::Settings
+                };
                 Some(Err(error))
             }
         }
@@ -166,20 +195,21 @@ impl Enrollment {
     fn edit_callback(&mut self, event: Event) -> Result<(), String> {
         match event {
             Event::Paste(text) if text.len() > MAX_CALLBACK_BYTES => {
-                return Err("Callback URL is too long.".into());
+                return Err(ui().setup_callback_long().into());
             }
             Event::Paste(text) => self.callback.set_text(text),
             Event::Key(key) if key.code == KeyCode::Enter => {
                 if self.callback.text().trim().is_empty() {
-                    return Err("Paste the full callback URL first.".into());
+                    return Err(ui().setup_callback_empty().into());
                 }
-                self.submit();
+                let callback = self.callback.take_text();
+                self.submit(callback);
             }
             Event::Key(key)
                 if key.code == KeyCode::Char('y')
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                if let Stage::Authorizing(_, attempt) = &self.stage {
+                if let Stage::Authorizing { attempt, .. } = &self.stage {
                     send_to_terminal_clipboard(attempt.authorization_url())
                         .map_err(|error| error.to_string())?;
                     self.url_copy_sent = true;
@@ -206,7 +236,7 @@ impl Enrollment {
     }
 
     pub(in crate::setup) fn link(&self, area: Rect) -> Option<AuthorizationLink> {
-        let Stage::Authorizing(_, attempt) = &self.stage else {
+        let Stage::Authorizing { attempt, .. } = &self.stage else {
             return None;
         };
         Some(AuthorizationLink::new(
@@ -216,7 +246,7 @@ impl Enrollment {
                 area.x,
                 area.y + RAW_URL_ROW,
                 area.width,
-                area.height.saturating_sub(RAW_URL_ROW + 3),
+                area.height.saturating_sub(RAW_URL_ROW + 5),
             ),
             self.url_first_row,
         ))
@@ -229,21 +259,26 @@ impl Enrollment {
     pub(in crate::setup) fn render_authorization(
         &mut self,
         frame: &mut Frame<'_>,
+        area: Rect,
         problem: Option<&str>,
     ) -> bool {
-        let area = frame.area();
         let Some(link) = self.link(area) else {
             return false;
         };
+        frame.render_widget(ratatui::widgets::Clear, area);
         self.url_first_row = link.first_row();
         let mut row = 0;
-        let clipboard = if self.url_copy_sent { " · Sent" } else { "" };
-        let actions = format!("{}  [Ctrl+Y Copy URL]{clipboard}", AuthorizationLink::LABEL);
+        let clipboard = if self.url_copy_sent {
+            format!(" · {}", ui().auth_sent())
+        } else {
+            String::new()
+        };
+        let actions = format!("{}  [Ctrl+Y {}]{clipboard}", link.label, ui().auth_copy());
         line(frame, area, &mut row, &actions, ACCENT);
         let heading = if self.url_retry {
-            "──── New authorization URL ────"
+            ui().setup_auth_new()
         } else {
-            "──── Authorization URL ────"
+            ui().setup_auth_url()
         };
         line(frame, area, &mut row, heading, MUTED);
         row += 1;
@@ -252,66 +287,66 @@ impl Enrollment {
         }
         row += 1;
         let end = if link.last_page_start() == 0 {
-            "──── End authorization URL ────"
+            ui().setup_auth_end()
         } else {
-            "──── Page Up/Down to view the URL ────"
+            ui().setup_auth_scroll()
         };
         line(frame, area, &mut row, end, MUTED);
         if self.callback.text().is_empty() {
-            let prompt = "Paste callback URL > ";
+            let prompt = format!("{} > ", ui().auth_callback());
             let input_row = row;
-            line(frame, area, &mut row, prompt, ACCENT);
+            line(frame, area, &mut row, &prompt, ACCENT);
             if input_row < area.height {
-                frame.set_cursor_position((area.x + prompt.len() as u16, area.y + input_row));
+                frame.set_cursor_position((
+                    area.x + unicode_width::UnicodeWidthStr::width(prompt.as_str()) as u16,
+                    area.y + input_row,
+                ));
             }
             if problem.is_none() {
                 let help = if self.url_retry {
-                    "OpenAI rejected the code. Open the new link above."
+                    ui().setup_auth_denied()
+                } else if matches!(
+                    self.stage,
+                    Stage::Authorizing {
+                        listener: Some(_),
+                        ..
+                    }
+                ) {
+                    ui().setup_auth_auto()
                 } else {
-                    "Copy the browser address even if the page fails to load."
+                    ui().setup_auth_help()
                 };
                 line(frame, area, &mut row, help, MUTED);
             }
         } else {
-            line(
-                frame,
-                area,
-                &mut row,
-                "Callback received · Enter to verify",
-                MUTED,
-            );
+            line(frame, area, &mut row, ui().setup_auth_pasted(), MUTED);
         }
         if let Some(problem) = problem {
             line(frame, area, &mut row, problem, WARNING);
         }
-        line(
-            frame,
-            area,
-            &mut row,
-            "Esc previous step · Ctrl+C exit",
-            MUTED,
-        );
+        line(frame, area, &mut row, ui().setup_auth_exit(), MUTED);
         true
     }
 
     pub(in crate::setup) fn render(&mut self, frame: &mut Frame<'_>, area: Rect, row: &mut u16) {
-        line(frame, area, row, "Sign in with ChatGPT", ACCENT);
+        line(frame, area, row, ui().setup_auth_title(), ACCENT);
         match self.stage {
             Stage::Settings => {
-                line(frame, area, row, "Account name · optional", MUTED);
+                line(frame, area, row, ui().setup_auth_name(), MUTED);
                 field(frame, area, row, &mut self.name);
-                line(frame, area, row, "Enter to continue", MUTED);
+                line(frame, area, row, ui().setup_auth_next(), MUTED);
             }
-            Stage::Preparing(..) => line(frame, area, row, "Preparing authorization…", MUTED),
-            Stage::Authorizing(..) => unreachable!("authorization uses the full terminal width"),
-            Stage::Verifying(..) => line(frame, area, row, "Verifying authorization…", MUTED),
-            Stage::Registered(..) => line(
+            Stage::Preparing(..) => line(frame, area, row, ui().setup_auth_preparing(), MUTED),
+            Stage::Authorizing { .. } => unreachable!("authorization uses the full terminal width"),
+            Stage::Verifying(..) => line(frame, area, row, ui().setup_auth_check(), MUTED),
+            Stage::Retry => line(
                 frame,
                 area,
                 row,
-                "Authorized · Enter to save the connection",
+                &format!("Enter · {}", ui().setup_retry()),
                 MUTED,
             ),
+            Stage::Registered(..) => line(frame, area, row, ui().setup_auth_save(), MUTED),
         }
     }
 }
@@ -319,7 +354,7 @@ impl Enrollment {
 fn ready<T>(task: &mut JoinHandle<kuku::Result<T>>) -> Option<Result<T, String>> {
     task.now_or_never().map(|result| match result {
         Ok(result) => result.map_err(|err| err.to_string()),
-        Err(_) => Err("Authorization did not complete. Please try again.".into()),
+        Err(_) => Err(ui().setup_auth_failed().into()),
     })
 }
 
@@ -355,7 +390,7 @@ impl SetupState {
             }
         }
         self.problem = match (&flow.stage, event) {
-            (Stage::Settings, Event::Key(key)) if key.code == KeyCode::Enter => {
+            (Stage::Settings | Stage::Retry, Event::Key(key)) if key.code == KeyCode::Enter => {
                 flow.begin(settings, &self.proxy).err()
             }
             (Stage::Settings, Event::Key(key)) => {
@@ -366,7 +401,7 @@ impl SetupState {
                 flow.name.insert(&text);
                 None
             }
-            (Stage::Authorizing(..), event) => flow.edit_callback(event).err(),
+            (Stage::Authorizing { .. }, event) => flow.edit_callback(event).err(),
             (Stage::Registered(..), Event::Key(key)) if key.code == KeyCode::Enter => {
                 flow.next_poll = Some(Instant::now());
                 None
@@ -377,6 +412,40 @@ impl SetupState {
 
     pub(in crate::setup) fn subscription_deadline(&self) -> Option<Instant> {
         self.enrollment.as_ref()?.next_poll
+    }
+
+    // The future stays in the stage across redraws and keystrokes. Leaving the stage
+    // drops it, so no late callback can submit an old attempt or race a pasted URL.
+    pub(in crate::setup) async fn wait_for_callback(&mut self) {
+        let Some(flow) = self.enrollment.as_mut() else {
+            return std::future::pending().await;
+        };
+        let Stage::Authorizing {
+            attempt, listener, ..
+        } = &mut flow.stage
+        else {
+            return std::future::pending().await;
+        };
+        let result = match listener.as_mut() {
+            Some(wait) => wait.await,
+            None => Err(attempt.callback_expiration().await),
+        };
+        if matches!(result, Err(kuku::Error::Io(_))) {
+            // Only the automatic path failed. Keep the same link and any text already pasted.
+            *listener = None;
+            return;
+        }
+        flow.callback.set_text(String::new());
+        match result {
+            Ok(url) => {
+                self.problem = None;
+                flow.submit(url);
+            }
+            Err(error) => {
+                flow.stage = Stage::Retry;
+                self.problem = Some(error.to_string());
+            }
+        }
     }
 
     pub(in crate::setup) fn poll_subscription(&mut self, settings: &mut Settings) -> bool {
@@ -430,9 +499,120 @@ impl SetupState {
             self.start_discovery(settings);
         } else {
             self.step = SetupStep::Connection;
-            self.problem =
-                Some("ChatGPT sign-in succeeded. Authorize plan usage to find models.".into());
+            self.problem = Some(ui().setup_auth_usage().into());
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    async fn authorizing_with_error(
+        error: kuku::Error,
+    ) -> (tempfile::TempDir, Settings, SetupState, String) {
+        let root = tempfile::tempdir().unwrap();
+        let settings = Settings::load(kuku_client::ConnectionOptions {
+            workspace: Some(root.path().to_owned()),
+            data_dir: Some(root.path().join("data")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut state = SetupState::new(&settings);
+        let channel = SubscriptionChannel::ChatGpt;
+        state.open_subscription(channel);
+        state.step = SetupStep::SubscriptionSignIn;
+        let attempt = SubscriptionLogin::start(
+            settings.private_data_dir().unwrap(),
+            channel,
+            None,
+            ProviderProxy::Direct,
+        )
+        .await
+        .unwrap();
+        let link = attempt.authorization_url().to_owned();
+        state.enrollment.as_mut().unwrap().stage = Stage::Authorizing {
+            proxy: ProviderProxy::Direct,
+            attempt: Box::new(attempt),
+            listener: Some(Box::pin(std::future::ready(Err(error)))),
+        };
+        (root, settings, state, link)
+    }
+
+    #[tokio::test]
+    async fn listener_failure_preserves_the_hidden_paste_and_escape_cancels() {
+        let error = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let (_root, settings, mut state, link) = authorizing_with_error(error.into()).await;
+        state.subscription_input(Event::Paste("private callback".into()), &settings);
+        state.wait_for_callback().await;
+        assert!(state.wait_for_callback().now_or_never().is_none());
+        let flow = state.enrollment.as_ref().unwrap();
+        assert!(matches!(&flow.stage,
+            Stage::Authorizing { attempt, listener: None, .. } if attempt.authorization_url() == link
+        ));
+        assert_eq!(flow.callback.text(), "private callback");
+        assert!(state.problem.is_none());
+        state.subscription_input(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &settings,
+        );
+        let flow = state.enrollment.as_ref().unwrap();
+        assert!(matches!(flow.stage, Stage::Settings));
+        assert!(flow.callback.text().is_empty());
+        assert!(!settings.config_path.exists());
+    }
+
+    #[tokio::test]
+    async fn expired_authorization_keeps_late_paste_out_of_the_account_name() {
+        use crate::setup::SetupMode;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let expired = kuku::Error::InvalidArgument("sign-in expired".into());
+        let message = expired.to_string();
+        let (_root, settings, mut state, _) = authorizing_with_error(expired).await;
+        state
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .name
+            .set_text("work".into());
+        state.subscription_input(Event::Paste("partial callback".into()), &settings);
+        state.wait_for_callback().await;
+
+        // The timer can win the select before the key or paste event reaches the old prompt.
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let callback = "http://127.0.0.1:44001/auth/callback?code=late-secret";
+        state.handle(
+            Event::Paste(callback.into()),
+            &settings,
+            SetupMode::FirstRun,
+        );
+        state.handle(key(KeyCode::Char('x')), &settings, SetupMode::FirstRun);
+        let flow = state.enrollment.as_ref().unwrap();
+        assert!(matches!(flow.stage, Stage::Retry));
+        assert!(flow.callback.text().is_empty());
+        assert_eq!(flow.name.text(), "work");
+        assert_eq!(state.problem.as_deref(), Some(message.as_str()));
+        assert!(state.subscription_deadline().is_none());
+        let mut terminal = Terminal::new(TestBackend::new(96, 32)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::setup::ui::render(frame, &settings, &mut state, SetupMode::FirstRun)
+            })
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("sign-in expired"));
+        assert!(!screen.contains("late-secret"));
+        assert!(!screen.contains("partial callback"));
+
+        state.handle(key(KeyCode::Esc), &settings, SetupMode::FirstRun);
+        let flow = state.enrollment.as_ref().unwrap();
+        assert!(matches!(flow.stage, Stage::Settings));
+        assert_eq!(flow.name.text(), "work");
+        assert!(state.problem.is_none());
+        assert!(!settings.config_path.exists());
     }
 }

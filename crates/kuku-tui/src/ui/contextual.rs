@@ -1,149 +1,61 @@
+use crate::i18n::ui;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::contextual::{ContextControl, ContextHit};
 use crate::keys::Shortcut;
-use crate::markup::{render_literal, wrap, wrap_bounded};
-use crate::menu::Prompt;
 use crate::text::{compact_token_count, shorten};
 use crate::theme::{ACCENT, MUTED, WARNING, emphasis, focused_row};
 
-pub(super) fn question_popup(area: Rect, prompt: &Prompt) -> Rect {
-    let candidate = super::popup(area, crate::theme::PICKER_WIDTH, area.height);
-    let padding = crate::theme::panel_padding(candidate);
-    let width = usize::from(candidate.width.saturating_sub(padding.left + padding.right));
-    let rows = wrap_bounded(
-        render_literal(&prompt.instructions, Style::default()),
-        width,
-        usize::from(candidate.height),
-    )
-    .len();
-    let height = u16::try_from(rows + question_hints(width).len() + 9)
-        .unwrap_or(u16::MAX)
-        .max(crate::theme::SHORT_PROMPT_HEIGHT);
-    super::popup(area, crate::theme::PICKER_WIDTH, height)
-}
-
-fn question_hints(width: usize) -> Vec<Line<'static>> {
-    let actions = format!(
-        "{} reply · {} back",
-        Shortcut::ENTER.label,
-        Shortcut::ESCAPE.label,
-    );
-    let editing = format!(
-        "{}/{} question · {} clear",
-        Shortcut::PAGE_UP.label,
-        Shortcut::PAGE_DOWN.label,
-        Shortcut::CLEAR.label,
-    );
-    let style = Style::default().fg(MUTED);
-    let combined = format!("{actions} · {editing}");
-    if combined.width() <= width {
-        vec![Line::styled(combined, style)]
+pub(super) fn tab_hint(app: &App) -> &'static str {
+    if app.guarded_draft() {
+        "›"
     } else {
-        wrap(
-            render_literal(&format!("{actions}\n{editing}"), style),
-            width,
-        )
+        Shortcut::TAB.label
     }
 }
 
-pub(super) fn render_question_prompt(
-    frame: &mut Frame<'_>,
-    inner: Rect,
-    prompt: &mut Prompt,
-) -> (usize, usize) {
-    let width = usize::from(inner.width);
-    let question = wrap(
-        render_literal(&prompt.instructions, Style::default()),
-        width,
-    );
-    let hints = question_hints(width);
-    // Keep a visible editor and the submit/return actions even when a long
-    // question needs to be paged. The question gets all other available rows.
-    let hint_rows = hints.len().min(usize::from(inner.height.saturating_sub(3)));
-    let room = usize::from(inner.height).saturating_sub(hint_rows);
-    let label_rows = usize::from(room >= 3);
-    let min_editor_rows = if room >= 10 {
-        3
-    } else if room >= 6 {
-        2
-    } else {
-        1
-    };
-    let question_rows = question
-        .len()
-        .min(room.saturating_sub(label_rows + min_editor_rows));
-    prompt.instructions_top = prompt
-        .instructions_top
-        .min(question.len().saturating_sub(question_rows));
-    let [body, label, editor, footer] = Layout::vertical([
-        Constraint::Length(question_rows as u16),
-        Constraint::Length(label_rows as u16),
-        Constraint::Min(0),
-        Constraint::Length(hint_rows as u16),
-    ])
-    .areas(inner);
-    frame.render_widget(
-        Paragraph::new(
-            question
-                .into_iter()
-                .skip(prompt.instructions_top)
-                .take(question_rows)
-                .collect::<Vec<_>>(),
-        ),
-        body,
-    );
-    frame.render_widget(
-        Paragraph::new(Line::styled("Your reply", focused_row().fg(ACCENT))),
-        label,
-    );
-    frame.render_widget(Block::new().style(focused_row()), editor);
-    super::render_editor(frame, editor, &mut prompt.editor, true, "Type your reply…");
-    frame.render_widget(Paragraph::new(hints), footer);
-    (usize::from(editor.width).max(1), question_rows)
-}
-
-pub(super) fn label(control: &ContextControl) -> String {
+pub(super) fn label(app: &App, control: &ContextControl) -> String {
+    if app.guarded_draft() {
+        return action_label(control).to_owned();
+    }
     match control {
-        ContextControl::Request { .. } => "F2 Request".into(),
-        ContextControl::RepairCredentials { .. } => "F2 Repair credentials · Enter".into(),
-        ContextControl::Interrupt { .. } => "F2 Stop · Enter".into(),
+        ContextControl::Request { .. } => ui().shell_request_key().into(),
+        ContextControl::RepairCredentials { .. } => ui().shell_repair_key().into(),
+        ContextControl::Interrupt { .. } => {
+            format!("{} {}", Shortcut::TAB.label, ui().shell_stop())
+        }
         ContextControl::ReviewJobCleanup { .. }
         | ContextControl::ReviewBlocked { .. }
         | ContextControl::PendingRecovery { .. } => {
-            format!("{} · F2", action_label(control))
+            format!("{} · {}", action_label(control), Shortcut::TAB.label)
         }
-        ContextControl::PreviousAgent { .. } => "F2 Back · Enter".into(),
-        ContextControl::Reconnect { .. } => {
-            format!("F2 Reconnect · {} · Enter", Shortcut::RECONNECT.label)
-        }
-        ContextControl::CacheWarning { .. } => "F2 Cache warning".into(),
-        ContextControl::Messages => "F2 Messages · Enter".into(),
+        ContextControl::Reconnect { .. } => ui().shell_reconnect_action(Shortcut::RECONNECT.label),
+        ContextControl::CacheWarning { .. } => ui().shell_cache_key().into(),
     }
 }
 
 pub(super) fn action_label(control: &ContextControl) -> &'static str {
     match control {
-        ContextControl::Request { .. } => "Request",
-        ContextControl::RepairCredentials { .. } => "Repair credentials",
-        ContextControl::Interrupt { .. } => "Stop",
-        ContextControl::ReviewJobCleanup { .. } => "Review job cleanup",
-        ContextControl::ReviewBlocked { .. } => "View blocked tool",
-        ContextControl::PendingRecovery { .. } if control.is_send_recovery() => "Unconfirmed send",
-        ContextControl::PendingRecovery { .. } if control.is_interrupt_recovery() => {
-            "Check interrupt receipt"
+        ContextControl::Request { .. } => ui().shell_request(),
+        ContextControl::RepairCredentials { .. } => ui().shell_repair(),
+        ContextControl::Interrupt { .. } => ui().shell_stop(),
+        ContextControl::ReviewJobCleanup { .. } => ui().shell_cleanup(),
+        ContextControl::ReviewBlocked { .. } => ui().shell_blocked(),
+        ContextControl::PendingRecovery { .. } if control.is_send_recovery() => {
+            ui().shell_pending_send()
         }
-        ContextControl::PendingRecovery { .. } => "Review saved commands",
-        ContextControl::PreviousAgent { .. } => "Previous Agent",
-        ContextControl::Reconnect { .. } => "Reconnect",
-        ContextControl::CacheWarning { .. } => "Cache warning",
-        ContextControl::Messages => "Messages",
+        ContextControl::PendingRecovery { .. } if control.is_interrupt_recovery() => {
+            ui().shell_stop_receipt()
+        }
+        ContextControl::PendingRecovery { .. } => ui().shell_saved_commands(),
+        ContextControl::Reconnect { .. } => ui().shell_reconnect(),
+        ContextControl::CacheWarning { .. } => ui().shell_warn_cache(),
     }
 }
 
@@ -151,28 +63,35 @@ pub(super) fn reading_line(app: &App, width: usize) -> Option<Line<'static>> {
     let unseen = app.pane().transcript.history_hint()?;
     let back = Shortcut::LATEST.label;
     let focus = if app.composer_focused() {
-        "Editing"
+        ui().shell_edit()
     } else {
-        "↑↓ scroll"
+        ui().shell_scroll()
     };
-    let content = if unseen { " · New content" } else { "" };
-    let normal = format!("Reading history · {focus} · Jump to latest ({back}){content}");
+    let content = if unseen {
+        format!(" · {}", ui().shell_unseen())
+    } else {
+        String::new()
+    };
+    let normal = ui().shell_history_long(focus, back, content);
     let compact = if unseen {
-        format!("New · {back}")
+        ui().shell_history_new(back)
     } else {
-        format!("History · {back}")
+        ui().shell_history_back(back)
     };
+    let medium = format!("{} · {back}", ui().shell_history());
     let text = if normal.width() <= width {
         normal
+    } else if !unseen && medium.width() <= width {
+        medium
     } else if compact.width() <= width {
         compact
     } else {
         back.to_owned()
     };
     let mut line = Line::styled(shorten(&text, width), Style::new().fg(MUTED));
-    if let Some(rest) = text.strip_prefix("Reading history") {
+    if let Some(rest) = text.strip_prefix(ui().shell_history()) {
         line = Line::from(vec![
-            Span::styled("Reading history", emphasis(ACCENT)),
+            Span::styled(ui().shell_history(), emphasis(ACCENT)),
             Span::styled(rest.to_owned(), Style::new().fg(MUTED)),
         ]);
     }
@@ -182,13 +101,9 @@ pub(super) fn reading_line(app: &App, width: usize) -> Option<Line<'static>> {
 pub(super) fn focused_hint(app: &App, width: usize) -> Option<Vec<Line<'static>>> {
     if app.pane().transcript.focused_rewind_group().is_some() {
         return Some(vec![
-            Line::styled(shorten("Rewound · read-only", width), focused_row()),
+            Line::styled(shorten(ui().shell_rewound(), width), focused_row()),
             Line::styled(
-                key_hint(
-                    "↑↓/PgUp/PgDn browse · Esc input",
-                    "Esc input · ↑↓ browse",
-                    width,
-                ),
+                key_hint(ui().shell_browse(), ui().shell_browse_short(), width),
                 Style::new().fg(MUTED),
             ),
         ]);
@@ -201,14 +116,13 @@ pub(super) fn focused_hint(app: &App, width: usize) -> Option<Vec<Line<'static>>
         app.cache_warning(),
     ) {
         if *since_turn == warning.since_turn {
-            let detail = format!(
-                "Cache · Last 2 Turns · {} of {} input tokens read",
+            let detail = ui().shell_cache_detail(
                 compact_token_count(warning.read_tokens),
-                compact_token_count(warning.input_tokens)
+                compact_token_count(warning.input_tokens),
             );
             return Some(vec![
                 Line::styled(shorten(&detail, width), Style::new().fg(WARNING)),
-                Line::styled(shorten("Enter Dismiss · Esc back", width), focused_row()),
+                Line::styled(shorten(ui().shell_dismiss_keys(), width), focused_row()),
             ]);
         }
     }
@@ -217,39 +131,23 @@ pub(super) fn focused_hint(app: &App, width: usize) -> Option<Vec<Line<'static>>
         .contextual_focus
         .cursor
         .as_ref()
-        .map_or("Context action", action_label);
-    let escape = key_hint("Enter act · Esc back", "Esc back · Enter", width);
+        .map_or(ui().shell_context_action(), action_label);
+    let escape = key_hint(ui().shell_act_keys(), ui().shell_act_short(), width);
     Some(vec![
         Line::styled(shorten(&format!("▶ {action}"), width), focused_row()),
         Line::styled(escape, Style::new().fg(MUTED)),
     ])
 }
 
-pub(super) fn cache_warning_hit(app: &mut App, status: Rect, rows: &[Line<'_>], focused: bool) {
-    let Some(since_turn) = app.cache_warning().map(|warning| warning.since_turn) else {
+pub(super) fn cache_warning_hit(app: &mut App, status: Rect, row: usize, x: usize, len: usize) {
+    let Some(since_turn) = app.cache_warning().map(|w| w.since_turn) else {
         return;
     };
-    let control = ContextControl::CacheWarning { since_turn };
-    for (row, line) in rows.iter().take(usize::from(status.height)).enumerate() {
-        let mut column = 0;
-        for span in &line.spans {
-            let width = span.width();
-            if (!focused && span.content.starts_with("⚠ Cache"))
-                || (focused && span.content.starts_with("Enter Dismiss"))
-            {
-                app.contextual_hits.push(ContextHit {
-                    area: Rect::new(
-                        status.x + column as u16,
-                        status.y + row as u16,
-                        width as u16,
-                        1,
-                    ),
-                    control,
-                });
-                return;
-            }
-            column += width;
-        }
+    if row < usize::from(status.height) && x + len <= usize::from(status.width) {
+        app.contextual_hits.push(ContextHit {
+            area: Rect::new(status.x + x as u16, status.y + row as u16, len as u16, 1),
+            control: ContextControl::CacheWarning { since_turn },
+        });
     }
 }
 
@@ -262,7 +160,7 @@ pub(super) fn render_chip(
     if area.is_empty() {
         return;
     }
-    let text = shorten(&label(control), usize::from(area.width));
+    let text = shorten(&label(app, control), usize::from(area.width));
     let focused = app.pane().contextual_focus.active
         && app.pane().contextual_focus.cursor.as_ref() == Some(control);
     let style = if focused {
@@ -284,19 +182,6 @@ pub(super) fn service_controls(app: &App) -> Vec<ContextControl> {
         .collect()
 }
 
-pub(super) fn service_row(footer: &[Line<'_>], app: &App) -> Option<(usize, u16)> {
-    let status = app.service_status().label().to_ascii_lowercase();
-    footer
-        .iter()
-        .enumerate()
-        .find(|(_, line)| {
-            line.spans
-                .iter()
-                .any(|span| span.content.to_ascii_lowercase().contains(&status))
-        })
-        .map(|(row, line)| (row, u16::try_from(line.width()).unwrap_or(u16::MAX)))
-}
-
 pub(super) fn render_service(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let controls = service_controls(app);
     if area.is_empty() {
@@ -308,7 +193,7 @@ pub(super) fn render_service(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         if remaining == 0 {
             break;
         }
-        let width = u16::try_from(label(&control).width())
+        let width = u16::try_from(label(app, &control).width())
             .unwrap_or(u16::MAX)
             .min(remaining);
         render_chip(

@@ -1,6 +1,3 @@
-//! Agent-addressed event routing.
+//! Validated addresses for Agent routing.
 
 pub mod address;
-pub mod reducer;
-
-pub use reducer::{TurnState, active_turn, conversation_events};

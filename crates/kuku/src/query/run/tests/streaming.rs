@@ -1,7 +1,4 @@
-use super::{
-    EventPayload, EventStore, PendingStep, Run, assert_rejected_tool_response, finish_tool_stream,
-    make_test_pending, tool_stream_state,
-};
+use super::{EventPayload, Fixture, StepOutcome, TurnWorker, tool_stream_state};
 
 #[tokio::test]
 async fn provider_context_exhaustion_preserves_the_reason_and_skips_output_retry() {
@@ -9,36 +6,27 @@ async fn provider_context_exhaustion_preserves_the_reason_and_skips_output_retry
     use crate::provider::chunk::ProviderChunk;
     use crate::provider::types::ProviderFailureKind;
 
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
+    let mut fixture = Fixture::new().await;
     let reason = ModelStopReason::from_wire("model_context_window_exceeded").unwrap();
     assert_eq!(reason, ModelStopReason::ContextWindowExceeded);
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let step = fixture
+        .finish_tool_stream(vec![
             ProviderChunk::StopReason { reason },
             ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
     assert!(matches!(
         step,
-        Ok(PendingStep::Failed(crate::Error::Provider {
+        Err(crate::Error::Provider {
             kind: ProviderFailureKind::ContextTooLarge,
             ..
-        }))
+        })
     ));
-    let events = EventStore::replay(&events_path).unwrap();
-    assert!(
-        events.iter().any(|event| matches!(&event.payload,
-        EventPayload::TurnInterrupted { reason, .. } if reason == "model_context_window_exceeded"))
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event.payload, EventPayload::ModelRecovery { .. }))
-    );
+    fixture.assert_rejected_tool_response(ModelStopReason::ContextWindowExceeded);
+    assert!(!fixture.events().iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::Unknown(value) if value["kind"] == "runtime.model_retry" && value["will_retry"] == true
+    )));
 }
 
 #[tokio::test]
@@ -46,42 +34,31 @@ async fn native_replay_waits_for_the_session_to_accept_model_completion() {
     use crate::provider::chunk::ProviderChunk;
     use crate::query::UiEvent;
 
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let store = EventStore::open(&events_path).unwrap();
-    drop(store);
-    let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
-    let mut pending = make_test_pending(events_path.clone(), dir.path(), cancel.clone());
-    pending.query.runtime_execution = Some(3);
-    let mut streaming = tool_stream_state(
-        pending,
-        vec![
-            ProviderChunk::Replay {
-                protocol: crate::config::ProviderFormat::Anthropic,
-                value: serde_json::json!({"native": "opaque provider state"}),
-            },
-            ProviderChunk::TextDelta {
-                text: "visible".into(),
-            },
-        ],
-    );
+    let mut fixture = Fixture::new().await;
+    let mut streaming = tool_stream_state(vec![
+        ProviderChunk::Replay {
+            protocol: crate::config::ProviderFormat::Anthropic,
+            value: serde_json::json!({"native": "opaque provider state"}),
+        },
+        ProviderChunk::TextDelta {
+            text: "visible".into(),
+        },
+    ]);
     assert!(
-        matches!(Run::poll_stream_chunk(&cancel, &mut streaming).await.unwrap(),
+        matches!(TurnWorker::poll_stream_chunk(&mut fixture.run.work, &mut streaming).await.unwrap(),
         Some(UiEvent::TextDelta { text }) if text == "visible")
     );
     assert_eq!(1, streaming.provider_replay.len());
-    drop(streaming);
-    assert!(EventStore::replay(&events_path).unwrap().is_empty());
+    assert!(!fixture.events().iter().any(|event| matches!(
+        &event.payload, EventPayload::Unknown(value) if value["kind"] == "runtime.provider_replay"
+    )));
 }
 
 #[tokio::test]
 async fn length_truncated_tool_call_persists_length_without_tool_side_effects() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::ToolCallStart {
                 index: 0,
                 id: "tool_truncated".to_string(),
@@ -96,22 +73,18 @@ async fn length_truncated_tool_call_persists_length_without_tool_side_effects() 
                 reason: crate::event::ModelStopReason::Length,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::Length);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::Length);
 }
 
 #[tokio::test]
 async fn malformed_tool_json_is_classified_after_model_response_persists() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::ToolCallStart {
                 index: 0,
                 id: "tool_bad_json".to_string(),
@@ -126,26 +99,22 @@ async fn malformed_tool_json_is_classified_after_model_response_persists() {
                 reason: crate::event::ModelStopReason::ToolUse,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
     assert!(matches!(
         step,
-        Ok(PendingStep::Failed(crate::Error::Provider { message, .. }))
+        Err(crate::Error::Provider { message, .. })
             if message == "The model sent tool arguments that were not a valid JSON object."
     ));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
 async fn duplicate_terminal_fact_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::StopReason {
                 reason: crate::event::ModelStopReason::EndTurn,
             },
@@ -153,12 +122,11 @@ async fn duplicate_terminal_fact_is_rejected() {
                 reason: crate::event::ModelStopReason::EndTurn,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
@@ -203,12 +171,11 @@ async fn duplicate_tool_ids_and_indices_are_rejected_before_calls_are_persisted(
     ];
 
     for chunks in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let events_path = dir.path().join("events.jsonl");
-        let step = finish_tool_stream(events_path.clone(), dir.path(), chunks).await;
+        let mut fixture = Fixture::new().await;
+        let step = fixture.finish_tool_stream(chunks).await;
 
-        assert!(matches!(step, Ok(PendingStep::Failed(_))));
-        assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+        assert!(matches!(step, Err(crate::Error::Provider { .. })));
+        fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
     }
 }
 
@@ -245,37 +212,30 @@ async fn orphaned_deltas_and_missing_completions_are_rejected_before_calls_are_p
     ];
 
     for chunks in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let events_path = dir.path().join("events.jsonl");
-        let step = finish_tool_stream(events_path.clone(), dir.path(), chunks).await;
+        let mut fixture = Fixture::new().await;
+        let step = fixture.finish_tool_stream(chunks).await;
 
-        assert!(matches!(step, Ok(PendingStep::Failed(_))));
-        assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+        assert!(matches!(step, Err(crate::Error::Provider { .. })));
+        fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
     }
 }
 
 #[tokio::test]
 async fn missing_argument_buffers_are_rejected_before_calls_are_persisted() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let cancel_token = std::sync::Arc::new(tokio::sync::Notify::new());
-    let pending = make_test_pending(events_path.clone(), dir.path(), cancel_token.clone());
-    let mut state = tool_stream_state(
-        pending,
-        vec![
-            crate::provider::chunk::ProviderChunk::ToolCallStart {
-                index: 0,
-                id: "tool_missing_buffer".to_string(),
-                name: "read_file".to_string(),
-            },
-            crate::provider::chunk::ProviderChunk::ToolCallStop { index: 0 },
-            crate::provider::chunk::ProviderChunk::StopReason {
-                reason: crate::event::ModelStopReason::ToolUse,
-            },
-            crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    );
-    let poll = Run::poll_stream_chunk(&cancel_token, &mut state).await;
+    let mut fixture = Fixture::new().await;
+    let mut state = tool_stream_state(vec![
+        crate::provider::chunk::ProviderChunk::ToolCallStart {
+            index: 0,
+            id: "tool_missing_buffer".to_string(),
+            name: "read_file".to_string(),
+        },
+        crate::provider::chunk::ProviderChunk::ToolCallStop { index: 0 },
+        crate::provider::chunk::ProviderChunk::StopReason {
+            reason: crate::event::ModelStopReason::ToolUse,
+        },
+        crate::provider::chunk::ProviderChunk::StreamEnd,
+    ]);
+    let poll = TurnWorker::poll_stream_chunk(&mut fixture.run.work, &mut state).await;
     assert!(matches!(
         poll,
         Ok(Some(crate::query::UiEvent::ModelProgress {
@@ -283,14 +243,14 @@ async fn missing_argument_buffers_are_rejected_before_calls_are_persisted() {
             preparing_file_contents: false,
         }))
     ));
-    let poll = Run::poll_stream_chunk(&cancel_token, &mut state).await;
+    let poll = TurnWorker::poll_stream_chunk(&mut fixture.run.work, &mut state).await;
     assert!(matches!(poll, Ok(None)));
     state.tool_arg_buffers.clear();
 
-    let step = crate::query::step::finish_streaming(state).await;
+    let step = crate::query::step::finish_streaming(&mut fixture.run.work, state).await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
@@ -343,23 +303,19 @@ async fn empty_tool_names_and_non_object_arguments_are_rejected_before_calls_are
     ];
 
     for chunks in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let events_path = dir.path().join("events.jsonl");
-        let step = finish_tool_stream(events_path.clone(), dir.path(), chunks).await;
+        let mut fixture = Fixture::new().await;
+        let step = fixture.finish_tool_stream(chunks).await;
 
-        assert!(matches!(step, Ok(PendingStep::Failed(_))));
-        assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+        assert!(matches!(step, Err(crate::Error::Provider { .. })));
+        fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
     }
 }
 
 #[tokio::test]
 async fn end_turn_with_tool_calls_is_rejected_before_calls_are_persisted() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::ToolCallStart {
                 index: 0,
                 id: "tool_end_turn".to_string(),
@@ -370,22 +326,18 @@ async fn end_turn_with_tool_calls_is_rejected_before_calls_are_persisted() {
                 reason: crate::event::ModelStopReason::EndTurn,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
 async fn complete_tool_call_without_stop_reason_infers_tool_use() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::ToolCallStart {
                 index: 0,
                 id: "tool_without_terminal".to_string(),
@@ -393,31 +345,22 @@ async fn complete_tool_call_without_stop_reason_infers_tool_use() {
             },
             crate::provider::chunk::ProviderChunk::ToolCallStop { index: 0 },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await
-    .unwrap();
+        ])
+        .await
+        .unwrap();
 
-    let PendingStep::Pending { pending, .. } = step else {
-        panic!("expected complete legacy tool call to remain pending for execution");
+    let StepOutcome::Batch(queue) = step else {
+        panic!("expected a submitted batch");
     };
-    assert_eq!(pending.queued_tool_calls.len(), 1);
-    assert_eq!(
-        pending.queued_tool_calls[0].tool_call.id,
-        "tool_without_terminal"
-    );
-    assert!(
-        EventStore::replay(&events_path)
-            .unwrap()
-            .iter()
-            .any(|event| matches!(
-                &event.payload,
-                EventPayload::ModelResponse {
-                    stop_reason: Some(crate::event::ModelStopReason::ToolUse),
-                    ..
-                }
-            ))
-    );
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].tool_call.id, "tool_without_terminal");
+    assert!(fixture.events().iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::ModelResponse {
+            stop_reason: crate::event::ModelStopReason::ToolUse,
+            ..
+        }
+    )));
 }
 
 #[tokio::test]
@@ -454,23 +397,19 @@ async fn incomplete_tool_lifecycle_without_stop_reason_is_rejected() {
     ];
 
     for chunks in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let events_path = dir.path().join("events.jsonl");
-        let step = finish_tool_stream(events_path.clone(), dir.path(), chunks).await;
+        let mut fixture = Fixture::new().await;
+        let step = fixture.finish_tool_stream(chunks).await;
 
-        assert!(matches!(step, Ok(PendingStep::Failed(_))));
-        assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+        assert!(matches!(step, Err(crate::Error::Provider { .. })));
+        fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
     }
 }
 
 #[tokio::test]
 async fn explicit_non_success_wins_over_complete_tool_lifecycle() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::ToolCallStart {
                 index: 0,
                 id: "tool_explicit_length".to_string(),
@@ -481,22 +420,18 @@ async fn explicit_non_success_wins_over_complete_tool_lifecycle() {
                 reason: crate::event::ModelStopReason::Length,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::Length);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::Length);
 }
 
 #[tokio::test]
 async fn later_stop_reason_cannot_replace_first_terminal_fact() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::StopReason {
                 reason: crate::event::ModelStopReason::Length,
             },
@@ -504,22 +439,18 @@ async fn later_stop_reason_cannot_replace_first_terminal_fact() {
                 reason: crate::event::ModelStopReason::EndTurn,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
 async fn length_then_tool_use_with_a_complete_call_never_queues_the_call() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::StopReason {
                 reason: crate::event::ModelStopReason::Length,
             },
@@ -537,12 +468,11 @@ async fn length_then_tool_use_with_a_complete_call_never_queues_the_call() {
             },
             crate::provider::chunk::ProviderChunk::ToolCallStop { index: 0 },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
@@ -557,17 +487,15 @@ async fn responses_done_arguments_reach_the_queued_tool_call() {
         "event: response.completed\n",
         "data: {\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}]}}",
     ));
-    let dir = tempfile::tempdir().unwrap();
-    let step = finish_tool_stream(dir.path().join("events.jsonl"), dir.path(), chunks)
-        .await
-        .unwrap();
+    let mut fixture = Fixture::new().await;
+    let step = fixture.finish_tool_stream(chunks).await.unwrap();
 
-    let PendingStep::Pending { pending, .. } = step else {
-        panic!("expected validated Responses call to remain pending for execution");
+    let StepOutcome::Batch(queue) = step else {
+        panic!("expected a validated Responses call");
     };
-    assert_eq!(pending.queued_tool_calls.len(), 1);
+    assert_eq!(queue.len(), 1);
     assert_eq!(
-        pending.queued_tool_calls[0].tool_call.args,
+        queue[0].tool_call.args,
         serde_json::json!({"path": "a.txt"})
     );
 }
@@ -588,34 +516,27 @@ async fn tool_artifacts_after_terminal_fact_are_rejected() {
     ];
 
     for artifact in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let events_path = dir.path().join("events.jsonl");
-        let step = finish_tool_stream(
-            events_path.clone(),
-            dir.path(),
-            vec![
+        let mut fixture = Fixture::new().await;
+        let step = fixture
+            .finish_tool_stream(vec![
                 crate::provider::chunk::ProviderChunk::StopReason {
                     reason: crate::event::ModelStopReason::ToolUse,
                 },
                 artifact,
                 crate::provider::chunk::ProviderChunk::StreamEnd,
-            ],
-        )
-        .await;
+            ])
+            .await;
 
-        assert!(matches!(step, Ok(PendingStep::Failed(_))));
-        assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+        assert!(matches!(step, Err(crate::Error::Provider { .. })));
+        fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
     }
 }
 
 #[tokio::test]
 async fn usage_after_single_terminal_fact_remains_valid() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path,
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::StopReason {
                 reason: crate::event::ModelStopReason::EndTurn,
             },
@@ -626,12 +547,14 @@ async fn usage_after_single_terminal_fact_remains_valid() {
                 cache_creation_input_tokens: None,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await
-    .unwrap();
+        ])
+        .await
+        .unwrap();
 
-    let PendingStep::Done(_, Some(usage), _) = step else {
+    let StepOutcome::Done(crate::TurnOutput {
+        usage: Some(usage), ..
+    }) = step
+    else {
         panic!("expected successful end turn with usage");
     };
     assert_eq!(usage.input_tokens, Some(2));
@@ -651,23 +574,19 @@ async fn content_after_stop_reason_is_rejected() {
     ];
 
     for content in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let events_path = dir.path().join("events.jsonl");
-        let step = finish_tool_stream(
-            events_path.clone(),
-            dir.path(),
-            vec![
+        let mut fixture = Fixture::new().await;
+        let step = fixture
+            .finish_tool_stream(vec![
                 crate::provider::chunk::ProviderChunk::StopReason {
                     reason: crate::event::ModelStopReason::EndTurn,
                 },
                 content,
                 crate::provider::chunk::ProviderChunk::StreamEnd,
-            ],
-        )
-        .await;
+            ])
+            .await;
 
-        assert!(matches!(step, Ok(PendingStep::Failed(_))));
-        assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+        assert!(matches!(step, Err(crate::Error::Provider { .. })));
+        fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
     }
 }
 
@@ -701,55 +620,44 @@ async fn protocol_facts_after_stream_end_are_rejected() {
     ];
 
     for fact in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let events_path = dir.path().join("events.jsonl");
-        let step = finish_tool_stream(
-            events_path.clone(),
-            dir.path(),
-            vec![
+        let mut fixture = Fixture::new().await;
+        let step = fixture
+            .finish_tool_stream(vec![
                 crate::provider::chunk::ProviderChunk::StopReason {
                     reason: crate::event::ModelStopReason::EndTurn,
                 },
                 crate::provider::chunk::ProviderChunk::StreamEnd,
                 fact,
-            ],
-        )
-        .await;
+            ])
+            .await;
 
-        assert!(matches!(step, Ok(PendingStep::Failed(_))));
-        assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+        assert!(matches!(step, Err(crate::Error::Provider { .. })));
+        fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
     }
 }
 
 #[tokio::test]
 async fn invalid_tool_signal_after_stream_end_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::StopReason {
                 reason: crate::event::ModelStopReason::EndTurn,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
             crate::provider::chunk::ProviderChunk::InvalidToolStream,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
 async fn usage_after_stream_end_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::StopReason {
                 reason: crate::event::ModelStopReason::EndTurn,
             },
@@ -760,22 +668,18 @@ async fn usage_after_stream_end_is_rejected() {
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
             },
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
 async fn end_turn_with_orphan_tool_delta_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::ToolCallArgDelta {
                 index: 0,
                 fragment: "{}".to_string(),
@@ -784,22 +688,18 @@ async fn end_turn_with_orphan_tool_delta_is_rejected() {
                 reason: crate::event::ModelStopReason::EndTurn,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
 async fn duplicate_completion_for_single_tool_call_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::ToolCallStart {
                 index: 0,
                 id: "tool_duplicate_completion".to_string(),
@@ -811,43 +711,35 @@ async fn duplicate_completion_for_single_tool_call_is_rejected() {
                 reason: crate::event::ModelStopReason::ToolUse,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
 async fn tool_completion_without_start_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::ToolCallStop { index: 0 },
             crate::provider::chunk::ProviderChunk::StopReason {
                 reason: crate::event::ModelStopReason::ToolUse,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
 async fn tool_delta_after_completion_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::ToolCallStart {
                 index: 0,
                 id: "tool_delta_after_completion".to_string(),
@@ -862,22 +754,18 @@ async fn tool_delta_after_completion_is_rejected() {
                 reason: crate::event::ModelStopReason::ToolUse,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
 async fn whitespace_tool_call_id_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path.clone(),
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::ToolCallStart {
                 index: 0,
                 id: "  \t".to_string(),
@@ -888,33 +776,28 @@ async fn whitespace_tool_call_id_is_rejected() {
                 reason: crate::event::ModelStopReason::ToolUse,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await;
+        ])
+        .await;
 
-    assert!(matches!(step, Ok(PendingStep::Failed(_))));
-    assert_rejected_tool_response(&events_path, crate::event::ModelStopReason::InvalidResponse);
+    assert!(matches!(step, Err(crate::Error::Provider { .. })));
+    fixture.assert_rejected_tool_response(crate::event::ModelStopReason::InvalidResponse);
 }
 
 #[tokio::test]
 async fn ordinary_content_block_stop_is_not_a_tool_artifact() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let step = finish_tool_stream(
-        events_path,
-        dir.path(),
-        vec![
+    let mut fixture = Fixture::new().await;
+    let step = fixture
+        .finish_tool_stream(vec![
             crate::provider::chunk::ProviderChunk::ContentBlockStop { index: 0 },
             crate::provider::chunk::ProviderChunk::StopReason {
                 reason: crate::event::ModelStopReason::EndTurn,
             },
             crate::provider::chunk::ProviderChunk::StreamEnd,
-        ],
-    )
-    .await
-    .unwrap();
+        ])
+        .await
+        .unwrap();
 
-    assert!(matches!(step, PendingStep::Done(output, _, _) if output.text.is_empty()));
+    assert!(matches!(step, StepOutcome::Done(output) if output.text.is_empty()));
 }
 
 #[tokio::test]
@@ -951,29 +834,18 @@ async fn empty_and_literal_object_tool_buffers_are_valid_empty_objects() {
     ];
 
     for chunks in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let events_path = dir.path().join("events.jsonl");
-        let step = finish_tool_stream(events_path.clone(), dir.path(), chunks)
-            .await
-            .unwrap();
+        let mut fixture = Fixture::new().await;
+        let step = fixture.finish_tool_stream(chunks).await.unwrap();
 
-        let PendingStep::Pending { pending, .. } = step else {
-            panic!("expected complete tool call to remain pending for execution");
+        let StepOutcome::Batch(queue) = step else {
+            panic!("expected a submitted batch");
         };
-        assert_eq!(pending.queued_tool_calls.len(), 1);
-        assert_eq!(
-            pending.queued_tool_calls[0].tool_call.args,
-            serde_json::json!({})
-        );
-        assert!(
-            EventStore::replay(&events_path)
-                .unwrap()
-                .iter()
-                .any(|event| matches!(
-                    &event.payload,
-                    EventPayload::ToolCall { args, .. } if args == &serde_json::json!({})
-                ))
-        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].tool_call.args, serde_json::json!({}));
+        assert!(fixture.events().iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::ToolCall { args, .. } if args == &serde_json::json!({})
+        )));
     }
 }
 
@@ -982,39 +854,34 @@ async fn file_arguments_have_a_distinct_progress_hint_without_exposing_arguments
     use crate::provider::chunk::ProviderChunk;
     use crate::query::{ModelPhase, UiEvent};
 
-    let dir = tempfile::tempdir().unwrap();
-    let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
-    let pending = make_test_pending(dir.path().join("events.jsonl"), dir.path(), cancel.clone());
-    let mut state = tool_stream_state(
-        pending,
-        vec![
-            ProviderChunk::ToolCallStart {
-                index: 0,
-                id: "write".into(),
-                name: "write_file".into(),
-            },
-            ProviderChunk::ToolCallArgDelta {
-                index: 0,
-                fragment: "{\"content\":\"private".into(),
-            },
-            ProviderChunk::ToolCallArgDelta {
-                index: 0,
-                fragment: " content\"}".into(),
-            },
-            ProviderChunk::ToolCallStart {
-                index: 1,
-                id: "read".into(),
-                name: "read_file".into(),
-            },
-            ProviderChunk::ToolCallStop { index: 1 },
-            ProviderChunk::ToolCallArgDelta {
-                index: 0,
-                fragment: " ".into(),
-            },
-        ],
-    );
+    let mut fixture = Fixture::new().await;
+    let mut state = tool_stream_state(vec![
+        ProviderChunk::ToolCallStart {
+            index: 0,
+            id: "write".into(),
+            name: "write_file".into(),
+        },
+        ProviderChunk::ToolCallArgDelta {
+            index: 0,
+            fragment: "{\"content\":\"private".into(),
+        },
+        ProviderChunk::ToolCallArgDelta {
+            index: 0,
+            fragment: " content\"}".into(),
+        },
+        ProviderChunk::ToolCallStart {
+            index: 1,
+            id: "read".into(),
+            name: "read_file".into(),
+        },
+        ProviderChunk::ToolCallStop { index: 1 },
+        ProviderChunk::ToolCallArgDelta {
+            index: 0,
+            fragment: " ".into(),
+        },
+    ]);
     for expected in [true, false, true] {
-        let event = Run::poll_stream_chunk(&cancel, &mut state)
+        let event = TurnWorker::poll_stream_chunk(&mut fixture.run.work, &mut state)
             .await
             .unwrap()
             .unwrap();

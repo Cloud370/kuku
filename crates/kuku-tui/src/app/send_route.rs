@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku::session::runtime::ModelRequestRoute;
 use kuku_client::{Action, AgentConfig, Timing};
 
@@ -26,13 +27,13 @@ pub(crate) struct SendRouteConfirmation {
 impl SendRouteConfirmation {
     pub(crate) fn send_hint(&self) -> &'static str {
         if self.can_confirm() {
-            "Enter Send · Esc Keep draft"
+            ui().app_send_keys()
         } else if self.labels.is_none() {
-            "Identifying connections… · Esc Keep draft"
+            ui().app_identify()
         } else if self.has_distinct_labels() {
-            "Widen the terminal · Esc Keep draft"
+            ui().app_widen()
         } else {
-            "Connection labels unavailable · Esc Keep draft"
+            ui().app_no_label()
         }
     }
 
@@ -50,13 +51,13 @@ impl SendRouteConfirmation {
 
     pub(crate) fn title(&self) -> &'static str {
         if self.change.previous.same_route(&self.change.next) {
-            "Service tier changed · Cache may miss"
+            ui().app_cache_tier()
         } else if self.change.previous.model == self.change.next.model
             && self.change.previous.connection == self.change.next.connection
         {
-            "Model endpoint changed · Cache may miss"
+            ui().app_cache_endpoint()
         } else {
-            "Model route changed · Cache may miss"
+            ui().app_cache_route()
         }
     }
 
@@ -66,7 +67,7 @@ impl SendRouteConfirmation {
             routes[index]
                 .service_tier()
                 .flatten()
-                .unwrap_or("Provider default")
+                .unwrap_or(ui().setup_provider_default())
         };
         if routes[0].same_route(routes[1]) {
             return std::array::from_fn(|index| tier_label(index).to_owned());
@@ -83,7 +84,7 @@ impl SendRouteConfirmation {
                     .labels
                     .as_ref()
                     .and_then(|labels| labels[index].as_deref())
-                    .unwrap_or(["Previous connection", "New connection"][index]);
+                    .unwrap_or([ui().app_old(), ui().app_new()][index]);
                 format!("{label} · {model}")
             } else {
                 model

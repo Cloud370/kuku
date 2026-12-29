@@ -1,18 +1,23 @@
 use serde_yaml::Mapping;
 
 pub fn split_yaml_frontmatter(content: &str) -> (Option<Mapping>, &str) {
-    let trimmed = content.trim_start();
-    if !trimmed.starts_with("---") {
-        return (None, content);
-    }
-    let after_first = &trimmed[3..];
-    let Some(end) = after_first.find("\n---") else {
+    let Some((open, rest)) = content.trim_start().split_once('\n') else {
         return (None, content);
     };
-    let yaml_str = &after_first[..end];
-    let body = &after_first[end + 4..];
-    let mapping = serde_yaml::from_str::<Mapping>(yaml_str).ok();
-    (mapping, body)
+    if open.trim_end() != "---" {
+        return (None, content);
+    }
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            if let Ok(mapping) = serde_yaml::from_str::<Mapping>(&rest[..offset]) {
+                return (Some(mapping), &rest[offset + line.len()..]);
+            }
+            break;
+        }
+        offset += line.len();
+    }
+    (None, content)
 }
 
 #[cfg(test)]
@@ -40,7 +45,16 @@ mod tests {
         let input = "---\n{unmatched\n---\nbody";
         let (mapping, body) = split_yaml_frontmatter(input);
         assert!(mapping.is_none());
-        assert_eq!(body.trim(), "body");
+        assert_eq!(body, input);
+        for markdown in [
+            "---\nNever publish drafts.\n---\nReview.",
+            "----\nname: role\n---\nReview.",
+            "---\nname: role\n----\nReview.",
+        ] {
+            assert_eq!(split_yaml_frontmatter(markdown), (None, markdown));
+        }
+        let (_, body) = split_yaml_frontmatter("---\r\nname: role\r\n---\r\nReview.");
+        assert_eq!(body, "Review.");
     }
 
     #[test]

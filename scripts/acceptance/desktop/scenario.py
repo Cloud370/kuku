@@ -110,9 +110,9 @@ class Desktop:
 
 
 def copy_selected_message(desktop, window):
-    # Messages comes last in the contextual focus cycle.
-    desktop.key(window, "F2")
-    desktop.key(window, "shift+Tab")
+    # Open the command menu through Help even when the composer holds a draft.
+    desktop.key(window, "ctrl+p")
+    desktop.type(window, "/messages")
     for _ in range(3):
         desktop.key(window, "Return")
 
@@ -210,14 +210,24 @@ def agent_navigation(client, desktop, workspace, session, window):
     prompt = "Ask the reviewer to check the report"
     desktop.type(window, prompt)
     desktop.key(window, "Return")
-    parent, child = delegate_reviewer(client.provider, prompt, "独立核对报告。", "检查样例和异常行。")
+    parent, child, request = delegate_reviewer(client.provider, prompt, "独立核对报告。", "检查样例和异常行。", title="报告复核")
+    child.expect("报告复核")
     initial = "正在核对样例。"
     tail = "\n\n```text\n" + "".join(f"{i:04d} 保留原始日志、空格和换行。\n" for i in range(1800)) + "```\n完整报告结束。"
     raw = (initial + tail).encode()
     assert len(raw) > 64 * 1024
     with child.streaming_text(initial, tail):
-        parent.text("已委派工作，等待 reviewer 完成。")
-        eventually("the parent to finish", lambda: client.snapshot(workspace, session)["status"] == "idle")
+        parent.text("已委派工作，等待 reviewer 完成。",
+                    usage={"input_tokens": 200, "cache_read_input_tokens": 800, "output_tokens": 12})
+        eventually("the parent to wait for the reviewer", lambda: client.snapshot(workspace, session)["status"] == "waiting")
+        # The other conversations need no Turns. Keep the reviewer next to main in creation order.
+        topics = ["字段校验", "空值处理", "时区与日期", "重复记录", "导出格式", "权限检查", "异常重试", "导入性能", "发布说明"]
+        for index, title in enumerate(topics):
+            response = client.request("POST", f"/sessions/{session}/commands", payload={
+                "type": "create_agent", "command_id": f"review-{index}", "agent": f"check-{index}",
+                "title": title, "workspace": str(workspace), "config": {},
+            })
+            assert 200 <= response.status < 300, response.status
         desktop.type(window, "parent draft to keep")
         screens = {"parent": desktop.screen("agent-parent-with-draft")}
         desktop.key(window, "ctrl+p")
@@ -230,6 +240,8 @@ def agent_navigation(client, desktop, workspace, session, window):
         screens["child"] = desktop.screen("agent-streaming-reviewer")
     eventually("the complete child reply to settle",
                lambda: client.snapshot(workspace, session, "reviewer")["last_output"] == initial + tail)
+    client.provider.delegation_result("reviewer", request, initial).text("复核完成，已收到报告。")
+    eventually("the parent to finish", lambda: client.snapshot(workspace, session)["status"] == "idle")
     copy_selected_message(desktop, window)
     eventually("a reply larger than the transcript preview in the clipboard", lambda: desktop.clipboard() == raw)
     desktop.key(window, "alt+Left")
@@ -347,7 +359,7 @@ def exercise(client, desktop, checks):
         desktop.set_clipboard(b"previous isolated clipboard value")
         copy_selected_message(desktop, window)
         eventually("the exact reply in the X11 clipboard", lambda: desktop.clipboard() == REPLY.encode(), timeout=10)
-        checks["copy"] = {"command": "F2 Messages → Copy", "clipboard_utf8_sha256": hashlib.sha256(REPLY.encode()).hexdigest(),
+        checks["copy"] = {"command": "/messages → Copy", "clipboard_utf8_sha256": hashlib.sha256(REPLY.encode()).hexdigest(),
                           "clipboard_text": REPLY, "screenshot": desktop.screen("07-reply-copied")}
         client.provider.assert_idle(duration=0.25)
 
@@ -401,6 +413,7 @@ def main():
         packages = command("dpkg-query", "-W", "-f=${Package} ${Version}\n", "xfce4-terminal", "libvte-2.91-0",
                            "openbox", "xvfb", "ibus", "ibus-libpinyin").stdout
         result["packages"] = packages.decode().splitlines()
+        result["node"] = command("node", "--version").stdout.decode().strip()
         with tempfile.TemporaryDirectory(prefix="kuku-desktop-") as temporary:
             base = Path(temporary)
             environments(base)

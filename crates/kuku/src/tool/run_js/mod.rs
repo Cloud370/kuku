@@ -1,5 +1,7 @@
 mod actions;
+mod directories;
 mod facts;
+pub(crate) mod file_stream;
 mod host;
 mod outputs;
 mod recovery;
@@ -9,7 +11,7 @@ mod tests;
 mod vm;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::tool::ToolDefinition;
 
@@ -20,10 +22,14 @@ pub use facts::{
     WorkspaceScriptOperation, WorkspaceScriptResultKind,
 };
 pub(crate) use host::{ScriptCall, ScriptExecution, ScriptFuture, ScriptHost};
-pub(crate) use recovery::append_recovery_evidence;
+pub(crate) use recovery::{
+    add_process_observations, append_recovery_evidence, command_failure_evidence,
+    project_recovery_evidence,
+};
 pub(crate) use runtime::execute;
 
-const MAX_SCRIPT_ACTIONS: usize = 2048;
+pub(crate) const MAX_SCRIPT_ACTIONS: usize = 2048;
+pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << f64::MANTISSA_DIGITS) - 1;
 const MAX_SCRIPT_RESULT_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_OUTPUT_TEXT_BYTES: usize = 1024 * 1024;
 pub(crate) const SCRIPT_DESCRIPTION: &str = include_str!("../../../prompts/tools/run-js.md");
@@ -40,7 +46,7 @@ pub struct WorkspaceScriptLimits {
     pub timeout_ms: u64,
     /// Maximum UTF-8 bytes in one script function body.
     pub source_bytes: usize,
-    /// Maximum serialized bytes returned inline. Larger JSON can be retained by the Session.
+    /// Maximum serialized bytes returned inline. The Session can retain larger or deeply nested JSON.
     pub result_bytes: usize,
     /// Maximum serialized bytes in one host request or response.
     pub host_bytes: usize,
@@ -123,7 +129,6 @@ pub(crate) fn definition() -> ToolDefinition {
             "additionalProperties":false
         }),
         read_only: false,
-        max_result_chars: 16 * 1024,
         risk: "execute".into(),
     }
 }
@@ -131,100 +136,139 @@ pub(crate) fn definition() -> ToolDefinition {
 pub(crate) fn method_definitions(
     mut lookup: impl FnMut(ScriptOperation) -> Option<ToolDefinition>,
 ) -> Vec<ToolDefinition> {
-    let derived = outputs::definitions();
     let mut methods: Vec<_> = ScriptOperation::ALL
-        .into_iter()
-        .filter(|op| *op != ScriptOperation::SearchOutput)
-        .filter(|op| !derived.iter().any(|method| method.name == op.name()))
-        .filter_map(&mut lookup)
+        .iter()
+        .filter(|op| !op.is_output_writer())
+        .filter_map(|op| {
+            let mut method = lookup(op.clone())?;
+            if matches!(op, ScriptOperation::ReadFile | ScriptOperation::ReadOutput) {
+                // These calls return readers by default, unlike their top-level counterparts.
+                method.description = format!("tools.{}", method_result(op));
+            }
+            Some(method)
+        })
         .collect();
-    methods.extend(derived);
-    let read = methods.iter().find(|method| method.name == "read_output");
-    let can_read = read.is_some();
-    if let Some(read) = read {
-        methods.push(crate::tool::builtin::run_command::output::search::definition(read));
-    }
+    methods.extend(outputs::definitions());
+    let can_read = methods.iter().any(|method| method.name == "read_output");
     if let Some(command) = methods
         .iter_mut()
         .find(|method| method.name == "run_command")
     {
         outputs::describe_script_command(command, can_read);
     }
+    if let Some(file) = methods.iter_mut().find(|method| method.name == "read_file") {
+        // The script always receives the requested bytes. Only a direct model
+        // call can substitute a pointer to a previously admitted page.
+        if let Some(fields) = file.input_schema["properties"].as_object_mut() {
+            fields.remove("reread");
+        }
+        file.input_schema["properties"]["stream"] = json!({
+            "type":"boolean",
+            "description":"Use whole-file readers without raw_text or content_hash. Omit start_line, limit and tail."
+        });
+    }
     methods
 }
 
-pub(crate) fn describe_selected_tools(
-    tools: &mut [ToolDefinition],
-    managed_cli: Option<&std::path::Path>,
-    data_dir: &std::path::Path,
-) {
-    if let Some(command) = tools.iter_mut().find(|tool| tool.name == "run_command") {
-        outputs::describe_config_cli(command, managed_cli, data_dir);
-    }
+pub(crate) fn describe_selected_tools(tools: &mut [ToolDefinition]) {
     let Some(index) = tools.iter().position(|tool| tool.name == "run_js") else {
         return;
     };
-    let methods =
-        method_definitions(|op| tools.iter().find(|tool| tool.name == op.name()).cloned());
-    let mut description = SCRIPT_DESCRIPTION.to_owned();
-    description.push_str("File and output page calls return {status,result,truncated,error?}. Check status === 'ok' and truncated.\n");
-    if let Some(command) = methods.iter().find(|method| method.name == "run_command") {
-        description.push_str(&command.description);
+    tools[index].description = script_description(SCRIPT_DESCRIPTION, |name| {
+        tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| &tool.input_schema)
+    });
+}
+
+/// Only borrow the selected schemas. The VM builds its own callable definitions
+/// when a script runs, independently of the host's choice of introduction.
+pub(crate) fn script_description<'a>(
+    intro: &str,
+    schema: impl Fn(&str) -> Option<&'a Value>,
+) -> String {
+    let mut description = intro.trim().to_owned();
+    if !description.is_empty() {
+        description.push('\n');
     }
-    if methods.iter().any(|method| method.name == "read_output") {
-        description.push_str("Reuse output_ref.id for saved data. ");
+    let enabled = |name: &str| schema(name).is_some();
+    if let Some(command) = schema("run_command") {
+        description.push_str(&outputs::command_description(
+            command,
+            enabled("read_output"),
+        ));
+    }
+    if enabled("read_file") || enabled("read_output") || enabled("run_command") {
+        description.push_str(concat!(
+            "For whole inputs use await reader.text() or await reader.json() up to 1 MiB, ",
+            "or for await (const line of reader.lines()) up to 128 KiB per line. ",
+            "These readers throw on gaps or lossy data.\n",
+        ));
+    }
+    if enabled("edit_file") || enabled("write_file") || enabled("remove_file") {
+        description.push_str("Pass a verified content_hash as expected_version. Omit it only when no check is intended. Explicit expected_version:undefined is rejected.\n");
     }
     for op in ScriptOperation::ALL {
         let contract = method_result(op);
-        if !contract.is_empty() && methods.iter().any(|method| method.name == op.name()) {
+        if !contract.is_empty() && (op.is_output_writer() || enabled(op.name())) {
             description.push_str("tools.");
             description.push_str(contract);
+            description.push('\n');
         }
     }
-    tools[index].description = description;
+    description
 }
 
-fn method_result(operation: ScriptOperation) -> &'static str {
+fn method_result(operation: &ScriptOperation) -> &'static str {
     use ScriptOperation as Op;
     match operation {
-        Op::FindFiles => {
-            "find_files({path?,pattern?,max_depth?}) returns result.entries, entry_count and scan_complete. "
-        }
-        Op::ReadFile => {
-            "read_file({path,offset?,limit?}) returns result.raw_text, content_hash, start_byte, end_byte, is_full_file_snapshot. For log previews use {path,tail:N} (no hash). "
-        }
-        Op::SearchText => {
-            "search_text({pattern,path?,include?,view?,offset?,limit?,context?}) returns result.matches (path,line_number,line,line_truncated), scan_complete, unchecked_file?, has_more and next_offset. "
-        }
+        Op::FindFiles => concat!(
+            "find_files({path?,pattern?,max_depth?,after?,limit?}) returns paths (string[]), entry_count, scan_complete, has_more and next_after. ",
+            "Page with after:next_after while has_more. Check scan_complete for totals.",
+        ),
+        Op::ReadFile => concat!(
+            "read_file({path,start_line?,limit?,tail?,stream?}) with path alone returns full raw_text, content_hash and whole-file readers. ",
+            "With start_line or limit, raw_text covers the page and content_hash covers the entire file. A page alone may be a partial read. Continue at next_start_line. ",
+            "A tail:N preview has raw_text but no hash. Pages and tails have no whole-file readers. ",
+            "Oversized snapshots throw. Use {path,stream:true} for whole-file readers without raw_text, hash or edit evidence.",
+        ),
+        Op::SearchText => concat!(
+            "search_text({pattern,path?,include?,view?,offset?,limit?,context?}) returns matches (path,line_number,line,line_truncated), scan_complete, has_more and next_offset. ",
+            "With context:2, read nearby lines separately from context_lines. Check context_truncated for gaps. ",
+            "For view:'files' or 'count', offset counts files and matches contains {path,match_count}. total_match_count counts matching lines in verified files. Check scan_complete separately.",
+        ),
         Op::EditFile => {
-            "edit_file({path,old_text,new_text,replace_all?,expected_version?,brief?}) returns result.replacement_count and content_hash_after. "
+            "edit_file({path,old_text,new_text,replace_all?,expected_version?,brief?}) returns replacement_count and content_hash_after."
         }
         Op::WriteFile => {
-            "write_file({path,content,expected_version?,brief?}) returns result.content_hash_after and bytes_written. "
+            "write_file({path,content,expected_version?,brief?}) returns content_hash_after and bytes_written."
         }
         Op::StatFile => {
-            "stat_file({path,version?}) returns result.exists and entry_kind. Set version:true for a regular file's result.content_hash. "
+            "stat_file({path,version?}) returns exists and entry_kind. Set version:true for a regular file's content_hash."
         }
         Op::RemoveFile => {
-            "remove_file({path,expected_version?,brief?}) returns result.bytes_removed. Needs expected_version or a full read here. "
+            "remove_file({path,expected_version?,brief?}) returns bytes_removed. Requires expected_version or a full read here."
         }
-        Op::RunCommand => "",
+        Op::RunCommand | Op::External(_) => "",
+        Op::ToolSearch => concat!(
+            "tool_search({names:[exactName]}) or tools.tool_search({query,source?,offset?,limit?}) returns tools (name, input_schema, scriptable, deferred), has_more and next_offset. ",
+            "If external .data is absent, check capture_complete and use only the .output_ref byte range [offset, offset + bytes).",
+        ),
         Op::ReadOutput => concat!(
-            "read_output({id or name,offset?,limit?,search?}) returns result.segments, next_offset and has_more. ",
-            "tools.output_chunks({id}) yields pages. tools.output_lines({id or name,stream?,offset?,limit?}) yields line records. ",
-            "tools.output_text({id or name,stream?}) returns complete UTF-8 up to 1 MiB (default stdout). Helpers throw on errors. ",
+            "read_output({id or name,offset?,limit?}) with offset or limit returns a byte page with segments, next_offset and has_more, without whole-output readers. ",
+            "Byte pages can split UTF-8 characters. Use line_records() for text or reassemble segments using raw_bytes when present. ",
+            "With just {id} or {name}, out.text(), out.json() and out.lines() default to stdout and accept 'stderr'. ",
+            "Iterate out.chunks() for raw pages or out.line_records() for text, stream, offset, next_offset and flags from both streams (optionally pass 'stdout' or 'stderr'). ",
+            "On pages, complete means the writer finished. Check capture_truncated and cleanup_incomplete separately.",
         ),
         Op::SearchOutput => {
-            "search_output({id or name,text,stream?,offset?,limit?}) returns result.matches with stream, offset, end_offset in bytes. Follow result.next_offset while result.has_more, even on empty pages. "
+            "search_output({id or name,text,stream?,offset?,limit?}) finds literal text per stream. matches contains {stream,offset,end_offset} in capture bytes. Follow next_offset while has_more, even on empty pages. Check capture_complete."
         }
-        Op::SaveValue => {
-            "save_value({name,output_id or value,replace?}) returns result.reference. "
-        }
-        Op::ListValues => {
-            "list_values({prefix?,after?,limit?}) returns result.values and next_after. "
-        }
-        Op::CreateOutput => "create_output({}) returns result.id. ",
-        Op::AppendOutput => "append_output({id,text}) returns result.submitted_bytes. ",
-        Op::FinishOutput => "finish_output({id}) returns result.output_ref and capture_complete. ",
+        Op::SaveValue => "save_value({name,output_id or value,replace?}) returns reference.",
+        Op::ListValues => "list_values({prefix?,after?,limit?}) returns values and next_after.",
+        Op::CreateOutput => "create_output({}) returns id.",
+        Op::AppendOutput => "append_output({id,text}) returns submitted_bytes.",
+        Op::FinishOutput => "finish_output({id}) returns output_ref and capture_complete.",
     }
 }

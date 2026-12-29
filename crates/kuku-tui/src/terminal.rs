@@ -1,14 +1,16 @@
+use crate::i18n::ui;
 use std::io::{self, IsTerminal, Stdout, Write};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::cursor::{Hide, MoveTo, Show};
+#[cfg(feature = "ui-lab")]
+use crossterm::event;
 #[cfg(not(windows))]
 use crossterm::event::EventStream;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+    DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
-use crossterm::style::Colored;
 use crossterm::terminal::{
     BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -19,11 +21,9 @@ use kuku_client::{ConnectionOptions, Observation};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::{Buffer, Cell, CellDiffOption, CellWidth};
 use ratatui::layout::{Position, Rect, Size};
-use ratatui::style::Color;
 use ratatui::{CompletedFrame, Terminal};
 
 use crate::app::{Address, App};
-use crate::config::{load_notifications, load_statusline};
 use crate::jobs::{Job, Jobs, Update};
 use crate::ui::{self, ActivityClock, ActivityFrame};
 
@@ -35,22 +35,18 @@ const ACTIVITY_SAMPLE_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_RENDER_COOLDOWN: Duration = Duration::from_millis(60);
 const UPDATE_BATCH: usize = 32;
 
-/// Read from a terminal with echo disabled and restore its input mode before returning.
-pub fn read_hidden_line(prompt: &str, max_bytes: usize) -> io::Result<String> {
+/// Read without echo. Completion and cancellation both restore the terminal input mode.
+pub async fn read_hidden_line(prompt: &str, max_bytes: usize) -> io::Result<String> {
     if !io::stdin().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "hidden input requires a terminal",
+            ui().service_terminal(),
         ));
     }
-    let mode = HiddenInput::enter()?;
-    let mut output = io::stderr().lock();
-    write!(output, "{prompt}")?;
-    output.flush()?;
-    let result = read_hidden_events(max_bytes);
-    drop(output);
-    drop(mode);
-    result
+    let _mode = HiddenInput::enter()?;
+    write!(io::stderr(), "{prompt}")?;
+    io::stderr().flush()?;
+    read_hidden_events(max_bytes).await
 }
 
 struct HiddenInput {
@@ -97,24 +93,28 @@ impl Drop for RawMode {
     }
 }
 
-fn read_hidden_events(max_bytes: usize) -> io::Result<String> {
+async fn read_hidden_events(max_bytes: usize) -> io::Result<String> {
+    #[cfg(not(windows))]
+    let mut events = EventStream::new();
+    #[cfg(windows)]
+    let mut events = windows::Input::new()?;
     let mut value = String::new();
     let mut too_long = false;
-    loop {
-        match event::read()? {
+    while let Some(event) = events.next().await {
+        match event? {
             Event::Paste(text) => value.push_str(&text),
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Enter if too_long => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "input is too long",
+                        ui().service_too_long(),
                     ));
                 }
                 KeyCode::Enter => return Ok(value),
                 KeyCode::Esc => {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
-                        "input cancelled",
+                        ui().service_cancel(),
                     ));
                 }
                 KeyCode::Backspace => {
@@ -123,7 +123,7 @@ fn read_hidden_events(max_bytes: usize) -> io::Result<String> {
                 KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
-                        "input cancelled",
+                        ui().service_cancel(),
                     ));
                 }
                 KeyCode::Char(character)
@@ -142,6 +142,7 @@ fn read_hidden_events(max_bytes: usize) -> io::Result<String> {
             value.clear();
         }
     }
+    Err(io::Error::from(io::ErrorKind::UnexpectedEof))
 }
 
 struct PaintSchedule {
@@ -189,7 +190,90 @@ fn apply_update(
     paint.request(!delta);
 }
 
-pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::Result<()> {
+/// Only the event source and the clock differ from an ordinary workspace.
+/// No connection, effect executor, preferences or input dispatcher exists here.
+#[cfg(feature = "ui-lab")]
+pub(crate) fn replay(path: &std::path::Path) -> io::Result<()> {
+    let mut terminal = Screen::new(Address::main(String::new()))?;
+    let mut resized = false;
+    'restart: loop {
+        let mut reader = crate::recording::Replay::open(path)?;
+        let mut next = reader.next_frame()?;
+        if next.is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, ui().lab_empty()));
+        }
+        let mut app = App::with_session(Default::default(), None, String::new());
+        let mut clock = ActivityClock::default();
+        let start = Instant::now();
+        let mut wall_start = SystemTime::now();
+        let mut elapsed = Duration::ZERO;
+        let mut paused = false;
+        loop {
+            let before = Instant::now();
+            for _ in 0..UPDATE_BATCH {
+                if paused || next.as_ref().is_none_or(|f| f.at > elapsed) {
+                    break;
+                }
+                let frame = next.take().unwrap();
+                let at = frame.at;
+                if let Some(time) = frame.wall_time() {
+                    wall_start = time.checked_sub(at).unwrap_or(time);
+                }
+                frame.apply(&mut app);
+                clock.observe(&app, start + at);
+                next = reader.next_frame()?;
+            }
+            let locale = app.locale();
+            terminal.notice = Some(if next.is_none() {
+                locale.lab_finished()
+            } else if paused {
+                locale.lab_paused()
+            } else {
+                locale.lab_replay()
+            });
+            let wall = wall_start.checked_add(elapsed).unwrap_or(wall_start);
+            app.replaying = true;
+            let activity = clock.sample(&app, start + elapsed, wall);
+            let animate = activity.changes_with_time() || clock.confirming_phase();
+            terminal.draw(&mut app, activity, std::mem::take(&mut resized))?;
+            app.effects.clear();
+
+            // Sleep through quiet periods, and wait for input indefinitely
+            // when paused or finished. Only time spent playing advances events.
+            if !paused && let Some(frame) = &next {
+                let mut delay = frame.at.saturating_sub(elapsed);
+                if !delay.is_zero() {
+                    delay = delay.max(FRAME_INTERVAL);
+                }
+                if animate {
+                    delay = delay.min(ACTIVITY_SAMPLE_INTERVAL);
+                } else if app.next_deadline().is_some() {
+                    delay = delay.min(Duration::from_secs(1));
+                }
+                let ready = event::poll(delay.saturating_sub(before.elapsed()))?;
+                elapsed += before.elapsed();
+                if !ready {
+                    continue;
+                }
+            }
+            match event::read()? {
+                Event::Resize(..) => resized = true,
+                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return Ok(()),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Ok(());
+                    }
+                    KeyCode::Char('r' | 'R') => continue 'restart,
+                    KeyCode::Char(' ') if next.is_some() => paused = !paused,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+fn connected_app(options: &ConnectionOptions) -> App {
     let workspace = options
         .workspace
         .clone()
@@ -197,21 +281,25 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
         .unwrap_or_default();
     let mut app = App::new(workspace, options.remote.clone());
     app.remote |= options.token.is_some();
-    app.input_history = crate::app::input_history::InputHistory::new(&options);
-    let (settings, problem) = load_statusline(&options);
-    app.statusline_settings = settings;
-    if let Some(problem) = problem {
-        app.problem(format!("Using the default status line · {problem}"));
-    }
-    let (settings, problem) = load_notifications(&options);
-    app.notification_settings = settings;
-    if let Some(problem) = problem {
-        app.problem(format!(
-            "Using the default terminal notifications · {problem}"
-        ));
-    }
+    app.input_history = crate::app::input_history::InputHistory::new(options);
+    app.preferences(crate::config::Preferences::load(options));
+    app
+}
+
+pub(crate) async fn run(
+    options: ConnectionOptions,
+    build: &'static str,
+    #[cfg(feature = "ui-lab")] mut recorder: Option<crate::recording::Recorder>,
+) -> io::Result<()> {
+    let mut app = connected_app(&options);
     let mut jobs = Jobs::new(options, build);
     let mut terminal = Screen::new(app.active.clone())?;
+    #[cfg(feature = "ui-lab")]
+    let mut recording_error = None;
+    #[cfg(feature = "ui-lab")]
+    if recorder.is_some() {
+        terminal.notice = Some(app.locale().lab_recording());
+    }
     #[cfg(not(windows))]
     let mut events = EventStream::new();
     #[cfg(windows)]
@@ -220,7 +308,9 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
     let mut next_animation = Instant::now() + ACTIVITY_SAMPLE_INTERVAL;
     let mut activity = ActivityClock::default();
     let mut painted_activity = activity.sample(&app, Instant::now(), SystemTime::now());
-    let (mut screen, mut activity_visible) = terminal.draw(&mut app, painted_activity.clone())?;
+    let (mut screen, mut activity_visible) =
+        terminal.draw(&mut app, painted_activity.clone(), false)?;
+    let mut resized = false;
     dispatch(&mut app, &mut jobs, &mut clipboard);
     let mut paint = PaintSchedule {
         dirty: false,
@@ -241,6 +331,7 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
         tokio::select! {
             event = events.next() => match event {
                 Some(Ok(event)) => {
+                    resized |= matches!(event, Event::Resize(..));
                     app.event(event, screen.buffer);
                     activity.observe(&app, Instant::now());
                     paint.request(true);
@@ -248,17 +339,35 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
                 Some(Err(error)) => return Err(error),
                 None => break,
             },
+            _ = async {
+                match app.model_editor.as_deref_mut() {
+                    Some(editor) => editor.wait_for_callback().await,
+                    None => std::future::pending().await,
+                }
+            } => paint.request(true),
             event = jobs.next() => {
                 if let Some(event) = event {
-                    apply_update(&mut app, event, &mut activity, &mut paint);
+                    let mut apply = |update| {
+                        #[cfg(feature = "ui-lab")]
+                        if let Some(writer) = &mut recorder
+                            && let Err(error) = writer.record(&app, &update)
+                        {
+                            // A full recording volume must not interrupt a real Session.
+                            recorder = None;
+                            recording_error = Some(error);
+                            paint.request(true);
+                        }
+                        apply_update(&mut app, update, &mut activity, &mut paint);
+                    };
+                    apply(event);
                     for _ in 1..UPDATE_BATCH {
                         let Some(event) = jobs.try_next() else { break };
-                        apply_update(&mut app, event, &mut activity, &mut paint);
+                        apply(event);
                     }
                 }
             },
             _ = tokio::time::sleep_until(wake.unwrap_or(next_animation).into()), if wake.is_some() => {
-                if app.tick() {
+                if app.locale().using(||app.tick()) {
                     paint.request(true);
                 }
                 let start = Instant::now();
@@ -270,7 +379,15 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
                     paint.request(false);
                 }
                 if paint.ready(start) {
-                    (screen, activity_visible) = terminal.draw(&mut app, frame.clone())?;
+                    #[cfg(feature = "ui-lab")]
+                    if terminal.notice.is_some() {
+                        terminal.notice = Some(if recording_error.is_some() {
+                            app.locale().lab_failed()
+                        } else {
+                            app.locale().lab_recording()
+                        });
+                    }
+                    (screen, activity_visible) = terminal.draw(&mut app, frame.clone(), std::mem::take(&mut resized))?;
                     painted_activity = frame;
                     paint.painted(start, Instant::now());
                 }
@@ -281,6 +398,16 @@ pub(crate) async fn run(options: ConnectionOptions, build: &'static str) -> io::
         }
         dispatch(&mut app, &mut jobs, &mut clipboard);
     }
+    #[cfg(feature = "ui-lab")]
+    {
+        drop(terminal);
+        if let Some(error) = recording_error {
+            return Err(error);
+        }
+        if let Some(writer) = recorder {
+            writer.finish()?;
+        }
+    }
     Ok(())
 }
 
@@ -290,21 +417,25 @@ fn write_bell(mut output: impl Write) -> io::Result<()> {
 }
 
 fn dispatch(app: &mut App, jobs: &mut Jobs, clipboard: &mut Clipboard) {
-    for effect in std::mem::take(&mut app.effects) {
-        if let Job::Copy(text) = effect {
-            match clipboard.copy(text) {
-                Ok(method) => app.confirmation(method),
-                Err(error) => app.problem(format!("Clipboard · {error}")),
+    app.locale().using(|| {
+        for effect in std::mem::take(&mut app.effects) {
+            if let Job::Copy(text) = effect {
+                match clipboard.copy(text) {
+                    Ok(method) => app.confirmation(method),
+                    Err(error) => app.problem(ui().service_copy_error(error.to_string())),
+                }
+            } else {
+                jobs.start(effect);
             }
-        } else {
-            jobs.start(effect);
         }
-    }
+    });
 }
 
 struct Screen {
     terminal: Terminal<FrameBackend<Stdout>>,
     painted_target: Address,
+    #[cfg(feature = "ui-lab")]
+    notice: Option<&'static str>,
     wide_cells: WideCells,
     _restore: Restore,
 }
@@ -319,6 +450,8 @@ impl Screen {
         Ok(Self {
             terminal,
             painted_target,
+            #[cfg(feature = "ui-lab")]
+            notice: None,
             wide_cells: WideCells::default(),
             _restore: restore,
         })
@@ -328,11 +461,13 @@ impl Screen {
         &mut self,
         app: &mut App,
         activity: ActivityFrame,
+        resized: bool,
     ) -> io::Result<(CompletedFrame<'_>, bool)> {
-        let authorization_link = match &app.model_editor {
+        let authorization_link = match app.model_editor.as_ref().filter(|_| !app.showing_link()) {
             Some(editor) => {
                 let size = self.terminal.size()?;
-                editor.authorization_link(Rect::new(0, 0, size.width, size.height))
+                app.locale()
+                    .using(|| editor.authorization_link(Rect::new(0, 0, size.width, size.height)))
             }
             None => None,
         };
@@ -343,28 +478,39 @@ impl Screen {
         if target_changed {
             self.painted_target.clone_from(&app.active);
         }
-        if target_changed {
-            let area = self.terminal.current_buffer_mut().area;
-            self.terminal.resize(area)?;
+        // A shrink and a grow can collapse into one event at the old size.
+        // The terminal may have discarded cells even if Ratatui sees no size change.
+        if target_changed || resized {
+            let size = self.terminal.size()?;
+            self.terminal.resize(size.into())?;
             self.wide_cells.spans.clear();
         }
         let mut activity_visible = false;
         let wide_cells = &mut self.wide_cells;
         let frame = self.terminal.draw(|frame| {
-            activity_visible = ui::render_at(frame, app, activity);
-            if Colored::ansi_color_disabled_memoized() {
-                strip_cell_colors(frame.buffer_mut());
-            }
+            let area = frame.area();
+            #[cfg(feature = "ui-lab")]
+            let area = if let Some(notice) = self.notice
+                && area.height > 1
+                && app.model_editor.is_none()
+            {
+                let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+                frame.render_widget(
+                    ratatui::text::Line::styled(notice, crate::theme::panel()),
+                    footer,
+                );
+                Rect {
+                    height: area.height - 1,
+                    ..area
+                }
+            } else {
+                area
+            };
+            activity_visible = ui::render_at(frame, area, app, activity);
+            app.palette.apply(frame.buffer_mut());
             wide_cells.repair(frame.buffer_mut());
         })?;
         Ok((frame, activity_visible))
-    }
-}
-
-fn strip_cell_colors(buffer: &mut Buffer) {
-    // Crossterm 0.29 writes empty SGR parameters for suppressed colors, resetting attributes.
-    for cell in &mut buffer.content {
-        cell.set_fg(Color::Reset).set_bg(Color::Reset);
     }
 }
 
@@ -407,17 +553,17 @@ impl WideCells {
 
 pub(crate) struct AuthorizationLink {
     url: String,
+    pub(crate) label: &'static str,
     label_position: Position,
     area: Rect,
     first_row: usize,
 }
 
 impl AuthorizationLink {
-    pub(crate) const LABEL: &str = "[Open authorization link]";
-
     pub(crate) fn new(url: &str, label_position: Position, area: Rect, first_row: usize) -> Self {
         let mut link = Self {
             url: url.to_owned(),
+            label: ui().auth_open(),
             label_position,
             area,
             first_row,
@@ -460,8 +606,7 @@ impl AuthorizationLink {
         write!(
             commands,
             "\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\",
-            self.url,
-            Self::LABEL
+            self.url, self.label
         )?;
         if self.last_page_start() == 0 {
             queue!(commands, MoveTo(self.area.x, self.area.y))?;
@@ -667,11 +812,11 @@ impl Clipboard {
         }
         if let Some(clipboard) = &mut self.native {
             if clipboard.set_text(text.as_str()).is_ok() {
-                return Ok("Copied to clipboard");
+                return Ok(ui().service_copied());
             }
         }
         send_to_terminal_clipboard(&text)?;
-        Ok("Sent text to terminal clipboard")
+        Ok(ui().service_clipboard())
     }
 }
 
@@ -689,7 +834,6 @@ mod tests {
 
     use super::{
         AuthorizationLink, Duration, FRAME_INTERVAL, FrameBackend, Instant, PaintSchedule,
-        strip_cell_colors,
     };
 
     #[test]
@@ -713,7 +857,11 @@ mod tests {
             "Y",
             Style::new().fg(Color::Green).bg(Color::Blue).underlined(),
         );
-        strip_cell_colors(&mut buffer);
+        toml::from_str::<crate::theme::Theme>("depth = 'mono'")
+            .unwrap()
+            .resolve()
+            .unwrap()
+            .apply(&mut buffer);
 
         let mut backend = FrameBackend::new(Vec::new());
         backend
@@ -779,7 +927,7 @@ mod tests {
         let output = String::from_utf8(backend.output).unwrap();
         let hyperlink = format!(
             "\x1b[2;2H\x1b]8;;{url}\x1b\\{}\x1b]8;;\x1b\\",
-            AuthorizationLink::LABEL
+            "[Open authorization link]"
         );
         assert!(output.contains(&hyperlink));
         assert!(output.contains(&format!("\x1b[4;2H{url}")));

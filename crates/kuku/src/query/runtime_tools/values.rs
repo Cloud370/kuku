@@ -1,7 +1,8 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::session::runtime::OutputSelector;
+use crate::query::adapters::View;
+use crate::session::runtime::{OutputSelector, ScriptOutputPin};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{
     Error, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValueSource, OutputReference, Result,
@@ -10,7 +11,6 @@ use crate::{
 
 const MAX_LIST_VALUES: usize = 32;
 const MAX_LITERAL_BYTES: usize = 16 * 1024;
-const MAX_RESULT_BYTES: usize = 16 * 1024;
 
 pub(super) fn save_definition() -> ToolDefinition {
     ToolDefinition {
@@ -29,7 +29,6 @@ pub(super) fn save_definition() -> ToolDefinition {
             "additionalProperties": false
         }),
         read_only: false,
-        max_result_chars: MAX_RESULT_BYTES,
         risk: "session".into(),
     }
 }
@@ -49,7 +48,6 @@ pub(super) fn list_definition() -> ToolDefinition {
             "additionalProperties": false
         }),
         read_only: true,
-        max_result_chars: MAX_RESULT_BYTES,
         risk: "read".into(),
     }
 }
@@ -98,15 +96,9 @@ pub(crate) fn list(session: &Session, agent: &str, args: &Value) -> Result<ToolR
             "list_values limit must be 1-{MAX_LIST_VALUES}"
         )));
     }
-    let mut values = session
-        .named_values(agent)?
-        .into_iter()
-        .filter(|value| value.name > request.after && value.name.starts_with(&request.prefix));
-    let page = values.by_ref().take(limit).collect::<Vec<_>>();
-    let next_after = values
-        .next()
-        .and_then(|_| page.last().map(|value| &value.name));
-    let data = json!({"values": page, "next_after": next_after});
+    let (page, next_after) =
+        session.named_values_after(agent, &request.after, &request.prefix, limit)?;
+    let data = json!({"values": page, "has_more":next_after.is_some(), "next_after": next_after});
     Ok(ToolResultEnvelope::ok(
         "named values",
         serde_json::to_string(&data)?,
@@ -114,12 +106,24 @@ pub(crate) fn list(session: &Session, agent: &str, args: &Value) -> Result<ToolR
     ))
 }
 
-pub(crate) fn prepare_save(session: &Session, agent: &str, turn: u64, args: &Value) -> Result<()> {
+pub(super) fn prepare_save(
+    context: &super::ActionContext<'_>,
+    args: &Value,
+) -> Result<Option<ScriptOutputPin>> {
     let (_, source, _) = save_request(args)?;
     if let NamedValueSource::Output(id) = source {
-        session.pin_output_selectors(agent, turn, &[OutputSelector::Id(&id)])?;
+        let selector = OutputSelector::Id(&id);
+        if matches!(context.view, View::Script { .. }) {
+            return context
+                .session
+                .pin_script_output(context.agent, selector, true)
+                .map(Some);
+        }
+        context
+            .session
+            .pin_output_selectors(context.agent, context.turn, &[selector])?;
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn prepare_handoff(

@@ -6,14 +6,17 @@ use serde_json::{Value, json};
 
 use crate::Result;
 use crate::event::EventPayload;
-use crate::execution::{FileCommitState, FileMutationFacts, FileMutationKind};
+use crate::execution::{FileCommitState, FileMutationFacts, FileMutationKind, OutputReference};
 
 const PREVIEW_BYTES: usize = 8 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
+const RECENT_OUTPUTS: usize = 4;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct CheckpointFileChanges(BTreeMap<String, FileChange>);
+pub(crate) struct CheckpointFileChanges {
+    files: BTreeMap<String, FileChange>,
+    outputs: Vec<(u64, OutputReference)>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct FileChange {
@@ -27,6 +30,14 @@ struct FileChange {
 }
 
 impl CheckpointFileChanges {
+    pub(crate) fn record_output(&mut self, event: u64, reference: OutputReference) {
+        self.outputs.retain(|(_, old)| old.id != reference.id);
+        if self.outputs.len() == RECENT_OUTPUTS {
+            self.outputs.remove(0);
+        }
+        self.outputs.push((event, reference));
+    }
+
     pub(crate) fn record_result(&mut self, status: &str, value: &Value) {
         if value["kind"] == "workspace_script_result" {
             if let Some(actions) = value["actions"].as_array() {
@@ -56,7 +67,7 @@ impl CheckpointFileChanges {
         {
             return;
         }
-        let change = self.0.entry(facts.path).or_default();
+        let change = self.files.entry(facts.path).or_default();
         match facts.kind {
             FileMutationKind::FileEdit => {
                 change.edits = change.edits.saturating_add(1);
@@ -80,11 +91,14 @@ impl CheckpointFileChanges {
     }
 
     pub(crate) fn update_preview(&mut self, delta: &Self) -> Result<bool> {
-        let mut previous = std::mem::take(&mut self.0);
+        for (event, reference) in &delta.outputs {
+            self.record_output(*event, reference.clone());
+        }
+        let mut previous = std::mem::take(&mut self.files);
         let mut used = 0;
         let mut omitted = false;
         let update = delta
-            .0
+            .files
             .iter()
             .map(|(path, change)| {
                 let mut combined = previous.remove(path).unwrap_or_default();
@@ -96,7 +110,7 @@ impl CheckpointFileChanges {
             let bytes = serde_json::to_vec(&(&path, &change))?.len() + 1;
             if bytes <= PREVIEW_BYTES - used {
                 used += bytes;
-                self.0.insert(path, change);
+                self.files.insert(path, change);
             } else {
                 omitted = true;
             }
@@ -119,7 +133,7 @@ impl CheckpointFileChanges {
                 "segment":segment, "files":files,
             }))
         };
-        for (path, change) in &self.0 {
+        for (path, change) in &self.files {
             let entry = serde_json::to_value((path, change))?;
             let size = serde_json::to_vec(&entry)?.len() + 1;
             if !entries.is_empty() && bytes + size > CHUNK_BYTES {
@@ -136,16 +150,27 @@ impl CheckpointFileChanges {
     }
 
     pub(crate) fn append_to(&self, summary: &str, mut omitted: bool) -> String {
-        if self.0.is_empty() && !omitted {
-            return summary.to_owned();
-        }
         let mut output = String::from(summary);
+        if !self.outputs.is_empty() {
+            if !output.is_empty() {
+                output.push_str("\n\n");
+            }
+            output.push_str("## Recent Session output references\n");
+            for (event, reference) in &self.outputs {
+                let reference =
+                    serde_json::to_string(reference).expect("an output reference serializes");
+                write!(output, "\n- tool.result {event} {reference}").expect("writing to a string");
+            }
+        }
+        if self.files.is_empty() && !omitted {
+            return output;
+        }
         if !output.is_empty() {
             output.push_str("\n\n");
         }
         output.push_str("## Confirmed changed files\n\n");
         let start = output.len();
-        for path in self.0.keys() {
+        for path in self.files.keys() {
             let path = serde_json::to_string(path).expect("a path string serializes");
             let line = format!("- {path}\n");
             if output.len() - start + line.len() <= PREVIEW_BYTES {
@@ -192,7 +217,7 @@ mod tests {
         let mut delta = CheckpointFileChanges::default();
         for index in 0..4_600 {
             let path = format!("docs/{index:05}/{}.md", "a".repeat(107));
-            delta.0.insert(
+            delta.files.insert(
                 path,
                 FileChange {
                     added: 1,
@@ -210,7 +235,7 @@ mod tests {
             text.starts_with("Work completed.\n\n## Confirmed changed files\n\n- \"docs/00000/")
         );
         assert_eq!(
-            preview.0.len(),
+            preview.files.len(),
             text.lines().filter(|line| line.starts_with("- \"")).count()
         );
         assert!(!text.contains("edited +1 −1 lines"));
@@ -233,6 +258,6 @@ mod tests {
                 _ => panic!("expected a checkpoint file inventory"),
             })
             .sum::<usize>();
-        assert_eq!(delta.0.len(), saved);
+        assert_eq!(delta.files.len(), saved);
     }
 }

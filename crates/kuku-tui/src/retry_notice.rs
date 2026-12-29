@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{
     HistoryEntry, RetryFailureKind, RetryMetadata, RetryPhase, RetrySource, RetryStopReason,
 };
@@ -37,19 +38,19 @@ pub(crate) fn live_recovery(event: &Value) -> RetryMetadata {
 pub(crate) fn banner(retry: &RetryMetadata, now: OffsetDateTime, can_interrupt: bool) -> String {
     let mut parts = vec![match decision(retry) {
         Some(false) => stopped_reason(retry),
-        None => "Retry decision recorded".to_owned(),
-        Some(true) if retry.source == RetrySource::Recovery => "Model recovery".to_owned(),
+        None => ui().service_retry().to_owned(),
+        Some(true) if retry.source == RetrySource::Recovery => ui().service_recovery().to_owned(),
         Some(true) if retry.phase == RetryPhase::Waiting => {
-            wait_label(retry, now).unwrap_or_else(|| "Retry scheduled".to_owned())
+            wait_label(retry, now).unwrap_or_else(|| ui().service_scheduled().to_owned())
         }
-        Some(true) if retry.phase == RetryPhase::Started => "Retry request started".to_owned(),
-        Some(true) => "Automatic retry".to_owned(),
+        Some(true) if retry.phase == RetryPhase::Started => ui().service_retrying().to_owned(),
+        Some(true) => ui().service_auto().to_owned(),
     }];
     if let Some(attempt) = attempt_label(retry) {
         parts.push(attempt);
     }
     if can_interrupt && decision(retry) == Some(true) {
-        parts.push("Esc stop".to_owned());
+        parts.push(ui().service_esc().to_owned());
     }
     parts.join(" · ")
 }
@@ -72,11 +73,11 @@ pub(crate) fn detail(retry: &RetryMetadata) -> String {
 pub(crate) fn history_text(retry: &RetryMetadata, include_detail: bool) -> String {
     let state = match decision(retry) {
         Some(false) => stopped_reason(retry),
-        None => "Retry decision recorded".to_owned(),
-        Some(true) if retry.source == RetrySource::Recovery => "Model recovery".to_owned(),
-        Some(true) if retry.phase == RetryPhase::Waiting => "Retry scheduled".to_owned(),
-        Some(true) if retry.phase == RetryPhase::Started => "Retry request started".to_owned(),
-        Some(true) => "Automatic retry decision".to_owned(),
+        None => ui().service_retry().to_owned(),
+        Some(true) if retry.source == RetrySource::Recovery => ui().service_recovery().to_owned(),
+        Some(true) if retry.phase == RetryPhase::Waiting => ui().service_scheduled().to_owned(),
+        Some(true) if retry.phase == RetryPhase::Started => ui().service_retrying().to_owned(),
+        Some(true) => ui().service_decision().to_owned(),
     };
     let mut parts = vec![state];
     if let Some(attempt) = attempt_label(retry) {
@@ -92,31 +93,31 @@ pub(crate) fn history_text(retry: &RetryMetadata, include_detail: bool) -> Strin
 
 pub(crate) fn model_error_title(code: Option<&str>) -> &'static str {
     match code {
-        Some("authentication") => "Authentication error",
-        Some("permission_denied") => "Permission denied",
-        Some("quota_exhausted") => "Quota exhausted",
-        Some("context_too_large") => "Context too large",
-        Some("rate_limited") => "Rate limited",
-        Some("provider_unavailable") => "Provider unavailable",
-        Some("transport") => "Transport error",
-        Some("timeout") => "Request timed out",
-        Some("invalid_request") => "Invalid request",
-        Some("invalid_response") => "Invalid model response",
-        Some("internal") => "Model request failed",
-        _ => "Execution error",
+        Some("authentication") => ui().service_authentication(),
+        Some("permission_denied") => ui().service_permission(),
+        Some("quota_exhausted") => ui().service_quota(),
+        Some("context_too_large") => ui().service_context(),
+        Some("rate_limited") => ui().setup_limited(),
+        Some("provider_unavailable") => ui().service_provider(),
+        Some("transport") => ui().service_transport(),
+        Some("timeout") => ui().service_timeout(),
+        Some("invalid_request") => ui().service_invalid_request(),
+        Some("invalid_response") => ui().service_invalid_reply(),
+        Some("internal") => ui().shell_failed(),
+        _ => ui().service_execution(),
     }
 }
 
 pub(crate) fn model_error_hint(code: Option<&str>) -> &'static str {
     match code {
-        Some("authentication") => "Check credentials via /model.",
-        Some("permission_denied") => "Check provider permissions and credentials via /model.",
-        Some("quota_exhausted") => "Check provider quota or choose another model.",
-        Some("context_too_large") => "Reduce context or change model.",
+        Some("authentication") => ui().service_credentials(),
+        Some("permission_denied") => ui().service_check_access(),
+        Some("quota_exhausted") => ui().service_check_quota(),
+        Some("context_too_large") => ui().service_reduce(),
         Some("rate_limited" | "provider_unavailable" | "transport" | "timeout") => {
-            "Wait/check service/network; then Continue."
+            ui().service_network()
         }
-        _ => "Fix the cause, then Continue.",
+        _ => ui().service_resume(),
     }
 }
 
@@ -137,55 +138,55 @@ fn source_for_kind(kind: &str) -> RetrySource {
 fn reason(retry: &RetryMetadata) -> String {
     match retry.source {
         RetrySource::Recovery => match retry.reason.as_deref() {
-            Some("length" | "max_tokens" | "max_output_tokens") => "output limit".to_owned(),
-            Some("incomplete") => "incomplete response".to_owned(),
-            Some("invalid_response") => "invalid response".to_owned(),
-            Some("content_filter" | "refusal") => "filtered response".to_owned(),
-            _ => "model response".to_owned(),
+            Some("length" | "max_tokens" | "max_output_tokens") => ui().setup_limit().to_owned(),
+            Some("incomplete") => ui().service_incomplete().to_owned(),
+            Some("invalid_response") => ui().service_bad_reply().to_owned(),
+            Some("content_filter" | "refusal") => ui().service_filtered().to_owned(),
+            _ => ui().service_response().to_owned(),
         },
         RetrySource::Provider => match retry.failed_kind {
-            Some(RetryFailureKind::Authentication) => "Authentication failed".to_owned(),
-            Some(RetryFailureKind::PermissionDenied) => "Permission denied".to_owned(),
-            Some(RetryFailureKind::QuotaExhausted) => "Quota exhausted".to_owned(),
-            Some(RetryFailureKind::ContextTooLarge) => "Context too large".to_owned(),
-            Some(RetryFailureKind::InvalidRequest) => "Invalid request".to_owned(),
-            Some(RetryFailureKind::InvalidResponse) => "Invalid response".to_owned(),
-            Some(RetryFailureKind::RateLimited) => "Rate limited".to_owned(),
-            Some(RetryFailureKind::Timeout) => "Request timed out".to_owned(),
-            Some(RetryFailureKind::ProviderUnavailable) => "Provider unavailable".to_owned(),
-            Some(RetryFailureKind::Transport) => "Transport error".to_owned(),
+            Some(RetryFailureKind::Authentication) => ui().service_auth_failed().to_owned(),
+            Some(RetryFailureKind::PermissionDenied) => ui().service_permission().to_owned(),
+            Some(RetryFailureKind::QuotaExhausted) => ui().service_quota().to_owned(),
+            Some(RetryFailureKind::ContextTooLarge) => ui().service_context().to_owned(),
+            Some(RetryFailureKind::InvalidRequest) => ui().service_invalid_request().to_owned(),
+            Some(RetryFailureKind::InvalidResponse) => ui().service_bad_response().to_owned(),
+            Some(RetryFailureKind::RateLimited) => ui().setup_limited().to_owned(),
+            Some(RetryFailureKind::Timeout) => ui().service_timeout().to_owned(),
+            Some(RetryFailureKind::ProviderUnavailable) => ui().service_provider().to_owned(),
+            Some(RetryFailureKind::Transport) => ui().service_transport().to_owned(),
             Some(RetryFailureKind::Internal | RetryFailureKind::Unknown) | None => {
-                "Model request failed".to_owned()
+                ui().shell_failed().to_owned()
             }
         },
-        RetrySource::Unknown => "Automatic retry".to_owned(),
+        RetrySource::Unknown => ui().service_auto().to_owned(),
     }
 }
 
 fn stop_reason(reason: Option<RetryStopReason>) -> &'static str {
     match reason {
-        Some(RetryStopReason::NonRetryable) => "failure is not retryable",
-        Some(RetryStopReason::AttemptLimit) => "attempt limit reached",
-        Some(RetryStopReason::RequestBudget) => "request budget reached",
-        Some(RetryStopReason::Disabled) => "automatic retries disabled",
-        Some(RetryStopReason::StreamStarted) => "Reply already started",
-        Some(RetryStopReason::Unknown) | None => "no further automatic retry",
+        Some(RetryStopReason::NonRetryable) => ui().service_non_retry(),
+        Some(RetryStopReason::AttemptLimit) => ui().service_attempts(),
+        Some(RetryStopReason::RequestBudget) => ui().service_budget(),
+        Some(RetryStopReason::Disabled) => ui().service_disabled(),
+        Some(RetryStopReason::StreamStarted) => ui().service_started(),
+        Some(RetryStopReason::Unknown) | None => ui().service_no_retry(),
     }
 }
 
 fn stopped_reason(retry: &RetryMetadata) -> String {
     if retry.stop_reason == Some(RetryStopReason::StreamStarted) {
-        "Reply already started; no automatic retry".to_owned()
+        ui().service_no_stream_retry().to_owned()
     } else {
-        format!("No automatic retry · {}", stop_reason(retry.stop_reason))
+        ui().service_no_auto(stop_reason(retry.stop_reason))
     }
 }
 
 fn attempt_label(retry: &RetryMetadata) -> Option<String> {
     let attempt = retry.attempt?;
     Some(match retry.max_attempts {
-        Some(maximum) => format!("attempt {attempt}/{maximum}"),
-        None => format!("attempt {attempt}"),
+        Some(maximum) => ui().service_attempt_limit(attempt.to_string(), maximum.to_string()),
+        None => ui().service_attempt(attempt.to_string()),
     })
 }
 
@@ -202,11 +203,14 @@ fn wait_label(retry: &RetryMetadata, now: OffsetDateTime) -> Option<String> {
             let elapsed_ms = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
             let remaining_ms = delay_ms.saturating_sub(elapsed_ms);
             if remaining_ms == 0 {
-                return Some("Retry due".to_owned());
+                return Some(ui().service_due().to_owned());
             }
-            ("Retry in", remaining_ms.saturating_add(999) / 1_000)
+            (
+                ui().service_countdown(),
+                remaining_ms.saturating_add(999) / 1_000,
+            )
         }
-        None => ("Scheduled wait", scheduled_ms),
+        None => (ui().service_wait_time(), scheduled_ms),
     };
     Some(format!("{label} {seconds}s"))
 }

@@ -12,21 +12,19 @@ use crate::util::path::{is_blocked_relative_path, normalize_path_sep};
 mod file_io;
 mod snapshot;
 
-pub(super) use file_io::WorkspaceCommitError;
 pub(crate) use file_io::{
     FILE_BUFFER_BYTES, FILE_SCAN_BYTES, FileCancellation, IoLimit, LimitedReader, ScanDeadline,
     StableFile, Utf8Reader, WorkspaceFiles, append_text, charge_entry, content_hash, ensure_active,
     file_read_error, file_version, file_version_with_text, format_content_hash, invalid_utf8,
-    is_cancellation, is_io_limit, mutation_preview, path_lock, publish_file, read_context_file,
-    read_file_as_utf8_bounded, remove_observed_file, valid_utf8_prefix, write_atomically,
+    is_cancellation, is_io_limit, mutation_preview, publish_file, read_file_as_utf8_bounded,
+    remove_observed_file, valid_utf8_prefix, write_atomically,
 };
-#[cfg(test)]
-use snapshot::find_write_snapshot;
-pub(crate) use snapshot::{ExecutorObservation, ExecutorObservationSource};
+pub(crate) use file_io::{Publication, WorkspaceCommitError};
 pub(super) use snapshot::{
-    WriteEvidence, WriteSnapshotLookup, expected_version, find_covering_read, require_version,
-    snapshot_stale_error, text_matches,
+    EditMatch, WriteEvidence, WriteSnapshotLookup, expected_version, find_covering_read,
+    require_version, snapshot_stale_error, text_matches,
 };
+pub(crate) use snapshot::{ExecutorObservation, ExecutorObservationSource};
 
 pub(super) struct ResolvedPath {
     pub(super) workspace: PathBuf,
@@ -35,8 +33,47 @@ pub(super) struct ResolvedPath {
     pub(super) external: bool,
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReadBy {
+    Model,
+    Executor,
+}
+
+// The last, unnumbered line is for the model. Hosts and scripts use the
+// structured fields directly, even if the file itself contains this tag.
+pub(super) fn page_footer(text: &mut String, notice: impl std::fmt::Display) {
+    use std::fmt::Write;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let _ = write!(text, "<kuku_page>{notice}</kuku_page>");
+}
+
+// Keep a path on one row and distinguish literal names from page notices.
+// Quoted paths are JSON strings. Cursors and structured rows keep the raw name.
+pub(super) fn page_path(path: &str) -> Cow<'_, str> {
+    if path.starts_with('"') || path.contains(['<', '\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+        Cow::Owned(path_literal(path))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+pub(super) fn path_literal(path: &str) -> String {
+    serde_json::to_string(path)
+        .expect("serialize a path string")
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{85}', "\\u0085")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum FileScope<'a> {
+    #[cfg(test)]
     Unprepared(&'a Path),
     Prepared(&'a Path),
 }
@@ -48,6 +85,7 @@ impl FileScope<'_> {
         resolver: fn(&Path, &str) -> Result<ResolvedPath, ToolResultEnvelope>,
     ) -> Result<ResolvedPath, ToolResultEnvelope> {
         match self {
+            #[cfg(test)]
             Self::Unprepared(workspace) => resolver(workspace, path),
             Self::Prepared(workspace) => {
                 let resolved = resolver(workspace, path)?;
@@ -91,35 +129,87 @@ pub(crate) fn prepare_file_target(
     workspace: &Path,
     data_dir: &Path,
 ) -> Result<(), ToolResultEnvelope> {
-    if let Some(path) = prepare_workspace_path(name, args, workspace)? {
-        if matches!(name, "edit_file" | "write_file" | "remove_file")
-            && crate::skill::bundle::is_managed_path(data_dir, &path)
-        {
+    if let Some(target) = file_target(name, args, workspace, data_dir)? {
+        args["path"] = target.into();
+    }
+    Ok(())
+}
+
+fn file_target(
+    name: &str,
+    args: &Value,
+    workspace: &Path,
+    data_dir: &Path,
+) -> Result<Option<String>, ToolResultEnvelope> {
+    let Some(path) = prepare_workspace_path(name, args, workspace)? else {
+        return Ok(None);
+    };
+    if matches!(name, "edit_file" | "write_file" | "remove_file") {
+        if crate::skill::bundle::is_managed_path(data_dir, &path) {
             return Err(ToolResultEnvelope::blocked(
                 "built-in Skill files are read-only",
                 "bundled Skill files are managed by kuku and cannot be changed with file tools",
             ));
         }
-        let relative = path.strip_prefix(workspace).unwrap_or(&path);
-        let target = relative.to_str().ok_or_else(|| {
-            ToolResultEnvelope::error("invalid file path", "target must be valid Unicode")
-        })?;
-        args["path"] = if target.is_empty() { "." } else { target }.into();
+        if managed_memory_file(data_dir, &path) {
+            return Err(ToolResultEnvelope::blocked(
+                "memory files are read-only to file tools",
+                "Only an authorized memory action can change these files.",
+            ));
+        }
     }
-    Ok(())
+    let relative = path.strip_prefix(workspace).unwrap_or(&path);
+    let target = relative.to_str().ok_or_else(|| {
+        ToolResultEnvelope::error("invalid file path", "target must be valid Unicode")
+    })?;
+    Ok(Some(if target.is_empty() { "." } else { target }.into()))
 }
 
-pub(crate) fn changed_file_target(
+fn managed_memory_file(home: &Path, target: &Path) -> bool {
+    let Some(name) = target.file_name() else {
+        return false;
+    };
+    if ![
+        "memory.md",
+        "memory.json",
+        "memory.lock",
+        "memory.mode",
+        "memory.mode.lock",
+    ]
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    {
+        return false;
+    }
+    let Ok(home) = home.canonicalize() else {
+        return false;
+    };
+    target
+        .parent()
+        .and_then(|dir| dir.strip_prefix(home).ok())
+        .is_some_and(|relative| {
+            relative
+                .components()
+                .next()
+                .is_none_or(|part| part.as_os_str().eq_ignore_ascii_case("p"))
+        })
+}
+
+/// Recheck the prepared target after authorization, before either caller records dispatch.
+pub(crate) fn changed_workspace_target(
     name: &str,
     args: &Value,
     workspace: &Path,
     data_dir: &Path,
 ) -> Option<ToolResultEnvelope> {
-    let mut current = args.clone();
-    if let Err(result) = prepare_file_target(name, &mut current, workspace, data_dir) {
-        return Some(result);
+    if name == "run_command" {
+        return super::run_command::changed_command_directory(args);
     }
-    (current != *args).then(workspace_target_changed)
+    match file_target(name, args, workspace, data_dir) {
+        Ok(Some(path)) if args["path"] != path => Some(workspace_target_changed()),
+        Ok(_) => None,
+        Err(result) => Some(result),
+    }
 }
 
 pub(super) fn required_path<'a>(
@@ -135,7 +225,7 @@ pub(super) fn resolve_path(
     workspace: &Path,
     path: &str,
 ) -> Result<ResolvedPath, ToolResultEnvelope> {
-    let (workspace, joined) = workspace_path(workspace, path)?;
+    let (workspace, joined) = workspace_path(workspace, path, false)?;
     let resolved = joined
         .canonicalize()
         .map_err(|error| path_error(path, error))?;
@@ -146,30 +236,62 @@ pub(super) fn resolve_stat_path(
     workspace: &Path,
     path: &str,
 ) -> Result<ResolvedPath, ToolResultEnvelope> {
-    let (workspace, joined) = workspace_path(workspace, path)?;
-    let resolved = match joined.canonicalize() {
-        Ok(resolved) => resolved,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = joined
-                .parent()
-                .and_then(|parent| parent.canonicalize().ok())
-            {
-                if !Path::new(path).is_absolute() && !parent.starts_with(&workspace) {
-                    return Err(outside_workspace(path));
-                }
-            }
-            resolve_missing_path(&normalize_existing_components(joined), path)?
-        }
-        Err(error) => return Err(path_error(path, error)),
-    };
+    let (workspace, joined) = workspace_path(workspace, path, true)?;
+    let resolved = resolve_with_missing_tail(&joined).map_err(|error| path_error(path, error))?;
     checked_resolved_path(workspace, resolved, path)
+}
+
+/// Automatic context reads never have the explicit external-path access of a file tool.
+/// Keep the logical directory for provenance, including any in-workspace aliases.
+pub(crate) fn context_directory(workspace: &Path, scope: &str) -> io::Result<Option<PathBuf>> {
+    if scope.is_empty()
+        || Path::new(scope)
+            .components()
+            .any(|part| !matches!(part, Component::CurDir | Component::Normal(_)))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let resolved =
+        resolve_stat_path(workspace, scope).map_err(|_| io::ErrorKind::PermissionDenied)?;
+    // Session setup has already bound the canonical workspace. Reject a retargeted root.
+    if resolved.external || resolved.workspace != workspace {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    match fs::symlink_metadata(resolved.path) {
+        Ok(metadata) if metadata.is_dir() => {
+            Ok(Some(normalize_existing_components(workspace.join(scope))))
+        }
+        Ok(_) => Err(io::ErrorKind::NotADirectory.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Return the exact workspace-relative target to authorize. A dangling link is
+/// an unavailable source, even though opening its target would report NotFound.
+pub(crate) fn context_file_target(workspace: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+    // Most scopes have no rules. Only resolve a link chain for an existing entry.
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let target = path.canonicalize()?;
+    let relative = target
+        .strip_prefix(workspace)
+        .map_err(|_| io::ErrorKind::PermissionDenied)?;
+    let name = relative.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    if workspace_path_blocked(name) || !fs::symlink_metadata(&target)?.is_file() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(Some(relative.to_owned()))
 }
 
 pub(super) fn resolve_remove_path(
     workspace: &Path,
     path: &str,
 ) -> Result<ResolvedPath, ToolResultEnvelope> {
-    let (workspace, joined) = workspace_path(workspace, path)?;
+    let (workspace, joined) = workspace_path(workspace, path, false)?;
     let metadata = fs::symlink_metadata(&joined).map_err(|error| path_error(path, error))?;
     if metadata.is_symlink() {
         return Err(ToolResultEnvelope::blocked(
@@ -183,46 +305,88 @@ pub(super) fn resolve_remove_path(
     checked_resolved_path(workspace, resolved, path)
 }
 
-fn workspace_path(workspace: &Path, path: &str) -> Result<(PathBuf, PathBuf), ToolResultEnvelope> {
+fn workspace_path(
+    workspace: &Path,
+    path: &str,
+    allow_missing: bool,
+) -> Result<(PathBuf, PathBuf), ToolResultEnvelope> {
     let workspace = workspace.canonicalize().map_err(|_| {
         ToolResultEnvelope::error(
             "failed: workspace not found",
             "workspace path does not exist",
         )
     })?;
-    let joined = workspace.join(path);
+    let mut joined = workspace.join(path);
     let lexical = normalize_existing_components(joined.clone());
     if let Ok(relative) = lexical.strip_prefix(&workspace) {
         guard_relative(&relative.to_string_lossy())?;
     } else if Path::new(path).is_absolute() {
         guard_relative(path)?;
     }
+    let requested = Path::new(path);
+    if requested
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        joined = resolve_parents(&workspace, requested, allow_missing)
+            .map_err(|error| path_error(path, error))?;
+    }
     Ok((workspace, joined))
 }
 
-fn resolve_missing_path(path: &Path, requested: &str) -> Result<PathBuf, ToolResultEnvelope> {
-    for ancestor in path.ancestors() {
-        match ancestor.canonicalize() {
-            Ok(canonical) => {
-                let suffix = path.strip_prefix(ancestor).unwrap();
-                return Ok(if suffix.as_os_str().is_empty() {
-                    canonical
-                } else {
-                    canonical.join(suffix)
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if fs::symlink_metadata(ancestor).is_ok() {
-                    return Err(path_error(requested, error));
-                }
-            }
-            Err(error) => return Err(path_error(requested, error)),
+// Some platforms collapse "file/.." during canonicalization. Resolve each link
+// and verify the directory before stepping up, even after a missing component.
+fn resolve_parents(workspace: &Path, path: &Path, allow_missing: bool) -> io::Result<PathBuf> {
+    let mut target = workspace.to_owned();
+    for part in path.components() {
+        if part != Component::ParentDir {
+            target.push(part);
+            continue;
         }
+        match canonical_if_present(&target)? {
+            Some(dir) => {
+                if !dir.metadata()?.is_dir() {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                target = dir;
+            }
+            None if !allow_missing => return Err(io::ErrorKind::NotFound.into()),
+            None => {}
+        }
+        target.pop();
     }
-    Err(ToolResultEnvelope::error(
-        format!("failed: path not found: {requested}"),
-        format!("path does not exist: {requested}"),
-    ))
+    Ok(target)
+}
+
+fn canonical_if_present(path: &Path) -> io::Result<Option<PathBuf>> {
+    match path.canonicalize() {
+        Ok(target) => Ok(Some(target)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A dangling symlink is an existing entry, never a place to create a file.
+            match fs::symlink_metadata(path) {
+                Ok(_) => Err(error),
+                Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(other) => Err(other),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn resolve_with_missing_tail(path: &Path) -> io::Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        let Some(mut target) = canonical_if_present(ancestor)? else {
+            continue;
+        };
+        if ancestor != path {
+            if !target.metadata()?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            target.push(path.strip_prefix(ancestor).expect("ancestor is a prefix"));
+        }
+        return Ok(target);
+    }
+    Err(io::ErrorKind::NotFound.into())
 }
 
 fn checked_resolved_path(
@@ -316,21 +480,26 @@ pub(crate) fn normalize_existing_components(path: PathBuf) -> PathBuf {
 }
 
 pub(super) fn relative_path(path: &Path, workspace: &Path) -> String {
-    path.strip_prefix(workspace)
+    let path = path
+        .strip_prefix(workspace)
         .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+        .to_string_lossy();
+    if cfg!(windows) {
+        normalize_path_sep(&path)
+    } else {
+        path.into_owned()
+    }
 }
 
 // ---------- String helpers ----------
 
-pub(super) fn bounded_lines(lines: &[String], max_bytes: usize) -> &[String] {
+pub(super) fn bounded_lines<T: AsRef<str>>(lines: &[T], max_bytes: usize) -> &[T] {
     let mut bytes = 0;
     let count = lines
         .iter()
         .enumerate()
         .take_while(|(index, line)| {
-            bytes += line.len() + usize::from(*index != 0);
+            bytes += line.as_ref().len() + usize::from(*index != 0);
             bytes <= max_bytes
         })
         .count();
@@ -343,43 +512,112 @@ pub(super) fn plural(count: usize) -> &'static str {
 
 // ---------- Glob ----------
 
-pub(super) fn glob_match(pattern: &str, path: &str) -> bool {
-    let normalized = if path.contains('\\') {
+pub(super) struct FileGlob<'a> {
+    root: &'a Path,
+    matcher: regex::Regex,
+    directory: PathBuf,
+    max_depth: usize,
+}
+
+impl<'a> FileGlob<'a> {
+    pub(super) fn parse(
+        args: &Value,
+        field: &str,
+        root: &'a Path,
+    ) -> Result<Option<Self>, ToolResultEnvelope> {
+        let Some(value) = args.get(field) else {
+            return Ok(None);
+        };
+        let Some(pattern) = value.as_str().filter(|s| !s.is_empty()) else {
+            return Err(ToolResultEnvelope::error(
+                format!("failed: invalid {field}"),
+                format!("{field} must be a non-empty file glob"),
+            ));
+        };
+        let normalized = glob_path(pattern);
+        let pattern = normalized.strip_prefix("./").unwrap_or(&normalized);
+        // Bare names match at any depth. An explicit ./ anchors to the search root.
+        let basename = !normalized.contains('/');
+        let mut expression = String::from(r"(?s)\A");
+        if basename {
+            expression.push_str("(?:.*/)?");
+        }
+        let mut parts = pattern.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if part == "**" {
+                expression.push_str(if parts.peek().is_some() {
+                    "(?:[^/]+/)*"
+                } else {
+                    ".*"
+                });
+                continue;
+            }
+            for c in part.chars() {
+                match c {
+                    '*' => expression.push_str("[^/]*"),
+                    '?' => expression.push_str("[^/]"),
+                    _ => {
+                        if regex_syntax::is_meta_character(c) {
+                            expression.push('\\');
+                        }
+                        expression.push(c);
+                    }
+                }
+            }
+            if parts.peek().is_some() {
+                expression.push('/');
+            }
+        }
+        expression.push_str(r"\z");
+        let matcher = regex::Regex::new(&expression).map_err(|error| {
+            ToolResultEnvelope::error(
+                format!("failed: invalid {field}"),
+                format!("cannot compile {field} glob: {error}"),
+            )
+        })?;
+        let fixed = pattern.split(['*', '?']).next().unwrap_or_default();
+        let directory = PathBuf::from(fixed.rsplit_once('/').map_or("", |(dir, _)| dir));
+        let max_depth = if basename || pattern.split('/').any(|part| part == "**") {
+            usize::MAX
+        } else {
+            pattern.matches('/').count()
+        };
+        Ok(Some(Self {
+            root,
+            matcher,
+            directory,
+            max_depth,
+        }))
+    }
+
+    pub(super) fn matches(&self, path: &Path) -> bool {
+        let Ok(relative) = path.strip_prefix(self.root) else {
+            return false;
+        };
+        // When the requested path is a file, match its own name.
+        let name = if relative.as_os_str().is_empty() {
+            path.file_name().and_then(|name| name.to_str())
+        } else {
+            relative.to_str()
+        };
+        name.is_some_and(|name| self.matcher.is_match(&glob_path(name)))
+    }
+
+    pub(super) fn may_match_below(&self, directory: &Path) -> bool {
+        let Ok(directory) = directory.strip_prefix(self.root) else {
+            return false;
+        };
+        (self.max_depth == usize::MAX || directory.components().count() <= self.max_depth)
+            && (directory.starts_with(&self.directory) || self.directory.starts_with(directory))
+    }
+}
+
+fn glob_path(path: &str) -> Cow<'_, str> {
+    if cfg!(windows) && path.contains('\\') {
         Cow::Owned(normalize_path_sep(path))
     } else {
         Cow::Borrowed(path)
-    };
-    if pattern == "*" {
-        return true;
     }
-    if let Some(suffix) = pattern.strip_prefix("**/*") {
-        return normalized.ends_with(suffix);
-    }
-    if let Some((prefix, suffix)) = pattern.split_once("/**/*") {
-        return normalized
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
-            && normalized.ends_with(suffix);
-    }
-    if let Some(prefix) = pattern.strip_suffix("/**") {
-        return normalized == prefix
-            || normalized
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'));
-    }
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        return normalized
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|rest| !rest.contains('/'));
-    }
-    if let Some(suffix) = pattern.strip_prefix('*') {
-        return normalized
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| name.ends_with(suffix));
-    }
-    normalized == pattern
 }
 
 // ---------- Parse helpers ----------
@@ -412,14 +650,14 @@ pub(super) fn optional_positive_usize(
 }
 
 pub(super) fn requested_line_count(
-    offset: usize,
+    start_line: usize,
     limit: Option<usize>,
     total_lines: usize,
 ) -> usize {
-    if offset > total_lines {
+    if start_line > total_lines {
         return 0;
     }
-    let available = total_lines - offset + 1;
+    let available = total_lines - start_line + 1;
     limit.map_or(available, |limit| limit.min(available))
 }
 
@@ -431,27 +669,28 @@ mod tests {
     use crate::tool::builtin::test_helpers::stored_read_event;
     use snapshot::WriteSnapshot;
 
-    fn find_write_snapshot(
-        events: &[StoredEvent],
-        canonical_path: &Path,
-        require_full_file: bool,
-        required_text: Option<&str>,
-    ) -> Option<WriteSnapshot> {
-        match super::find_write_snapshot(
+    fn visible_snapshot(events: &[StoredEvent], path: &Path, text: &str) -> Option<WriteSnapshot> {
+        let content = std::fs::read_to_string(path).unwrap();
+        let hash = content_hash(content.as_bytes());
+        let evidence = WriteEvidence::Model {
+            conversation: &ConversationAddress::MAIN,
             events,
-            &ConversationAddress::MAIN,
-            canonical_path,
-            require_full_file,
-            required_text,
-            None,
-            true,
-        ) {
-            WriteSnapshotLookup::Found(snapshot) => Some(snapshot),
-            WriteSnapshotLookup::Rejected(_) => None,
+        };
+        let WriteSnapshotLookup::Found(snapshot) = evidence.find(path, false, &hash) else {
+            return None;
+        };
+        if snapshot.content_hash != hash
+            || !matches!(
+                snapshot.edit_matches(&content, text).next(),
+                Some(EditMatch::Visible(_))
+            )
+        {
+            return None;
         }
+        Some(snapshot)
     }
 
-    fn snapshot_event(id: u64, turn: u64, conversation: Option<&str>, path: &Path) -> StoredEvent {
+    fn snapshot_event(id: u64, turn: u64, conversation: &str, path: &Path) -> StoredEvent {
         let mut event = stored_read_event(
             id,
             "1\talpha",
@@ -475,7 +714,7 @@ mod tests {
         } = &mut event.payload
         {
             *event_turn = turn;
-            *event_conversation = conversation.map(str::to_string);
+            *event_conversation = conversation.to_owned();
         }
         event
     }
@@ -524,7 +763,7 @@ mod tests {
             }),
         );
 
-        assert!(find_write_snapshot(&[snapshot], &path, false, Some("1\talpha")).is_none());
+        assert!(visible_snapshot(&[snapshot], &path, "1\talpha").is_none());
     }
 
     #[test]
@@ -550,7 +789,7 @@ mod tests {
             }),
         );
 
-        assert!(find_write_snapshot(&[snapshot], &path, false, Some("alpha\nbeta")).is_none());
+        assert!(visible_snapshot(&[snapshot], &path, "alpha\nbeta").is_none());
     }
 
     #[test]
@@ -576,7 +815,43 @@ mod tests {
             }),
         );
 
-        assert!(find_write_snapshot(&[snapshot], &path, false, Some("\nbeta")).is_none());
+        assert!(visible_snapshot(&[snapshot], &path, "\nbeta").is_none());
+    }
+
+    #[test]
+    fn raw_read_and_write_records_do_not_establish_whole_file_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+        let hash = content_hash(b"alpha\n");
+        let read = snapshot_event(1, 1, "main", &path);
+        let write = stored_read_event(
+            2,
+            "written",
+            serde_json::json!({
+                "kind": "file_write",
+                "canonical_path": path,
+                "content_hash_after": hash,
+                "commit_state": "committed",
+                "supplied_full_write": true,
+            }),
+        );
+        for event in [read, write] {
+            let evidence = WriteEvidence::Model {
+                conversation: &ConversationAddress::MAIN,
+                events: std::slice::from_ref(&event),
+            };
+            for result in [
+                evidence.find(&path, true, &hash),
+                evidence.find_for_removal(&path, &hash),
+            ] {
+                assert!(matches!(
+                    result,
+                    WriteSnapshotLookup::Rejected(
+                        crate::tool::ToolErrorReason::FullSnapshotRequired
+                    )
+                ));
+            }
+        }
     }
 
     #[test]
@@ -585,8 +860,8 @@ mod tests {
         let path = dir.path().join("visible.txt");
         std::fs::write(&path, "alpha\n").unwrap();
         let path = path.canonicalize().unwrap();
-        let fresh = snapshot_event(17, 1, None, &path);
-        let mut stale = snapshot_event(18, 2, None, &path);
+        let fresh = snapshot_event(17, 1, "main", &path);
+        let mut stale = snapshot_event(18, 2, "main", &path);
         if let EventPayload::ToolResult {
             structured: Some(structured),
             ..
@@ -596,15 +871,11 @@ mod tests {
         }
         let current_hash = content_hash(b"alpha\n");
 
-        let result = super::find_write_snapshot(
-            &[fresh, stale],
-            &ConversationAddress::MAIN,
-            &path,
-            false,
-            Some("alpha"),
-            Some(&current_hash),
-            true,
-        );
+        let evidence = WriteEvidence::Model {
+            events: &[fresh, stale],
+            conversation: &ConversationAddress::MAIN,
+        };
+        let result = evidence.find(&path, false, &current_hash);
 
         let WriteSnapshotLookup::Found(snapshot) = result else {
             panic!("expected a matching snapshot");
@@ -621,7 +892,7 @@ mod tests {
         let path = path.canonicalize().unwrap();
         let snapshot = stored_read_event(
             17,
-            "1\talpha\n(Results are truncated. Use offset and limit to read a smaller range.)",
+            "1\talpha\n(Results are truncated. Use start_line and limit to read a smaller range.)",
             serde_json::json!({
                 "kind": "file_content",
                 "canonical_path": path.to_string_lossy(),
@@ -636,11 +907,8 @@ mod tests {
             }),
         );
 
-        assert!(
-            find_write_snapshot(std::slice::from_ref(&snapshot), &path, false, Some("alpha"))
-                .is_some()
-        );
-        assert!(find_write_snapshot(&[snapshot], &path, false, Some("hidden tail")).is_none());
+        assert!(visible_snapshot(std::slice::from_ref(&snapshot), &path, "alpha").is_some());
+        assert!(visible_snapshot(&[snapshot], &path, "hidden tail").is_none());
     }
 
     #[test]
@@ -649,30 +917,27 @@ mod tests {
         let path = dir.path().join("visible.txt");
         std::fs::write(&path, "alpha\n").unwrap();
         let path = path.canonicalize().unwrap();
-        let snapshot = snapshot_event(1, 1, Some("review"), &path);
+        let snapshot = snapshot_event(1, 1, "review", &path);
 
-        assert!(find_write_snapshot(&[snapshot], &path, false, Some("alpha")).is_none());
+        assert!(visible_snapshot(&[snapshot], &path, "alpha").is_none());
     }
 
     #[test]
-    fn compacted_snapshot_cannot_authorize_main_edit() {
+    fn rewound_snapshot_cannot_authorize_main_edit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("visible.txt");
         std::fs::write(&path, "alpha\n").unwrap();
         let path = path.canonicalize().unwrap();
-        let snapshot = snapshot_event(1, 1, None, &path);
-        let handoff = StoredEvent {
-            id: 2,
-            payload: EventPayload::Handoff {
-                turn: 1,
-                ts: "ts".to_string(),
-                request_id: "request_2".to_string(),
-                summary: "continue".to_string(),
-                keep_turns: 0,
-            },
+        let snapshot = snapshot_event(2, 1, "main", &path);
+        let rewind = StoredEvent {
+            id: 3,
+            payload: EventPayload::Unknown(serde_json::json!({
+                "kind": "runtime.operation",
+                "record": {"operation":"message_rewind", "address":"main", "target_event_id":1}
+            })),
         };
 
-        assert!(find_write_snapshot(&[snapshot, handoff], &path, false, Some("alpha")).is_none());
+        assert!(visible_snapshot(&[snapshot, rewind], &path, "alpha").is_none());
     }
 
     #[test]
@@ -681,12 +946,10 @@ mod tests {
         let path = dir.path().join("visible.txt");
         std::fs::write(&path, "alpha\n").unwrap();
         let path = path.canonicalize().unwrap();
-        let implicit_main = snapshot_event(1, 1, None, &path);
-        let explicit_main = snapshot_event(2, 1, Some("main"), &path);
+        let first_read = snapshot_event(1, 1, "main", &path);
+        let second_read = snapshot_event(2, 1, "main", &path);
 
-        let snapshot =
-            find_write_snapshot(&[implicit_main, explicit_main], &path, false, Some("alpha"))
-                .unwrap();
+        let snapshot = visible_snapshot(&[first_read, second_read], &path, "alpha").unwrap();
 
         assert_eq!(snapshot.event_id, 2);
     }
@@ -697,7 +960,7 @@ mod tests {
         let path = dir.path().join("observed.txt");
         std::fs::write(&path, "alpha\n").unwrap();
         let path = path.canonicalize().unwrap();
-        let mut read = snapshot_event(1, 1, None, &path);
+        let mut read = snapshot_event(1, 1, "main", &path);
         if let EventPayload::ToolResult {
             structured: Some(structured),
             ..
@@ -706,7 +969,59 @@ mod tests {
             structured["read_by"] = "executor".into();
         }
 
-        assert!(find_write_snapshot(&[read], &path, false, Some("alpha")).is_none());
+        assert!(visible_snapshot(&[read], &path, "alpha").is_none());
+    }
+
+    #[test]
+    fn regular_files_cannot_be_traversed_as_directories() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        fs::write(root.join("file"), "regular file").unwrap();
+        fs::write(root.join("note"), "existing file").unwrap();
+        for tool in ["read_file", "remove_file", "stat_file", "write_file"] {
+            for path in ["file/../note", "file/../missing", "missing/../file/../note"] {
+                let args = serde_json::json!({"path":path});
+                let error = prepare_workspace_path(tool, &args, root).unwrap_err();
+                assert_eq!("error", error.status, "{tool}: {path}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_path_resolves_links_after_cancelled_components_and_keeps_guards() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.join("deep/sub")).unwrap();
+        fs::create_dir_all(root.join(".git/sub")).unwrap();
+        symlink("deep/sub", root.join("alias")).unwrap();
+        symlink(".git/sub", root.join("protected")).unwrap();
+        symlink(outside.path(), root.join("outside")).unwrap();
+        symlink("gone", root.join("dangling")).unwrap();
+        fs::write(root.join("file"), "regular file").unwrap();
+        symlink("file", root.join("file-link")).unwrap();
+
+        for tool in ["stat_file", "write_file"] {
+            let prepare =
+                |path: &str| prepare_workspace_path(tool, &serde_json::json!({"path":path}), &root);
+            for path in ["alias/../missing/note", "missing/../alias/../missing/note"] {
+                assert_eq!(Some(root.join("deep/missing/note")), prepare(path).unwrap());
+            }
+            for path in ["protected/../note", "missing/../outside/note"] {
+                assert_eq!("blocked", prepare(path).unwrap_err().status);
+            }
+            for path in [
+                "dangling",
+                "dangling/../note",
+                "missing/../dangling/note",
+                "missing/../file-link/../note",
+            ] {
+                assert_eq!("error", prepare(path).unwrap_err().status);
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -729,6 +1044,38 @@ mod tests {
             let outside = serde_json::json!({"path":"outside/uncreated/deeper.txt"});
             let result = prepare_workspace_path(tool, &outside, workspace.path()).unwrap_err();
             assert_eq!("blocked", result.status);
+        }
+    }
+
+    #[test]
+    fn only_managed_memory_files_require_a_memory_action() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let project = crate::session::project_home(data.path(), workspace.path()).unwrap();
+        for path in [
+            data.path().join("memory.md"),
+            project.join("memory.json"),
+            project.join("memory.mode"),
+            project.join("memory.lock"),
+            project.join("memory.mode.lock"),
+        ] {
+            let mut args = serde_json::json!({"path":path});
+            let block = prepare_file_target("write_file", &mut args, workspace.path(), data.path())
+                .unwrap_err();
+            assert_eq!(block.status, "blocked");
+        }
+        let path = data.path().join("memory.md");
+        std::fs::write(&path, "keep").unwrap();
+        for tool in ["edit_file", "remove_file"] {
+            let mut args = serde_json::json!({"path":path});
+            assert!(prepare_file_target(tool, &mut args, workspace.path(), data.path()).is_err());
+        }
+        for path in [
+            workspace.path().join("memory.md"),
+            data.path().join("prompts/blocks/memory.md"),
+        ] {
+            let mut args = serde_json::json!({"path":path});
+            prepare_file_target("write_file", &mut args, workspace.path(), data.path()).unwrap();
         }
     }
 

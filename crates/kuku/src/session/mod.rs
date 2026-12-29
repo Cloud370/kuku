@@ -24,13 +24,13 @@ pub mod runtime;
 
 pub use runtime::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, ContextUsage,
-    DelegationStatus, FileRewindChange, FileRewindPreview, HistoryPoint, Input, InputSource,
-    InputStatus, InputTiming, JobResult, JobSnapshot, JobStatus, MAX_INPUT_VALUES,
-    MAX_VALUE_NAME_BYTES, MessageRewind, ModelUsageSample, NamedValue, NamedValueKind,
-    NamedValueSource, Observation, OutputChunk, OutputRead, OutputSegment, OutputStream,
-    PendingInput, QuestionRequest, Receipt, ReplyPreview, ReplyPreviews, RuntimeLimits, Session,
-    SessionHistory, SessionObserver, SessionOptions, TurnIndex, TurnSummary, UsageTotals,
-    UserMessagePreview, Withdrawal,
+    DelegationStatus, FileRewindChange, FileRewindPreview, ForegroundWait, HistoryPoint, Input,
+    InputOutcome, InputSource, InputStatus, InputTiming, JobPage, JobResult, JobSnapshot,
+    JobStatus, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, MessageRewind, ModelUsageSample, NamedValue,
+    NamedValueKind, NamedValueSource, Observation, OutputChunk, OutputRead, OutputSegment,
+    OutputStream, PendingInput, QuestionRequest, QueuedEdit, Receipt, ReplyPreview, ReplyPreviews,
+    RuntimeLimits, Session, SessionHistory, SessionObserver, SessionOptions, StopRequester,
+    StopSource, TurnIndex, TurnSummary, UsageTotals, UserMessagePreview, Withdrawal,
 };
 
 pub use id::{new_session_id, validate_session_id};
@@ -40,207 +40,189 @@ pub use paths::{
     project_memory_path, runtime_log_path, session_events_path, session_log_path,
 };
 
-pub(crate) use paths::session_lock_path;
-
-use std::fs;
-use std::io::ErrorKind;
+use std::ffi::OsStr;
+use std::io;
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::util::bound_directory::BoundDirectory;
 
-pub(crate) fn acquire_lock(lock_path: &Path) -> Result<()> {
-    if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let content = format!(
-        "{}\n{}\n",
-        std::process::id(),
-        time::OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap_or_default(),
-    );
-    loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut file) => {
-                use std::io::Write;
+fn entry_type(entry: &std::fs::DirEntry) -> io::Result<std::fs::FileType> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-                file.write_all(content.as_bytes())?;
-                file.flush()?;
-                return Ok(());
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let existing = fs::read_to_string(lock_path)?;
-                let pid_str = existing.lines().next().unwrap_or("");
-                let Ok(pid) = pid_str.parse::<i32>() else {
-                    return Err(Error::SessionLocked {
-                        session: lock_path.parent().unwrap_or(lock_path).to_path_buf(),
-                        holder_pid: 0,
-                    });
-                };
-                if process_alive(pid) {
-                    return Err(Error::SessionLocked {
-                        session: lock_path.parent().unwrap_or(lock_path).to_path_buf(),
-                        holder_pid: pid,
-                    });
-                }
-                match fs::remove_file(lock_path) {
-                    Ok(()) => continue,
-                    Err(remove_error) if remove_error.kind() == ErrorKind::NotFound => continue,
-                    Err(remove_error) => return Err(remove_error.into()),
-                }
-            }
-            Err(error) => return Err(error.into()),
+        // Windows can report reparse points as ordinary directories.
+        if entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unexpected reparse point",
+            ));
         }
     }
+    entry.file_type()
 }
 
-pub(crate) fn release_lock(lock_path: &Path) {
-    let _ = fs::remove_file(lock_path);
-}
-
-/// Delete a session directory.
-/// Returns Error::SessionLocked if the session is actively locked by another process.
+/// Remove an inactive Session while holding the same writer lock used by the journal.
+/// Refuse to remove directories without a regular journal or with unrelated entries.
 pub fn delete_session(kuku_home: &Path, workspace: Option<&Path>, session_id: &str) -> Result<()> {
     let workspace = match workspace {
         Some(ws) => ws.to_path_buf(),
         None => paths::current_workspace()?,
     };
-    validate_session_id(session_id)?;
-    let lock_path = paths::session_lock_path(kuku_home, &workspace, session_id);
-    let events_path = paths::session_events_path(kuku_home, &workspace, session_id)?;
-
-    if let Ok(existing) = fs::read_to_string(&lock_path) {
-        let pid_str = existing.lines().next().unwrap_or("");
-        if let Ok(pid) = pid_str.parse::<i32>() {
-            if process_alive(pid) {
-                return Err(Error::SessionLocked {
-                    session: events_path.parent().unwrap_or(&events_path).to_path_buf(),
-                    holder_pid: pid,
-                });
-            }
+    // The caller may select a linked home. Never follow links below that root.
+    let events = paths::session_events_path(&kuku_home.canonicalize()?, &workspace, session_id)?;
+    let directory = events
+        .parent()
+        .expect("session events have a parent directory");
+    let sessions = BoundDirectory::open(directory.parent().expect("Session has a parent"))?;
+    #[cfg(unix)]
+    let bound = deletion::open(&sessions, OsStr::new(session_id))?;
+    #[cfg(windows)]
+    let bound = BoundDirectory::open(directory)?;
+    let _writer = crate::event::store::lock_for_deletion(
+        &events,
+        #[cfg(unix)]
+        &bound,
+    )
+    .map_err(|error| match error {
+        Error::Io(err) if err.kind() == io::ErrorKind::WouldBlock => Error::SessionLocked {
+            session: directory.to_owned(),
+            holder_pid: 0,
+        },
+        other => other,
+    })?;
+    // A journal can coexist with unrelated project data. Check the entire
+    // top level before deleting anything, without walking outputs or backups.
+    #[cfg(unix)]
+    deletion::remove(&sessions, &bound, directory)?;
+    #[cfg(windows)]
+    {
+        for entry in directory.read_dir()? {
+            let entry = entry?;
+            let kind = entry_type(&entry)?;
+            check_entry(directory, &entry.file_name(), kind.is_file(), kind.is_dir())?;
         }
+        // Release the leaf's deny-delete handle, keeping its ancestors pinned.
+        drop(bound);
+        std::fs::remove_dir_all(directory)?;
+        drop(sessions);
     }
-
-    if let Some(session_dir) = events_path.parent() {
-        fs::remove_dir_all(session_dir)?;
-    }
-
     Ok(())
 }
 
-pub(crate) fn process_alive(pid: i32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        std::path::PathBuf::from(format!("/proc/{pid}")).exists()
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
+fn check_entry(directory: &Path, name: &OsStr, file: bool, dir: bool) -> Result<()> {
+    let owned = match name.to_str() {
+        Some("events.jsonl" | "events.jsonl.lock" | "events.jsonl.pack.tmp") => file,
+        Some("outputs") => dir,
+        Some(name) => {
+            dir && name
+                .strip_prefix("pre-revert-")
+                .is_some_and(|id| id.parse::<u64>().is_ok())
         }
-        // SAFETY: The ABI takes integer arguments and signal zero only queries process existence.
-        unsafe { kill(pid, 0) == 0 }
+        None => false,
+    };
+    if !owned {
+        return Err(Error::InvalidArgument(format!(
+            "cannot delete Session containing an unrelated entry at {}",
+            directory.join(name).display()
+        )));
     }
-    #[cfg(target_os = "windows")]
-    {
-        unsafe extern "system" {
-            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
-            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
-        }
-        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-        // SAFETY: OpenProcess uses integer arguments and transfers ownership of a non-null handle.
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
-            if handle.is_null() {
-                false
-            } else {
-                CloseHandle(handle);
-                true
-            }
-        }
-    }
+    Ok(())
 }
 
-#[cfg(test)]
-mod lock_tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier};
+// Unix directory handles do not prevent renames. Keep every operation relative
+// to the directory checked and locked, including removal of nested outputs.
+#[cfg(unix)]
+mod deletion {
+    use std::fs::File;
+    use std::os::fd::AsFd;
+    use std::os::unix::ffi::OsStrExt;
 
-    use super::*;
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
 
-    #[test]
-    fn stale_lock_is_taken_over() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("lock");
-        fs::write(&lock_path, "99999\n2020-01-01T00:00:00Z\n").unwrap();
-        assert!(acquire_lock(&lock_path).is_ok());
-        let content = fs::read_to_string(&lock_path).unwrap();
-        assert!(content.contains(&std::process::id().to_string()));
+    use super::{BoundDirectory, OsStr, Path, Result, check_entry, io};
+
+    pub(super) fn open(parent: &impl AsFd, name: &OsStr) -> io::Result<File> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(openat(parent, name, flags, Mode::empty())?.into())
     }
 
-    #[test]
-    fn live_lock_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("lock");
-        let content = format!("{}\n2020-01-01T00:00:00Z\n", std::process::id());
-        fs::write(&lock_path, &content).unwrap();
-        assert!(acquire_lock(&lock_path).is_err());
+    pub(super) fn remove(parent: &BoundDirectory, session: &File, path: &Path) -> Result<()> {
+        visit(session, |name, kind| {
+            check_entry(path, name, kind.is_file(), kind.is_dir())
+        })?;
+        clear(session, Some(path))?;
+        let name = path.file_name().expect("Session has a directory name");
+        unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(io::Error::from)?;
+        Ok(())
     }
 
-    #[test]
-    fn concurrent_acquire_lock_never_allows_two_winners() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("lock");
-        let race_observed = Arc::new(AtomicBool::new(false));
-
-        for _ in 0..2000 {
-            release_lock(&lock_path);
-            let start = Arc::new(Barrier::new(3));
-            let finish = Arc::new(Barrier::new(3));
-            let winners = Arc::new(std::sync::Mutex::new(Vec::new()));
-
-            let left_start = start.clone();
-            let left_finish = finish.clone();
-            let left_winners = winners.clone();
-            let left_path = lock_path.clone();
-            let left = std::thread::spawn(move || {
-                left_start.wait();
-                if acquire_lock(&left_path).is_ok() {
-                    left_winners.lock().unwrap().push(());
-                }
-                left_finish.wait();
-            });
-
-            let right_start = start.clone();
-            let right_finish = finish.clone();
-            let right_winners = winners.clone();
-            let right_path = lock_path.clone();
-            let right = std::thread::spawn(move || {
-                right_start.wait();
-                if acquire_lock(&right_path).is_ok() {
-                    right_winners.lock().unwrap().push(());
-                }
-                right_finish.wait();
-            });
-
-            start.wait();
-            finish.wait();
-            left.join().unwrap();
-            right.join().unwrap();
-
-            if winners.lock().unwrap().len() > 1 {
-                race_observed.store(true, Ordering::Relaxed);
-                break;
+    fn clear(directory: &File, session: Option<&Path>) -> Result<()> {
+        visit(directory, |name, kind| {
+            // An unrelated entry may have appeared since the first pass.
+            if let Some(path) = session {
+                check_entry(path, name, kind.is_file(), kind.is_dir())?;
             }
-        }
+            let flags = if kind.is_dir() {
+                clear(&open(directory, name)?, None)?;
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            unlinkat(directory, name, flags).map_err(io::Error::from)?;
+            Ok(())
+        })
+    }
 
-        assert!(
-            !race_observed.load(Ordering::Relaxed),
-            "concurrent acquire_lock calls both succeeded"
+    fn visit(
+        directory: &File,
+        mut entry: impl FnMut(&OsStr, FileType) -> Result<()>,
+    ) -> Result<()> {
+        for item in Dir::read_from(directory).map_err(io::Error::from)? {
+            let item = item.map_err(io::Error::from)?;
+            let name = OsStr::from_bytes(item.file_name().to_bytes());
+            if name == "." || name == ".." {
+                continue;
+            }
+            let mut kind = item.file_type();
+            if kind == FileType::Unknown {
+                let stat =
+                    statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+                kind = FileType::from_raw_mode(stat.st_mode);
+            }
+            entry(name, kind)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_bound_parent_cannot_redirect_session_removal() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let a = home.join("a");
+        let b = home.join("b");
+        let moved = home.join("moved");
+        for parent in [&a, &b] {
+            fs::create_dir_all(parent.join("demo/outputs")).unwrap();
+            fs::write(parent.join("demo/events.jsonl"), "keep").unwrap();
+        }
+        symlink(&b, a.join("demo/outputs/other")).unwrap();
+        let parent = BoundDirectory::open(&a).unwrap();
+        let session = open(&parent, OsStr::new("demo")).unwrap();
+        fs::rename(&a, &moved).unwrap();
+        symlink(&b, &a).unwrap();
+        let events = a.join("demo/events.jsonl");
+        let _writer = crate::event::store::lock_for_deletion(&events, &session).unwrap();
+        remove(&parent, &session, &a.join("demo")).unwrap();
+        assert!(!moved.join("demo").exists());
+        assert_eq!(
+            fs::read_to_string(b.join("demo/events.jsonl")).unwrap(),
+            "keep"
         );
     }
 }

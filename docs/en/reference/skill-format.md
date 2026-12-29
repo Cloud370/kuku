@@ -2,7 +2,7 @@
 
 ## Locations and layout
 
-- User scope: `~/.kuku/skills/<name>/`
+- User scope: `<data-dir>/skills/<name>/` (default `~/.kuku/skills/<name>/`)
 - Project scope: `<workspace>/.kuku/skills/<name>/`
 
 ```text
@@ -14,7 +14,7 @@
 └── assets/
 ```
 
-Only `SKILL.md` is required. The other directories are not preloaded automatically; they stay on disk for instructions or tools to reference.
+Only `SKILL.md` is required. Supporting files stay on disk until needed. See [discovery](config.md#discovery) for matching directories in other tools and the order for resolving duplicate names.
 
 ## `SKILL.md` format
 
@@ -37,31 +37,22 @@ Before writing any code:
 
 ## Frontmatter fields
 
-Required:
-
 | Field | Rule |
 |---|---|
-| `name` | 1–64 chars (lowercase letters, digits, hyphens); must match the directory name |
-| `description` | 1–1024 chars; explains what the Skill does and when to use it |
+| `name` | Defaults to the directory name and must match it. Use 1–64 lowercase ASCII letters or digits, with optional single hyphens between groups. |
+| `description` | Required nonempty string explaining what the Skill does and when to use it. |
+| `license` | Optional license text. |
+| `compatibility` | Optional description of environment requirements. |
+| `metadata` | Optional descriptive fields. Keys in this mapping take precedence over extra frontmatter fields with the same name. |
 
-Optional:
-
-| Field | Type | Meaning |
-|---|---|---|
-| `allowed-tools` | string[] | Parsed metadata about suggested tools |
-| `disallowed-tools` | string[] | Parsed metadata about excluded tools |
-| `max-turns` | integer | Parsed metadata |
-| `model` | string | Parsed metadata |
-| `metadata` | table | Arbitrary metadata |
-
-Skill metadata is descriptive. The Agent's configuration, runtime limits and host policy control model selection, execution budgets, and tool authorization.
+The loader keeps extra frontmatter fields as metadata. The Agent's configuration, runtime limits and host policy control model selection, execution budgets and tool authorization.
 
 ## Runtime snapshotting
 
-At the start of a fresh Turn, kuku discovers Skills (including package Skills when `plugin.enabled = true`). The Session journal records only a fingerprint; unchanged catalogs share one immutable snapshot in the service data directory under `skill-catalogs/`. Keep that directory with the Session journal when moving or backing up the service data.
+At the start of a fresh Turn, kuku discovers Skills, including packaged Skills when `plugin.enabled = true`. The [Session journal](file-layout.md#session-layout) stores each distinct Skill catalog once. Turns that use the same catalog reference the same immutable snapshot in `events.jsonl`.
 
 - A default Session’s initial model context lists every available Skill name. Descriptions share an estimated 8,192-token budget. Kuku keeps descriptions intact when they fit, marks shortened descriptions, and never removes a name to fit that budget. Instructions are still loaded on demand.
-- At the first request of a new Turn, the runtime adds one notice for catalog additions, revisions, and removals since the last model-visible catalog. It leaves the frozen prefix intact. The same Turn keeps its catalog; a sort-only change does not send a notice.
+- At the first request of a new Turn, the runtime adds one notice for catalog additions, revisions, and removals since the last model-visible catalog. It leaves the frozen prefix intact. The same Turn keeps its catalog. Reordering or restoring an unchanged catalog after compaction does not trigger another notice. Manual compaction leaves any new revision for the next task request. A revision notice tells the Agent when previously loaded instructions are out of date.
 - `list_skills`, `search_skills`, and `use_skill` all read from the current Turn's snapshot rather than live disk.
 - Resuming a Turn restores its recorded snapshot.
 - Edits on disk take effect on the next fresh Turn.

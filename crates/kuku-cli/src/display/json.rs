@@ -11,16 +11,6 @@ pub enum OutputLine {
     },
     #[serde(rename = "text_delta")]
     TextDelta { text: String },
-    #[serde(rename = "model_recovery")]
-    ModelRecovery {
-        conversation: String,
-        turn: u64,
-        from_request_id: String,
-        to_request_id: String,
-        reason: String,
-        attempt: u8,
-        max_attempts: u8,
-    },
     #[serde(rename = "code_block")]
     CodeBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -70,7 +60,7 @@ pub enum OutputLine {
         request_id: String,
         tool: String,
         decision: String,
-        rule: String,
+        source: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
     },
@@ -107,7 +97,7 @@ pub enum OutputLine {
         duration_ms: u64,
         response: String,
         usage: RunUsageSummary,
-        tools: kuku::query::ToolSummary,
+        tools: kuku::ToolSummary,
     },
     #[serde(rename = "session")]
     SessionInterrupted {
@@ -123,7 +113,7 @@ pub enum OutputLine {
         duration_ms: u64,
         response: Option<String>,
         usage: RunUsageSummary,
-        tools: kuku::query::ToolSummary,
+        tools: kuku::ToolSummary,
     },
 }
 
@@ -140,22 +130,6 @@ impl OutputLine {
 
     pub fn text_delta(text: String) -> Self {
         OutputLine::TextDelta { text }
-    }
-
-    pub fn model_recovery(info: kuku::query::ModelRecoveryInfo) -> Self {
-        let reason = serde_json::to_value(&info.reason)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_string))
-            .unwrap_or_else(|| "unknown".to_string());
-        OutputLine::ModelRecovery {
-            conversation: info.conversation.as_str().to_string(),
-            turn: info.turn,
-            from_request_id: info.from_request_id,
-            to_request_id: info.to_request_id,
-            reason,
-            attempt: info.attempt,
-            max_attempts: info.max_attempts,
-        }
     }
 
     pub fn code_block(language: Option<String>, content: String) -> Self {
@@ -224,13 +198,13 @@ impl OutputLine {
         request_id: String,
         tool: String,
         decision: String,
-        rule: String,
+        source: String,
     ) -> Self {
         OutputLine::PermissionDecision {
             request_id,
             tool,
             decision,
-            rule,
+            source,
             conversation: None,
         }
     }
@@ -284,13 +258,13 @@ impl OutputLine {
                 request_id,
                 tool,
                 decision,
-                rule,
+                source,
                 ..
             } => OutputLine::PermissionDecision {
                 request_id,
                 tool,
                 decision,
-                rule,
+                source,
                 conversation,
             },
             other => other,
@@ -374,7 +348,7 @@ pub struct RunMetrics {
     pub duration_ms: u64,
     pub response: Option<String>,
     pub usage: RunUsageSummary,
-    pub tools: kuku::query::ToolSummary,
+    pub tools: kuku::ToolSummary,
 }
 
 #[derive(serde::Serialize)]

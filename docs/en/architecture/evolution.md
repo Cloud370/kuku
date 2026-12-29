@@ -42,6 +42,8 @@ The public caller demonstrates opening and completing a Session. Runtime tests c
 
 ## Runtime and Harness boundary
 
+The [Agent loop architecture](agent-loop-refactor.md) explains how the default and custom Harnesses use the same SDK and how the Session handles concurrent tools, approvals and recovery.
+
 The default Harness and custom callers both use SDK operations for creation, input, configuration, advancement/control, query, and observation. They may select context material and activation policy; they cannot bypass durable admission, tool authorization, or cleanup. Ordinary internal responsibilities may remain cohesive modules in one crate. Introduce an adapter where an actual external capability varies, not a package and registry for every internal call.
 
 | Future use | What its Harness adds | What the runtime supplies |

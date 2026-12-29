@@ -41,6 +41,52 @@ pub(crate) struct ToolResultEnvelope {
 }
 
 impl ToolResultEnvelope {
+    pub(crate) fn stop_source(
+        &self,
+        requested: Option<crate::StopSource>,
+    ) -> Option<crate::StopSource> {
+        requested.or_else(|| {
+            if self
+                .structured
+                .as_ref()
+                .is_some_and(|facts| facts["timed_out"] == true)
+            {
+                Some(crate::StopSource::Timeout)
+            } else if self.status == "cancelled" || self.faults.cleanup_incomplete {
+                Some(crate::StopSource::Unknown)
+            } else {
+                None
+            }
+        })
+    }
+
+    // Reserve room in limited captures before fitting the output reference.
+    pub(crate) const STOP_NOTE_BYTES: usize = 64;
+
+    pub(crate) fn record_stop(&mut self, requested: Option<crate::StopSource>) {
+        let Some(source) = self.stop_source(requested) else {
+            return;
+        };
+        let structured = self.structured.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(facts) = structured.as_object_mut() {
+            facts.insert("stop_source".into(), source.as_str().into());
+        }
+        // A racing stop must not corrupt a successful JSON result.
+        if self.status != "ok" {
+            let cleanup = if self.faults.cleanup_incomplete {
+                " Cleanup unconfirmed."
+            } else {
+                ""
+            };
+            let note = format!("Stop source: {}.{cleanup}\n", source.as_str());
+            debug_assert!(note.len() <= Self::STOP_NOTE_BYTES);
+            if self.model_content.is_empty() {
+                self.model_content.clone_from(&self.summary);
+            }
+            self.model_content.insert_str(0, &note);
+        }
+    }
+
     pub(crate) fn admission_timeout() -> Self {
         let mut result = Self::error(
             "tool admission timed out before execution started",

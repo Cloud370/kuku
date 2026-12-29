@@ -3,8 +3,8 @@ use serde_json::json;
 use crate::transcript::{HISTORY_PAGE, MAX_RECORDS};
 
 use super::{
-    HistoryPage, HistoryRequest, Journal, Transcript, TranscriptView, collapse_auto_group, line,
-    text,
+    HistoryPage, HistoryRequest, Journal, Transcript, TranscriptView, agent_page,
+    collapse_auto_group, line, text,
 };
 
 #[test]
@@ -178,7 +178,7 @@ fn oversized_inspections_show_the_latest_bounded_result_for_every_read_only_tool
                     json!({}),
                     json!({
                         "status":"ok", "summary":"session operation committed",
-                        "structured":[{"address":"main","status":"idle"}]
+                        "structured":agent_page(json!([{"address":"main","status":"idle"}]))
                     }),
                 );
             }
@@ -189,14 +189,14 @@ fn oversized_inspections_show_the_latest_bounded_result_for_every_read_only_tool
                     "read_file" => journal.read(7, "main", &expected),
                     "list_agents" => journal.tool(tool, json!({}), json!({
                         "status":"ok", "summary":"session operation committed",
-                        "structured":[{"address":expected,"status":"idle","reply_available":true}]
+                        "structured":agent_page(json!([{"address":expected,"status":"idle"}]))
                     })),
                     "query_session" => {
                         expected = format!("{index} events matched");
                         let events = vec![json!({"kind":"tool.result","text":"raw-inspection-data"}); index];
                         journal.tool(tool, json!({}), json!({
                             "status":"ok", "summary":format!("{index} events returned"),
-                            "model_content":serde_json::Value::Array(events).to_string()
+                            "structured":{"events":events}
                         }));
                     }
                     "run_js" => journal.tool(tool, json!({"title":"Inspect files"}), json!({
@@ -633,7 +633,12 @@ fn first_reply_line_remains_visible_when_the_previous_auto_group_folds() {
     }
     let mut transcript = journal.load();
     let (width, height) = (100, 7);
-    transcript.live(49, Some(7), None, &json!({"type":"thinking"}));
+    transcript.live(
+        49,
+        Some(7),
+        None,
+        &json!({"type":"reasoning_preview","content":"Reviewing the checks"}),
+    );
     assert!(transcript.project(width, height).thinking_row.is_some());
     let old_top = transcript.reply_position.as_ref().unwrap().top.clone();
     transcript.live(49, Some(7), None, &json!({"type":"text","content":format!("First reply line.\n\n{}", "Later paragraph.\n\n".repeat(20))}));
@@ -1242,7 +1247,7 @@ fn a_page_that_settles_the_top_row_keeps_reading_after_the_changed_group() {
     );
     let after = text(&transcript.project(width, height));
     assert!(!after.contains("Read 2 files"), "{after}");
-    assert!(after.contains("Assistant"), "{after}");
+    assert!(after.contains("✦ The files are ready."), "{after}");
 }
 
 #[test]
@@ -1253,6 +1258,7 @@ fn repeated_global_toggles_follow_the_group_state_before_the_next_frame() {
     journal.read(7, "main", "third.txt");
     let mut transcript = journal.load();
     transcript.project(80, 20);
+    assert!(transcript.toggle_details());
     assert!(!transcript.toggle_details());
     assert!(transcript.toggle_details());
     assert!(!transcript.toggle_details());

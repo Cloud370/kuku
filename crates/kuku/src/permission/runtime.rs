@@ -26,12 +26,15 @@ pub struct ToolAuthorization {
     pub session_id: String,
     /// Acting agent address.
     pub agent: String,
-    /// Trusted origin of the accepted work.
-    pub source: InputSource,
+    /// Trusted sources in delivery order for the latest input batch.
+    /// Check the entire batch when applying an origin-based policy.
+    pub sources: std::sync::Arc<[InputSource]>,
     /// Stable identity of this exact tool invocation.
     pub tool_call_id: String,
     /// Actual tool definition bound to the prepared step.
     pub tool: ToolSchema,
+    /// Exact remote destination for an MCP action, including the account scope.
+    pub binding: Option<crate::McpBinding>,
     /// Final arguments after any approved preprocessing.
     pub args: serde_json::Value,
     /// Actual directory used to perform the action.
@@ -63,6 +66,27 @@ pub struct TrustedLocal;
 impl ToolAuthorizer for TrustedLocal {
     fn authorize(&self, _action: &ToolAuthorization) -> Result<AuthorizationDecision> {
         Ok(AuthorizationDecision::Allow)
+    }
+}
+
+/// Access actually authorized for one dispatch. An automatic allow cannot
+/// substitute for a host approval if the permission mode changes mid-call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchAccess {
+    Read,
+    Write,
+    ApprovedWrite,
+}
+
+impl DispatchAccess {
+    pub(crate) const REVOKED: &str = "the active permission mode no longer permits this action";
+
+    pub(crate) fn allowed(self, mode: PermissionMode) -> bool {
+        match mode {
+            PermissionMode::Full => true,
+            PermissionMode::Ask => self != Self::Write,
+            PermissionMode::ReadOnly => self == Self::Read,
+        }
     }
 }
 

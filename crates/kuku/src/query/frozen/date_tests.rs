@@ -1,4 +1,4 @@
-use super::{FrozenSegment, custom_project_policy_has_date, insert_runtime_notice};
+use super::insert_runtime_notice;
 use crate::context::CanonicalMessage;
 use crate::context::runtime::{AdmittedMessage, MessageOrigin};
 
@@ -8,12 +8,14 @@ fn midnight_date_change_does_not_reorder_admitted_tool_turn_input() {
     let user_input = CanonicalMessage::user_text("continue after tool result");
     let mut messages = vec![
         AdmittedMessage {
+            instructions: None,
             turn: 3,
             origin: MessageOrigin::Runtime,
             message: old_date,
             admitted_at: 1,
         },
         AdmittedMessage {
+            instructions: None,
             turn: 3,
             origin: MessageOrigin::Input,
             message: user_input,
@@ -26,7 +28,14 @@ fn midnight_date_change_does_not_reorder_admitted_tool_turn_input() {
         .collect();
     let next_date = CanonicalMessage::user_text("Current date: 2026-05-19");
 
-    insert_runtime_notice(&mut messages, 3, &next_date, frozen_prefix.len(), 2);
+    insert_runtime_notice(
+        &mut messages,
+        3,
+        &next_date,
+        MessageOrigin::Runtime,
+        frozen_prefix.len(),
+        2,
+    );
 
     assert_eq!(
         frozen_prefix,
@@ -42,57 +51,34 @@ fn midnight_date_change_does_not_reorder_admitted_tool_turn_input() {
 }
 
 #[test]
-fn custom_policy_date_ignores_incidental_memory_dates_in_both_prelude_orders() {
-    let mut catalog = crate::prompt::builtin_prompt_catalog();
-    catalog.blocks.get_mut("project-policy").unwrap().text =
-        "Policy\n- Date: {{current_date}}\n{{project_instructions_rendered}}".into();
-    let policy =
-        CanonicalMessage::user_text("Policy\n- Date: 2026-05-18\nproject notes dated 2026-05-19");
-    let memory = CanonicalMessage::user_text("memory recorded on 2026-05-19");
-    let incidental = CanonicalMessage::user_text("- Date: 2026-05-19");
-    let guidance = CanonicalMessage::user_text("common guidance");
-    let behavior = CanonicalMessage::user_text("shared behavior");
-    for (prelude, slot) in [
-        (
-            vec![
-                policy.clone(),
-                behavior.clone(),
-                guidance.clone(),
-                memory.clone(),
-                incidental.clone(),
-            ],
+fn changed_facts_follow_prior_steps_and_belong_to_the_first_affected_input() {
+    let input = |at| AdmittedMessage {
+        instructions: None,
+        turn: 1,
+        origin: MessageOrigin::Input,
+        message: CanonicalMessage::user_text(format!("input {at}")),
+        admitted_at: at,
+    };
+    let notice = |messages: &mut Vec<_>, model, frozen| {
+        super::append_changed_notice(
+            messages,
             1,
-        ),
-        (vec![guidance, behavior, policy, memory, incidental], 1),
-    ] {
-        let segment = FrozenSegment {
-            id: 1,
-            signature: String::new(),
-            configuration: 0,
-            handoff: 0,
-            system_prompt: String::new(),
-            prelude,
-            tools: Vec::new(),
-            catalog: catalog.clone(),
-            connection: String::new(),
-            protocol: String::new(),
-            model: String::new(),
-            endpoint: String::new(),
-            last_request_url: None,
-            capabilities: Default::default(),
-            route_selectors: super::RouteSelectors {
-                query_connection: None,
-                query_model: None,
-            },
-            behavior: "shared behavior".into(),
-            project_instruction_sources: Vec::new(),
-            identity_slot: slot,
-            handoff_prelude: None,
-            checkpoint_files: Default::default(),
-            checkpoint_files_omitted: false,
-            workspace: String::new(),
-        };
-        assert!(!custom_project_policy_has_date(&segment, "2026-05-19"));
-        assert!(custom_project_policy_has_date(&segment, "2026-05-18"));
-    }
+            &CanonicalMessage::user_text(model),
+            MessageOrigin::RuntimeSettings,
+            frozen,
+        );
+    };
+    let mut batch = vec![input(10), input(20)];
+    notice(&mut batch, "A", 0);
+    assert_eq!(batch[0].admitted_at, 10);
+    batch.retain(|entry| entry.admitted_at < 20);
+    assert_eq!(batch.len(), 2);
+    notice(&mut batch, "A high", 2);
+    notice(&mut batch, "B", 0);
+    notice(&mut batch, "B", 0);
+    assert_eq!(batch.len(), 4);
+    assert_eq!(
+        batch.last().unwrap().message,
+        CanonicalMessage::user_text("B")
+    );
 }

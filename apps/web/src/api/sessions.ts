@@ -28,6 +28,10 @@ export interface AgentConfig {
 
 export type InputSource =
   | { kind: "user" }
+  | {
+      kind: "question_reply";
+      identity: { request: string; turn: number; question: string; required: boolean };
+    }
   | { kind: "host" | "external" | "agent" | "job"; identity: string }
   | { kind: "delegation"; identity: { agent: string; request: string } }
   | {
@@ -43,6 +47,8 @@ export function inputLabel(source: InputSource): string {
   switch (source.kind) {
     case "user":
       return "You";
+    case "question_reply":
+      return `Answer · ${source.identity.request}`;
     case "host":
       return `Host ${source.identity}`;
     case "external":
@@ -67,7 +73,7 @@ export type Command =
   | { type: "reply_permission"; request_id: string; allow: boolean }
   | { type: "withdraw"; input_command_id: string }
   | { type: "advance" }
-  | { type: "cancel"; execution_id: number }
+  | { type: "cancel"; execution_id: number; requester: "user" | "host" }
   | { type: "interrupt"; execution_id: number };
 
 export type Intent = Target & { commandId: string; command: Command };
@@ -87,14 +93,29 @@ export interface CommandResult {
 
 export interface PermissionRequest {
   id: string;
+  conversation: string;
   tool: string;
   risk: string;
   summary: string;
   candidate?: string;
+  workspace?: string | null;
+  binding?: { server: string; tool: string; scope: string };
+  arguments?: unknown;
+}
+
+export interface PendingApproval {
+  request: PermissionRequest;
+  job_id: string | null;
+  blocks_turn: boolean;
 }
 
 export interface QuestionRequest {
   id: string;
+  agent: string;
+  turn: number;
+  tool_call_id: string;
+  options: string[];
+  required: boolean;
   text: string;
 }
 
@@ -106,6 +127,7 @@ export interface AgentSummary {
   execution_id: number | null;
   pending_inputs: number;
   pending_delegations: Record<string, string>;
+  questions: QuestionRequest[];
 }
 
 type RequestedOutput = "text" | "image";
@@ -170,7 +192,7 @@ export interface Snapshot {
     pending_delegations?: Record<string, string>;
     last_error: string | null;
     permission: PermissionRequest | null;
-    question: QuestionRequest | null;
+    questions: QuestionRequest[];
     usage: { input_tokens: number | null; output_tokens: number | null };
   };
   pending: {
@@ -204,10 +226,11 @@ export type Entry = EntryBase &
   (
     | { type: "user"; text: string; source: InputSource; command_id?: string }
     | { type: "assistant"; text?: string | null; thinking?: string | null; request_id?: string }
+    | { type: "catalog_changed" | "compaction"; catalog_changes?: ("tools" | "skills")[] | null }
     | ToolCall
     | ToolResult
     | { type: "question" | "permission"; text?: string | null }
-    | { type: "question_reply"; request_id: string; text: string }
+    | { type: "question_reply"; request_id: string; question_text: string; text: string }
     | { type: "permission_reply"; request_id: string; allow: boolean }
     | {
         type: "status";
@@ -253,6 +276,7 @@ export type Observation =
       id: number;
       agent?: string;
       kind: string;
+      operation?: string;
       entry?: Entry;
       state_changed?: boolean;
     }
@@ -311,6 +335,14 @@ export function fetchSnapshot(target: Target, signal: AbortSignal) {
   return get<Snapshot>(`${sessionPath(target.session)}/snapshot?${targetQuery(target)}`, signal);
 }
 
+export function fetchApprovals({ workspace, session }: Target, signal: AbortSignal) {
+  const params = new URLSearchParams({ workspace });
+  return get<{ ok: true; approvals: PendingApproval[] }>(
+    `${sessionPath(session)}/permissions?${params}`,
+    signal,
+  );
+}
+
 export function fetchAgents({ workspace, session }: Target, signal: AbortSignal) {
   const params = new URLSearchParams({ workspace });
   return get<{ ok: true; agents: AgentSummary[] }>(
@@ -336,6 +368,7 @@ export async function sendCommand(
     agent,
     command_id: commandId,
     ...command,
+    ...(command.type === "send" || command.type === "reply_question" ? { channel: "kuku Web" } : {}),
   });
   if (
     !result?.ok ||

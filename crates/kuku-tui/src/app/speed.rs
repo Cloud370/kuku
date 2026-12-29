@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku::config::CustomServiceTier;
 use kuku_client::{AgentConfig, ModelSelection, Snapshot};
 
@@ -19,15 +20,13 @@ pub(crate) struct SpeedTarget {
 impl SpeedTarget {
     fn from_snapshot(origin: Selection, snapshot: &Snapshot) -> Result<Self, String> {
         if snapshot.pending_selection_error.is_some() || snapshot.selection_error.is_some() {
-            return Err(
-                "Resolve the selected Agent's model before selecting a service tier.".into(),
-            );
+            return Err(ui().app_wait_tier().into());
         }
         let model = snapshot
             .pending_selection
             .as_ref()
             .or(snapshot.selection.as_ref())
-            .ok_or("Wait for the selected Agent's model to resolve.")?;
+            .ok_or(ui().app_wait_model())?;
         Ok(Self {
             origin,
             config: snapshot.agent.config.clone(),
@@ -80,13 +79,13 @@ impl SpeedTarget {
             .is_some_and(|value| caps.equivalent_service_tiers(value, tier));
         let declared = self.declared(tier);
         let availability = match custom {
-            Some((_, CustomServiceTier::Confirmed)) => "Custom · confirmed by probe",
-            Some((_, CustomServiceTier::Unverified)) => "Custom · unverified",
+            Some((_, CustomServiceTier::Confirmed)) => ui().app_custom_tested(),
+            Some((_, CustomServiceTier::Unverified)) => ui().app_custom(),
             None if declared => "",
-            None => "Upstream availability unconfirmed",
+            None => ui().app_unknown(),
         };
         let detail = if current {
-            ["Current", availability]
+            [ui().label_current(), availability]
                 .into_iter()
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
@@ -108,12 +107,12 @@ impl SpeedTarget {
                 .settings
                 .service_tier
                 .as_deref()
-                .unwrap_or("Provider default")
+                .unwrap_or(ui().setup_provider_default())
         } else {
             ""
         };
         let mut choices = vec![speed_choice(
-            "Follow model default",
+            ui().app_follow(),
             inherit,
             SpeedAction::Apply(None),
         )];
@@ -130,21 +129,29 @@ impl SpeedTarget {
                 .map(|tier| self.choice(tier)),
         );
         if !query.is_empty() {
-            let search = query.to_lowercase();
-            choices.retain(|choice| {
-                let label = choice.label.to_lowercase();
-                if matches!(choice.kind, ChoiceKind::Speed(SpeedAction::Apply(None))) {
-                    search
-                        .split_whitespace()
-                        .all(|part| label.split_whitespace().any(|word| word.starts_with(part)))
-                } else {
-                    label.contains(&search)
-                }
-            });
-            choices.sort_by_key(|choice| {
-                let label = choice.label.to_lowercase();
-                (label != search, !label.starts_with(&search))
-            });
+            let search = kuku::util::search::Query::new(query);
+            let mut ranked = choices
+                .into_iter()
+                .filter_map(|choice| {
+                    let follow = matches!(choice.kind, ChoiceKind::Speed(SpeedAction::Apply(None)));
+                    let mut rank = search.rank(&choice.label);
+                    // The picker shows a single row for equivalent tiers such as
+                    // fast and priority. Match every declared spelling on that row.
+                    if COMMON_TIERS.contains(&choice.label.as_str()) {
+                        let aliases = caps.service_tiers.iter().filter(|tier| {
+                            tier.as_str() != choice.label
+                                && caps.equivalent_service_tiers(tier, &choice.label)
+                        });
+                        rank = rank
+                            .into_iter()
+                            .chain(aliases.filter_map(|tier| search.rank(tier)))
+                            .min();
+                    }
+                    Some(((rank?, follow), choice))
+                })
+                .collect::<Vec<_>>();
+            ranked.sort_by_key(|(key, _)| *key);
+            choices = ranked.into_iter().map(|(_, choice)| choice).collect();
         }
         if valid_tier(query)
             && !COMMON_TIERS.contains(&query)
@@ -154,8 +161,8 @@ impl SpeedTarget {
                 choices.insert(0, self.choice(query));
             } else {
                 choices.push(speed_choice(
-                    &format!("Add custom tier · {query}"),
-                    "Upstream availability unconfirmed",
+                    &ui().app_add_tier(query.to_string()),
+                    ui().app_unknown(),
                     SpeedAction::Custom(query.into()),
                 ));
             }
@@ -182,7 +189,7 @@ impl App {
             return;
         }
         if self.model_change_in_flight() {
-            self.problem("Wait for the selected Agent's settings to finish.");
+            self.problem(ui().app_wait_settings());
             return;
         }
         let target = match self.speed_target() {
@@ -235,29 +242,29 @@ impl App {
     fn confirm_custom_speed(&mut self, target: Box<SpeedTarget>, tier: String, accepted: bool) {
         if self.remote {
             self.close_picker();
-            self.problem("Add custom service tiers in the TUI on the service host.");
+            self.problem(ui().app_custom_host());
             return;
         }
         let mut choices = Vec::new();
         if !accepted {
             choices.push(speed_choice(
-                "Probe and use",
-                "One short request · may use quota",
+                ui().app_probe(),
+                ui().app_quota(),
                 SpeedAction::Probe(tier.clone()),
             ));
         }
         choices.push(speed_choice(
             if accepted {
-                "Use without verification"
+                ui().app_no_probe()
             } else {
-                "Skip probe and use"
+                ui().app_skip()
             },
-            "Save and switch",
+            ui().app_switch(),
             SpeedAction::UseUnverified(tier.clone()),
         ));
         let picker = self.picker(PickerKind::CustomSpeed, choices);
         picker.header = if accepted {
-            format!("{tier} · Request accepted, actual tier unconfirmed")
+            ui().app_accepted(tier.to_string())
         } else {
             format!(
                 "{tier} · {} · {}",
@@ -270,13 +277,13 @@ impl App {
     fn start_speed_work(&mut self, target: Box<SpeedTarget>, work: SpeedWork) {
         if !self.speed_target_current(&target) {
             self.close_picker();
-            self.problem("The selected Agent's settings changed. Reopen /speed.");
+            self.problem(ui().app_changed());
             return;
         }
         let picker = self.picker(PickerKind::CustomSpeed, Vec::new());
         picker.header = match &work {
-            SpeedWork::Probe(tier) => format!("Probing {tier}…"),
-            SpeedWork::Save(tier, _) => format!("Saving {tier}…"),
+            SpeedWork::Probe(tier) => ui().app_probing(tier.to_string()),
+            SpeedWork::Save(tier, _) => ui().app_saving_tier(tier.to_string()),
         };
         picker.loading = true;
         let ticket = picker.ticket.id;
@@ -298,13 +305,11 @@ impl App {
                 self.confirm_custom_speed(target, tier, true)
             }
             Ok(SpeedResult::Other(actual)) if open => {
-                self.speed_problem(format!(
-                    "Provider reported {actual}; the requested tier was not confirmed."
-                ));
+                self.speed_problem(ui().app_actual(actual.to_string()));
             }
             Ok(SpeedResult::Saved(tier)) if open => self.apply_speed(&target, Some(tier)),
             Ok(SpeedResult::Saved(tier)) => {
-                self.confirmation(format!("Saved custom service tier {tier}"))
+                self.confirmation(ui().app_saved_tier(tier.to_string()))
             }
             Err(error) if open => self.speed_problem(error),
             Err(error) => self.problem(error),
@@ -322,12 +327,16 @@ impl App {
     fn apply_speed(&mut self, target: &SpeedTarget, tier: Option<String>) {
         self.close_picker();
         if !self.speed_target_current(target) {
-            self.problem("The selected Agent's settings changed. Reopen /speed.");
+            self.problem(ui().app_changed());
             return;
         }
-        let label = tier.as_deref().unwrap_or("follow model default");
+        let label = tier.as_deref().unwrap_or(ui().app_follow_tier());
         let agent = &target.origin.target.agent;
-        let message = format!("{agent} · Service tier · {label}");
+        let message = ui().app_tier_selected(agent.to_string(), label.to_string());
+        if !self.is_subagent() {
+            let route = kuku::config::ModelRef::new(&target.model.connection, &target.model.model);
+            self.remember_model_choice(crate::config::ModelChoice::Tier(route, tier.clone()));
+        }
         if target.config.service_tier != tier {
             let mut config = target.config.clone();
             config.service_tier = tier;
@@ -348,10 +357,7 @@ impl App {
                 model: model.clone(),
             })
         } else {
-            Err(
-                "Wait for the selected Agent's model to resolve or choose a model with /model."
-                    .into(),
-            )
+            Err(ui().app_choose_model().into())
         }
     }
 

@@ -1,17 +1,16 @@
 use crate::app::{App, KeyboardFocus};
 use crate::contextual::ContextControl;
+use crate::i18n::ui;
 use crate::keys::Shortcut;
 use crate::menu::{Choice, ChoiceKind, PickerKind};
 use crossterm::event::KeyEvent;
 
 impl App {
     pub(super) fn contextual_key(&mut self, key: KeyEvent) -> bool {
-        if Shortcut::REPLY.matches(key) {
-            return self.cycle_context_control(false);
-        }
-        let request_focused = self.pane().keyboard_focus == KeyboardFocus::Request;
-        if (self.pane().contextual_focus.active || request_focused)
-            && let Some(offset) = Shortcut::tab_offset(key)
+        if let Some(offset) = Shortcut::tab_offset(key)
+            && (self.composer_focused()
+                || self.pane().contextual_focus.active
+                || self.pane().keyboard_focus == KeyboardFocus::Request)
         {
             return self.cycle_context_control(offset < 0);
         }
@@ -39,9 +38,13 @@ impl App {
 
     pub(crate) fn focus_context_control(&mut self, control: ContextControl) -> bool {
         if !self.contextual_controls().contains(&control) {
-            self.problem("This contextual control is no longer available");
+            self.problem(ui().actions_stale());
             return false;
         }
+        self.focus_current_control(control)
+    }
+
+    fn focus_current_control(&mut self, control: ContextControl) -> bool {
         if let ContextControl::Request { target, request_id } = &control {
             if !self.activate_request_id(target.clone(), request_id.clone()) {
                 return false;
@@ -62,14 +65,36 @@ impl App {
     }
 
     fn cycle_context_control(&mut self, reverse: bool) -> bool {
+        let from_composer = self.composer_focused();
+        // A guarded draft promises Tab then Enter to send. Let the composer
+        // consume that Tab before any request or run control can take Enter.
+        if !reverse && self.guarded_draft() {
+            return false;
+        }
         let controls = self.contextual_controls();
+        // Session approvals can also belong to peers and detached jobs.
+        if !self.pane().contextual_focus.active
+            && (!reverse || controls.is_empty())
+            && self.open_approvals()
+        {
+            return true;
+        }
         if controls.is_empty() {
             let focus = &mut self.pane_mut().contextual_focus;
             focus.cursor = None;
-            focus.active = false;
-            return false;
+            return std::mem::take(&mut focus.active);
         }
-        let current = self.pane().contextual_focus.cursor.as_ref();
+        if matches!(controls.as_slice(), [ContextControl::Request { .. }])
+            && self.pane().focused_permission_id().is_some()
+        {
+            return true;
+        }
+        let current = self
+            .pane()
+            .contextual_focus
+            .cursor
+            .as_ref()
+            .filter(|_| !from_composer);
         let index = current
             .and_then(|current| controls.iter().position(|control| control == current))
             .map_or_else(
@@ -82,7 +107,8 @@ impl App {
                     }
                 },
             );
-        self.focus_context_control(controls[index].clone())
+        self.focus_current_control(controls[index].clone());
+        true
     }
 
     pub(super) fn activate_context_control(&mut self) {
@@ -92,13 +118,13 @@ impl App {
         };
         if !self.contextual_controls().contains(&control) {
             self.deactivate_context_focus();
-            self.problem("This contextual control is no longer available");
+            self.problem(ui().actions_stale());
             return;
         }
         self.deactivate_context_focus();
         match control {
             ContextControl::Request { target, request_id } => {
-                self.focus_request_id(target, request_id);
+                self.activate_request_id(target, request_id);
             }
             ContextControl::RepairCredentials { request } => self.open_credential_repair(request),
             ContextControl::Interrupt { .. } => self.interrupt(),
@@ -109,18 +135,16 @@ impl App {
                     .snapshot
                     .as_ref()
                     .and_then(|snapshot| snapshot.agent.last_error.clone())
-                    .unwrap_or_else(|| "A tool has no confirmed result.".into());
+                    .unwrap_or_else(|| ui().actions_unconfirmed().into());
                 self.picker(
                     PickerKind::ResumeBlocked,
                     vec![Choice::new(
-                        "Close",
-                        "Leave queued messages unchanged",
+                        ui().actions_close(),
+                        ui().actions_queued(),
                         ChoiceKind::Close,
                     )],
                 )
-                .header = format!(
-                    "{reason}\nCheck the tool's effects. In Messages, choose Rewind before message or open Conversation branches."
-                );
+                .header = ui().actions_check(reason.to_string());
             }
             ContextControl::PendingRecovery { ref commands }
                 if control.is_interrupt_recovery() && commands.len() == 1 =>
@@ -139,12 +163,10 @@ impl App {
             ContextControl::PendingRecovery { .. } => {
                 self.picker(PickerKind::Pending, self.pending_choices());
             }
-            ContextControl::PreviousAgent { .. } => self.back_to_agent(),
             ContextControl::Reconnect { .. } => self.reconnect(),
             ContextControl::CacheWarning { since_turn } => {
                 self.pane_mut().dismissed_cache_warning = Some(since_turn);
             }
-            ContextControl::Messages => self.open_messages_picker(),
         }
     }
 }
@@ -220,11 +242,8 @@ mod tests {
     #[test]
     fn context_focus_keeps_the_cursor_when_escape_returns_to_composer() {
         let mut app = crate::interaction::tests::connected_app();
-        let control = app
-            .contextual_controls()
-            .into_iter()
-            .find(|control| matches!(control, ContextControl::Messages))
-            .unwrap();
+        app.connection_problem = Some("offline".into());
+        let control = app.contextual_controls().pop().unwrap();
         assert!(app.focus_context_control(control.clone()));
         assert!(app.pane().contextual_focus.active);
         app.key(KeyEvent::new(
@@ -241,7 +260,7 @@ mod tests {
         app.connection_problem = Some("kuku service offline".into());
         app.pane_mut().draft.insert("unsent");
         app.key(KeyEvent::new(
-            crossterm::event::KeyCode::F(2),
+            crossterm::event::KeyCode::Tab,
             KeyModifiers::NONE,
         ));
         app.key(KeyEvent::new(
@@ -254,69 +273,12 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_focused_controls_in_both_directions() {
-        let mut app = crate::interaction::tests::connected_app();
-        app.connection_problem = Some("offline".into());
-        app.key(KeyEvent::new(
-            crossterm::event::KeyCode::F(2),
-            KeyModifiers::NONE,
-        ));
-        assert!(matches!(
-            app.pane().contextual_focus.cursor,
-            Some(ContextControl::Reconnect { .. })
-        ));
-        app.key(KeyEvent::new(
-            crossterm::event::KeyCode::Tab,
-            KeyModifiers::NONE,
-        ));
-        assert!(matches!(
-            app.pane().contextual_focus.cursor,
-            Some(ContextControl::Messages)
-        ));
-        app.key(KeyEvent::new(
-            crossterm::event::KeyCode::BackTab,
-            KeyModifiers::SHIFT,
-        ));
-        assert!(matches!(
-            app.pane().contextual_focus.cursor,
-            Some(ContextControl::Reconnect { .. })
-        ));
-    }
-
-    #[test]
-    fn messages_is_reachable_from_f2_chain_and_preserves_draft() {
-        use crate::app::Modal;
-        use crate::menu::PickerKind;
-
+    fn idle_back_tab_leaves_the_draft_and_focus_alone() {
         let mut app = crate::interaction::tests::connected_app();
         app.pane_mut().draft.insert("unsent draft");
-        let controls = app.contextual_controls();
-        app.key(KeyEvent::new(
-            crossterm::event::KeyCode::F(2),
-            KeyModifiers::NONE,
-        ));
-        assert!(app.pane().contextual_focus.active);
-        for _ in 0..controls.len() {
-            if app.pane().contextual_focus.cursor.as_ref() == Some(&ContextControl::Messages) {
-                break;
-            }
-            app.key(KeyEvent::new(
-                crossterm::event::KeyCode::Tab,
-                KeyModifiers::NONE,
-            ));
-        }
-        assert_eq!(
-            Some(&ContextControl::Messages),
-            app.pane().contextual_focus.cursor.as_ref()
-        );
-        app.key(KeyEvent::new(
-            crossterm::event::KeyCode::Enter,
-            KeyModifiers::NONE,
-        ));
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::Picker(picker)) if matches!(picker.kind, PickerKind::Messages)
-        ));
+        crate::interaction::tests::press(&mut app, crossterm::event::KeyCode::BackTab);
+        assert!(app.composer_focused() && app.pane().contextual_focus.cursor.is_none());
+        assert!(app.modal.is_none() && app.notice.is_none() && app.effects.is_empty());
         assert_eq!("unsent draft", app.pane().draft.text());
     }
 }

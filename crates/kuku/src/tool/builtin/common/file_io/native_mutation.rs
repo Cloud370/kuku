@@ -103,7 +103,7 @@ fn verify_version(
     Ok((version, metadata))
 }
 
-fn open_regular(directory: &BoundDirectory, name: &OsStr) -> io::Result<File> {
+pub(super) fn open_regular(directory: &BoundDirectory, name: &OsStr) -> io::Result<File> {
     let stat = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(changed_during_read());

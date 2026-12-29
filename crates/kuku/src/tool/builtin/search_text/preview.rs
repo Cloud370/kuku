@@ -1,17 +1,22 @@
+use std::fmt::Write;
 use std::io;
 use std::path::Path;
 
-use super::{FileSearch, SearchMatch, trim_search_line};
+use super::{
+    FileSearch, SEARCH_MATCH_BYTES, SearchMatch, line_row_bytes, page_path, trim_search_line,
+};
 use crate::tool::builtin::common::{StableFile, WorkspaceFiles, is_cancellation};
 
 struct ContextRow {
     before_match: usize,
-    text: String,
+    line: SearchMatch,
+    structured_bytes: usize,
 }
 
 pub(super) struct ContextPreview {
     rows: Vec<ContextRow>,
     remaining: usize,
+    remaining_structured: usize,
     truncated: bool,
 }
 
@@ -20,6 +25,7 @@ impl ContextPreview {
         Self {
             rows: Vec::new(),
             remaining: bytes,
+            remaining_structured: SEARCH_MATCH_BYTES,
             truncated: false,
         }
     }
@@ -51,7 +57,6 @@ impl ContextPreview {
         let mut before_match = first_match;
         let mut preceding = None;
         let previous_rows = self.rows.len();
-        let remaining = self.remaining;
         input.rewind()?;
         let read = reader.scan(input, bytes_left, |number, line| {
             if number > end {
@@ -71,13 +76,25 @@ impl ContextPreview {
                 return true;
             }
             let nearby = trim_search_line(line, usize::MAX);
-            let text = format!("{relative}:{number}- {nearby}");
-            if text.len() + 1 > self.remaining {
+            let body_bytes = line_row_bytes(relative, number) + nearby.len();
+            let line = SearchMatch {
+                path: relative.to_owned(),
+                line_number: number,
+                line_truncated: nearby != line,
+                line: nearby,
+            };
+            let structured_bytes = line.structured_bytes();
+            if body_bytes > self.remaining || structured_bytes > self.remaining_structured {
                 self.truncated = true;
                 return false;
             }
-            self.remaining -= text.len() + 1;
-            self.rows.push(ContextRow { before_match, text });
+            self.remaining -= body_bytes;
+            self.remaining_structured -= structured_bytes;
+            self.rows.push(ContextRow {
+                before_match,
+                line,
+                structured_bytes,
+            });
             true
         });
         if let Err(error) = read.and_then(|()| source.verify(path, input)) {
@@ -85,35 +102,60 @@ impl ContextPreview {
                 return Err(error);
             }
             self.rows.truncate(previous_rows);
-            self.remaining = remaining;
             self.truncated = true;
         }
         Ok(())
     }
 
-    pub(super) fn render(self, primary: Vec<String>, mut available: usize) -> (String, bool) {
+    // Matches have priority. The model and script receive the same context rows.
+    pub(super) fn render(
+        self,
+        primary: &[SearchMatch],
+        mut available: usize,
+        mut structured: usize,
+    ) -> (String, bool, Vec<SearchMatch>) {
         let mut truncated = self.truncated;
         let mut context = self
             .rows
             .into_iter()
             .take_while(|row| {
-                let cost = row.text.len() + 1;
-                if cost > available {
+                let line = &row.line;
+                let cost = line_row_bytes(&line.path, line.line_number) + line.line.len();
+                if cost > available || row.structured_bytes > structured {
                     truncated = true;
                     return false;
                 }
                 available -= cost;
+                structured -= row.structured_bytes;
+                truncated |= line.line_truncated;
                 true
             })
             .peekable();
-        let mut rows = Vec::with_capacity(primary.len());
-        for (index, hit) in primary.into_iter().enumerate() {
+        let mut text = String::new();
+        let mut visible = Vec::new();
+        for index in 0..=primary.len() {
             while context.peek().is_some_and(|row| row.before_match == index) {
-                rows.push(context.next().expect("peeked context row").text);
+                let line = context.next().expect("peeked context row").line;
+                let _ = writeln!(
+                    text,
+                    "{}:{}- {}",
+                    page_path(&line.path),
+                    line.line_number,
+                    line.line
+                );
+                visible.push(line);
             }
-            rows.push(hit);
+            if let Some(hit) = primary.get(index) {
+                let _ = writeln!(
+                    text,
+                    "{}:{}: {}",
+                    page_path(&hit.path),
+                    hit.line_number,
+                    hit.line
+                );
+            }
         }
-        rows.extend(context.map(|row| row.text));
-        (rows.join("\n"), truncated)
+        text.pop();
+        (text, truncated, visible)
     }
 }

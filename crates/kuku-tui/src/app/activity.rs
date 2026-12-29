@@ -1,9 +1,10 @@
+use crate::i18n::ui;
 use std::collections::{HashMap, HashSet};
 
 use kuku_client::local::LocalError;
 use kuku_client::{
-    Action, AgentProgress, AgentStatus, Error, HistoryEntry, HistoryKind, InputStatus, ModelPhase,
-    Observation, ReplyPreview, RetryMetadata, RetryStopReason, ToolIoPhase,
+    Action, AgentProgress, AgentStatus, Error, HistoryEntry, InputStatus, ModelPhase, Observation,
+    ReplyPreview, RetryMetadata, RetryStopReason, ToolIoPhase,
 };
 use serde_json::Value;
 
@@ -23,13 +24,13 @@ pub(crate) enum ServiceStatus {
 impl ServiceStatus {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Connecting => "Connecting",
-            Self::SetupRequired => "Model setup required",
-            Self::Connected => "Connected",
-            Self::Reconnecting => "Reconnecting",
-            Self::Restarting => "Restarting",
-            Self::Offline => "Offline",
-            Self::UpdatesUnavailable => "Updates unavailable",
+            Self::Connecting => ui().service_connecting(),
+            Self::SetupRequired => ui().service_model_required(),
+            Self::Connected => ui().service_connected(),
+            Self::Reconnecting => ui().service_reconnecting(),
+            Self::Restarting => ui().service_restarting(),
+            Self::Offline => ui().service_disconnected(),
+            Self::UpdatesUnavailable => ui().service_stale(),
         }
     }
 }
@@ -77,23 +78,23 @@ pub(crate) enum Activity {
 impl Activity {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Ready => "Ready",
-            Self::Opening => "Opening",
-            Self::Configuration => "Configuration",
-            Self::Running => "Running",
-            Self::WaitingForModel => "Waiting for model",
-            Self::WaitingForJob => "Waiting for job",
-            Self::RetryingModel => "Retrying model",
-            Self::Thinking => "Thinking",
-            Self::Streaming => "Streaming reply",
-            Self::ToolArguments => "Writing tool arguments",
-            Self::RunningTools => "Running tools",
-            Self::Waiting => "Waiting",
-            Self::Stopping => "Stopping",
-            Self::Stopped => "Stopped",
-            Self::Interrupted => "Interrupted",
-            Self::Finished => "Finished",
-            Self::Failed => "Failed",
+            Self::Ready => ui().activity_ready(),
+            Self::Opening => ui().activity_opening(),
+            Self::Configuration => ui().activity_config(),
+            Self::Running => ui().activity_running(),
+            Self::WaitingForModel => ui().activity_model(),
+            Self::WaitingForJob => ui().activity_job(),
+            Self::RetryingModel => ui().activity_retry(),
+            Self::Thinking => ui().activity_thinking(),
+            Self::Streaming => ui().activity_streaming(),
+            Self::ToolArguments => ui().activity_arguments(),
+            Self::RunningTools => ui().activity_tools(),
+            Self::Waiting => ui().activity_waiting(),
+            Self::Stopping => ui().activity_stopping(),
+            Self::Stopped => ui().activity_stopped(),
+            Self::Interrupted => ui().activity_interrupted(),
+            Self::Finished => ui().activity_finished(),
+            Self::Failed => ui().activity_failed(),
         }
     }
 
@@ -104,7 +105,7 @@ impl Activity {
         )
     }
 
-    pub(super) fn executing(self) -> bool {
+    pub(crate) fn executing(self) -> bool {
         matches!(
             self,
             Self::Running
@@ -130,7 +131,6 @@ pub(super) struct ExecutionProgress {
     model_failed: bool,
     preparing_file_contents: bool,
     permission_wait: Option<DirectWait>,
-    question_wait: Option<DirectWait>,
     script_waits: HashMap<String, (u64, String)>,
     settled_script_waits: HashSet<String>,
     output_meter: OutputMeter,
@@ -382,7 +382,6 @@ impl ExecutionProgress {
                 self.model_failed = false;
                 self.waiting_job = None;
                 self.permission_wait = None;
-                self.question_wait = None;
                 if !matches!(&self.request, ModelRequest::Retrying(_)) {
                     self.request = ModelRequest::Waiting;
                 }
@@ -507,7 +506,6 @@ impl ExecutionProgress {
                 output_meter: self.output_meter,
                 model_failed: self.model_failed,
                 permission_wait: self.permission_wait.take(),
-                question_wait: self.question_wait.take(),
                 ..Self::default()
             };
         } else {
@@ -539,18 +537,18 @@ pub(crate) enum SubmissionStatus {
 impl SubmissionStatus {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Saving => "Saving input",
-            Self::AwaitingReceipt => "Awaiting receipt",
-            Self::AwaitingAdmission => "Sending",
-            Self::CheckingReceipt => "Checking receipt",
-            Self::ReceiptUnconfirmed => "Receipt unconfirmed",
-            Self::ReceiptMissing => "Receipt missing",
-            Self::Rejected => "Send rejected",
-            Self::Discarding => "Discarding send",
-            Self::Queued => "Input queued",
-            Self::Accepted => "Input accepted",
-            Self::Withdrawn => "Removed from queue",
-            Self::Confirmed => "Receipt confirmed",
+            Self::Saving => ui().delivery_saving(),
+            Self::AwaitingReceipt => ui().delivery_awaiting(),
+            Self::AwaitingAdmission => ui().delivery_sending(),
+            Self::CheckingReceipt => ui().delivery_checking(),
+            Self::ReceiptUnconfirmed => ui().delivery_unconfirmed(),
+            Self::ReceiptMissing => ui().delivery_missing(),
+            Self::Rejected => ui().delivery_rejected(),
+            Self::Discarding => ui().delivery_discard(),
+            Self::Queued => ui().delivery_queued(),
+            Self::Accepted => ui().delivery_accepted(),
+            Self::Withdrawn => ui().delivery_removed(),
+            Self::Confirmed => ui().delivery_confirmed(),
         }
     }
 
@@ -598,26 +596,36 @@ impl App {
             id,
             agent: Some(agent),
             operation: Some(operation),
-            settlement,
+            entry,
+            request_id,
             ..
         } = &event
         {
             // The selected Agent's observer also sees peer commits in this
-            // Session. Invalidate requests on cached panes before navigation
-            // can expose those older snapshots again.
+            // Session. Invalidate stale requests and history on the owning
+            // pane even while the user is viewing a different Agent.
             let address = Address::new(active_address.session.clone(), agent.clone());
             if let Some(pane) = self.panes.get_mut(&address) {
-                pane.note_request_state_change(
-                    *id,
-                    Some(operation.as_str()),
-                    settlement.as_ref().map(|settlement| settlement.status),
-                );
+                pane.note_permission_change(*id, Some(operation.as_str()));
+                if matches!(operation.as_str(), "message_rewind" | "history_jump")
+                    && *id > pane.last_event
+                {
+                    if agent == &active_agent {
+                        self.refresh_rewind_history(*id);
+                    } else {
+                        // Changes reads cached peers too. Discard both history
+                        // windows now and let normal selection reload this Agent.
+                        pane.invalidate_rewind_history(*id);
+                    }
+                }
             }
-            if agent == &active_agent
-                && matches!(operation.as_str(), "message_rewind" | "history_jump")
-                && *id > self.pane().last_event
-            {
-                self.refresh_rewind_history(*id);
+            if matches!(operation.as_str(), "question_replied" | "agent_stopped") {
+                let request = request_id.as_deref().or_else(|| {
+                    entry
+                        .as_ref()
+                        .and_then(|entry| entry.details.get("request_id")?.as_str())
+                });
+                self.close_questions(&address, request, *id);
             }
         }
         self.related_agents.observe(&event, &active_agent);
@@ -670,15 +678,11 @@ impl App {
                         tool_call_id,
                     );
                 }
-                let mut jobs_changed =
-                    same_agent && operation.as_deref() == Some("job_output_published");
+                let jobs_changed = matches!(
+                    operation.as_deref(),
+                    Some("job_started" | "job_output_published" | "job_finished")
+                );
                 if let Some(entry) = entry.filter(|entry| entry.agent == active_agent) {
-                    jobs_changed |= entry.kind == HistoryKind::JobFinished
-                        || (entry.kind == HistoryKind::ToolResult
-                            && entry
-                                .details
-                                .get("structured")
-                                .is_some_and(|facts| facts["kind"] == "job"));
                     if entry.is_user_input() {
                         pane.record_submission(id, SubmissionStatus::Accepted);
                         pane.remember_history_entry(&entry);
@@ -745,19 +749,11 @@ impl App {
     pub(super) fn connect_failed(&mut self, error: Error) {
         self.connecting = matches!(error, Error::Local(LocalError::BuildDeferred { .. }));
         let notice = match error {
-            Error::Local(LocalError::BuildDeferred { .. }) => {
-                "Waiting for the previous version to finish.\nThis window will connect automatically."
-                    .into()
-            }
+            Error::Local(LocalError::BuildDeferred { .. }) => ui().app_version().into(),
             Error::Local(LocalError::BuildMismatch { running, .. }) => {
-                format!("kuku {running} is already running.\nOpen that version to continue.")
+                ui().app_running(running.to_string())
             }
-            _ if self.remote => format!(
-                "kuku service connection · {error}\nCheck the service URL and token, then press Ctrl+R"
-            ),
-            _ => format!(
-                "kuku service connection · {error}\nUse Ctrl+R to reconnect, /server for status, or /restart"
-            ),
+            _ => ui().app_local_error(crate::feedback::message(&error)),
         };
         self.connection_problem = Some(notice);
     }
@@ -767,9 +763,9 @@ impl App {
             self.drop_watch(Watch::Detached);
             self.connect_failed(error);
         } else {
-            self.drop_watch(Watch::Failed(format!(
-                "kuku service live updates unavailable · Ctrl+R to reconnect · {error}"
-            )));
+            self.drop_watch(Watch::Failed(
+                ui().app_updates(crate::feedback::message(&error)),
+            ));
         }
     }
 
@@ -914,19 +910,6 @@ impl Pane {
                 self.progress.clear_stream();
                 self.transcript.clear_reply_preview();
             }
-            Some("question_requested") => {
-                if let Some(request_id) = entry.and_then(|entry| {
-                    entry
-                        .details
-                        .get("request")
-                        .and_then(|request| request["id"].as_str())
-                }) {
-                    self.progress.question_wait = Some(DirectWait {
-                        id: request_id.to_owned(),
-                        cursor: id,
-                    });
-                }
-            }
             Some("script_permission_waiting") => {
                 if let Some(entry) = entry
                     && let Some(turn) = entry.turn
@@ -945,12 +928,8 @@ impl Pane {
                         .insert(request_id.to_owned(), (turn, call.to_owned()));
                 }
             }
-            Some("permission_replied" | "question_replied") => {
-                let wait = if operation == Some("permission_replied") {
-                    &mut self.progress.permission_wait
-                } else {
-                    &mut self.progress.question_wait
-                };
+            Some("permission_replied") => {
+                let wait = &mut self.progress.permission_wait;
                 if let Some(request_id) =
                     entry.and_then(|entry| entry.details.get("request_id").and_then(Value::as_str))
                     && wait.as_ref().is_some_and(|wait| wait.id == request_id)
@@ -1165,7 +1144,7 @@ impl Pane {
             .values()
             .any(|(turn, call)| self.foreground_script_call(*turn, call))
             || approvals.iter().any(|approval| {
-                approval.job_id.is_none()
+                approval.blocks_turn
                     && approval.request.id.starts_with("script:")
                     && self.snapshot.as_ref().is_some_and(|snapshot| {
                         approval.request.conversation.as_str() == snapshot.agent.address.as_str()
@@ -1174,21 +1153,30 @@ impl Pane {
                         .progress
                         .settled_script_waits
                         .contains(&approval.request.id)
-                    && self.foreground_script_call(
-                        approval.request.turn,
-                        &approval.request.tool_call_id,
-                    )
+                    // A foreground script can become a blocking Job. Its original
+                    // tool call has already returned by the time the Job waits.
+                    && match approval.job_id.as_deref() {
+                        Some(id) => self.waiting_job() == Some(id),
+                        None => self.foreground_script_call(
+                            approval.request.turn,
+                            &approval.request.tool_call_id,
+                        ),
+                    }
             })
         {
             return Some(WaitKind::Permission);
         }
-        // ask_user records a pending request inside the current tool batch;
-        // actual suspension is at the batch boundary. While a sibling is
-        // still executing, keep its tool activity visible. The request card
-        // remains available for answering early.
+        // A required question can block a retry in a later Turn. Independent
+        // work can still run before the Agent suspends.
         if self.progress.tools.is_empty()
-            && (self.observed_direct_wait(self.progress.question_wait.as_ref())
-                || self.question().is_some())
+            && self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.agent.status == AgentStatus::Waiting
+                    && snapshot
+                        .agent
+                        .questions
+                        .iter()
+                        .any(|request| request.required && request.agent == snapshot.agent.address)
+            })
         {
             return Some(WaitKind::Question);
         }

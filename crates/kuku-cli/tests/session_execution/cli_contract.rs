@@ -24,6 +24,175 @@ fn request_has_scoped_text(request: &httpmock::prelude::HttpMockRequest, text: &
         })
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_retries_the_saved_command_before_selecting_the_latest_session() {
+    let server = MockServer::start_async().await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let run = |session: &[&str], text: &str| {
+        Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
+            .env("KUKU_HOME", home.path())
+            .arg("--workspace")
+            .arg(workspace.path())
+            .args([
+                "--remote",
+                &server.base_url(),
+                "--token",
+                "fixture",
+                "run",
+                "--json",
+            ])
+            .args(session)
+            .args(["--command-id", "retry", text])
+            .output()
+            .unwrap()
+    };
+    server.mock(|when, then| {
+        when.method(Method::GET).path("/workspaces/resolve");
+        then.json_body(json!({"workspace":workspace.path()}));
+    });
+    let latest = |id: &str| {
+        server.mock(|when, then| {
+            when.method(Method::GET).path("/sessions");
+            then.json_body(json!({"sessions":[{
+                "session_id":id,"workspace":workspace.path(),"title":"","created_at":"2026-01-01",
+                "turn_count":0,"status":"done","mtime":"2026-01-01","size":0
+            }]}));
+        })
+    };
+    let unavailable = |id: &str| {
+        let missing = server.mock(|when, then| {
+            when.method(Method::GET)
+                .path(format!("/sessions/{id}/receipts/retry"));
+            then.status(404)
+                .json_body(json!({"code":"receipt_not_found","message":"missing"}));
+        });
+        server.mock(|when, then| {
+            when.method(Method::GET)
+                .path(format!("/sessions/{id}/snapshot"));
+            then.status(404)
+                .json_body(json!({"code":"agent_not_found","message":"new agent"}));
+        });
+        let lost = server.mock(|when, then| {
+            when.method(Method::POST)
+                .path(format!("/sessions/{id}/commands"));
+            then.status(502);
+        });
+        (missing, lost)
+    };
+    let first = latest("a");
+    let (missing, lost) = unavailable("a");
+    let args = ["--continue"];
+    let failed = super::result_with_code(&run(&args, "once"), 1);
+    assert_eq!("a", failed["session_id"]);
+    lost.assert_hits(1);
+    first.delete_async().await;
+    let newer = latest("b");
+    let conflict = super::result_with_code(&run(&args, "changed"), 1);
+    assert!(
+        conflict["error"]
+            .as_str()
+            .unwrap()
+            .contains("different intent")
+    );
+    // If the receipt is still missing, only the saved destination may receive a resend.
+    let retry = super::result_with_code(&run(&args, "once"), 1);
+    assert_eq!("a", retry["session_id"]);
+    lost.assert_hits(2);
+    missing.delete_async().await;
+    lost.delete_async().await;
+    let receipt = json!({"command_id":"retry","agent":"main","event_id":42});
+    server.mock(|when, then| {
+        when.method(Method::GET).path("/sessions/a/receipts/retry");
+        then.json_body(json!({"ok":true,"receipt":receipt,"replayed":false}));
+    });
+    let verification = server.mock(|when, then| {
+        when.method(Method::POST)
+            .path("/sessions/a/commands")
+            .query_param("replay_only", "true");
+        then.json_body(json!({"ok":true,"receipt":receipt,"replayed":true,"status":"accepted"}));
+    });
+    let recovered = result(&run(&args, "once"));
+    assert_eq!("a", recovered["session_id"]);
+    assert_eq!("acknowledged", recovered["status"]);
+    assert_eq!(receipt, recovered["receipt"]);
+    verification.assert_hits(1);
+    // Explicit Sessions may reuse a command ID. --continue must not guess between them.
+    for id in ["b", "c"] {
+        let (_, submitted) = unavailable(id);
+        let failed = super::result_with_code(&run(&["--session", id], "once"), 1);
+        assert_eq!(id, failed["session_id"]);
+        submitted.assert_hits(1);
+    }
+    let ambiguous = super::result_with_code(&run(&args, "once"), 1);
+    assert!(
+        ambiguous["error"]
+            .as_str()
+            .unwrap()
+            .contains("multiple Sessions")
+    );
+    newer.assert_hits(0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foreground_memory_uses_an_ordinary_tool_round_and_records_one_change() {
+    let mock = MockServer::start_async().await;
+    let note = "Always include the median in project reports.";
+    mock_round(
+        &mock,
+        0,
+        json!([{"type":"tool_use", "id":"save", "name":"update_memory", "input":{
+            "text":note, "quote":note
+        }}]),
+        "tool_use",
+    );
+    mock_round(
+        &mock,
+        1,
+        json!([{"type":"text", "text":"Done."}]),
+        "end_turn",
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = config_file(home.path(), mock.port(), mock.port());
+    let report = result(&invoke(
+        workspace.path(),
+        home.path(),
+        &config,
+        &["--json", note],
+    ));
+    assert_eq!("completed", report["status"]);
+    assert_eq!("Done.", report["response"]);
+    assert_eq!(2, report["usage"]["model_requests"]);
+    assert_eq!(20, report["usage"]["input_tokens"]);
+    assert_eq!(10, report["usage"]["output_tokens"]);
+    stop_managed(home.path()).await;
+    let events = Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
+        .current_dir(workspace.path())
+        .env("KUKU_HOME", home.path())
+        .args([
+            "events",
+            report["session_id"].as_str().unwrap(),
+            "--kind",
+            "runtime.operation",
+            "--search",
+            "memory_updated",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(events.status.success());
+    let events = json_lines(&events);
+    assert_eq!(1, events.len(), "{events:?}");
+    let record = &events[0]["record"];
+    assert_eq!("memory_updated", record["operation"]);
+    assert_eq!("main", record["address"]);
+    let update = &record["updates"][0];
+    assert_eq!("saved", update["status"]);
+    assert_eq!("project", update["change"]["edit"]["scope"]);
+    assert_eq!(note, update["change"]["edit"]["after"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn context_limit_follows_the_session_and_clamps_to_the_next_route() {
     let mock = MockServer::start_async().await;
@@ -299,7 +468,10 @@ think = "off"
     let inputs: Vec<&str> = events
         .iter()
         .filter_map(|event| match &event.payload {
-            kuku::event::EventPayload::MessageUser { text, .. } => Some(text.as_str()),
+            kuku::event::EventPayload::MessageUser { text, delivery, .. } => {
+                assert_eq!(delivery.channel.as_deref(), Some("kuku CLI"));
+                Some(text.as_str())
+            }
             _ => None,
         })
         .collect();
@@ -357,7 +529,10 @@ async fn cancelled_execution_ends_no_tty_stream_with_cancelled_status() {
         .submit(&kuku_client::Command {
             target: target.clone(),
             command_id: "fixture-cancel".into(),
-            action: kuku_client::Action::Cancel { execution_id },
+            action: kuku_client::Action::Cancel {
+                execution_id,
+                requester: kuku_client::StopRequester::User,
+            },
         })
         .await
         .unwrap();
@@ -826,7 +1001,10 @@ async fn sigint_withdraws_this_queued_input_and_leaves_the_earlier_execution_run
             .submit(&kuku_client::Command {
                 target,
                 command_id: "fixture-cleanup".into(),
-                action: kuku_client::Action::Cancel { execution_id },
+                action: kuku_client::Action::Cancel {
+                    execution_id,
+                    requester: kuku_client::StopRequester::User,
+                },
             })
             .await
             .unwrap();

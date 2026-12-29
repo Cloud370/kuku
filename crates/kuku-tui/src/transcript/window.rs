@@ -3,13 +3,14 @@ use serde_json::Value;
 
 use crate::theme::CardFrame;
 
+use super::NoticeKind;
 use super::agent::AgentCards;
 use super::details::{
     DetailRecord, Details, GroupHeading, GroupSummary, compact_file_rows, groups,
 };
 use super::{
     Anchor, AnchorLine, AssistantView, Body, CardTiming, Key, MAX_BODY_BYTES, MAX_LIVE_RECORDS,
-    MAX_RECORDS, Record, RewindGroupState, Row, ToolDetails,
+    MAX_RECORDS, QuestionLink, Record, RewindGroupState, Row, ToolDetails,
 };
 
 // Readable small activity batches open themselves. A long sequence of calls
@@ -19,7 +20,7 @@ pub(super) const MAX_AUTO_GROUP_MEMBERS: usize = 8;
 #[derive(Debug, Default)]
 pub(super) struct RenderCache {
     pub(super) preview: Option<(super::PreviewLayout, Vec<Row>)>,
-    pub(super) source: Option<(usize, Vec<Row>)>,
+    pub(super) source: Option<((usize, crate::i18n::Locale), Vec<Row>)>,
     pub(super) streaming: Option<Box<super::stream::StreamingReply>>,
 }
 
@@ -28,6 +29,7 @@ pub(super) struct Window {
     pub(super) records: Vec<Record>,
     pub(super) rewind_groups: Vec<RewindGroupState>,
     pub(super) older: Option<u64>,
+    pub(super) history_revision: u64,
     // A reading window keeps the automatic expansion it had on entry.
     activity: AutoActivity,
 }
@@ -144,8 +146,7 @@ impl Window {
         for record in page.entries.into_iter().filter_map(Record::from_entry) {
             self.insert_record(record);
         }
-        self.sort_records();
-        self.reconcile_retry_errors();
+        self.finish_insert();
         self.add_rewind_groups(page.rewind_groups);
     }
 
@@ -203,6 +204,17 @@ impl Window {
 
     pub(super) fn insert(&mut self, record: Record) {
         self.insert_record(record);
+        self.finish_insert();
+    }
+
+    fn finish_insert(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Reading windows start as clones and can page independently. Give
+        // each new batch of durable records a distinct cache identity. Live
+        // text, tool progress and layout updates leave it alone.
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        self.history_revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         self.sort_records();
         self.reconcile_retry_errors();
     }
@@ -232,7 +244,7 @@ impl Window {
         &self,
         key: &Key,
         turn: Option<u64>,
-    ) -> Option<(String, Option<u64>)> {
+    ) -> Option<(String, bool, Option<u64>)> {
         let turn = turn?;
         let request_ids = self
             .records
@@ -274,7 +286,9 @@ impl Window {
                     && matches!(&record.body, Body::Assistant(text) if !text.is_empty())
             })
             .and_then(|record| match &record.body {
-                Body::Assistant(text) => Some((text.clone(), record.before_event)),
+                Body::Assistant(text) => {
+                    Some((text.clone(), record.reply_truncated, record.before_event))
+                }
                 _ => None,
             })
     }
@@ -288,18 +302,16 @@ impl Window {
         let Some(execution) = execution else {
             return;
         };
-        let Some((text, before_event)) = self.stopped_retry_preview(&Key::Preview(execution), turn)
+        let Some((text, truncated, before_event)) =
+            self.stopped_retry_preview(&Key::Preview(execution), turn)
         else {
             return;
         };
         let Some(record) = record else { return };
         if let Body::Interrupted(interrupted) = &mut record.body {
-            if interrupted.is_empty() || interrupted == super::DISPLAY_LIMIT_NOTICE {
-                let truncated_notice = interrupted == super::DISPLAY_LIMIT_NOTICE;
+            if interrupted.is_empty() {
                 *interrupted = text;
-                if truncated_notice && !interrupted.ends_with(super::DISPLAY_LIMIT_NOTICE) {
-                    interrupted.push_str(super::DISPLAY_LIMIT_NOTICE);
-                }
+                record.reply_truncated |= truncated;
             }
             record.before_event = before_event;
         }
@@ -415,8 +427,11 @@ impl Window {
             body: body(),
             question_id: None,
             question_tool_call_id: None,
+            question_origin: None,
             suppress_interruption: false,
             turn_summary: None,
+            stop_source: None,
+            reply_truncated: false,
             reasoning_preview: String::new(),
             rendered: RenderCache::default(),
         });
@@ -451,6 +466,14 @@ impl Window {
     }
 
     pub(super) fn blocks<'a>(&'a mut self, layout: Layout<'a>) -> Vec<Block<'a>> {
+        self.visible_blocks(layout, None)
+    }
+
+    pub(super) fn visible_blocks<'a>(
+        &'a mut self,
+        layout: Layout<'a>,
+        question: Option<&kuku_client::QuestionRequest>,
+    ) -> Vec<Block<'a>> {
         let from_start = self.older.is_none();
         let group_frame = CardFrame::timeline(layout.width);
         let latest = self.latest_activity().cloned();
@@ -465,7 +488,7 @@ impl Window {
         let question_calls = window_records
             .iter()
             .filter_map(|record| {
-                if !matches!(&record.body, Body::Notice("Question", text, _) if !text.trim().is_empty()) {
+                if !matches!(&record.body, Body::Notice(NoticeKind::Question, text, _) if !text.trim().is_empty()) {
                     return None;
                 }
                 Some((
@@ -475,15 +498,10 @@ impl Window {
                 ))
             })
             .collect::<std::collections::HashSet<_>>();
-        let answered_questions = window_records
+        let answered = window_records
             .iter()
-            .filter_map(|record| {
-                if matches!(&record.body, Body::Notice("Answer", ..)) {
-                    Some((record.owner.clone()?, record.question_id.clone()?))
-                } else {
-                    None
-                }
-            })
+            .filter(|record| matches!(record.body, Body::Notice(NoticeKind::Answer, ..)))
+            .filter_map(|record| record.owner.clone().zip(record.question_id.clone()))
             .collect::<std::collections::HashSet<_>>();
         let compact_files = compact_file_rows(window_records);
         let mut spans = groups(window_records)
@@ -527,6 +545,7 @@ impl Window {
         let mut current = spans.next();
         let mut records = super::turn_summary::records_in_display_order(window_records)
             .into_iter()
+            .filter(|(_, _, record)| !record.in_reply_panel(question))
             .peekable();
         let mut previous_turn = None;
         let mut retry_turn = None;
@@ -567,6 +586,7 @@ impl Window {
                         .map_or(TurnHeading::Unnumbered, TurnHeading::Numbered)
                 });
             let gap = (heading.is_some() && previous_turn.is_some()).then_some(BlockGap::Turn);
+            let new_turn = record.turn != previous_turn;
             previous_turn = record.turn.or(previous_turn);
             if current
                 .as_ref()
@@ -607,17 +627,19 @@ impl Window {
                     CardTiming::default()
                 }
             });
-            let user_turn = heading.filter(|_| {
-                layout.width >= 14
-                    && matches!(
+            // The first prompt identifies itself. Further Turns share one divider.
+            let heading = heading.filter(|_| {
+                layout.width < crate::theme::MIN_TRANSCRIPT_INDENT_WIDTH
+                    || gap.is_some()
+                    || !matches!(
                         &record.body,
                         Body::User {
                             source: kuku_client::InputSource::User,
+                            steering: false,
                             ..
                         }
                     )
             });
-            let heading = heading.filter(|_| user_turn.is_none());
             let thinking = matches!(record.key, Key::Preview(_))
                 && matches!(&record.body, Body::Assistant(text) if text.trim().is_empty());
             let footer = if let Some(summary) = footer_summary {
@@ -641,24 +663,33 @@ impl Window {
                 } else {
                     layout.tools
                 };
-                let question_correlated = match (&record.body, &record.key) {
+                let question_link = match (&record.body, &record.key) {
                     (
                         Body::Tool(_),
                         Key::Tool {
                             turn: Some(turn),
                             id,
                         },
-                    ) => record.owner.as_ref().is_some_and(|owner| {
+                    ) if record.owner.as_ref().is_some_and(|owner| {
                         question_calls.contains(&(owner.clone(), *turn, id.clone()))
-                    }),
-                    (Body::Notice("Question", ..), _) => record
-                        .owner
-                        .as_ref()
-                        .zip(record.question_id.as_ref())
-                        .is_some_and(|(owner, id)| {
-                            answered_questions.contains(&(owner.clone(), id.clone()))
-                        }),
-                    _ => false,
+                    }) =>
+                    {
+                        QuestionLink::Recorded
+                    }
+                    // A later assignment may have intervened since this question.
+                    (Body::Notice(NoticeKind::Answer, ..), _) if new_turn => QuestionLink::Detached,
+                    (Body::Notice(NoticeKind::Question, ..), _)
+                        if record
+                            .owner
+                            .as_ref()
+                            .zip(record.question_id.as_ref())
+                            .is_some_and(|(owner, id)| {
+                                answered.contains(&(owner.clone(), id.clone()))
+                            }) =>
+                    {
+                        QuestionLink::Answered
+                    }
+                    _ => QuestionLink::None,
                 };
                 let (key, rows, detail) = record.render(
                     Layout {
@@ -672,15 +703,14 @@ impl Window {
                     },
                     retry_heading,
                     retry_end,
-                    user_turn,
                     grouped,
-                    question_correlated,
+                    question_link,
                 );
                 (
                     key,
-                    if follows_reply {
-                        &rows[..rows.len().saturating_sub(2)]
-                    } else if grouped && rows.last().is_some_and(|row| row.line.spans.is_empty()) {
+                    if (follows_reply || grouped)
+                        && rows.last().is_some_and(|row| row.line.spans.is_empty())
+                    {
                         &rows[..rows.len() - 1]
                     } else {
                         rows
@@ -734,7 +764,9 @@ impl Window {
             });
         }
         blocks.sort_by_key(|block| block.position);
-        super::timing::space_timed_cards(&mut blocks, layout.width);
+        if layout.tools == ToolDetails::Expanded {
+            super::timing::space_timed_cards(&mut blocks, layout.width);
+        }
         blocks
     }
 
@@ -830,7 +862,7 @@ impl Window {
             .records
             .iter()
             .filter_map(|record| match &record.body {
-                Body::Notice("Execution interrupted", ..) => Some((
+                Body::Notice(NoticeKind::Interrupted, ..) => Some((
                     record.owner.as_ref()?.clone(),
                     record.turn?,
                     record.execution_id,
@@ -846,9 +878,6 @@ impl Window {
             match &mut record.body {
                 Body::ModelError {
                     request_id: Some(request_id),
-                    diagnostic,
-                    hint,
-                    fallback_hint,
                     retry_message,
                     reply_interrupted,
                     ..
@@ -871,15 +900,6 @@ impl Window {
                     let next_retry_message = message.cloned();
                     if retry_message != &next_retry_message {
                         *retry_message = next_retry_message;
-                        changed = true;
-                    }
-                    let next_hint = match message {
-                        Some(message) if message.as_str() == diagnostic.as_str() => String::new(),
-                        Some(message) => message.clone(),
-                        None => fallback_hint.clone(),
-                    };
-                    if hint.as_str() != next_hint {
-                        *hint = next_hint;
                         changed = true;
                     }
                     let next_reply_interrupted = correlated_errors.iter().any(
@@ -912,7 +932,7 @@ impl Window {
                         changed = true;
                     }
                 }
-                Body::Notice("Execution interrupted", ..) => {
+                Body::Notice(NoticeKind::Interrupted, ..) => {
                     let next_suppressed = correlated_errors.iter().any(
                         |(agent, error_turn, _, error_execution, error_position)| {
                             owner.as_ref() == Some(agent)

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::io;
 
 use url::Url;
@@ -17,10 +18,10 @@ pub(super) fn open_with(url: &str, opener: impl FnOnce(&str) -> io::Result<()>) 
     if !is_http_url(url) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Expected an HTTP or HTTPS URL",
+            ui().service_url(),
         ));
     }
-    opener(url).map_err(|error| io::Error::new(error.kind(), "Could not launch the system browser"))
+    opener(url).map_err(|error| io::Error::new(error.kind(), ui().service_browser()))
 }
 
 #[cfg(test)]

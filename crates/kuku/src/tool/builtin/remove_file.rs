@@ -76,7 +76,7 @@ fn remove_file_with_evidence(
                 Err(error) => return file_read_error(Path::new(&resolved.relative), error),
             };
             if let Err(result) =
-                require_remove_read(&resolved.path, &resolved.relative, &before, &evidence)
+                require_remove_evidence(&resolved.path, &resolved.relative, &before, &evidence)
             {
                 return result;
             }
@@ -108,26 +108,30 @@ fn remove_file_with_evidence(
     )
 }
 
-fn require_remove_read(
+fn require_remove_evidence(
     path: &Path,
     relative: &str,
     version: &str,
     evidence: &WriteEvidence<'_>,
 ) -> Result<(), ToolResultEnvelope> {
-    match evidence.find_full_read(path, version) {
+    match evidence.find_for_removal(path, version) {
         WriteSnapshotLookup::Found(snapshot) if snapshot.content_hash == version => Ok(()),
         WriteSnapshotLookup::Found(snapshot) => Err(stale_remove(
             snapshot_stale_error(relative, snapshot.event_id),
             evidence,
         )),
-        WriteSnapshotLookup::Rejected(reason) => Err(ToolResultEnvelope::error_with_reason(
-            format!("failed: current version of {relative} required for removal"),
-            format!(
-                "{} A full read of the current file also supplies version evidence.",
-                remove_version_hint(evidence)
-            ),
-            reason,
-        )),
+        WriteSnapshotLookup::Rejected(reason) => {
+            let alternative = if evidence.is_model() {
+                "A full read visible in context or your own confirmed full write also establishes the current version."
+            } else {
+                "A full read in this script also supplies version evidence."
+            };
+            Err(ToolResultEnvelope::error_with_reason(
+                format!("failed: current version of {relative} required for removal"),
+                format!("{} {alternative}", remove_version_hint(evidence)),
+                reason,
+            ))
+        }
     }
 }
 
@@ -146,15 +150,56 @@ fn remove_version_hint(evidence: &WriteEvidence<'_>) -> &'static str {
     if evidence.is_model() {
         "Use stat_file({path, version: true}) on the same path. Pass the returned content_hash as expected_version to remove_file."
     } else {
-        "Use tools.stat_file({path, version: true}) on the same path. If result.content_hash is present, pass it as expected_version to tools.remove_file."
+        "Verify the current content_hash for this path and pass it as expected_version to tools.remove_file. Never pass undefined."
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::tool::builtin::stat_file;
+    use crate::tool::builtin::test_helpers::read_snapshot_event;
+    use crate::tool::builtin::{stat_file, write_file_for_executor};
 
     use super::*;
+
+    #[test]
+    fn unpinned_removal_accepts_a_visible_read_but_not_a_script_write_alone() {
+        let workspace = tempfile::tempdir().unwrap();
+        let scope = FileScope::Unprepared(workspace.path());
+        let write = write_file_for_executor(
+            &serde_json::json!({"path":"note.txt","content":"note"}),
+            scope,
+            &[],
+            crate::WorkspaceIoLimits::default(),
+            &|| false,
+        );
+        let observation = ExecutorObservation::committed_write(&write).unwrap();
+        let args = serde_json::json!({"path":"note.txt"});
+        let denied = remove_file_for_executor(&args, scope, &[observation], u64::MAX, &|| false);
+        assert_eq!(
+            "snapshot_required",
+            denied.structured.unwrap()["reason_code"]
+        );
+
+        let read = read_snapshot_event(
+            1,
+            workspace.path(),
+            "note.txt",
+            b"note",
+            true,
+            "note",
+            "1\tnote",
+        );
+        let removed = remove_file(
+            &args,
+            scope,
+            &ConversationAddress::MAIN,
+            &[read],
+            u64::MAX,
+            &|| false,
+        );
+        assert_eq!("ok", removed.status);
+        assert!(!workspace.path().join("note.txt").exists());
+    }
 
     #[test]
     fn binary_removal_requires_and_revalidates_a_version() {
@@ -185,7 +230,7 @@ mod tests {
         assert!(
             no_observation
                 .model_content
-                .contains("tools.stat_file({path, version: true})")
+                .contains("Verify the current content_hash for this path")
         );
         assert!(
             no_observation
@@ -267,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_removal_error_points_to_the_versioned_stat_call() {
+    fn direct_removal_can_pin_a_binary_version_without_a_text_read() {
         let workspace = tempfile::tempdir().unwrap();
         let path = workspace.path().join("scratch.bin");
         std::fs::write(&path, b"\xff\0").unwrap();
@@ -289,6 +334,17 @@ mod tests {
                 .model_content
                 .contains("content_hash as expected_version")
         );
-        assert_eq!(b"\xff\0", std::fs::read(path).unwrap().as_slice());
+        assert_eq!(b"\xff\0", std::fs::read(&path).unwrap().as_slice());
+        let hash = crate::tool::builtin::common::content_hash(b"\xff\0");
+        let pinned = remove_file(
+            &serde_json::json!({"path":"scratch.bin","expected_version":hash}),
+            FileScope::Unprepared(workspace.path()),
+            &ConversationAddress::MAIN,
+            &[],
+            u64::MAX,
+            &|| false,
+        );
+        assert_eq!("ok", pinned.status);
+        assert!(!path.exists());
     }
 }

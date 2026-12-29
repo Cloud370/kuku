@@ -19,12 +19,13 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// A committed change to input delivery for the observed Agent.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum InputDelivery {
     /// Inputs admitted together at an execution boundary.
     Accepted {
-        /// Original command identities in admission order.
-        input_ids: Vec<String>,
+        /// Receipt event IDs in admission order, including replacements.
+        receipt_ids: Vec<u64>,
     },
     /// A previously queued input that was withdrawn.
     Withdrawn {
@@ -42,6 +43,7 @@ pub enum InputDelivery {
 
 /// A typed observation frame, carrying either a durable fact or transient preview.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(feature = "recording", derive(Serialize))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Observation {
     /// A committed Session event advancing the observation cursor.
@@ -64,7 +66,7 @@ pub enum Observation {
         turn: Option<u64>,
         /// Wall-clock time of this Turn's initial admission, in milliseconds since the Unix epoch.
         turn_started_at_ms: Option<u64>,
-        /// Provider request associated with the fact, when applicable.
+        /// Provider request or resolved question associated with this fact, when applicable.
         request_id: Option<String>,
         /// Tool invocation associated with a durable dispatch, when available.
         tool_call_id: Option<String>,
@@ -110,12 +112,12 @@ pub enum Observation {
 }
 
 /// An observation or an observed change to the subscription's HTTP connection.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum SubscriptionUpdate {
     /// The service accepted the observation stream.
     Connected,
     /// A retryable failure interrupted the stream or an attempt to open it.
-    Reconnecting(String),
+    Reconnecting(Error),
     /// A frame delivered by the subscription.
     Observation(Observation),
 }
@@ -208,7 +210,6 @@ impl Subscription {
                 }
                 Err(error) => {
                     self.reader = None;
-                    self.reconnect = true;
                     if let Some(update) = self.retry(error, true)? {
                         return Ok(update);
                     }
@@ -242,9 +243,12 @@ impl Subscription {
         else {
             return Err(error);
         };
+        // The snapshot can predate a failed first attachment too. Notify
+        // observers once after recovery, even if the stream stays idle.
+        self.reconnect = true;
         self.failures += 1;
         self.retry_at = Some(Instant::now() + Duration::from_millis(*delay));
-        Ok(report.then(|| SubscriptionUpdate::Reconnecting(error.to_string())))
+        Ok(report.then(|| SubscriptionUpdate::Reconnecting(error)))
     }
 
     async fn connect(&mut self) -> Result<Reader, Error> {

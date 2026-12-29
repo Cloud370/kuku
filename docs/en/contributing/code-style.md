@@ -28,6 +28,12 @@ Use the checks below for objective rules. Apply the defaults consistently in new
 
 ## Dependencies
 
+Identify the operation the dependency must handle. Check existing modules, the standard library and libraries already used by the owning crate. Prefer a maintained implementation when correctness or platform support would otherwise require substantial custom code. Explain the benefit and the smallest feature set that delivers it.
+
 Share versions of direct dependencies in `[workspace.dependencies]` when multiple workspace members use them. Keep each member's feature requirements explicit. Review manifest and lockfile changes together.
 
-For a dependency change, use `cargo tree --locked --workspace --target all --duplicates` to find multiple versions and `cargo tree --locked --target all --invert NAME@VERSION` to trace a particular version. Compare the application's normal graph with `cargo tree --locked -p kuku-app --edges normal --duplicates` when assessing shipped code. Existing upstream or test-only versions are useful review evidence and can coexist. Check configuration and native behavior when changing a library that owns those boundaries.
+Compare the affected dependency graphs before and after the change. A crate already in the lockfile can enter the SDK runtime for the first time through a feature or a move from build or test dependencies.
+
+- Inspect the SDK with `cargo tree --locked -p kuku --edges normal` and the app with `cargo tree --locked -p kuku-app --edges normal`. Check build, test and target-specific dependencies separately where relevant.
+- Use `cargo tree --locked --workspace --target all --duplicates` to locate duplicate versions and `cargo tree --locked --target all --invert NAME@VERSION` to trace their owners. Remove avoidable overlap. Keep distinct versions when upstream constraints require them.
+- Report material changes in transitive dependencies, native requirements, build time, binary size or runtime resources. Verify affected platform behavior. Keep development tooling and optional integrations out of unrelated runtime paths.

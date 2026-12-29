@@ -1,8 +1,8 @@
 use std::sync::Arc;
-
 use tokio::sync::watch;
 
-use crate::{Error, Result};
+use crate::event::{EventPayload, EventStore};
+use crate::{Error, InputSource, Result};
 
 use super::controls::command;
 use super::driver::Work;
@@ -75,8 +75,7 @@ impl Session {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
             Error::InvalidArgument("compacting a session requires a Tokio runtime".into())
         })?;
-        let mut query =
-            self.query_for_config(address, agent.snapshot.config.clone(), String::new())?;
+        let setup = self.turn_setup(address, agent.snapshot.config.clone())?;
         let epoch = self.commit(
             state,
             Record::CompactionRequested {
@@ -85,41 +84,78 @@ impl Session {
                 turn,
             },
         )?;
-        query.runtime_execution = Some(epoch);
-        query.turn_override = Some(turn);
         self.spawn_worker(
             state,
             address,
             epoch,
             runtime,
-            Work::Compaction(Box::new(query), status),
+            Work::Compaction(Box::new(setup), status, turn),
         )
+    }
+
+    async fn compaction_sources(&self, address: &str, epoch: u64) -> Result<Arc<[InputSource]>> {
+        {
+            let state = self.inner.state.lock().unwrap();
+            let agent = self.executing_agent(&state, address, epoch)?;
+            // An interrupted Turn may have admitted inputs whose message
+            // records were never written. Use the same source as resume.
+            if !agent.accepted.is_empty() {
+                return Ok(super::boundary::input_sources(&agent.accepted));
+            }
+        }
+
+        // Settlement clears accepted inputs. Resolve the visible branch
+        // outside the Session lock, as a rewind can leave the Turn ID intact.
+        let path = self.events_path().to_owned();
+        let address = address.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let ids = EventStore::latest_visible_batch(&path, &address)?.ok_or_else(|| {
+                Error::InvalidArgument(
+                    "there is no remaining conversation history to compact".into(),
+                )
+            })?;
+            ids.into_iter()
+                .map(
+                    |id| match crate::context::runtime::read_indexed_event(&path, id)?.payload {
+                        EventPayload::MessageUser {
+                            conversation,
+                            source,
+                            ..
+                        } if conversation == address => Ok(source),
+                        _ => Err(Error::InvalidEventStream(format!(
+                            "input event {id} does not belong to agent '{address}'"
+                        ))),
+                    },
+                )
+                .collect()
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 
     pub(super) async fn drive_compaction(
         &self,
         address: &str,
         epoch: u64,
-        query: crate::Query,
+        mut setup: crate::query::TurnSetup,
         status: AgentStatus,
-        mut cancel: watch::Receiver<bool>,
+        turn: u64,
+        cancel: watch::Receiver<Option<crate::StopSource>>,
     ) -> Result<()> {
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let compact = query.compact_context(status == AgentStatus::Idle, notify.clone());
-        tokio::pin!(compact);
-        let outcome = if *cancel.borrow() {
-            Ok(())
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancel.changed() => { notify.notify_one(); compact.await }
-                result = &mut compact => result,
+        let outcome = async {
+            if cancel.borrow().is_some() {
+                return Ok(());
             }
-        };
+            setup.input_sources = self.compaction_sources(address, epoch).await?;
+            setup
+                .compact_context(epoch, turn, status == AgentStatus::Idle, &cancel)
+                .await
+        }
+        .await;
         let mut state = self.inner.state.lock().unwrap();
         let agent = state.agent(address)?;
         if agent.active_epoch == Some(epoch) {
-            let cancelled = *cancel.borrow();
+            let cancelled = cancel.borrow().is_some();
             let error = outcome
                 .err()
                 .filter(|_| !cancelled)

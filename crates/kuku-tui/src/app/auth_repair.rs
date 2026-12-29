@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crossterm::event::Event;
 
 use crate::jobs::{Job, Selection};
@@ -19,7 +20,7 @@ impl App {
             || request.target != self.selection().target
             || !self.require_service()
         {
-            self.problem("The authentication failure changed; inspect the current Session.");
+            self.problem(ui().app_auth_changed());
             return;
         }
         self.focus_composer();

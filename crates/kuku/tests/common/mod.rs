@@ -6,9 +6,40 @@ use serde_json::Value;
 
 use kuku::session::session_events_path;
 
+#[allow(dead_code, reason = "shared by Session listing and deletion tests")]
+pub fn session_events(session_id: &str, created_at: &str, prompt: &str, output: &str) -> String {
+    use serde_json::json;
+    let events = [
+        json!({"id":1,"ts":created_at,"kind":"session.created","session_id":session_id,"created_at":created_at}),
+        json!({"id":2,"ts":created_at,"kind":"turn.started","conversation":"main","turn":1}),
+        json!({"id":3,"ts":created_at,"kind":"message.user","source":{"kind":"user"},"delivery":{"command_id":"first","steering":false},"conversation":"main","turn":1,"text":prompt}),
+        json!({"id":4,"ts":created_at,"kind":"runtime.operation","record":{
+            "operation":"turn_settled","address":"main","turn":1,"status":"idle",
+            "output":output,"usage":kuku::UsageTotals::default()
+        }}),
+    ];
+    events.map(|event| event.to_string()).join("\n") + "\n"
+}
+
 /// Outer bound for fixture readiness and durable Session events.
 #[allow(dead_code, reason = "shared only by asynchronous Session fixtures")]
 pub const SESSION_EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[allow(
+    dead_code,
+    reason = "shared by tests that remove and restore credentials"
+)]
+pub fn write_fixture_key(path: &Path) {
+    use std::io::Write;
+
+    // Match private credential publication even when the test runner uses umask 022.
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    #[cfg(windows)]
+    kuku::util::set_config_temp_security(None, file.path(), file.as_file()).unwrap();
+    file.write_all(b"fixture").unwrap();
+    file.persist_noclobber(path).unwrap();
+    assert!(kuku::util::is_valid_private_key(path));
+}
 
 #[allow(
     dead_code,
@@ -25,6 +56,29 @@ pub fn shell_args(command: &str) -> Value {
 fn captured_http_requests() -> &'static Mutex<BTreeMap<String, Vec<Value>>> {
     static REQUESTS: OnceLock<Mutex<BTreeMap<String, Vec<Value>>>> = OnceLock::new();
     REQUESTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Compare the selected model, ordered tools and all previously sent messages.
+#[allow(
+    dead_code,
+    reason = "shared by tests that inspect model request prefixes"
+)]
+pub fn assert_wire_prefix<'a>(before: &Value, after: &'a Value) -> &'a [Value] {
+    assert_eq!(before["model"], after["model"]);
+    assert!(
+        serde_json::to_vec(&before["tools"]).unwrap()
+            == serde_json::to_vec(&after["tools"]).unwrap(),
+        "ordered tool definitions changed"
+    );
+    let prefix = before["messages"].as_array().unwrap();
+    assert_eq!("system", prefix[0]["role"]);
+    let (retained, added) = after["messages"].as_array().unwrap().split_at(prefix.len());
+    assert!(
+        serde_json::to_vec(prefix).unwrap() == serde_json::to_vec(retained).unwrap(),
+        "previously submitted message bytes changed"
+    );
+    assert!(!added.is_empty());
+    added
 }
 
 /// Record model wire bodies for assertions against committed context views.
@@ -127,7 +181,7 @@ pub fn openai_sse_response(completion: Value) -> String {
                     serde_json::json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":i,"id":tc_id,"type":"function","function":{"name":name,"arguments":""}}]},"finish_reason":null}]})
                 ));
                 // Args
-                if args != "{}" && !args.is_empty() {
+                if !args.is_empty() {
                     sse.push_str(&format!(
                         "data: {}\n\n",
                         serde_json::json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":i,"function":{"arguments":args}}]},"finish_reason":null}]})

@@ -1,4 +1,5 @@
-use kuku_client::{CommandExecutionFacts, CommandInvocation, CommandShell, CommandTermination};
+use crate::i18n::ui;
+use kuku_client::{CommandExecutionFacts, CommandInvocation, CommandTermination};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -13,7 +14,7 @@ use crate::transcript::MAX_VISUAL_ROWS;
 use super::super::details::{InlineOutput, InlineOutputAction, OutputTarget};
 use super::{
     MAX_DETAIL_BYTES, MAX_INVOCATION_ROWS, MAX_PREVIEW_BYTES, MAX_RESULT_ROWS, MAX_WARNING_ROWS,
-    Row, Tool, ToolDetails, ToolView, arguments_json, capped, finish_card, render_excerpt,
+    Row, Tool, ToolDetails, ToolView, bounded_json, capped, finish_card, render_excerpt,
     render_preview, render_rows,
 };
 
@@ -36,14 +37,14 @@ impl BackgroundStart {
     pub(super) fn evidence(&self) -> String {
         self.elapsed_ms.map_or_else(
             || self.id.clone(),
-            |ms| format!("{} · Detached after {ms} ms", self.id),
+            |ms| ui().tool_background_ms(self.id.as_str(), ms),
         )
     }
 
     fn caption(&self) -> String {
         self.elapsed_ms.map_or_else(
             || self.id.clone(),
-            |ms| format!("{} · Detached after {}", self.id, format_duration_ms(ms)),
+            |ms| ui().tool_background(self.id.as_str(), format_duration_ms(ms)),
         )
     }
 }
@@ -65,47 +66,29 @@ impl CommandPreview {
     pub(super) fn label(&self) -> (&'static str, Color) {
         match self.facts.termination {
             CommandTermination::Exited => match self.facts.exit_code {
-                Some(0) if self.attention() => ("ok with warnings", WARNING),
-                Some(0) => ("ok", SUCCESS),
-                Some(_) => ("failed", ERROR),
-                None if self.facts.signal.is_some() => ("terminated", WARNING),
-                None => ("exit status unavailable", WARNING),
+                Some(0) if self.attention() => (ui().tool_warning(), WARNING),
+                Some(0) => (ui().tool_success(), SUCCESS),
+                Some(_) => (ui().tool_failed_state(), ERROR),
+                None if self.facts.signal.is_some() => (ui().tool_stopped_state(), WARNING),
+                None => (ui().tool_exit_missing(), WARNING),
             },
-            CommandTermination::TimedOut => ("timed out", WARNING),
-            CommandTermination::Cancelled => ("cancelled", WARNING),
-            CommandTermination::ProgramMissing => ("program missing", ERROR),
-            CommandTermination::StartFailed => ("could not start", ERROR),
+            CommandTermination::TimedOut => (ui().history_timeout(), WARNING),
+            CommandTermination::Cancelled => (ui().tool_cancelled(), WARNING),
+            CommandTermination::ProgramMissing => (ui().history_missing(), ERROR),
+            CommandTermination::StartFailed => (ui().history_start_failed(), ERROR),
         }
     }
 
     pub(super) fn invocation(&self) -> String {
-        match &self.facts.invocation {
-            CommandInvocation::Program { program, args } => {
-                let args = serde_json::to_value(args).unwrap_or_default();
-                render_program(program, &args)
-            }
-            CommandInvocation::Shell { shell, command } => {
-                render_shell(shell_name(*shell), command)
-            }
-        }
+        render_invocation(&self.facts.invocation)
     }
 
     pub(super) fn title(&self) -> &str {
-        match &self.facts.invocation {
-            CommandInvocation::Program { program, .. } => program,
-            CommandInvocation::Shell { shell, .. } => shell_name(*shell),
-        }
+        &self.facts.invocation.program
     }
 
     pub(super) fn exit_code(&self) -> Option<i64> {
         self.facts.exit_code.map(i64::from)
-    }
-
-    pub(super) fn exit_label(&self) -> &'static str {
-        match self.facts.invocation {
-            CommandInvocation::Program { .. } => "exit",
-            CommandInvocation::Shell { .. } => "shell exit",
-        }
     }
 
     pub(super) fn elapsed_metric(&self) -> Line<'static> {
@@ -143,9 +126,11 @@ impl CommandPreview {
             .reported_tests
             .iter()
             .map(|report| {
-                format!(
-                    "{:?} reported {} passed, {} failed, {} skipped",
-                    report.format, report.passed, report.failed, report.skipped,
+                ui().tool_tests_report(
+                    format!("{:?}", report.format),
+                    report.passed,
+                    report.failed,
+                    report.skipped,
                 )
             })
             .collect::<Vec<_>>()
@@ -155,9 +140,9 @@ impl CommandPreview {
     pub(super) fn notes(&self) -> String {
         let mut notes = self.capture_notes();
         if self.facts.output_summary.is_some() {
-            notes.push("Raw output retained");
+            notes.push(ui().tool_retained());
         } else if self.facts.output_preview_truncated {
-            notes.push("Output preview truncated");
+            notes.push(ui().tool_output_truncated());
         }
         notes.join("\n")
     }
@@ -165,15 +150,15 @@ impl CommandPreview {
     fn capture_notes(&self) -> Vec<&'static str> {
         let mut notes = Vec::new();
         if self.facts.quota_truncated {
-            notes.push("Capture truncated at the byte limit");
+            notes.push(ui().tool_byte_limit());
         } else if !self.facts.capture_complete {
-            notes.push("Capture incomplete");
+            notes.push(ui().tool_capture_incomplete());
         }
         if self.facts.cleanup_incomplete {
-            notes.push("Process or pipe cleanup incomplete");
+            notes.push(ui().tool_cleanup());
         }
         if self.facts.lossy_utf8 {
-            notes.push("Display replaced invalid UTF-8");
+            notes.push(ui().tool_encoding());
         }
         notes
     }
@@ -202,7 +187,7 @@ impl CommandPreview {
         if !invocation.is_empty() && invocation != title && !arguments.is_some_and(|(open, _)| open)
         {
             rows.extend(render_preview(
-                &format!("Command · {invocation}"),
+                &ui().tool_invocation(invocation.to_string()),
                 tool_operation_color("run_command"),
                 columns,
                 MAX_INVOCATION_ROWS,
@@ -220,7 +205,7 @@ impl CommandPreview {
         }
         if self.facts.duration_ms >= 1_000 {
             rows.extend(render_preview(
-                &format!("Duration · {} ms", self.facts.duration_ms),
+                &ui().tool_duration(self.facts.duration_ms),
                 MUTED,
                 columns,
                 MAX_WARNING_ROWS,
@@ -237,7 +222,7 @@ impl CommandPreview {
                     0,
                 ));
                 if !requested.is_empty() {
-                    rows.push(Row::caption("Requested arguments", "", MUTED, columns));
+                    rows.push(Row::caption(ui().tool_args(), "", MUTED, columns));
                     rows.extend(render_rows(
                         render_literal(requested, TranscriptTone::Text.style()),
                         columns,
@@ -271,17 +256,21 @@ impl CommandPreview {
                     || preview.len() > MAX_RESULT_ROWS
                     || cap(body, MAX_PREVIEW_BYTES).len() < body.len());
             let heading = if limited && inline_output.is_none() {
-                "Output preview"
+                ui().tool_preview()
             } else {
-                "Output"
+                ui().setup_output()
             };
             if lines > 0 {
-                let unit = if lines == 1 { " line" } else { " lines" };
+                let unit = if lines == 1 {
+                    format!(" {}", ui().shell_line())
+                } else {
+                    format!(" {}", ui().shell_lines())
+                };
                 let label = Row::metric(
                     format!("{heading} · "),
                     lines.to_string(),
                     unit,
-                    TranscriptTone::Value,
+                    TranscriptTone::Label,
                 );
                 rows.push(Row::plain(Row::fit(label, columns)));
             } else {
@@ -320,35 +309,32 @@ impl CommandPreview {
                 Span::styled(value, TranscriptTone::Text.style()),
             ])
         };
-        let mut rows =
-            match &self.facts.invocation {
-                CommandInvocation::Program { program, args } => {
-                    let mut rows = vec![field("Program", display_argument(program))];
-                    rows.extend(args.iter().take(MAX_VISUAL_ROWS).enumerate().map(
-                        |(index, arg)| {
-                            field(
-                                if index == 0 { "Arguments" } else { "" },
-                                display_argument(arg),
-                            )
-                        },
-                    ));
-                    rows
-                }
-                CommandInvocation::Shell { shell, command } => vec![
-                    field("Shell", shell_name(*shell).to_owned()),
-                    field("Command", display_argument(command)),
-                ],
-            };
-        rows.push(field("Directory", single_line(&self.facts.cwd)));
+        let CommandInvocation { program, args } = &self.facts.invocation;
+        let mut rows = vec![field(ui().tool_program(), display_argument(program))];
+        rows.extend(
+            args.iter()
+                .take(MAX_VISUAL_ROWS)
+                .enumerate()
+                .map(|(index, arg)| {
+                    let label = if index == 0 {
+                        ui().tool_arguments()
+                    } else {
+                        ""
+                    };
+                    field(label, display_argument(arg))
+                }),
+        );
+        rows.push(field(ui().tool_dir(), single_line(&self.facts.cwd)));
         rows
     }
 
     pub(super) fn evidence(&self) -> String {
-        let mut lines = vec![format!(
-            "{} ms · {} stdout bytes · {} stderr bytes",
-            self.facts.duration_ms, self.facts.stdout_bytes, self.facts.stderr_bytes,
+        let mut lines = vec![ui().tool_stats(
+            self.facts.duration_ms,
+            self.facts.stdout_bytes,
+            self.facts.stderr_bytes,
         )];
-        lines.push(format!("Directory · {}", self.facts.cwd));
+        lines.push(ui().tool_cwd(single_line(&self.facts.cwd)));
         if let Some(error) = &self.facts.start_error {
             lines.push(error.clone());
         }
@@ -358,11 +344,11 @@ impl CommandPreview {
         }
         for report in &self.facts.reported_tests {
             if let Some(failure) = &report.first_failure {
-                lines.push(format!("First reported failure · {failure}"));
+                lines.push(ui().tool_failure(failure.to_string()));
             }
             lines.extend(report.evidence.iter().cloned());
             if report.evidence_truncated {
-                lines.push("Test report evidence truncated".into());
+                lines.push(ui().tool_report().into());
             }
         }
         lines.join("\n")
@@ -386,21 +372,17 @@ impl CommandPreview {
         if let Some(note) = self.capture_notes().first().copied() {
             return note;
         }
-        if self.facts.termination == CommandTermination::Exited {
-            return self
-                .body()
-                .lines()
-                .find(|line| {
-                    !line.trim().is_empty()
-                        && !matches!(
-                            *line,
-                            "stdout:"
-                                | "stderr:"
-                                | "End of captured stdout:"
-                                | "End of captured stderr:"
-                        )
-                })
-                .unwrap_or_default();
+        // A single-line failure can fit in the activity row. For larger captures the
+        // first line may be an unrelated passing test. Keep the log in details.
+        if self.facts.termination == CommandTermination::Exited
+            && self
+                .facts
+                .stdout_lines
+                .saturating_add(self.facts.stderr_lines)
+                == 1
+            && !self.facts.output_preview_truncated
+        {
+            return self.facts.output_preview.trim();
         }
         ""
     }
@@ -440,7 +422,7 @@ impl Tool {
             ));
             let body = command.body();
             if !body.is_empty() {
-                rows.push(Row::caption("Output", "", MUTED, width));
+                rows.push(Row::caption(ui().setup_output(), "", MUTED, width));
                 let limit = if command.concise() && body.lines().take(4).count() <= 3 {
                     3
                 } else {
@@ -471,7 +453,7 @@ impl Tool {
         let title = shorten(&single_line(self.command_title()), 40.min(width));
         if !invocation.is_empty() && invocation != title {
             rows.extend(render_preview(
-                &format!("Command · {invocation}"),
+                &ui().tool_invocation(invocation.to_string()),
                 tool_operation_color("run_command"),
                 width,
                 MAX_INVOCATION_ROWS,
@@ -513,7 +495,7 @@ impl Tool {
                 }
                 let result = self.result();
                 if !result.is_empty() && result != summary {
-                    rows.push(Row::caption("Output", "", MUTED, width));
+                    rows.push(Row::caption(ui().setup_output(), "", MUTED, width));
                     rows.extend(render_rows(
                         render_excerpt(result, |text| render_literal(text, Style::default())),
                         width,
@@ -521,7 +503,13 @@ impl Tool {
                         0,
                     ));
                 }
-            } else if self.invocation.is_empty() && self.command_title() == "Run command" {
+            } else if self.invocation.is_empty()
+                && self.command_subject.is_empty()
+                && self.request_title.is_empty()
+                && self.state.outcome().is_none_or(|result| {
+                    result.command_preview.is_none() && result.background_job.is_none()
+                })
+            {
                 // A page may contain the receipt but not the initiating call.
                 // In that case keep the server-provided task description visible.
                 rows.extend(render_preview(
@@ -545,7 +533,7 @@ impl Tool {
             }
             if inspecting && self.view().has_full_output() {
                 if background.is_some() {
-                    let mut receipt = Row::linked_label("View job receipt", width);
+                    let mut receipt = Row::linked_label(ui().tool_receipt(), width);
                     receipt.output = Some(OutputTarget::Tool);
                     rows.push(receipt);
                 } else {
@@ -622,10 +610,10 @@ impl Tool {
         if !self.command_subject.is_empty() {
             return &self.command_subject;
         }
-        "Run command"
+        ui().tool_command()
     }
 
-    pub(super) fn command_activity_title(&self) -> &str {
+    pub(in crate::transcript) fn command_activity_title(&self) -> &str {
         if !self.request_title.is_empty() {
             return &self.request_title;
         }
@@ -656,14 +644,7 @@ pub(super) fn elapsed_metric(ms: u64) -> Line<'static> {
     let duration = format_duration_ms(ms);
     let unit = if ms < 1_000 { "ms" } else { "s" };
     let value = duration.strip_suffix(unit).unwrap_or(&duration).to_owned();
-    Row::metric(" · ", value, unit, TranscriptTone::Value)
-}
-
-pub(super) fn subject(args: &Value) -> &str {
-    args["program"]
-        .as_str()
-        .or_else(|| args["shell"].as_str())
-        .unwrap_or_default()
+    Row::metric(" · ", value, unit, TranscriptTone::Label)
 }
 
 fn display_argument(argument: &str) -> String {
@@ -679,49 +660,35 @@ fn display_argument(argument: &str) -> String {
 }
 
 pub(super) fn invocation(args: &Value) -> String {
-    if let Some(program) = args["program"].as_str() {
-        render_program(program, &args["args"])
-    } else if let (Some(shell), Some(command)) = (args["shell"].as_str(), args["command"].as_str())
-    {
-        render_shell(shell, command)
-    } else {
-        capped(args["command"].as_str(), MAX_DETAIL_BYTES)
-    }
-}
-
-pub(super) fn exit_metric(label: &str, code: i64) -> Line<'static> {
-    let tone = if code == 0 {
-        TranscriptTone::Success
-    } else {
-        TranscriptTone::Error
+    let Some(program) = args["program"].as_str() else {
+        return String::new();
     };
-    Row::metric(format!(" · {label} "), code.to_string(), "", tone)
-}
-
-fn render_program(program: &str, args: &Value) -> String {
-    let program = capped(Some(program), MAX_DETAIL_BYTES);
-    if !args.as_array().is_some_and(|args| !args.is_empty()) {
-        return program;
-    }
-    capped(
-        Some(&format!("{program} {}", arguments_json(args))),
-        MAX_DETAIL_BYTES,
+    render_program(
+        program,
+        args["args"].as_array().map_or(&[][..], Vec::as_slice),
     )
 }
 
-fn render_shell(shell: &str, command: &str) -> String {
-    let shell = single_line(&capped(Some(shell), MAX_DETAIL_BYTES / 2));
-    let command = capped(Some(command), MAX_DETAIL_BYTES / 2);
-    format!("{shell} · {command}")
+pub(super) fn exit_metric(code: i64) -> Line<'static> {
+    let tone = if code == 0 {
+        TranscriptTone::Label
+    } else {
+        TranscriptTone::Error
+    };
+    Row::metric(" · exit ", code.to_string(), "", tone)
 }
 
-fn shell_name(shell: CommandShell) -> &'static str {
-    match shell {
-        CommandShell::Sh => "sh",
-        CommandShell::Bash => "bash",
-        CommandShell::Zsh => "zsh",
-        CommandShell::Cmd => "cmd",
-        CommandShell::Powershell => "powershell",
-        CommandShell::Pwsh => "pwsh",
+pub(crate) fn render_invocation(invocation: &CommandInvocation) -> String {
+    render_program(&invocation.program, &invocation.args)
+}
+
+fn render_program(program: &str, args: &[impl serde::Serialize]) -> String {
+    let program = capped(Some(program), MAX_DETAIL_BYTES);
+    if args.is_empty() {
+        return program;
     }
+    capped(
+        Some(&format!("{program} {}", bounded_json(args))),
+        MAX_DETAIL_BYTES,
+    )
 }

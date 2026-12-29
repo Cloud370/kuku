@@ -258,6 +258,7 @@ async fn committed_approval(
             return Ok(PendingApproval {
                 request: serde_json::from_value(entry.details["request"].clone())?,
                 job_id: None,
+                blocks_turn: true,
             });
         }
         before = page
@@ -273,26 +274,28 @@ async fn prepare_run(
     text: String,
     mut config: AgentConfig,
 ) -> Result<(Command, Option<Acknowledgement>), Box<dyn std::error::Error>> {
-    let requested_session = requested_session(args, connection).await?;
+    // --continue selects a Session only for a new submission. An unconfirmed
+    // command already has a destination, even if another Session is newer.
     let pending = match &args.command_id {
-        Some(id) => super::pending::find(connection, id, requested_session.as_deref())?,
+        Some(id) => super::pending::find(connection, id, args.session.as_deref())?,
         None => None,
     };
-    let is_creation = match &pending {
-        Some(command) => matches!(
-            command.action,
-            Action::Send {
-                create: Some(_),
-                ..
-            }
+    let (session_id, is_creation) = match &pending {
+        Some(command) => (
+            command.target.session_id.clone(),
+            matches!(
+                command.action,
+                Action::Send {
+                    create: Some(_),
+                    ..
+                }
+            ),
         ),
-        None => requested_session.is_none(),
+        None => match requested_session(args, connection).await? {
+            Some(session_id) => (session_id, false),
+            None => (new_id(), true),
+        },
     };
-    let session_id = pending
-        .as_ref()
-        .map(|pending| pending.target.session_id.clone())
-        .or(requested_session)
-        .unwrap_or_else(new_id);
     let target = connection.target(session_id, &args.agent);
     let bootstrap_skill = config.bootstrap_skill.take();
     let prompts_dir = resolve_prompts_dir(connection, args.prompts_dir.as_deref())?;
@@ -436,7 +439,7 @@ async fn preflight_send(
         return Ok(None);
     };
     if create.is_none()
-        && let Some(waiting) = waiting_agent(connection, &command.target).await?
+        && let Some(waiting) = waiting_for_approval(connection, &command.target).await?
     {
         return Ok(Some(waiting));
     }
@@ -452,12 +455,17 @@ async fn preflight_send(
     Ok(None)
 }
 
-async fn waiting_agent(
+async fn waiting_for_approval(
     connection: &Connection,
     target: &Target,
 ) -> Result<Option<AgentSnapshot>, Error> {
     match connection.client.snapshot(target).await {
-        Ok(snapshot) if snapshot.agent.status == AgentStatus::Waiting => Ok(Some(snapshot.agent)),
+        Ok(snapshot)
+            if snapshot.agent.status == AgentStatus::Waiting
+                && snapshot.agent.permission.is_some() =>
+        {
+            Ok(Some(snapshot.agent))
+        }
         Ok(_) => Ok(None),
         Err(error) if error.code() == Some("agent_not_found") => Ok(None),
         Err(error) => Err(error),
@@ -503,7 +511,10 @@ async fn request_cancel(connection: &Connection, target: &Target, execution_id: 
         &Command {
             target: target.clone(),
             command_id: new_id(),
-            action: Action::Cancel { execution_id },
+            action: Action::Cancel {
+                execution_id,
+                requester: kuku_client::StopRequester::User,
+            },
         },
     )
     .await?;
@@ -552,9 +563,9 @@ fn permission_ask_line(request: &PermissionRequest) -> OutputLine {
 fn permission_decision_line(
     request: &PermissionRequest,
     decision: String,
-    rule: String,
+    source: String,
 ) -> OutputLine {
-    OutputLine::permission_decision(request.id.clone(), request.tool.clone(), decision, rule)
+    OutputLine::permission_decision(request.id.clone(), request.tool.clone(), decision, source)
         .with_conversation(Some(request.conversation.as_str().into()))
 }
 

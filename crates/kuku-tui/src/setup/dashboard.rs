@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::HashMap;
 
 use kuku::adapter::{
@@ -20,7 +21,6 @@ use super::recovery::text_problem;
 use super::ui::line;
 
 const COMPLETE: usize = 1000;
-const COLUMNS: [&str; 4] = ["Model", "Text", "Thinking", "Image"];
 
 type Cell = (String, Color);
 
@@ -34,11 +34,15 @@ impl CheckActivity {
     fn cell(self) -> Cell {
         match self {
             Self::Paused { seconds, sent } => {
-                let verb = if sent { "Retry" } else { "Start" };
+                let verb = if sent {
+                    ui().setup_retry()
+                } else {
+                    ui().setup_start()
+                };
                 (format!("{verb} {seconds}s"), WARNING)
             }
-            Self::Running { seconds } => (format!("Testing {seconds}s"), ACCENT),
-            Self::Queued => ("Queued".into(), MUTED),
+            Self::Running { seconds } => (ui().setup_testing_time(seconds), ACCENT),
+            Self::Queued => (ui().setup_queued().into(), MUTED),
         }
     }
 }
@@ -150,17 +154,17 @@ impl CheckGroup<'_> {
 
     fn idle_cell(&self, unverified: Color) -> Cell {
         if self.0.is_empty() {
-            ("Not tested".into(), MUTED)
+            (ui().setup_untested().into(), MUTED)
         } else if self.0.iter().any(|row| timed_out(&row.progress)) {
-            ("Timed out".into(), WARNING)
+            (ui().setup_timeout().into(), WARNING)
         } else if self
             .0
             .iter()
             .all(|row| matches!(row.progress, ProbeProgress::Canceled { .. }))
         {
-            ("Stopped".into(), MUTED)
+            (ui().setup_stopped().into(), MUTED)
         } else {
-            ("Unverified".into(), unverified)
+            (ui().setup_unverified().into(), unverified)
         }
     }
 
@@ -171,7 +175,7 @@ impl CheckGroup<'_> {
                 ProbeProgress::Finished(_, Ok(ProbeResult::Trial(trial))) if trial.image_match == Some(true)
             ));
             if verified {
-                ("Verified".into(), SUCCESS)
+                (ui().setup_verified().into(), SUCCESS)
             } else {
                 self.idle_cell(WARNING)
             }
@@ -194,7 +198,7 @@ impl CheckGroup<'_> {
             if with_levels.width() <= width {
                 return (with_levels, color);
             }
-            let with_count = format!("{activity} · {} ok", levels.len());
+            let with_count = ui().setup_levels(activity.to_string(), levels.len());
             if with_count.width() <= width {
                 return (with_count, color);
             }
@@ -216,7 +220,7 @@ impl CheckGroup<'_> {
                 return (compact, SUCCESS);
             }
         }
-        (format!("{} usable", levels.len()), SUCCESS)
+        (ui().setup_usable_count(levels.len()), SUCCESS)
     }
 
     fn thinking_activity(&self, width: usize, seconds: u64) -> String {
@@ -227,10 +231,10 @@ impl CheckGroup<'_> {
             _ => None,
         });
         let Some(ReasoningCheck::Level(first)) = running.next() else {
-            let label = if width >= "Find levels".len() {
-                "Find levels"
+            let label = if width >= ui().setup_find_levels().len() {
+                ui().setup_find_levels()
             } else {
-                "Finding"
+                ui().setup_finding()
             };
             return format!("{label}{time}");
         };
@@ -241,7 +245,7 @@ impl CheckGroup<'_> {
             }))
             .collect::<Vec<_>>();
         let names = levels.join(", ");
-        let label = format!("Try {names}");
+        let label = ui().setup_try(names.to_string());
         if label.width() <= width {
             return format!("{label}{time}");
         }
@@ -255,12 +259,12 @@ impl CheckGroup<'_> {
                 return format!("{compact}{time}");
             }
         }
-        format!("{} tests{time}", levels.len())
+        ui().setup_tests_total(levels.len(), time.to_string())
     }
 
     fn text_cell(&self, status: SetupTextCheck) -> Cell {
         match status {
-            SetupTextCheck::Ready => ("Ready".into(), SUCCESS),
+            SetupTextCheck::Ready => (ui().setup_ready().into(), SUCCESS),
             SetupTextCheck::Failed { .. } => (text_problem(status).into(), WARNING),
             _ => self
                 .activity()
@@ -307,7 +311,10 @@ impl<'a> TestOverview<'a> {
         let filled = (width * done).checked_div(total).unwrap_or(0);
         let color = if percent == 100 { SUCCESS } else { ACCENT };
         let bar = Line::from(vec![
-            Span::styled("Overall   [", Style::default().fg(MUTED)),
+            Span::styled(
+                format!("{}   [", ui().setup_overall()),
+                Style::default().fg(MUTED),
+            ),
             Span::styled("━".repeat(filled), Style::default().fg(color)),
             Span::styled("─".repeat(width - filled), Style::default().fg(MUTED)),
             Span::styled("]", Style::default().fg(MUTED)),
@@ -346,7 +353,7 @@ impl<'a> TestOverview<'a> {
                     frame,
                     area,
                     row,
-                    &format!("+{} more models", self.models.len() - visible),
+                    &ui().setup_more(self.models.len() - visible),
                     MUTED,
                 );
             }
@@ -357,14 +364,25 @@ impl<'a> TestOverview<'a> {
                 frame,
                 area,
                 row,
-                &format!("{} models", self.models.len()),
+                &ui().setup_count(self.models.len()),
                 MUTED,
             );
             return;
         }
 
         let columns = columns(area, self.models);
-        table_row(frame, columns, row, COLUMNS.map(|label| (label, MUTED)));
+        table_row(
+            frame,
+            columns,
+            row,
+            [
+                ui().setup_model(),
+                ui().setup_text(),
+                ui().setup_thinking(),
+                ui().setup_image(),
+            ]
+            .map(|label| (label, MUTED)),
+        );
         let spacing = usize::from(columns[1].x - columns[0].right());
         let divider = columns
             .iter()
@@ -418,7 +436,7 @@ impl<'a> TestOverview<'a> {
                 frame,
                 area,
                 row,
-                &format!("+{} more models", self.models.len() - visible),
+                &ui().setup_more(self.models.len() - visible),
                 MUTED,
             );
         }

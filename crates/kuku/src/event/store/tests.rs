@@ -48,14 +48,80 @@ fn releasing_a_journal_reader_allows_writes_with_a_duplicate_handle_open() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("events.jsonl");
     drop(EventStore::open(&path).unwrap());
+    let staging = temp.path().join("events.jsonl.pack.tmp");
+    std::fs::write(&staging, b"unfinished archive").unwrap();
     let reader = LockedJournal::reader(&path).unwrap();
     let duplicate = reader.file.try_clone().unwrap();
     assert!(EventStore::open(&path).is_err());
+    assert_eq!(std::fs::read(&staging).unwrap(), b"unfinished archive");
 
     drop(reader);
     let mut writer = EventStore::open(&path).unwrap();
+    assert!(!staging.exists());
     assert_eq!(1, writer.append(payload()).unwrap().id);
     drop(duplicate);
+}
+
+#[test]
+fn another_process_lists_busy_journals_without_reading_the_mutable_tail() {
+    const TEST: &str = "another_process_lists_busy_journals_without_reading_the_mutable_tail";
+    const HOME: &str = "KUKU_TEST_LIST_HOME";
+    if !crate::test_process::isolate_test(module_path!(), TEST, |command| {
+        let root = tempfile::tempdir().unwrap();
+        command.env(HOME, root.path());
+        let mut writers = Vec::new();
+        for id in ["plain", "packed"] {
+            let path = crate::session::session_events_path(root.path(), root.path(), id).unwrap();
+            let mut store = EventStore::open(&path).unwrap();
+            store
+                .append(EventPayload::MessageUser {
+                    ts: String::new(),
+                    conversation: "main".into(),
+                    turn: 1,
+                    text: "First message".into(),
+                    source: crate::InputSource::User,
+                    delivery: crate::event::types::MessageDelivery {
+                        command_id: "input".into(),
+                        channel: None,
+                        steering: false,
+                        values: Vec::new(),
+                    },
+                    images: Vec::new(),
+                })
+                .unwrap();
+            if id == "packed" {
+                store
+                    .append(EventPayload::Unknown(serde_json::json!({
+                        "kind": "runtime.test", "text": "a".repeat(8192),
+                    })))
+                    .unwrap();
+                assert!(store.inner.writer.lock().unwrap().pack(&path, &()).unwrap());
+            }
+            store
+                .append(EventPayload::TurnStarted {
+                    ts: String::new(),
+                    conversation: "main".into(),
+                    turn: 2,
+                })
+                .unwrap();
+            writers.push(store);
+        }
+        (writers, root)
+    }) {
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os(HOME).unwrap());
+    let files = crate::session::session_files(&root, Some(&root)).unwrap();
+    assert_eq!(files.len(), 2);
+    for file in files {
+        for summary in [file.read_summary(), file.listing(None).unwrap().summary] {
+            assert_eq!(summary.status, crate::SessionStatus::Active);
+            assert_eq!(summary.turn_count, 0);
+            if summary.session_id == "packed" {
+                assert_eq!(summary.title, "First message");
+            }
+        }
+    }
 }
 
 #[test]
@@ -186,8 +252,14 @@ fn paged_reads_seek_past_earlier_history() {
         .collect();
     std::fs::write(&path, contents).unwrap();
     let mut store = EventStore::open(&path).unwrap();
+    assert_eq!(
+        store.inner.writer.lock().unwrap().facts.recent_ends.len(),
+        super::INDEX_STRIDE
+    );
     corrupt_committed_prefix(&store, &path);
 
+    // Older cursors still use the sparse offsets outside the recent window.
+    assert_eq!(store.read_after(150, 1).unwrap()[0].id, 151);
     let events = store.read_after(290, 20).unwrap();
     assert_eq!(
         (291..=300).collect::<Vec<u64>>(),
@@ -195,6 +267,39 @@ fn paged_reads_seek_past_earlier_history() {
     );
     assert!(store.read_after(0, 1).is_err());
     assert_eq!(301, store.append(payload()).unwrap().id);
+}
+
+#[test]
+fn incremental_scans_skip_the_just_committed_context_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("events.jsonl");
+    let mut store = EventStore::open(&path).unwrap();
+    store
+        .append_batch(|_| {
+            Ok(vec![
+                EventPayload::Unknown(serde_json::json!({
+                    "kind": "runtime.context_admitted", "message": "input ".repeat(120_000)
+                })),
+                EventPayload::Unknown(serde_json::json!({"kind": "runtime.step_prepared"})),
+            ])
+        })
+        .unwrap();
+    let prepared = store.last_id();
+    let boundary = std::fs::metadata(&path).unwrap().len();
+    let next = store.append(payload()).unwrap();
+    assert_eq!(
+        store.inner.writer.lock().unwrap().offset_at(prepared),
+        boundary
+    );
+    corrupt_committed_prefix(&store, &path);
+    let mut seen = Vec::new();
+    EventStore::visit_after_path(&path, prepared, |event| {
+        seen.push(event);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, [next]);
+    assert!(store.read_after(0, 1).is_err());
 }
 
 #[test]
@@ -326,7 +431,7 @@ fn nesting_limits_never_acknowledge_an_unreadable_record() {
                 EventPayload::ToolCall {
                     turn: 1,
                     ts: String::new(),
-                    conversation: None,
+                    conversation: "main".into(),
                     tool_call_id: "call".to_string(),
                     request_id: "request".to_string(),
                     index: 0,
@@ -377,7 +482,12 @@ fn nesting_probe_ignores_escaped_string_contents() {
         turn: 1,
         text: text.clone(),
         source: crate::InputSource::User,
-        delivery: None,
+        delivery: crate::event::types::MessageDelivery {
+            command_id: "input".into(),
+            channel: None,
+            steering: false,
+            values: Vec::new(),
+        },
         images: Vec::new(),
     };
     store.append(event).unwrap();
@@ -650,6 +760,53 @@ fn stores_open_below_unmodified_unlistable_ancestors() {
     drop(managed_store);
     assert_eq!(1, EventStore::replay(&direct).unwrap().len());
     assert_eq!(1, EventStore::replay(&managed).unwrap().len());
+}
+
+#[test]
+fn packed_skill_catalog_is_private_and_survives_index_rebuild() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("events.jsonl");
+    let data = serde_json::to_string(&"private instructions ".repeat(75_000)).unwrap();
+    let digest = crate::skill::session::catalog_id(&data);
+    let mut store = EventStore::open(&path).unwrap();
+    let mut facts = crate::skill::session::catalog_chunks(&data);
+    facts.push(EventPayload::ContextSkills {
+        conversation: "main".into(),
+        turn: 1,
+        ts: "t1".into(),
+        catalog_id: digest.clone(),
+    });
+    let published = store.append_batch(|_| Ok(facts)).unwrap();
+    let reference_id = store.last_id();
+    assert!(
+        !serde_json::to_string(&published)
+            .unwrap()
+            .contains("private instructions")
+    );
+    assert!(store.inner.writer.lock().unwrap().pack(&path, &()).unwrap());
+    drop(store);
+
+    for use_checkpoint in [true, false] {
+        let mut seen_checkpoint = false;
+        let store = EventStore::open_replaying(&path, |item| {
+            if matches!(item, super::Replay::Checkpoint(_)) {
+                seen_checkpoint = true;
+                return Ok(use_checkpoint);
+            }
+            Ok(true)
+        })
+        .unwrap();
+        assert!(seen_checkpoint);
+        assert!(store.has_skill_catalog(&digest));
+        assert_eq!(
+            EventStore::read_skill_catalog(&path, &digest).unwrap(),
+            data
+        );
+        assert_eq!(EventStore::replay(&path).unwrap(), published);
+        assert_eq!(store.read_after(0, 1).unwrap(), published[..1]);
+        let last_chunk = EventStore::read_page_before(&path, Some(reference_id), 1).unwrap();
+        assert_eq!(last_chunk[0], published[published.len() - 2]);
+    }
 }
 
 #[test]

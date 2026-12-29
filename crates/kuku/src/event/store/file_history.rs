@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
 
@@ -10,7 +9,6 @@ use crate::{Error, Result};
 
 pub(crate) struct FileHistory<'a> {
     controls: Vec<StoredEvent>,
-    owners: HashMap<u64, String>,
     files: Vec<FileFact>,
     reader: super::archive::Reader<'a>,
 }
@@ -22,29 +20,22 @@ impl EventStore {
     ) -> Result<T> {
         let path = existing_path(path)?
             .ok_or_else(|| Error::InvalidArgument("Session journal is missing".into()))?;
-        let (journal, controls, owners, files) = match read_source(&path)? {
+        let (journal, controls, files) = match read_source(&path)? {
             ReadSource::Active(store) => {
                 let writer = store.writer.lock().unwrap();
                 (
                     writer.snapshot(&path)?,
                     writer.facts.rewind_controls(),
-                    writer.facts.last_turn_owners(),
                     writer.facts.files.clone(),
                 )
             }
             ReadSource::Closed(journal) => {
                 let (index, _) = read_index(&path, &journal)?;
-                (
-                    journal,
-                    index.rewind_controls(),
-                    index.last_turn_owners(),
-                    index.files,
-                )
+                (journal, index.rewind_controls(), index.files)
             }
         };
         plan(FileHistory {
             controls,
-            owners,
             files,
             reader: journal.layout.reader(&journal.file, journal.end, 0),
         })
@@ -54,10 +45,6 @@ impl EventStore {
 impl FileHistory<'_> {
     pub(crate) fn take_controls(&mut self) -> Vec<StoredEvent> {
         std::mem::take(&mut self.controls)
-    }
-
-    pub(crate) fn take_owners(&mut self) -> HashMap<u64, String> {
-        std::mem::take(&mut self.owners)
     }
 
     pub(crate) fn visit(

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use ratatui::layout::Rect;
 use crate::config::StatusLineSettings;
 use crate::contextual::{ContextFocus, ContextHit};
 use crate::editor::Editor;
-use crate::jobs::{Job, Restarted, Selection, Update, job_status_label};
+use crate::jobs::{Job, Restarted, Selection, Update};
 use crate::menu::{Choice, ChoiceKind, CommandMenu, Picker, Prompt};
 use crate::output::OutputViewer;
 use crate::selection::TextSelection;
@@ -24,19 +25,22 @@ mod activity;
 pub(crate) mod agent_setup;
 pub(crate) mod agents;
 mod auth_repair;
-mod background_jobs;
+pub(crate) mod background_jobs;
 mod contextual;
 mod delivery;
 mod history;
 pub(crate) mod history_jump;
 pub(crate) mod images;
 pub(crate) mod input_history;
+mod language;
 mod model_default;
 mod model_editor;
+mod model_preferences;
 mod navigation;
 mod notice;
 mod pending;
 pub(crate) mod permissions;
+mod questions;
 mod reading;
 mod rewind;
 pub(crate) mod send_route;
@@ -51,14 +55,14 @@ use activity::{ExecutionProgress, Watch};
 use agents::AgentActivities;
 use delivery::{Deliveries, PendingQueueAction};
 pub(crate) use delivery::{DeliveryRow, QueueAction};
-use navigation::AgentNavigation;
+use navigation::AgentPickerState;
 pub(crate) use notice::Notice;
 pub(crate) use pending::{PendingItem, PendingStage};
 pub(crate) use reading::KeyboardFocus;
 pub(crate) use thinking::ThinkingPicker;
 pub(crate) use timing::TurnTiming;
 
-const DEFAULT_AGENT: &str = "main";
+pub(crate) const DEFAULT_AGENT: &str = "main";
 const CLEANUP_REFRESH: Duration = Duration::from_secs(1);
 const CACHED_PANES: usize = 4;
 
@@ -115,7 +119,6 @@ pub(crate) struct Pane {
     pub(crate) draft: Editor,
     edited_draft: Option<rewind::EditedDraft>,
     edit_source: Option<(crate::menu::Ticket, u64)>,
-    pub(crate) question_drafts: HashMap<String, Editor>,
     pub(crate) draft_revision: u64,
     pub(crate) transcript: Transcript,
     pub(crate) deliveries: Deliveries,
@@ -128,7 +131,9 @@ pub(crate) struct Pane {
     pub(crate) request_scroll: usize,
     pub(crate) request_detail_page_size: usize,
     pub(crate) snapshot: Option<Box<Snapshot>>,
-    question_state_floor: u64,
+    #[cfg(feature = "ui-lab")]
+    pub(crate) replay_memory: Option<crate::interaction::memory::MemoryBanner>,
+    pub(crate) task_excerpt: Option<String>,
     permission_state_floor: u64,
     // A cache may have missed request changes while a different observer was
     // attached. Require a fresh selected snapshot before accepting replies.
@@ -138,7 +143,7 @@ pub(crate) struct Pane {
     pub(crate) pending_selected_reply_copy: Option<u64>,
     pub(crate) initial_config: AgentConfig,
     initial_model: Option<ModelSelection>,
-    initial_thinking_refresh: bool,
+    model_preview: model_default::Preview,
     config_receipt: Option<(u64, Box<AgentConfig>)>,
     pub(crate) model_problem: Option<String>,
     pub(crate) opening: bool,
@@ -168,6 +173,7 @@ pub(crate) struct Pane {
     refresh_in_flight: bool,
     cleanup_at: Option<Instant>,
     history_in_flight: Option<HistoryRequest>,
+    turn_jump: Option<crate::transcript::TurnEdge>,
     history_invalidated: bool,
     last_history_change: u64,
 }
@@ -175,22 +181,6 @@ pub(crate) struct Pane {
 impl Pane {
     pub(crate) fn request_state_unconfirmed(&self) -> bool {
         self.request_state_unconfirmed
-    }
-
-    pub(crate) fn question(&self) -> Option<&kuku_client::QuestionRequest> {
-        self.snapshot
-            .as_ref()
-            .filter(|snapshot| {
-                !self.request_state_unconfirmed
-                    && snapshot.cursor >= self.question_state_floor
-                    && matches!(
-                        snapshot.agent.status,
-                        AgentStatus::Running | AgentStatus::Waiting
-                    )
-            })?
-            .agent
-            .question
-            .as_ref()
     }
 
     pub(crate) fn permission(&self) -> Option<&kuku_client::PermissionRequest> {
@@ -207,29 +197,20 @@ impl Pane {
     }
 
     pub(crate) fn pending_request_id(&self) -> Option<&str> {
-        self.question()
-            .map(|request| request.id.as_str())
-            .or_else(|| self.permission().map(|request| request.id.as_str()))
+        self.permission().map(|request| request.id.as_str())
+    }
+
+    // Focus can outlive a snapshot. Never present or confirm a choice for
+    // a replacement request that happens to occupy the same card.
+    pub(crate) fn focused_permission_id(&self) -> Option<&str> {
+        let id = self.focused_request.as_deref()?;
+        (self.keyboard_focus == KeyboardFocus::Request && self.pending_request_id() == Some(id))
+            .then_some(id)
     }
 
     // A request can already have changed in the durable observation stream
     // while the corresponding snapshot refresh is still in flight.
-    fn note_request_state_change(
-        &mut self,
-        id: u64,
-        operation: Option<&str>,
-        settled_status: Option<AgentStatus>,
-    ) {
-        if matches!(
-            operation,
-            Some("question_requested" | "question_replied" | "agent_stopped")
-        ) || operation == Some("turn_settled")
-            && settled_status.is_some_and(|status| {
-                !matches!(status, AgentStatus::Running | AgentStatus::Waiting)
-            })
-        {
-            self.question_state_floor = self.question_state_floor.max(id);
-        }
+    fn note_permission_change(&mut self, id: u64, operation: Option<&str>) {
         if matches!(
             operation,
             Some("permission_waiting" | "permission_replied" | "agent_stopped" | "turn_settled")
@@ -290,7 +271,11 @@ impl Pane {
     }
 
     pub(crate) fn waiting_for_configuration(&self) -> bool {
-        self.config_receipt.is_some() || self.initial_thinking_refresh
+        self.config_receipt.is_some()
+            || (!self.exists
+                && (self.sending
+                    || self.value_saving
+                    || self.model_preview == model_default::Preview::Refresh))
     }
 
     pub(crate) fn effective_model_identity(&self) -> Option<(&str, &str, Option<&str>)> {
@@ -391,6 +376,18 @@ impl Pane {
             .cleaning_up
             .then(|| Instant::now() + CLEANUP_REFRESH);
         self.deliveries.snapshot(&snapshot);
+        if self.snapshot.as_ref().is_none_or(|old| {
+            old.agent.assignment_task != snapshot.agent.assignment_task
+                || old.agent.admitted_task != snapshot.agent.admitted_task
+        }) {
+            self.task_excerpt = snapshot
+                .agent
+                .assignment_task
+                .as_deref()
+                .or(snapshot.agent.admitted_task.as_deref())
+                .filter(|_| snapshot.agent.address != DEFAULT_AGENT)
+                .map(crate::markup::excerpt);
+        }
         self.snapshot = Some(snapshot);
         execution_started
     }
@@ -403,13 +400,16 @@ fn model_label(connection: &str, model: &str, effort: Option<&str>) -> String {
 
 #[derive(Debug)]
 pub(crate) enum Modal {
-    Help,
+    Jobs,
+    Language(language::LanguagePicker),
+    Help(crate::ui::help::Guide),
     Picker(Box<Picker>),
     Prompt(Box<Prompt>),
     Output(Box<OutputViewer>),
     StatusLineEditor(StatusLineEditor),
     Notifications(crate::notifications::NotificationEditor),
     Permissions(permissions::PermissionEditor),
+    Memory(Box<crate::interaction::memory::MemoryPanel>),
     Approvals(permissions::ApprovalEditor),
     ExitConfirmation,
     SendRouteConfirmation(Box<send_route::SendRouteConfirmation>),
@@ -418,22 +418,28 @@ pub(crate) enum Modal {
 impl Modal {
     pub(crate) fn composer_anchored(&self) -> bool {
         match self {
-            Self::Picker(picker) => picker.kind.composer_anchored(),
-            Self::ExitConfirmation | Self::SendRouteConfirmation(_) => true,
-            Self::Help
-            | Self::Prompt(_)
-            | Self::Output(_)
-            | Self::StatusLineEditor(_)
-            | Self::Notifications(_) => false,
-            Self::Permissions(_) | Self::Approvals(_) => false,
+            Self::Picker(picker) => !matches!(
+                picker.kind,
+                crate::menu::PickerKind::HistoryJump | crate::menu::PickerKind::Link { .. }
+            ),
+            Self::Prompt(prompt) => !matches!(prompt.kind, crate::menu::PromptKind::HistoryJump(_)),
+            Self::Help(_) | Self::Output(_) => false,
+            _ => true,
         }
     }
 }
 
 pub(crate) struct App {
+    pub(crate) sidebar: crate::ui::sidebar::Sidebar,
+    pub(crate) background: background_jobs::Browser,
+    pub(crate) palette: crate::theme::Palette,
+    #[cfg(feature = "ui-lab")]
+    pub(crate) replaying: bool,
+    language: language::State,
     pub(crate) active: Address,
     pub(crate) panes: HashMap<Address, Pane>,
     pub(crate) related_agents: AgentActivities,
+    pub(crate) questions: questions::Questions,
     pub(crate) workspace: PathBuf,
     pub(crate) startup_skills: StartupSkills,
     pub(crate) input_history: input_history::InputHistory,
@@ -470,6 +476,7 @@ pub(crate) struct App {
     pub(crate) transcript_area: (usize, usize),
     pub(crate) delivery_area: Rect,
     pub(crate) delivery_hits: Vec<(Range<u16>, String)>,
+    pub(crate) memory_area: Rect,
     pub(crate) request_area: Rect,
     pub(crate) request_hit: Option<(Target, String)>,
     pub(crate) permission_choice_areas: [Rect; 2],
@@ -482,9 +489,11 @@ pub(crate) struct App {
     pub(crate) modal_info_rows: usize,
     pub(crate) quit: bool,
     pub(crate) effects: Vec<Job>,
-    generation: u64,
+    pub(crate) generation: u64,
     next_modal: u64,
     model_version: u64,
+    startup_models: std::collections::BTreeMap<String, crate::config::ModelPreferences>,
+    remembered: Option<model_preferences::Remembered>,
     pending_model_default: Option<PendingDefaultSave>,
     saving_model_default: Option<(u64, Selection)>,
     pending_queue_action: Option<PendingQueueAction>,
@@ -492,10 +501,11 @@ pub(crate) struct App {
     outstanding_checks: usize,
     quit_after_save: bool,
     resolved_workspace: bool,
-    cached: VecDeque<Address>,
-    navigation: AgentNavigation,
+    pub(crate) cached: VecDeque<Address>,
+    agent_picker: Option<AgentPickerState>,
     pub(crate) rewind_armed: Option<Instant>,
     pub(crate) wait_for_enter_release: bool,
+    pub(crate) agent_enter_guard: bool,
 }
 
 #[derive(Debug, Default)]
@@ -508,11 +518,26 @@ pub(crate) enum StartupSkills {
 
 impl App {
     pub(crate) fn new(workspace: PathBuf, endpoint: Option<String>) -> Self {
-        let active = Address::main(new_id());
+        Self::with_session(workspace, endpoint, new_id())
+    }
+
+    pub(crate) fn with_session(
+        workspace: PathBuf,
+        endpoint: Option<String>,
+        session: String,
+    ) -> Self {
+        let active = Address::main(session);
         let remote = endpoint.is_some();
         Self {
+            language: Default::default(),
+            palette: Default::default(),
+            #[cfg(feature = "ui-lab")]
+            replaying: false,
+            sidebar: Default::default(),
+            background: Default::default(),
             panes: HashMap::from([(active.clone(), Pane::default())]),
             related_agents: AgentActivities::default(),
+            questions: questions::Questions::default(),
             cached: VecDeque::from([active.clone()]),
             active,
             workspace,
@@ -549,6 +574,7 @@ impl App {
             transcript_area: (80, 16),
             delivery_area: Rect::ZERO,
             delivery_hits: Vec::new(),
+            memory_area: Rect::ZERO,
             request_area: Rect::ZERO,
             request_hit: None,
             permission_choice_areas: [Rect::ZERO; 2],
@@ -566,6 +592,8 @@ impl App {
             generation: 0,
             next_modal: 0,
             model_version: 0,
+            startup_models: Default::default(),
+            remembered: None,
             pending_model_default: None,
             saving_model_default: None,
             pending_queue_action: None,
@@ -573,9 +601,10 @@ impl App {
             outstanding_checks: 0,
             quit_after_save: false,
             resolved_workspace: false,
-            navigation: AgentNavigation::default(),
+            agent_picker: None,
             rewind_armed: None,
             wait_for_enter_release: false,
+            agent_enter_guard: false,
         }
     }
 
@@ -624,11 +653,11 @@ impl App {
             true
         } else {
             self.problem(if self.connecting {
-                "Connecting to the kuku service…"
+                ui().welcome_connecting()
             } else if self.setup_required {
-                "Use /model to set up a model · draft kept"
+                ui().app_setup_hint()
             } else {
-                "kuku service unavailable · Ctrl+R or /server"
+                ui().app_offline()
             });
             false
         }
@@ -654,9 +683,15 @@ impl App {
             if self.require_service() {
                 self.pane_mut().stopping = Some(execution_id);
                 let action = if continue_queued {
-                    Action::Interrupt { execution_id }
+                    Action::Interrupt {
+                        execution_id,
+                        requester: kuku_client::StopRequester::User,
+                    }
                 } else {
-                    Action::Cancel { execution_id }
+                    Action::Cancel {
+                        execution_id,
+                        requester: kuku_client::StopRequester::User,
+                    }
                 };
                 self.issue(self.active.clone(), action);
             }
@@ -669,9 +704,10 @@ impl App {
             .values()
             .any(|item| matches!(item.stage, PendingStage::Saving))
             || self.panes.values().any(|pane| pane.value_saving)
+            || self.saving_model_preferences()
         {
             self.quit_after_save = true;
-            self.message("Saving pending input before leaving…");
+            self.message(ui().app_pending());
         } else {
             self.quit = true;
         }
@@ -691,21 +727,18 @@ impl App {
         picker.loading = false;
         match result {
             Ok(identity) => {
-                picker.header = format!(
-                    "Restart the managed local kuku service at {}?",
-                    identity.endpoint
-                );
+                picker.header = ui().app_restart_prompt(identity.endpoint.as_str());
                 picker.set_local(vec![
                     Choice::new(
-                        "Restart local service",
-                        "Restart when current work is settled",
+                        ui().app_restart(),
+                        ui().app_settle(),
                         ChoiceKind::ConfirmRestart(Box::new(identity)),
                     ),
-                    Choice::new("Cancel", "", ChoiceKind::Close),
+                    Choice::new(ui().models_cancel(), "", ChoiceKind::Close),
                 ]);
                 picker.selected = 1;
             }
-            Err(error) => picker.problem = Some(error.to_string()),
+            Err(error) => picker.problem = Some(crate::feedback::message(&error)),
         }
     }
 
@@ -729,6 +762,8 @@ impl App {
             .into_iter()
             .chain(self.alias_hint.as_ref().and_then(Notice::deadline))
             .chain(self.pane().cleanup_at)
+            .chain(self.background.deadline)
+            .chain(self.sidebar.deadline)
             .chain(self.image_countdown_deadline(Instant::now()))
             .chain(
                 self.model_editor
@@ -754,11 +789,18 @@ impl App {
             .model_editor
             .as_mut()
             .is_some_and(|editor| editor.poll_probes());
-        self.tick_image_countdown(now) || expired || alias_expired || probes
+        let jobs = self.tick_jobs(now);
+        let pulse = self.sidebar.tick(now);
+        self.tick_image_countdown(now) || pulse || jobs || expired || alias_expired || probes
     }
 
     pub(crate) fn update(&mut self, update: Update) {
+        self.locale().using(|| self.apply_update(update));
+    }
+
+    fn apply_update(&mut self, update: Update) {
         match update {
+            Update::LanguageSaved(language, result) => self.language_saved(language, result),
             Update::ClipboardPasted(selection, ticket, result) => {
                 self.clipboard_pasted(selection, ticket, result);
             }
@@ -790,7 +832,25 @@ impl App {
             }
             Update::Loaded(selection, snapshot, page) if selection == self.selection() => {
                 self.loaded(snapshot, page);
+                // A new observation starts after its snapshot cursor. Jobs can
+                // have changed while the stream was disconnected.
+                self.refresh_jobs();
+                self.refresh_memory_view();
                 self.refresh_approvals();
+            }
+            Update::MemoryDocuments(selection, ticket, result) => {
+                if selection == self.selection()
+                    && let Some(Modal::Memory(panel)) = &mut self.modal
+                    && panel.ticket == ticket
+                {
+                    panel.documents = Some(match result {
+                        Ok(current) if current.workspace == panel.workspace => {
+                            Ok(current.documents)
+                        }
+                        Ok(_) => Err(ui().app_workspace_changed().into()),
+                        Err(error) => Err(crate::feedback::message(&error)),
+                    });
+                }
             }
             Update::PendingApprovals(selection, result) => {
                 self.approvals_loaded(selection, result);
@@ -799,9 +859,9 @@ impl App {
                 self.pane_mut().watch = Watch::Connected;
             }
             Update::WatchReconnecting(selection, error) if selection == self.selection() => {
-                self.drop_watch(Watch::Reconnecting(format!(
-                    "kuku service live updates interrupted · Ctrl+R to reconnect · {error}"
-                )));
+                self.drop_watch(Watch::Reconnecting(
+                    ui().app_lost(crate::feedback::message(&error)),
+                ));
             }
             Update::WatchFailed(selection, error) if selection == self.selection() => {
                 self.watch_failed(error);
@@ -819,7 +879,8 @@ impl App {
                 self.observe(event)
             }
             Update::Refreshed(selection, result) if selection == self.selection() => {
-                self.refreshed(result)
+                self.refreshed(result);
+                self.refresh_memory_view();
             }
             Update::History(selection, request, result) => {
                 self.apply_history_update(selection, request, result);
@@ -850,7 +911,7 @@ impl App {
                             Ok((choices, status)) => picker.set_results(choices, status),
                             Err(error) => {
                                 picker.loading = false;
-                                picker.problem = Some(error.to_string());
+                                picker.problem = Some(crate::feedback::message(&error));
                             }
                         }
                     }
@@ -861,11 +922,33 @@ impl App {
             }
             Update::ThinkingDefaults(ticket, defaults) => self.thinking_defaults(ticket, defaults),
             Update::AgentModels(ticket, result) => self.agent_models_loaded(ticket, result),
+            Update::RemovalReady(ticket, selection, result) => {
+                self.removal_ready(ticket, selection, result)
+            }
+            Update::Removed(ticket, selection, result) => self.removed(ticket, selection, result),
             Update::ModelEditorOpened(ticket, result) => self.model_editor_opened(ticket, result),
             Update::ModelEditorSaved(ticket, editor, result) => {
                 self.model_editor_saved(ticket, editor, result)
             }
-            Update::ModelSettingSaved(result) => self.model_setting_saved(result),
+            Update::ModelService(service) => {
+                let choices = std::mem::take(&mut self.startup_models)
+                    .remove(&service)
+                    .unwrap_or_default();
+                self.remembered = Some(model_preferences::Remembered::new(choices));
+            }
+            Update::ModelPreferenceSaved(result) => self.model_preference_saved(result),
+            Update::ModelSettingSaved(route, result) => {
+                let current = self.finish_default_save(
+                    crate::config::ModelChoice::Thinking(route, None),
+                    result.is_ok(),
+                );
+                if current
+                    || result.is_err()
+                    || !self.notice.as_ref().is_some_and(|notice| notice.error)
+                {
+                    self.model_setting_saved(result);
+                }
+            }
             Update::PreparedCredentialRepair(ticket, selection, result) => {
                 self.credential_repair_prepared(ticket, selection, result)
             }
@@ -882,19 +965,13 @@ impl App {
             Update::ValueSaved(selection, text, result) => {
                 self.value_saved(selection, text, result)
             }
-            Update::BackgroundJobInspected(selection, result) if selection == self.selection() => {
-                match result {
-                    Ok(job) => self.open_background_job(job),
-                    Err(error) => self.problem(format!("Open background job · {error}")),
-                }
+            Update::Browsed(ticket, selection, result) if selection == self.selection() => {
+                self.browsed(ticket, result)
             }
-            Update::BackgroundJobCancelled(selection, result) if selection == self.selection() => {
-                match result {
-                    Ok(job) => {
-                        self.confirmation(format!("{} · {}", job.id, job_status_label(job.status)))
-                    }
-                    Err(error) => self.problem(format!("Cancel background job · {error}")),
-                }
+            Update::BackgroundJobCancelled(selection, id, result)
+                if selection == self.selection() =>
+            {
+                self.job_cancelled(id, result)
             }
             Update::Sent(id, result) => match result {
                 Ok(ack) => self.acknowledged(&id, ack),
@@ -904,9 +981,12 @@ impl App {
             Update::Discarded(id, result) => self.discarded(&id, result),
             Update::Pending(result) => match result {
                 Ok(commands) => self.recover_pending(commands),
-                Err(error) => self.problem(format!("Client storage · {error} · Ctrl+R to recheck")),
+                Err(error) => self.problem(ui().app_storage(crate::feedback::message(&error))),
             },
             Update::DefaultModel(version, result) => self.default_model_updated(version, result),
+            Update::RememberedModelChecked(version, problem, result) => {
+                self.remembered_model_checked(version, problem, result)
+            }
             Update::StartupSkills(generation, result)
                 if generation == self.generation && !self.pane().exists =>
             {
@@ -921,8 +1001,8 @@ impl App {
                 self.restarting = false;
                 match result {
                     Ok(Restarted::Ready) => self.reconnect(),
-                    Ok(Restarted::Busy(work)) => self.problem(format!("Restart deferred · {work}")),
-                    Err(error) => self.problem(format!("Service management · {error}")),
+                    Ok(Restarted::Busy(work)) => self.problem(ui().app_deferred(work.to_string())),
+                    Err(error) => self.problem(ui().app_service(crate::feedback::message(&error))),
                 }
             }
             Update::ReplySource(selection, id, result) => self.copied_reply(selection, id, result),
@@ -933,7 +1013,7 @@ impl App {
             | Update::Observation(..)
             | Update::Refreshed(..)
             | Update::BackgroundJobCancelled(..)
-            | Update::BackgroundJobInspected(..)
+            | Update::Browsed(..)
             | Update::StartupSkills(..) => {}
         }
         self.sync_pending_picker();
@@ -941,7 +1021,7 @@ impl App {
         self.resume_queue_action();
     }
 
-    fn target(&self, address: &Address) -> Target {
+    pub(crate) fn target(&self, address: &Address) -> Target {
         Target {
             workspace: self.workspace.clone(),
             session_id: address.session.clone(),
@@ -963,10 +1043,8 @@ impl App {
         self.connecting = false;
         self.endpoint = Some(endpoint);
         if self.resolved_workspace && self.workspace != workspace {
-            self.connection_problem = Some(format!(
-                "Workspace now resolves to {} · open a new terminal for this path",
-                workspace.display()
-            ));
+            self.connection_problem =
+                Some(ui().app_resolved(crate::text::single_line_path(&workspace)));
             return;
         }
         self.workspace = workspace;
@@ -994,6 +1072,7 @@ impl App {
         pane.refresh_in_flight = false;
         pane.refresh_due = None;
         pane.history_in_flight = None;
+        pane.turn_jump = None;
         pane.history_invalidated = false;
         if !self.available() {
             self.effects.push(Job::StopObserving);
@@ -1033,10 +1112,11 @@ impl App {
             || snapshot.agent.address != active.agent
             || snapshot.workspace != self.workspace
         {
-            self.problem("Service returned state for another recipient");
+            self.problem(ui().app_wrong_agent());
             return;
         }
         self.related_agents.invalidate(snapshot.cursor);
+        self.questions.confirm(&snapshot);
         self.related_agents.snapshot_roster(&snapshot);
         self.related_agents
             .snapshot_activity(&snapshot, &active.agent);
@@ -1091,6 +1171,7 @@ impl App {
     }
 
     fn drop_watch(&mut self, state: Watch) {
+        self.background.invalidate_review();
         self.invalidate_approval_view();
         self.related_agents.invalidate(self.pane().last_event);
         let pane = self.pane_mut();
@@ -1139,6 +1220,7 @@ impl App {
             && snapshot.agent.address == active.agent
             && snapshot.workspace == self.workspace
         {
+            self.questions.confirm(snapshot);
             self.related_agents.snapshot_roster(snapshot);
             if matches!(self.pane().watch, Watch::Connected | Watch::Connecting) {
                 self.related_agents
@@ -1164,7 +1246,7 @@ impl App {
                 pane.set_snapshot(snapshot)
             }
             Err(error) => {
-                self.problem(format!("Agent state · {error} · Ctrl+R to reconnect"));
+                self.problem(ui().app_agent_error(crate::feedback::message(&error)));
                 None
             }
         };

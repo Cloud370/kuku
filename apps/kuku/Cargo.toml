@@ -14,6 +14,7 @@ name = "kuku"
 path = "src/main.rs"
 
 [features]
+ui-lab = ["kuku-cli/ui-lab"]
 default = []
 embedded-web-assets = ["dep:rust-embed"]
 

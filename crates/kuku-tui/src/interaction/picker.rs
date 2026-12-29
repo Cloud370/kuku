@@ -50,6 +50,7 @@ impl App {
                     let kind = picker.kind.clone();
                     let ticket = picker.ticket.id;
                     let recalled = matches!(&choice, ChoiceKind::InputDraft(_));
+                    let agent = matches!(&choice, ChoiceKind::Agent { .. });
                     let branches = matches!(&choice, ChoiceKind::HistoryJumpReview(_));
                     let editing = matches!(
                         &choice,
@@ -59,7 +60,10 @@ impl App {
                         }
                     );
                     self.choose(kind, choice, ticket);
-                    if recalled || editing && self.pane().loading_message_edit() || branches {
+                    if agent {
+                        self.guard_agent_enter();
+                    } else if recalled || editing && self.pane().loading_message_edit() || branches
+                    {
                         self.wait_for_enter_release = true;
                     }
                 }
@@ -96,10 +100,13 @@ impl App {
             key if Shortcut::PAGE_UP.matches(key) => picker.move_by(-page),
             key if Shortcut::PAGE_DOWN.matches(key) => picker.move_by(page),
             _ if let Some(offset) = offset => picker.cycle_by(offset),
-            _ if picker.kind.searchable()
-                && super::edit(&mut picker.query, key, self.modal_editor_width, false) =>
-            {
-                self.picker_query_changed();
+            _ if picker.kind.searchable() => {
+                let revision = picker.query.content_revision();
+                if super::edit(&mut picker.query, key, self.modal_editor_width, false)
+                    && picker.query.content_revision() != revision
+                {
+                    self.picker_query_changed();
+                }
             }
             _ => {}
         }
@@ -113,19 +120,30 @@ impl App {
             return false;
         }
         let set_default = Shortcut::MODEL_DEFAULT.matches(key);
-        if !set_default && !Shortcut::MODEL_EDIT.matches(key) {
+        let remove = Shortcut::MODEL_REMOVE.matches(key);
+        let add = Shortcut::MODEL_ADD.matches(key);
+        if !set_default && !remove && !add && !Shortcut::MODEL_EDIT.matches(key) {
             return false;
         }
         if key.kind != KeyEventKind::Press {
             return true;
         }
-        let Some(ChoiceKind::ModelRoute { model, .. }) = picker.selected_choice() else {
+        if add {
+            self.close_picker();
+            self.open_model_editor(crate::setup::SetupIntent::Add);
+            return true;
+        }
+        let Some(ChoiceKind::ModelRoute { model, current }) = picker.selected_choice() else {
             return true;
         };
         let route = ModelRef::new(&model.connection, &model.model);
+        if remove {
+            self.removal_scope(&route);
+            return true;
+        }
         self.close_picker();
         if set_default {
-            self.prepare_model_default(Some(route));
+            self.prepare_model_default((!current).then_some(route));
         } else {
             self.open_model_editor(crate::setup::SetupIntent::Edit(route));
         }

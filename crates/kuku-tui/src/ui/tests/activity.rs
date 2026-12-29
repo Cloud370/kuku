@@ -64,7 +64,7 @@ fn composer_animates_only_observed_work_and_keeps_feedback_in_place() {
     assert_eq!(first.0.lines().last(), next.0.lines().last());
     assert!(!first.0.lines().last().unwrap().contains("Running"));
 
-    key(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
     let hidden = activity_screen(&mut app, 92, 24, Some(5));
     assert!(!hidden.1);
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
@@ -119,7 +119,7 @@ fn attached_activity_keeps_clock_tokens_and_draft_fixed_across_phases() {
         let activity = clock.sample(app, first + passed, wall + passed);
         terminal
             .draw(|frame| {
-                render_at(frame, app, activity);
+                render_at(frame, frame.area(), app, activity);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -200,7 +200,7 @@ fn narrow_composer_preserves_the_distinguishing_end_of_the_agent_address() {
     let rows = screen(&mut app, 71, 25);
     let recipient = rows.lines().nth(20).unwrap();
     assert!(
-        recipient.contains("To review")
+        recipient.contains("to reviewer")
             && recipient.contains("-92 ▾")
             && recipient.contains("Ready"),
         "{recipient}"
@@ -221,18 +221,27 @@ fn selected_recipient_stays_visible_at_the_top_and_beside_the_draft() {
     let main = app.active.clone();
     app.select(main.clone(), true, "Shared title".into());
     let reviewer = Address::new(main.session.clone(), "reviewer".into());
-    app.select(reviewer.clone(), true, "Shared title".into());
+    let mut roster = snapshot(&app, "idle", json!(null), json!(null));
+    roster.agents = serde_json::from_value(json!([
+        {"address":"main", "creation_event_id":1, "status":"idle", "pending_inputs":0},
+        {"address":"reviewer", "creation_event_id":2, "status":"idle", "pending_inputs":0},
+    ]))
+    .unwrap();
+    app.update(Update::Loaded(
+        app.selection(),
+        roster,
+        HistoryPage {
+            entries: Vec::new(),
+            rewind_groups: Vec::new(),
+            next_before: None,
+        },
+    ));
 
     for width in [32, 80, 128] {
         let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-        let mut recipient_start = None;
-        for (address, accent, background) in [
-            (
-                reviewer.clone(),
-                crate::theme::MODEL,
-                crate::theme::SUBAGENT_SURFACE,
-            ),
-            (main.clone(), crate::theme::ACCENT, crate::theme::SURFACE),
+        for (address, accent) in [
+            (reviewer.clone(), crate::theme::MODEL),
+            (main.clone(), crate::theme::ACCENT),
         ] {
             app.select(address.clone(), true, "Shared title".into());
             let buffer = terminal
@@ -245,19 +254,23 @@ fn selected_recipient_stays_visible_at_the_top_and_beside_the_draft() {
                     .collect::<String>()
             };
             assert!(
-                row(1).contains(&format!("Agent {}", address.agent)),
+                row(2).contains(if address == reviewer {
+                    "↳  Subagent reviewer"
+                } else {
+                    "Agent main"
+                }),
                 "{}",
-                row(1)
+                row(2)
             );
             let to = app.recipient_area;
             let heading = row(to.y);
-            let phase = buffer.cell((app.composer_area.x, to.y)).unwrap();
+            let phase = buffer.cell((to.right() + 2, to.y)).unwrap();
             assert!(
                 crate::theme::KUKU_MARK.starts_with(phase.symbol()),
                 "{heading}"
             );
-            assert!(to.x > app.composer_area.x);
-            assert_eq!(to.x, *recipient_start.get_or_insert(to.x));
+            assert_eq!(phase.fg, crate::theme::ACCENT);
+            assert_eq!(to.x, app.composer_area.x);
             let label: String = (to.x..to.right())
                 .map(|x| buffer.cell((x, to.y)).unwrap().symbol())
                 .collect();
@@ -267,18 +280,34 @@ fn selected_recipient_stays_visible_at_the_top_and_beside_the_draft() {
                     || (width == 32 && label.starts_with("To rev") && label.ends_with("… ▾")),
                 "{label:?} in {heading}"
             );
-            assert_eq!(buffer.cell((to.x, to.y)).unwrap().fg, accent);
+            assert_eq!(buffer.cell((to.right() - 1, to.y)).unwrap().fg, accent);
             assert_eq!(buffer.cell((to.right() - 1, to.y)).unwrap().symbol(), "▾");
             let session = crate::theme::session_area(buffer.area);
             assert_eq!(buffer.cell((session.left(), to.y)).unwrap().fg, accent);
             let right = session.right() - 1;
-            assert_eq!(buffer.cell((right, to.y)).unwrap().bg, background);
+            assert_eq!(buffer.cell((right, to.y)).unwrap().bg, crate::theme::INPUT);
             assert_eq!(
                 buffer.cell((right, app.composer_area.y)).unwrap().bg,
-                background
+                crate::theme::INPUT
             );
         }
     }
+}
+
+#[test]
+fn a_short_target_fits_beside_the_phase_on_a_narrow_screen() {
+    let mut app = app();
+    let target = Address::new(app.active.session.clone(), "audit".into());
+    app.select(target, true, "Task".into());
+    let rendered = screen(&mut app, 32, 24);
+    assert!(rendered.contains("To audit ▾"), "{rendered}");
+    crate::i18n::Locale::Zh.using(|| {
+        use super::super::activity::{ActivityFrame, render_heading};
+        let frame = ActivityFrame::test_frame(&app, None);
+        let (line, hit) = render_heading(&app, app.composer_area.width.into(), frame, false, false);
+        assert!(line.to_string().starts_with("给 audit ▾"), "{line}");
+        assert_eq!(hit, Some(0..10));
+    });
 }
 
 #[test]
@@ -377,7 +406,7 @@ fn observed_new_execution_enables_escape_and_stop_before_snapshot_refresh() {
         ));
         app.effects.clear();
         app.pane_mut().draft.insert("unsent draft");
-        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         assert!(app.pane().contextual_focus.active);
         if explicit_stop {
             key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -392,9 +421,15 @@ fn observed_new_execution_enables_escape_and_stop_before_snapshot_refresh() {
         assert_eq!(
             command.action,
             if explicit_stop {
-                Action::Cancel { execution_id: 53 }
+                Action::Cancel {
+                    execution_id: 53,
+                    requester: kuku_client::StopRequester::User,
+                }
             } else {
-                Action::Interrupt { execution_id: 53 }
+                Action::Interrupt {
+                    execution_id: 53,
+                    requester: kuku_client::StopRequester::User,
+                }
             }
         );
         assert_eq!("unsent draft", app.pane().draft.text());
@@ -517,7 +552,15 @@ fn stopped_execution_notice_is_rendered_above_the_composer() {
     app.update(Update::WatchConnected(selection));
     app.interrupt();
     let command = app.effects.iter().find_map(|job| match job {
-        Job::Save(command) if matches!(&command.action, Action::Cancel { execution_id: 49 }) => {
+        Job::Save(command)
+            if matches!(
+                &command.action,
+                Action::Cancel {
+                    execution_id: 49,
+                    ..
+                }
+            ) =>
+        {
             Some(command.clone())
         }
         _ => None,
@@ -1048,4 +1091,57 @@ fn stopped_queue_guidance_uses_the_existing_receipt_and_preserves_continue_on_na
     );
     assert!(!narrow.contains("Send message"));
     assert!(app.queue_input_available("original-receipt"));
+}
+
+#[test]
+fn recipient_uses_available_columns_and_a_second_click_closes_the_picker() {
+    use super::{Modal, PickerKind, click, render};
+    let mut app = app();
+    let target = Address::new(app.active.session.clone(), "reviewer".into());
+    app.select(target.clone(), true, String::new());
+    let title = "QJS 实际使用与工具测试审查";
+    let mut state = snapshot(&app, "idle", json!(null), json!(null));
+    state.agent.title = Some(title.into());
+    app.update(Update::Loaded(
+        app.selection(),
+        state,
+        HistoryPage {
+            entries: Vec::new(),
+            rewind_groups: Vec::new(),
+            next_before: None,
+        },
+    ));
+    app.pane_mut().draft.set_text("keep this".into());
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    for open in [false, true] {
+        let buffer = terminal
+            .draw(|frame| render(frame, &mut app))
+            .unwrap()
+            .buffer;
+        let hit = app.recipient_area;
+        let text = (hit.left()..hit.right())
+            .map(|x| buffer.cell((x, hit.y)).unwrap().symbol())
+            .collect::<String>();
+        assert_eq!(
+            text.replace(' ', ""),
+            format!(
+                "SendtoQJS实际使用与工具测试审查{}",
+                if open { '▴' } else { '▾' }
+            )
+        );
+        click(&mut app, buffer, (hit.right() - 1, hit.y));
+        assert_eq!(
+            matches!(&app.modal, Some(Modal::Picker(p)) if p.kind == PickerKind::Agents),
+            !open
+        );
+    }
+    assert!(app.modal.is_none());
+    assert_eq!(app.active, target);
+    assert_eq!(app.pane().draft.text(), "keep this");
+    let narrow = screen(&mut app, 36, 24);
+    let heading = narrow.lines().nth(app.recipient_area.y as usize).unwrap();
+    assert!(
+        heading.contains("…") && heading.contains("▾") && heading.contains("Connecting"),
+        "{heading}"
+    );
 }

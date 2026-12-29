@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,6 +102,7 @@ impl PrepareImages {
                         marker: ImageMarker { offset, label },
                         data,
                         transparent,
+                        source_dir: source.source_dir.clone(),
                     })
                 }
             })
@@ -146,7 +148,7 @@ impl App {
             Err(error) => {
                 pane.cancel_image_recall();
                 if address == self.active {
-                    self.problem(format!("Could not load recalled images · {error}"));
+                    self.problem(ui().app_images_lost(error.to_string()));
                 }
             }
         }
@@ -205,7 +207,11 @@ impl App {
                     pane.draft_changed();
                 }
             }
-            Ok(Pasted::Image(source)) if pane.attached_images().count() < MAX_INPUT_IMAGES => {
+            Ok(Pasted::Image(mut source)) if pane.attached_images().count() < MAX_INPUT_IMAGES => {
+                // A matching local pathname says nothing about a remote host.
+                if self.remote || !self.resolved_workspace {
+                    source.source_dir = None;
+                }
                 let label = pane.next_image_label();
                 let transparent = source.transparent;
                 let preceding = &pane.draft.text()[..pane.draft.cursor()];
@@ -225,9 +231,9 @@ impl App {
                 }
             }
             Ok(Pasted::Image(_)) if active => {
-                self.problem(format!("Attach up to {MAX_INPUT_IMAGES} images"));
+                self.problem(ui().app_images_limit(MAX_INPUT_IMAGES.to_string()));
             }
-            Err(error) if active => self.problem(format!("Clipboard · {error}")),
+            Err(error) if active => self.problem(ui().app_clipboard_error(error.to_string())),
             _ => {}
         }
     }
@@ -241,16 +247,8 @@ impl App {
         let picker = self.picker(
             PickerKind::Images,
             vec![
-                Choice::new(
-                    "Compressed",
-                    "JPEG · PNG for transparent images",
-                    quality(false),
-                ),
-                Choice::new(
-                    "Original",
-                    "Keep the source pixels and dimensions",
-                    quality(true),
-                ),
+                Choice::new(ui().app_compressed(), ui().app_jpeg(), quality(false)),
+                Choice::new(ui().app_original(), ui().app_pixels(), quality(true)),
             ],
         );
         picker.image_auto_send = Some(ImageAutoSend::AwaitingRender);
@@ -357,15 +355,9 @@ impl App {
                 .map(|model| model.capabilities.image_input_support(true))
         };
         let problem = match image_input {
-            Some(ImageInputSupport::UnsupportedByModel) => {
-                Some("This model does not accept images · switch models or remove image markers")
-            }
-            Some(ImageInputSupport::Unconfirmed) => Some(
-                "Image input is unverified · test and save in Model setup or remove image markers",
-            ),
-            Some(ImageInputSupport::UnsupportedOnRoute) => Some(
-                "This model supports images, but this connection cannot send them · switch routes or remove image markers",
-            ),
+            Some(ImageInputSupport::UnsupportedByModel) => Some(ui().app_images_unsupported()),
+            Some(ImageInputSupport::Unconfirmed) => Some(ui().app_images_untested()),
+            Some(ImageInputSupport::UnsupportedOnRoute) => Some(ui().app_images_route()),
             Some(ImageInputSupport::Supported) | None => None,
         };
         if let Some(problem) = problem {
@@ -399,12 +391,26 @@ impl App {
             return;
         }
         match result {
-            Ok(images) => {
+            Ok(mut images) => {
+                // File pastes and shared input history are scoped to the selected
+                // workspace. Never rebase their hints onto an Agent override.
+                if self.resolved_workspace() != Some(self.workspace.as_path())
+                    || self
+                        .pane()
+                        .config()
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|path| path != &self.workspace)
+                {
+                    for image in &mut images {
+                        image.source_dir = None;
+                    }
+                }
                 self.pane_mut().encoded_images = images;
                 self.send_with_route(send.timing, send.route.as_ref());
                 self.pane_mut().encoded_images.clear();
             }
-            Err(error) => self.problem(format!("{error} · draft kept")),
+            Err(error) => self.problem(ui().app_draft_kept(error.to_string())),
         }
     }
 }
@@ -528,11 +534,11 @@ impl Pane {
 
     pub(crate) fn image_activity(&self) -> Option<&'static str> {
         if self.draft.recalled_image_event().is_some() {
-            Some("Loading prompt images…")
+            Some(ui().app_loading_images())
         } else if self.clipboard_ticket.is_some() {
-            Some("Reading clipboard…")
+            Some(ui().app_clipboard())
         } else if self.image_send.is_some() {
-            Some("Preparing images…")
+            Some(ui().app_images())
         } else {
             None
         }
@@ -570,9 +576,69 @@ impl Pane {
 
 #[cfg(test)]
 mod tests {
-    use kuku_client::{ImageAttachment, ImageMarker};
+    use base64::Engine;
+    use kuku_client::{Action, ImageAttachment, ImageMarker, Timing};
 
-    use super::{Address, App, DraftImage, Pane};
+    use super::{Address, App, DraftImage, Job, Pane, PrepareImages};
+
+    #[test]
+    fn file_paste_keeps_only_local_directories_through_jpeg_encoding_and_recall() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let directory = workspace.join("设计").join("screens");
+        std::fs::create_dir_all(&directory).unwrap();
+        image::RgbImage::new(2, 2)
+            .save(directory.join("sample.png"))
+            .unwrap();
+        for (remote, override_workspace) in [(false, false), (true, false), (false, true)] {
+            let endpoint = "http://127.0.0.1:6789".to_owned();
+            let mut app = App::new(workspace.clone(), remote.then(|| endpoint.clone()));
+            app.connected(endpoint, workspace.clone());
+            app.complete_test_permissions();
+            if override_workspace {
+                app.pane_mut().initial_config.workspace = Some(directory.clone());
+            }
+            app.paste_transfer("设计/screens/sample.png".into());
+            let Some(Job::PasteClipboard(selection, ticket, source)) = app.effects.pop() else {
+                panic!("missing clipboard read");
+            };
+            app.clipboard_pasted(selection, ticket, source.read(&workspace));
+            let draft = app.pane().attached_images().next().unwrap();
+            assert!(!format!("{draft:?}").contains("screens"));
+            app.encode_draft_images(false, Timing::Steer, None);
+            let Some(Job::EncodeImages(selection, preparation)) = app.effects.pop() else {
+                panic!("missing image preparation");
+            };
+            app.images_encoded(selection, preparation.ticket, preparation.encode());
+            let Some(Job::Save(command)) = app.effects.pop() else {
+                panic!("missing image command");
+            };
+            let Action::Send { mut images, .. } = command.action else {
+                panic!("expected a send");
+            };
+            let image = images.pop().unwrap();
+            let expected = (!remote && !override_workspace).then_some("设计/screens");
+            assert_eq!(image.source_dir.as_deref(), expected);
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&image.data)
+                .unwrap();
+            assert_eq!(
+                image::guess_format(&bytes).unwrap(),
+                image::ImageFormat::Jpeg
+            );
+
+            let mut recalled = PrepareImages {
+                ticket,
+                entries: vec![(8, DraftImage::Recovered(image))],
+                original: false,
+            }
+            .encode()
+            .unwrap();
+            let image = recalled.pop().unwrap();
+            assert_eq!(image.marker.offset, 8);
+            assert_eq!(image.source_dir.as_deref(), expected);
+        }
+    }
 
     #[test]
     fn recalled_image_lookup_finishes_in_the_pane_that_started_it() {
@@ -597,6 +663,7 @@ mod tests {
                     },
                     data: "saved image bytes".into(),
                     transparent: false,
+                    source_dir: Some("screens".into()),
                 }],
             }),
         );
@@ -606,6 +673,10 @@ mod tests {
         assert_eq!(app.pane().draft.text(), caption);
         assert_eq!(app.pane().draft.recalled_image_event(), None);
         assert_eq!(app.pane().attached_images().count(), 1);
+        assert!(matches!(
+            app.pane().attached_images().next(),
+            Some(DraftImage::Recovered(image)) if image.source_dir.as_deref() == Some("screens")
+        ));
     }
 
     #[test]
@@ -618,6 +689,7 @@ mod tests {
             },
             data: data.to_owned(),
             transparent: false,
+            source_dir: None,
         };
         let text = "literal [Image #1] [Image #1]";
         let rejected = image("rejected image", "literal [Image #1] ".len());

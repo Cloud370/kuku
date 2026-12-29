@@ -26,7 +26,11 @@ kuku run --continue "continue"
 
 加上 `--agent reviewer` 可以在同一 Session 里创建或继续另一个 Agent。新 Agent 从独立上下文开始，重开已有地址则保留它自己的上下文与模型配置。
 
-Agent 暂停等待回答或授权时，用精确的 `request_id` 回复：
+TUI 中出现问题时不会抢走输入焦点。点击问题或在输入框按 **Tab** 作答。如果同时有待审批的操作，按 **Tab** 打开审批，按 **Shift+Tab** 直达问题。用 **Tab** 或 **Shift+Tab** 在不同 Agent 的提问之间切换，注意核对提问者和[是否必答](../how-it-works/sessions.md#等待与回复)。
+
+答复框为空时，点击选项或按 **↑/↓** 选择。也可以直接输入答案，点击选项不会覆盖已输入的文字。点击**回复**或按 **Enter** 提交，按 **Esc** 收起。未发送的文字按请求保存在当前客户端，与普通消息草稿分开。切换问题也会保留文字。若其他客户端已先作答，草稿无法覆盖已提交的决定。需要更正时请另发消息。
+
+CLI 答复问题或审批请求时，请使用精确的请求 ID 和 Agent。
 
 ```bash
 kuku reply <session-id> <request-id> --agent reviewer --answer "the requested information"
@@ -61,4 +65,4 @@ kuku delete <session-id>
 
 属于其他工作区时加上 `--workspace`。
 
-关闭 Session 会保留已提交上下文与待决请求。输入在排队期间可以从客户端撤回，一旦接纳进模型上下文就不可修改。[Session 模型](../how-it-works/sessions.md) · [CLI 参考](../reference/cli.md) · [文件布局](../reference/file-layout.md) · [事件参考](../reference/events.md)
+关闭 Session 会保留已提交上下文与待决请求。排队中的输入可以撤回，直到 Agent 将其接纳到某个 Turn。[Session 模型](../how-it-works/sessions.md) · [CLI 参考](../reference/cli.md) · [文件布局](../reference/file-layout.md) · [事件参考](../reference/events.md)

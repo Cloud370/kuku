@@ -9,8 +9,8 @@ use super::chunk::ProviderChunk;
 use super::replay::{MAX_REPLAY_ITEMS, ReplayBudget, validate_replay_size};
 use super::report::ReportAccumulator;
 use super::sse::{parse_sse_frame, stream_sse_events};
-use super::transport::send_prepared;
-use super::types::{PreparedProviderRequest, ProviderFailure, ResolvedProvider};
+use super::transport::TransportResponse;
+use super::types::ProviderFailure;
 
 #[path = "openai_responses/reasoning.rs"]
 mod reasoning;
@@ -24,20 +24,15 @@ pub(crate) use render::render_body_with_images;
 
 const TRUNCATED_STREAM_MESSAGE: &str = "provider stream ended before response.completed";
 
-pub(crate) async fn stream_prepared(
-    config: &ResolvedProvider,
-    prepared: &PreparedProviderRequest,
-    trace_metadata: Option<super::trace::ProviderTraceMetadata>,
-) -> Result<super::ProviderChunkStream, ProviderFailure> {
-    let transport = send_prepared(config, prepared, trace_metadata).await?;
+pub(super) fn stream_response(transport: TransportResponse) -> super::ProviderChunkStream {
     let parser = Arc::new(Mutex::new(OpenAiResponsesSseParser::new()));
     let frame_parser = Arc::clone(&parser);
     let eof_parser = Arc::clone(&parser);
-    Ok(stream_sse_events(
+    stream_sse_events(
         transport,
         move |frame| frame_parser.lock().unwrap().feed(frame),
         move || eof_parser.lock().unwrap().finish(),
-    ))
+    )
 }
 
 struct ResponseFunctionCall {
@@ -327,6 +322,10 @@ impl OpenAiResponsesSseParser {
                         .insert(item_identity.to_string(), index);
                 }
                 if item_type == "function_call" {
+                    if item.get("arguments").is_some_and(|args| !args.is_string()) {
+                        self.invalidate_tool_stream();
+                        return Ok(self.take_chunks());
+                    }
                     let call_id = item
                         .get("call_id")
                         .and_then(Value::as_str)
@@ -493,7 +492,11 @@ impl OpenAiResponsesSseParser {
             "response.completed" => {
                 if let Some(resp) = data.get("response") {
                     self.push_usage(resp)?;
-                    let reason = self.completed_reason(resp);
+                    let reason = if data.get("type").is_some_and(|kind| kind != event_type) {
+                        ModelStopReason::InvalidResponse
+                    } else {
+                        self.completed_reason(resp)
+                    };
                     if reason != ModelStopReason::InvalidResponse {
                         if let Some(items) = resp["output"].as_array() {
                             for (index, item) in items.iter().enumerate() {
@@ -526,12 +529,18 @@ impl OpenAiResponsesSseParser {
             "response.incomplete" => {
                 if let Some(resp) = data.get("response") {
                     self.push_usage(resp)?;
-                    let reason = resp
+                    let reason = match resp
                         .get("incomplete_details")
                         .and_then(|details| details.get("reason"))
                         .and_then(Value::as_str)
                         .and_then(ModelStopReason::from_wire)
-                        .unwrap_or(ModelStopReason::Incomplete);
+                    {
+                        Some(ModelStopReason::EndTurn | ModelStopReason::ToolUse) => {
+                            ModelStopReason::InvalidResponse
+                        }
+                        Some(reason) => reason,
+                        None => ModelStopReason::Incomplete,
+                    };
                     self.chunks.push(ProviderChunk::StopReason { reason });
                 } else {
                     self.chunks.push(ProviderChunk::StopReason {
@@ -562,11 +571,13 @@ impl OpenAiResponsesSseParser {
                     .and_then(Value::as_str)
                     .unwrap_or("server error")
                     .to_string();
-                self.chunks
-                    .push(ProviderChunk::ServerError { code, message });
                 if let Some(response) = data.get("response") {
                     self.push_usage(response)?;
                 }
+                // The error ends consumption of this attempt. Publish any
+                // accounting evidence from the same frame before it.
+                self.chunks
+                    .push(ProviderChunk::ServerError { code, message });
                 self.terminal_event = Some(if event_type == "response.failed" {
                     ResponseTerminalEvent::Failed
                 } else {
@@ -589,6 +600,18 @@ impl OpenAiResponsesSseParser {
             }
         }
         Ok(())
+    }
+
+    fn completed_function_arguments(item: &Value) -> Option<&str> {
+        if item
+            .get("status")
+            .is_some_and(|status| status != "completed")
+        {
+            return None;
+        }
+        item.get("arguments")?
+            .as_str()
+            .filter(|args| !args.is_empty())
     }
 
     fn finish_output_item(&mut self, data: &Value) {
@@ -632,7 +655,7 @@ impl OpenAiResponsesSseParser {
             return;
         }
 
-        let Some(arguments) = item.get("arguments").and_then(Value::as_str) else {
+        let Some(arguments) = Self::completed_function_arguments(item) else {
             self.invalidate_tool_stream();
             return;
         };
@@ -652,12 +675,10 @@ impl OpenAiResponsesSseParser {
         }
         if call.arguments.is_empty() {
             call.arguments.push_str(arguments);
-            if !arguments.is_empty() {
-                self.chunks.push(ProviderChunk::ToolCallArgDelta {
-                    index,
-                    fragment: arguments.to_string(),
-                });
-            }
+            self.chunks.push(ProviderChunk::ToolCallArgDelta {
+                index,
+                fragment: arguments.to_string(),
+            });
         } else if call.arguments != arguments {
             self.invalid_function_calls = true;
         }
@@ -669,14 +690,11 @@ impl OpenAiResponsesSseParser {
     }
 
     fn completed_reason(&self, response: &Value) -> ModelStopReason {
-        if response.get("status").and_then(Value::as_str) != Some("completed") {
-            return response
-                .get("status")
-                .and_then(Value::as_str)
-                .and_then(ModelStopReason::from_wire)
-                .unwrap_or(ModelStopReason::InvalidResponse);
-        }
-        if self.invalid_function_calls {
+        if self.invalid_function_calls
+            || response["status"] != "completed"
+            || !response["incomplete_details"].is_null()
+            || !response["error"].is_null()
+        {
             return ModelStopReason::InvalidResponse;
         }
 
@@ -717,7 +735,7 @@ impl OpenAiResponsesSseParser {
             let Some(name) = item.get("name").and_then(Value::as_str) else {
                 return ModelStopReason::InvalidResponse;
             };
-            let Some(arguments) = item.get("arguments").and_then(Value::as_str) else {
+            let Some(arguments) = Self::completed_function_arguments(item) else {
                 return ModelStopReason::InvalidResponse;
             };
             if expected_calls
@@ -776,10 +794,6 @@ impl OpenAiResponsesSseParser {
 }
 
 #[cfg(test)]
-#[allow(
-    dead_code,
-    reason = "this helper is included by the protocol adapter test target"
-)]
 pub(crate) fn parse_responses_sse(body: &str) -> Vec<ProviderChunk> {
     let mut parser = OpenAiResponsesSseParser::new();
     let mut chunks = Vec::new();

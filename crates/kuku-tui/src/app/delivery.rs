@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use crate::i18n::ui;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use kuku_client::{
     Acknowledgement, Action, AgentStatus, InputDelivery, InputSource, InputStatus, InputTiming,
@@ -13,6 +14,8 @@ use super::{Address, App, KeyboardFocus, Modal, PendingStage, SnapshotRefresh, S
 
 const MAX_PREVIEW_BYTES: usize = 8 * 1024;
 const MAX_SETTLED: usize = 256;
+// Cover a full SDK queue even when the stream overtakes the HTTP responses.
+const MAX_ADMITTED: usize = 4096;
 const MAX_TERMINAL_ROWS: usize = 3;
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +51,7 @@ pub(crate) struct Deliveries {
     // a snapshot's execution identity can distinguish that from a true queue.
     starting: HashMap<String, Option<u64>>,
     settled: VecDeque<String>,
+    admitted: BTreeSet<u64>,
     snapshot_cursor: u64,
     observed_cursor: u64,
 }
@@ -74,7 +78,9 @@ impl Deliveries {
             .pending
             .iter()
             .filter(|entry| {
-                self.starting.contains_key(&entry.receipt.command_id)
+                is_question_reply(entry)
+                    || self.starting.contains_key(&entry.receipt.command_id)
+                    || self.admitted.contains(&entry.receipt.event_id)
                     || self.settled.contains(&entry.receipt.command_id)
             })
             .count()
@@ -109,6 +115,10 @@ impl Deliveries {
         replacement: bool,
     ) {
         let id = &ack.receipt.command_id;
+        if self.admitted.contains(&ack.receipt.event_id) {
+            self.settle(id);
+            return;
+        }
         match ack.status {
             Some(InputStatus::Accepted | InputStatus::Withdrawn) => self.settle(id),
             Some(InputStatus::Queued) | None => {
@@ -155,6 +165,7 @@ impl Deliveries {
             return;
         }
         self.snapshot_cursor = snapshot.cursor;
+        self.admitted.clear();
         for entry in &snapshot.pending {
             let id = &entry.receipt.command_id;
             if let Some(starting) = self.starting.get_mut(id) {
@@ -185,6 +196,7 @@ impl Deliveries {
         let mut queue: HashMap<_, _> = snapshot
             .pending
             .iter()
+            .filter(|entry| !is_question_reply(entry))
             .filter(|entry| !self.starting.contains_key(&entry.receipt.command_id))
             .map(|entry| (entry.receipt.command_id.as_str(), entry))
             .collect();
@@ -232,9 +244,26 @@ impl Deliveries {
     pub(super) fn committed(&mut self, cursor: u64, delivery: InputDelivery) {
         self.observed_cursor = self.observed_cursor.max(cursor);
         match delivery {
-            InputDelivery::Accepted { input_ids } => {
-                for id in input_ids {
-                    self.settle(&id);
+            InputDelivery::Accepted { receipt_ids } => {
+                self.admitted.extend(receipt_ids);
+                // Stopping a worker can return several delegation results in
+                // one event. A wait can admit just one of them. Let the fresh
+                // queue snapshot resolve those rows without hiding a sibling.
+                let mut results = BTreeSet::new();
+                for row in &self.rows {
+                    if matches!(row.source, InputSource::Result { .. })
+                        && let Some(id) = row.receipt
+                        && !results.insert(id)
+                    {
+                        self.admitted.remove(&id);
+                    }
+                }
+                self.rows
+                    .retain(|row| row.receipt.is_none_or(|id| !self.admitted.contains(&id)));
+                self.starting
+                    .retain(|_, receipt| receipt.is_none_or(|id| !self.admitted.contains(&id)));
+                while self.admitted.len() > MAX_ADMITTED {
+                    self.admitted.pop_first();
                 }
             }
             InputDelivery::Withdrawn { input_id } => self.settle(&input_id),
@@ -261,7 +290,7 @@ impl Deliveries {
     pub(super) fn replace(&mut self, original: &str, replacement: &str, receipt: u64) {
         let original_position = self.rows.iter().position(|row| row.id == original);
         self.settle(original);
-        if self.settled.iter().any(|id| id == replacement) {
+        if receipt <= self.snapshot_cursor || self.settled.iter().any(|id| id == replacement) {
             return;
         }
         if let Some(index) = self.rows.iter().position(|row| row.id == replacement) {
@@ -337,6 +366,11 @@ impl Deliveries {
     }
 }
 
+// These inputs already have durable cards on the original question's Turn.
+fn is_question_reply(entry: &QueuedInput) -> bool {
+    matches!(entry.input.source, InputSource::QuestionReply { .. })
+}
+
 pub(super) fn input_timing(entry: &QueuedInput) -> Timing {
     match entry.input.timing {
         InputTiming::NextStep => Timing::Steer,
@@ -375,13 +409,13 @@ impl App {
     pub(crate) fn request_queue_action(&mut self, id: String, action: QueueAction) {
         self.pending_queue_action = None;
         if self.queue_mutation_pending(&id) {
-            self.problem("A change to this queued input is already pending");
+            self.problem(ui().app_change_pending());
             return;
         }
         if let Some(entry) = self.listed_queued_input(&id) {
             match action {
                 QueueAction::Edit if entry.input.source.is_user() => self.edit_queued(id),
-                QueueAction::Edit => self.problem("Only your messages can be edited"),
+                QueueAction::Edit => self.problem(ui().app_edit_owner()),
                 QueueAction::Withdraw => self.withdraw_queued(id),
             }
             return;
@@ -393,12 +427,12 @@ impl App {
                 draft_revision: self.pane().draft_revision,
                 action,
             });
-            self.confirmation("Reading queued input…");
+            self.confirmation(ui().app_reading_queued());
             self.request_refresh(SnapshotRefresh::AfterCommit(receipt));
         } else {
             self.focus_composer();
             self.pane_mut().selected_queue_input = None;
-            self.problem("Selected input is no longer queued");
+            self.problem(ui().shell_queue_gone());
         }
     }
 
@@ -455,14 +489,14 @@ impl App {
 
     pub(crate) fn edit_queued(&mut self, input_command_id: String) {
         if self.queue_mutation_pending(&input_command_id) {
-            self.problem("A change to this queued input is already pending");
+            self.problem(ui().app_change_pending());
             return;
         }
         let text = self
             .editable_queued_input(&input_command_id)
             .map(|entry| entry.input.clone());
         let Some(input) = text else {
-            self.problem("Input has already left the queue");
+            self.problem(ui().app_queue_left());
             return;
         };
         if input.images.is_empty() {
@@ -488,8 +522,8 @@ impl App {
                 input_command_id,
                 images: draft.images,
             },
-            "Edit queued input",
-            "Enter replaces the queued text · Shift+Enter adds a line · Esc keeps the queued input",
+            ui().app_edit_queue(),
+            ui().app_replace(),
         );
         if let Some(Modal::Prompt(prompt)) = &mut self.modal
             && let PromptKind::QueuedInput { images, .. } = &prompt.kind
@@ -507,11 +541,11 @@ impl App {
         draft_images: Vec<kuku_client::ImageAttachment>,
     ) -> bool {
         if self.editable_queued_input(&input_command_id).is_none() {
-            self.problem("Selected input is no longer queued");
+            self.problem(ui().shell_queue_gone());
             return false;
         }
         if self.queue_mutation_pending(&input_command_id) {
-            self.problem("A change to this queued input is already pending");
+            self.problem(ui().app_change_pending());
             return false;
         }
         if !self.require_service() {
@@ -525,7 +559,7 @@ impl App {
                     if pending == &input_command_id)
                 && !matches!(item.stage, PendingStage::Rejected(_))
         }) {
-            self.problem("Check the pending change with delivery recovery before submitting another edit");
+            self.problem(ui().app_check_queue());
             return false;
         }
         self.issue(

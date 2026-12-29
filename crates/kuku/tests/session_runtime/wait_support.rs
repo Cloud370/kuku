@@ -177,8 +177,14 @@ fn limited(text: &str, limit: usize) -> String {
 
 fn execution_phase(event: &EventPayload, address: &str) -> Option<&'static str> {
     match event {
-        EventPayload::TurnCompleted { conversation, .. }
-        | EventPayload::TurnCancelled { conversation, .. }
+        payload
+            if payload
+                .completed_turn()
+                .is_some_and(|(agent, _)| agent == address) =>
+        {
+            Some("settlement")
+        }
+        EventPayload::TurnCancelled { conversation, .. }
         | EventPayload::TurnInterrupted { conversation, .. }
             if conversation == address =>
         {
@@ -187,23 +193,25 @@ fn execution_phase(event: &EventPayload, address: &str) -> Option<&'static str> 
         EventPayload::TurnStarted { conversation, .. } if conversation == address => {
             Some("provider")
         }
-        EventPayload::ModelRecovery { conversation, .. } if conversation == address => {
+        EventPayload::Unknown(value)
+            if value["kind"] == "runtime.model_retry" && value["agent"] == address =>
+        {
             Some("provider")
         }
         EventPayload::ToolCall { conversation, .. }
         | EventPayload::ToolResult { conversation, .. }
-            if conversation.as_deref() == Some(address) =>
+            if conversation == address =>
         {
             Some("tool")
         }
         EventPayload::ModelResponse {
             conversation,
-            stop_reason: Some(ModelStopReason::EndTurn),
+            stop_reason: ModelStopReason::EndTurn,
             ..
         } if conversation == address => Some("settlement"),
         EventPayload::ModelResponse {
             conversation,
-            stop_reason: Some(ModelStopReason::ToolUse),
+            stop_reason: ModelStopReason::ToolUse,
             ..
         } if conversation == address => Some("tool"),
         EventPayload::ModelResponse { conversation, .. }

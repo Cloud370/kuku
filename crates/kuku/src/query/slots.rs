@@ -3,124 +3,133 @@ use std::sync::Arc;
 
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use crate::conversation::address::ConversationAddress;
 use crate::event::StoredEvent;
 use crate::session::runtime::{JobControl, ToolIoObserver};
 use crate::tool::ToolResultEnvelope;
+use crate::tool::builtin::run_command::CommandCapture;
 
 use super::job_slots::ForegroundJob;
 use super::types::{
-    ExecSlot, PendingRun, QueuedToolCall, SlotEvent, ToolEvent, ToolKind, WorkspaceAccess,
+    ExecSlot, QueuedToolCall, SlotEvent, ToolEvent, ToolKind, TurnState, WorkspaceAccess,
 };
 
-pub(crate) fn workspace_access(tool_name: &str) -> WorkspaceAccess {
+pub(super) fn workspace_access(tool_name: &str) -> WorkspaceAccess {
     match tool_name {
         "read_file" | "stat_file" | "find_files" | "search_text" | "view_image" => {
             WorkspaceAccess::Read
         }
-        "run_js" | "remove_file" | "edit_file" | "write_file" | "remember_memory"
-        | "forget_memory" | "run_command" => WorkspaceAccess::Exclusive,
+        "run_js" | "remove_file" | "edit_file" | "write_file" | "run_command" | "update_memory" => {
+            WorkspaceAccess::Exclusive
+        }
         _ => WorkspaceAccess::Independent,
     }
 }
 
-pub(crate) fn query_workspace_access(tool_name: &str) -> WorkspaceAccess {
-    match tool_name {
-        "find_files" | "search_text" => WorkspaceAccess::Independent,
-        _ => workspace_access(tool_name),
-    }
+pub(super) struct WorkspaceSlot {
+    pub(super) conversation: ConversationAddress,
+    pub(super) workspace: PathBuf,
+    pub(super) events_path: PathBuf,
+    pub(super) prior_events: Vec<StoredEvent>,
+    pub(super) capacity: crate::WorkspaceExecutionHost,
+    pub(super) limits: crate::RuntimeLimits,
+    pub(super) io_observer: Option<Arc<ToolIoObserver>>,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the slot receives explicit execution inputs and ownership handles"
-)]
-pub(crate) fn spawn_simple_slot(
-    tool_call_id: String,
-    conversation: Option<crate::conversation::address::ConversationAddress>,
-    tool_name: String,
-    args: serde_json::Value,
-    summary: String,
-    workspace: PathBuf,
-    kuku_home: PathBuf,
-    prior_events: Vec<StoredEvent>,
+pub(super) fn spawn_workspace_slot(
+    queued: &QueuedToolCall,
     event_tx: mpsc::Sender<(String, SlotEvent)>,
-    config: std::sync::Arc<crate::config::Config>,
-    catalog: crate::prompt::PromptCatalog,
-    events_path: PathBuf,
-    capacity: crate::WorkspaceExecutionHost,
-    workspace_access: WorkspaceAccess,
-    limits: crate::RuntimeLimits,
-    io_observer: Option<Arc<ToolIoObserver>>,
+    slot: WorkspaceSlot,
 ) -> ExecSlot {
     let cancel = Arc::new(Notify::new());
-    let cancel_clone = cancel.clone();
-    let tc_id = tool_call_id.clone();
-    let dispatch_tool_call_id = tool_call_id.clone();
-    let dispatch_conversation = conversation
-        .clone()
-        .unwrap_or(crate::conversation::address::ConversationAddress::MAIN);
-
+    let stop = cancel.clone();
+    let call = queued.tool_call.clone();
+    let conversation = slot.conversation.clone();
     tokio::spawn(async move {
-        let result = if crate::tool::dispatch::is_workspace_file(&tool_name)
-            || tool_name == "query_session"
-        {
-            SlotEvent::Done(
-                run_workspace_io(
-                    capacity.workspace_io(),
-                    io_observer,
-                    &cancel_clone,
-                    limits.workspace_io,
-                    move |cancelled| {
-                        if tool_name == "query_session" {
-                            return crate::tool::builtin::query_session(
-                                &args,
-                                &events_path,
-                                limits.workspace_io,
-                                cancelled,
-                            );
-                        }
-                        crate::tool::dispatch::dispatch_workspace_file(
-                            &tool_name,
-                            &args,
-                            crate::tool::builtin::common::FileScope::Prepared(&workspace),
-                            &dispatch_conversation,
-                            &prior_events,
-                            0,
-                            Some(&dispatch_tool_call_id),
-                            &limits,
-                            cancelled,
-                        )
-                        .expect("a known workspace file operation")
-                    },
+        let id = call.id.clone();
+        let result = run_workspace_io(
+            slot.capacity.workspace_io(),
+            slot.io_observer,
+            &stop,
+            slot.limits.workspace_io,
+            move |cancelled| {
+                if call.name == "query_session" {
+                    return crate::tool::builtin::query_session(
+                        &call.args,
+                        &slot.events_path,
+                        slot.limits.workspace_io,
+                        cancelled,
+                    );
+                }
+                crate::tool::dispatch::dispatch_workspace_file(
+                    &call.name,
+                    &call.args,
+                    crate::tool::builtin::common::FileScope::Prepared(&slot.workspace),
+                    &slot.conversation,
+                    &slot.prior_events,
+                    0,
+                    Some(&call.id),
+                    &slot.limits,
+                    cancelled,
                 )
-                .await,
-            )
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancel_clone.notified() => cancelled_slot("cancelled"),
-                r = crate::tool::dispatch::dispatch(
-                    &tool_name,&args,&workspace,&kuku_home,&dispatch_conversation,&prior_events,
-                    0,Some(&dispatch_tool_call_id),&config,&catalog,&events_path,&limits,&capacity,
-                ) => SlotEvent::Done(r),
-            }
-        };
-        let _ = event_tx.send((tc_id, result)).await;
+                .unwrap_or_else(|| {
+                    ToolResultEnvelope::error(
+                        "unknown tool",
+                        format!("unknown tool: {}", call.name),
+                    )
+                })
+            },
+        )
+        .await;
+        let _ = event_tx.send((id, SlotEvent::Done(result))).await;
     });
-
     ExecSlot {
-        tool_call_id,
+        tool_call_id: queued.tool_call.id.clone(),
         conversation,
         kind: ToolKind::Simple,
-        workspace_access,
-        label: summary,
+        workspace_access: workspace_access(&queued.tool_call.name),
+        label: queued.display_summary.clone(),
         cancel,
+        stop_source: None,
         job: None,
     }
 }
 
-// Claiming this gate is the last step before entering filesystem code. Once
-// claimed by the worker, its actual result settles the operation.
+// Capacity and the blocking pool share one queue budget. Script policy checks
+// and the dispatch receipt between those waits are not time spent in either queue.
+pub(super) struct WorkspaceIo {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    queue_remaining: std::time::Duration,
+}
+
+impl WorkspaceIo {
+    pub(super) async fn acquire(
+        capacity: Arc<tokio::sync::Semaphore>,
+        observer: Option<&ToolIoObserver>,
+        limits: crate::WorkspaceIoLimits,
+    ) -> Result<Self, ToolResultEnvelope> {
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(limits.queue_timeout_ms.get());
+        let permit = tokio::time::timeout_at(deadline, ToolIoObserver::acquire(observer, capacity))
+            .await
+            .map_err(|_| workspace_queue_timeout())?
+            .ok_or_else(|| {
+                ToolResultEnvelope::error(
+                    "workspace I/O capacity closed",
+                    "The operation did not start.",
+                )
+            })?;
+        let queue_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if queue_remaining.is_zero() {
+            return Err(workspace_queue_timeout());
+        }
+        Ok(Self {
+            permit,
+            queue_remaining,
+        })
+    }
+}
+
 async fn run_workspace_io(
     capacity: Arc<tokio::sync::Semaphore>,
     observer: Option<Arc<ToolIoObserver>>,
@@ -128,22 +137,38 @@ async fn run_workspace_io(
     limits: crate::WorkspaceIoLimits,
     operation: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> ToolResultEnvelope + Send + 'static,
 ) -> ToolResultEnvelope {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-    use tokio::time::{Instant, sleep_until, timeout_at};
-
-    let deadline = Instant::now() + Duration::from_millis(limits.queue_timeout_ms.get());
     let cancellation = cancel.notified();
     tokio::pin!(cancellation);
-    let permit = tokio::select! {
+    let io = tokio::select! {
         biased;
         _ = &mut cancellation => return ToolResultEnvelope::cancelled("workspace I/O cancelled before it started"),
-        permit = timeout_at(deadline, ToolIoObserver::acquire(observer.as_deref(), capacity)) => match permit {
-            Ok(Some(permit)) => permit,
-            Ok(None) => return ToolResultEnvelope::error("workspace I/O capacity closed", "The operation did not start."),
-            Err(_) => return workspace_queue_timeout(),
+        acquired = WorkspaceIo::acquire(capacity, observer.as_deref(), limits) => match acquired {
+            Ok(io) => io,
+            Err(result) => return result,
         }
     };
+    run_file_worker(io, observer, cancellation, limits, operation).await
+}
+
+// Claiming this gate is the last step before entering filesystem code. Once
+// claimed by the worker, its actual result settles the operation.
+pub(super) async fn run_file_worker(
+    io: WorkspaceIo,
+    observer: Option<Arc<ToolIoObserver>>,
+    cancellation: impl Future<Output = ()>,
+    limits: crate::WorkspaceIoLimits,
+    operation: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> ToolResultEnvelope + Send + 'static,
+) -> ToolResultEnvelope {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep_until};
+
+    let WorkspaceIo {
+        permit,
+        queue_remaining,
+    } = io;
+    let deadline = Instant::now() + queue_remaining;
+    tokio::pin!(cancellation);
     let claimed = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
     let (claim, check) = (claimed.clone(), stopped.clone());
@@ -216,65 +241,48 @@ fn workspace_queue_timeout() -> ToolResultEnvelope {
     )
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the command slot receives explicit execution and cancellation inputs"
-)]
 pub(super) fn spawn_command_slot(
-    tool_call_id: String,
-    conversation: Option<crate::conversation::address::ConversationAddress>,
-    args: serde_json::Value,
-    summary: String,
-    workspace: PathBuf,
+    pending: &TurnState,
+    queued: &QueuedToolCall,
     event_tx: mpsc::Sender<(String, SlotEvent)>,
-    output: Option<RetainedOutputSpec>,
+    mut output: RetainedOutputSpec,
     capacity: crate::WorkspaceExecutionHost,
-    job: Option<(Box<ForegroundJob>, oneshot::Sender<SlotEvent>)>,
 ) -> ExecSlot {
+    use crate::tool::builtin::run_command::run_command_to;
+
+    let (job, completion) = ForegroundJob::start(pending, queued, Some(output.id.clone()));
+    let execution = job.execution();
+    let detached = job.detached_flag();
     let cancel = Arc::new(Notify::new());
-    let cancel_cmd = cancel.clone();
-    let tc_id = tool_call_id.clone();
-    let (job, completion) = job.unzip();
-    let detached = job.as_ref().map(|job| job.detached_flag());
-
-    let execution = job.as_ref().map(|job| job.execution());
-    let worker_execution = execution.clone();
-    let fwd_tc_id = tc_id.clone();
-    let fwd_event_tx = event_tx.clone();
-
+    let stop = cancel.clone();
+    let id = queued.tool_call.id.clone();
+    let args = queued.tool_call.args.clone();
+    let workspace = pending.workspace.clone();
     tokio::spawn(async move {
-        let monitor_cancel = cancel_cmd.clone();
+        let worker = execution.clone();
+        let cancel_cmd = stop.clone();
         let work = async move {
-            let operations = capacity.operations();
             let _permit = tokio::select! {
                 biased;
-                _=cancel_cmd.notified()=>return ToolResultEnvelope::cancelled("command cancelled before dispatch"),
-                permit=async {
-                    match &worker_execution {
-                        Some(execution) => execution.command_capacity(operations).await,
-                        None => operations.acquire_owned().await.ok(),
-                    }
-                }=>permit.expect("host capacity remains open"),
+                _ = cancel_cmd.notified() => return ToolResultEnvelope::cancelled("command cancelled before dispatch"),
+                permit = worker.command_capacity(capacity.operations()) => permit.expect("host capacity remains open"),
             };
-            if let Some(execution) = &worker_execution {
-                execution.waiting_for_worker();
-            }
+            worker.waiting_for_worker();
             if let Some(blocked) =
                 crate::tool::builtin::run_command::changed_command_directory(&args)
             {
                 return blocked;
             }
+            if !worker.can_start() {
+                return ToolResultEnvelope::admission_timeout();
+            }
             let (tool_tx, mut tool_rx) = mpsc::channel::<crate::tool::builtin::CommandEvent>(64);
-
             let forward_handle = tokio::spawn(async move {
-                while let Some(ce) = tool_rx.recv().await {
-                    if detached
-                        .as_ref()
-                        .is_some_and(|detached| detached.load(std::sync::atomic::Ordering::Acquire))
-                    {
+                while let Some(event) = tool_rx.recv().await {
+                    if detached.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
-                    let te = match ce {
+                    let event = match event {
                         crate::tool::builtin::CommandEvent::Stdout(text) => {
                             ToolEvent::Stdout { text }
                         }
@@ -282,140 +290,70 @@ pub(super) fn spawn_command_slot(
                             ToolEvent::Stderr { text }
                         }
                     };
-                    let _ = fwd_event_tx.try_send((fwd_tc_id.clone(), SlotEvent::Output(te)));
+                    let _ = event_tx.try_send((id.clone(), SlotEvent::Output(event)));
                 }
             });
 
-            let r = match output {
-                Some(mut output) => {
-                    use crate::tool::builtin::run_command::{
-                        CommandCapture, CommandCwd, run_command_to,
-                    };
-
-                    let notify_started = || {
-                        if let Some(execution) = &worker_execution {
-                            execution.admitted();
-                        }
-                    };
-                    let capture = CommandCapture::model(
-                        &output.dir,
-                        &output.id,
-                        output.limits,
-                        output.access,
-                    )
-                    .with_process_limits(
-                        output.max_command_seconds,
-                        output.max_command_memory_bytes,
-                    );
-                    let capture = if let Some(execution) = &worker_execution {
-                        if !execution.can_start() {
-                            return ToolResultEnvelope::admission_timeout();
-                        }
-                        capture.with_admission(
-                            execution.admission_deadline(),
-                            &notify_started,
-                            execution.output_activity.clone(),
-                        )
-                    } else {
-                        capture
-                    };
-                    let result = run_command_to(
-                        &args,
-                        CommandCwd::prepared(&workspace),
-                        Some(tool_tx),
-                        Some(cancel_cmd),
-                        capture,
-                    )
-                    .await;
-                    if result
-                        .structured
-                        .as_ref()
-                        .is_some_and(|facts| facts["output_ref"].is_object())
-                    {
-                        output.retention.keep();
-                    }
-                    result
-                }
-                None => {
-                    crate::tool::builtin::run_command::run_prepared_command(
-                        &args,
-                        &workspace,
-                        Some(tool_tx),
-                        Some(cancel_cmd),
-                    )
-                    .await
-                }
-            };
+            let notify_started = || worker.admitted();
+            let capture = output.command_capture(None).with_admission(
+                worker.admission_deadline(),
+                &notify_started,
+                worker.output_activity.clone(),
+            );
+            let result =
+                run_command_to(&args, &workspace, Some(tool_tx), Some(cancel_cmd), capture).await;
+            output.keep_if_referenced(&result);
             let _ = forward_handle.await;
-            r
+            result
         };
-        let result = SlotEvent::Done(match execution {
-            Some(execution) => {
-                let result = execution.run(&monitor_cancel, work).await;
-                execution.finish_observation();
-                result
-            }
-            None => work.await,
-        });
-        if let Some(completion) = completion {
-            let _ = completion.send(result);
-        } else {
-            let _ = event_tx.send((tc_id, result)).await;
-        }
+        let result = execution.run(&stop, work).await;
+        execution.finish_observation();
+        let _ = completion.send(SlotEvent::Done(result));
     });
 
     ExecSlot {
-        tool_call_id,
-        conversation,
+        tool_call_id: queued.tool_call.id.clone(),
+        conversation: pending.conversation.clone(),
         kind: ToolKind::Command { pid: None },
         workspace_access: WorkspaceAccess::Exclusive,
-        label: summary,
+        label: queued.display_summary.clone(),
         cancel,
-        job,
+        stop_source: None,
+        job: Some(job),
     }
-}
-
-pub(crate) struct SlotDispatchArgs {
-    pub(crate) io_observer: Option<Arc<ToolIoObserver>>,
-    pub(crate) capacity: crate::WorkspaceExecutionHost,
-    pub(crate) workspace_access: WorkspaceAccess,
-    pub(crate) limits: crate::RuntimeLimits,
-    pub(crate) output: Option<RetainedOutputSpec>,
-    pub(crate) tool_name: String,
-    pub(crate) tool_id: String,
-    pub(crate) conversation: Option<crate::conversation::address::ConversationAddress>,
-    pub(crate) args: serde_json::Value,
-    pub(crate) summary: String,
-    pub(crate) workspace: PathBuf,
-    pub(crate) kuku_home: PathBuf,
-    pub(crate) prior_events: Vec<StoredEvent>,
-    pub(crate) event_tx: mpsc::Sender<(String, SlotEvent)>,
-    pub(crate) config: std::sync::Arc<crate::config::Config>,
-    pub(crate) catalog: crate::prompt::PromptCatalog,
-    pub(crate) events_path: PathBuf,
 }
 
 pub(super) fn spawn_job_control(
     session: crate::Session,
-    pending: &mut PendingRun,
+    pending: &mut TurnState,
     queued: &QueuedToolCall,
     control: JobControl,
-    event_tx: mpsc::Sender<(String, SlotEvent)>,
+    batch: &mut super::batch::ToolBatch,
 ) -> ExecSlot {
     let cancel = Arc::new(Notify::new());
     let stop = cancel.clone();
     let id = queued.tool_call.id.clone();
     let args = queued.tool_call.args.clone();
     let owner = pending.conversation.as_str().to_owned();
-    let feedback =
-        matches!(control, JobControl::Wait) && std::mem::take(&mut pending.feedback_before_wait);
+    let event_tx = batch.slot_event_tx.clone();
+    let controls = batch
+        .job_controls
+        .get_or_insert_with(|| super::batch::JobControls {
+            snapshot_waits: false,
+            completed: tokio::sync::watch::channel(None).0,
+        });
+    // A single blocking sibling would keep every snapshot from reaching the model.
+    if matches!(control, JobControl::Wait) {
+        controls.snapshot_waits |= std::mem::take(&mut pending.feedback_before_wait);
+    }
+    let controls = controls.clone();
     let skills = pending
         .skill_registry
         .as_ref()
         .map_or_else(Vec::new, |registry| registry.names().to_vec());
     tokio::spawn(async move {
         let result = super::runtime_tools::jobs::control(
-            session, owner, args, stop, control, skills, feedback,
+            session, owner, args, stop, control, skills, controls,
         )
         .await;
         let event = if result
@@ -431,125 +369,87 @@ pub(super) fn spawn_job_control(
     });
     ExecSlot {
         tool_call_id: queued.tool_call.id.clone(),
-        conversation: Some(pending.conversation.clone()),
+        conversation: pending.conversation.clone(),
         kind: ToolKind::Simple,
         workspace_access: WorkspaceAccess::Independent,
         label: queued.display_summary.clone(),
         cancel,
+        stop_source: None,
         job: None,
     }
 }
 
-pub(crate) struct RetainedOutputSpec {
-    pub(crate) dir: PathBuf,
-    pub(crate) id: String,
-    pub(crate) limits: crate::tool::builtin::run_command::output::OutputLimits,
-    pub(crate) access: crate::tool::builtin::run_command::ModelOutputAccess,
-    pub(crate) max_command_seconds: Option<std::num::NonZeroU32>,
-    pub(crate) max_command_memory_bytes: Option<std::num::NonZeroU64>,
-    pub(crate) retention: crate::session::runtime::OutputReservation,
+pub(super) struct RetainedOutputSpec {
+    pub(super) dir: PathBuf,
+    pub(super) id: String,
+    pub(super) limits: crate::tool::builtin::run_command::output::OutputLimits,
+    pub(super) access: crate::tool::builtin::run_command::ModelOutputAccess,
+    pub(super) max_command_seconds: Option<std::num::NonZeroU32>,
+    pub(super) max_command_memory_bytes: Option<std::num::NonZeroU64>,
+    pub(super) retention: crate::session::runtime::OutputReservation,
 }
 
-pub(crate) fn dispatch_tool_slot(args: SlotDispatchArgs) -> (ExecSlot, ToolKind) {
-    if args.tool_name == "run_command" {
-        let slot = spawn_command_slot(
-            args.tool_id,
-            args.conversation,
-            args.args,
-            args.summary,
-            args.workspace,
-            args.event_tx,
-            args.output,
-            args.capacity,
-            None,
-        );
-        (slot, ToolKind::Command { pid: None })
-    } else if args.tool_name == "fetch_url" {
-        (spawn_fetch_slot(args), ToolKind::Simple)
-    } else {
-        let slot = spawn_simple_slot(
-            args.tool_id,
-            args.conversation,
-            args.tool_name,
-            args.args,
-            args.summary,
-            args.workspace,
-            args.kuku_home,
-            args.prior_events,
-            args.event_tx,
-            args.config,
-            args.catalog,
-            args.events_path,
-            args.capacity,
-            args.workspace_access,
-            args.limits,
-            args.io_observer,
-        );
-        (slot, ToolKind::Simple)
+impl RetainedOutputSpec {
+    pub(super) fn command_capture(&self, script_host_bytes: Option<usize>) -> CommandCapture<'_> {
+        match script_host_bytes {
+            Some(bytes) => CommandCapture::script(&self.dir, &self.id, self.limits, bytes),
+            None => CommandCapture::model(&self.dir, &self.id, self.limits, self.access),
+        }
+        .with_process_limits(self.max_command_seconds, self.max_command_memory_bytes)
+    }
+
+    pub(super) fn keep_if_referenced(&mut self, result: &ToolResultEnvelope) {
+        if result
+            .structured
+            .as_ref()
+            .is_some_and(|facts| facts["output_ref"].is_object())
+        {
+            self.retention.keep();
+        }
     }
 }
 
-fn spawn_fetch_slot(args: SlotDispatchArgs) -> ExecSlot {
-    let SlotDispatchArgs {
-        output,
-        tool_id,
-        conversation,
-        args,
-        summary,
-        workspace,
-        event_tx,
-        capacity,
-        ..
-    } = args;
+pub(super) fn spawn_fetch_slot(
+    pending: &TurnState,
+    queued: &QueuedToolCall,
+    event_tx: mpsc::Sender<(String, SlotEvent)>,
+    mut output: RetainedOutputSpec,
+    capacity: crate::WorkspaceExecutionHost,
+) -> ExecSlot {
     let cancel = Arc::new(Notify::new());
     let fetch_cancel = cancel.clone();
-    let finished_id = tool_id.clone();
+    let id = queued.tool_call.id.clone();
+    let args = queued.tool_call.args.clone();
     tokio::spawn(async move {
-        let retention = output
-            .as_ref()
-            .map(|output| crate::tool::builtin::FetchRetention {
-                dir: &output.dir,
-                id: &output.id,
-                limits: output.limits,
-                access: output.access,
-            });
+        let retention = crate::tool::builtin::FetchRetention {
+            dir: &output.dir,
+            id: &output.id,
+            limits: output.limits,
+            access: output.access,
+        };
         let permit = tokio::select! {
             biased;
             _ = fetch_cancel.notified() => None,
             permit = capacity.operations().acquire_owned() => permit.ok(),
         };
         let result = if let Some(_permit) = permit {
-            crate::tool::builtin::fetch_url(&args, &workspace, retention, &fetch_cancel).await
+            crate::tool::builtin::fetch_url(&args, retention, &fetch_cancel).await
         } else {
             ToolResultEnvelope::cancelled("download cancelled before execution")
         };
-        if let Some(mut output) = output {
-            if result
-                .structured
-                .as_ref()
-                .is_some_and(|facts| facts["output_ref"].is_object())
-            {
-                output.retention.keep();
-            }
-        }
-        let _ = event_tx.send((finished_id, SlotEvent::Done(result))).await;
+        output.keep_if_referenced(&result);
+        let _ = event_tx.send((id, SlotEvent::Done(result))).await;
     });
     ExecSlot {
-        tool_call_id: tool_id,
-        conversation,
+        tool_call_id: queued.tool_call.id.clone(),
+        conversation: pending.conversation.clone(),
         kind: ToolKind::Simple,
         workspace_access: WorkspaceAccess::Independent,
-        label: summary,
+        label: queued.display_summary.clone(),
         cancel,
+        stop_source: None,
         job: None,
     }
-}
-
-fn cancelled_slot(summary: impl Into<String>) -> SlotEvent {
-    SlotEvent::Done(ToolResultEnvelope {
-        structured: None,
-        ..ToolResultEnvelope::cancelled(summary)
-    })
 }
 
 #[cfg(test)]
@@ -571,7 +471,7 @@ mod tests {
         .await;
         assert_eq!(outcome.status, "ok");
 
-        let _io = host.workspace_io().acquire_owned().await.unwrap();
+        let held = host.workspace_io().acquire_owned().await.unwrap();
         let outcome = run_workspace_io(
             host.workspace_io(),
             None,
@@ -584,6 +484,56 @@ mod tests {
         )
         .await;
         assert_eq!(outcome.summary, "workspace I/O queue timed out");
+
+        // The blocking pool receives only the part not spent waiting for capacity.
+        let limits = crate::WorkspaceIoLimits::default();
+        let wait = std::time::Duration::from_millis(20);
+        let (admitted, waited) = tokio::join!(
+            biased;
+            WorkspaceIo::acquire(host.workspace_io(), None, limits),
+            async {
+                let started = tokio::time::Instant::now();
+                tokio::time::sleep(wait).await;
+                let waited = started.elapsed();
+                drop(held);
+                waited
+            }
+        );
+        let budget = std::time::Duration::from_millis(limits.queue_timeout_ms.get());
+        assert!(admitted.unwrap().queue_remaining <= budget - waited);
+    }
+
+    #[tokio::test]
+    async fn file_worker_holds_capacity_until_it_confirms_a_timeout() {
+        let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+        let limits = crate::WorkspaceIoLimits {
+            file_timeout_ms: std::num::NonZeroU64::new(20).unwrap(),
+            ..Default::default()
+        };
+        let io = WorkspaceIo::acquire(capacity.clone(), None, limits)
+            .await
+            .unwrap();
+        let (at_boundary, reached) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let task = tokio::spawn(run_file_worker(
+            io,
+            None,
+            std::future::pending(),
+            limits,
+            move |cancelled| {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                assert!(cancelled());
+                at_boundary.send(()).unwrap();
+                held.recv_timeout(std::time::Duration::from_secs(3))
+                    .unwrap();
+                ToolResultEnvelope::cancelled("confirmed")
+            },
+        ));
+        reached.await.unwrap();
+        assert_eq!(0, capacity.available_permits());
+        release.send(()).unwrap();
+        assert_eq!("workspace I/O timed out", task.await.unwrap().summary);
+        assert_eq!(1, capacity.available_permits());
     }
 
     #[test]
@@ -629,7 +579,7 @@ mod tests {
     fn read_event(
         id: u64,
         dir: &std::path::Path,
-        conversation: Option<&str>,
+        conversation: &str,
         content: &str,
         start_line: usize,
     ) -> StoredEvent {
@@ -642,16 +592,12 @@ mod tests {
             payload: crate::event::EventPayload::ToolResult {
                 turn: 1,
                 ts: "ts".to_string(),
-                conversation: conversation.map(str::to_string),
+                conversation: conversation.to_owned(),
                 tool_call_id: format!("read_{id}"),
                 status: "ok".to_string(),
                 summary: "read".to_string(),
                 model_content: format!("{start_line}\t{raw_text}"),
                 truncated: false,
-                files_read: Vec::new(),
-                files_changed: Vec::new(),
-                commands_run: Vec::new(),
-                memory_changed: None,
                 structured: Some(serde_json::json!({
                     "kind": "file_content",
                     "canonical_path": canonical.to_string_lossy(),
@@ -668,10 +614,6 @@ mod tests {
         }
     }
 
-    fn test_config() -> std::sync::Arc<crate::config::Config> {
-        std::sync::Arc::new(crate::config::test_config())
-    }
-
     #[test]
     fn workspace_ordering_separates_reads_writes_and_independent_calls() {
         for tool_name in ["read_file", "stat_file", "find_files", "search_text"] {
@@ -681,13 +623,7 @@ mod tests {
                 "{tool_name}"
             );
         }
-        for tool_name in [
-            "edit_file",
-            "write_file",
-            "remember_memory",
-            "forget_memory",
-            "run_command",
-        ] {
+        for tool_name in ["edit_file", "write_file", "run_command"] {
             assert_eq!(
                 workspace_access(tool_name),
                 WorkspaceAccess::Exclusive,
@@ -704,14 +640,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn simple_slot_scopes_file_snapshot_to_active_conversation() {
+    async fn workspace_slot_rejects_tools_without_a_workspace_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let call = QueuedToolCall::new(
+            crate::query::types::ToolCall {
+                name: "unregistered".into(),
+                id: "unknown".into(),
+                args: serde_json::json!({}),
+                index: 0,
+            },
+            "unknown".into(),
+        );
+        spawn_workspace_slot(
+            &call,
+            event_tx,
+            WorkspaceSlot {
+                conversation: ConversationAddress::MAIN,
+                workspace: dir.path().to_owned(),
+                events_path: dir.path().join("events.jsonl"),
+                prior_events: Vec::new(),
+                capacity: crate::WorkspaceExecutionHost::default(),
+                limits: crate::RuntimeLimits::default(),
+                io_observer: None,
+            },
+        );
+        let (id, SlotEvent::Done(result)) = event_rx.recv().await.unwrap() else {
+            panic!("expected an error result");
+        };
+        assert_eq!(id, "unknown");
+        assert_eq!(result.status, "error");
+        assert_eq!(result.summary, "unknown tool");
+    }
+
+    #[tokio::test]
+    async fn workspace_slot_scopes_file_snapshot_to_active_conversation() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().canonicalize().unwrap();
         let path = workspace.join("visible.txt");
         let content = "alpha\nalpha\n";
         std::fs::write(&path, content).unwrap();
-        let main_read = read_event(1, dir.path(), None, content, 1);
-        let review_read = read_event(2, dir.path(), Some("review"), content, 2);
+        let main_read = read_event(1, dir.path(), "main", content, 1);
+        let review_read = read_event(2, dir.path(), "review", content, 2);
         let review = crate::conversation::address::ConversationAddress::parse("review").unwrap();
         let args = serde_json::json!({
             "path": "visible.txt",
@@ -721,24 +691,31 @@ mod tests {
         });
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(2);
 
-        spawn_simple_slot(
-            "edit_main_snapshot".to_string(),
-            Some(review.clone()),
-            "edit_file".to_string(),
-            args.clone(),
-            "edit".to_string(),
-            workspace.clone(),
-            dir.path().to_path_buf(),
-            vec![main_read.clone()],
-            event_tx.clone(),
-            test_config(),
-            crate::prompt::builtin_prompt_catalog(),
-            dir.path().join("events.jsonl"),
-            crate::WorkspaceExecutionHost::default(),
-            WorkspaceAccess::Exclusive,
-            crate::RuntimeLimits::default(),
-            None,
-        );
+        let spawn = |id: &str, prior_events| {
+            spawn_workspace_slot(
+                &QueuedToolCall::new(
+                    crate::query::types::ToolCall {
+                        id: id.into(),
+                        name: "edit_file".into(),
+                        args: args.clone(),
+                        index: 0,
+                    },
+                    "edit".into(),
+                ),
+                event_tx.clone(),
+                WorkspaceSlot {
+                    conversation: review.clone(),
+                    workspace: workspace.clone(),
+                    events_path: dir.path().join("events.jsonl"),
+                    prior_events,
+                    capacity: crate::WorkspaceExecutionHost::default(),
+                    limits: crate::RuntimeLimits::default(),
+                    io_observer: None,
+                },
+            )
+        };
+
+        spawn("edit_main_snapshot", vec![main_read.clone()]);
         let (_, denied) = event_rx.recv().await.unwrap();
         let SlotEvent::Done(result) = denied else {
             panic!("expected completed slot");
@@ -746,24 +723,7 @@ mod tests {
         assert_eq!("error", result.status);
         assert_eq!(content, std::fs::read_to_string(&path).unwrap());
 
-        spawn_simple_slot(
-            "edit_review_snapshot".to_string(),
-            Some(review),
-            "edit_file".to_string(),
-            args,
-            "edit".to_string(),
-            workspace,
-            dir.path().to_path_buf(),
-            vec![main_read, review_read],
-            event_tx,
-            test_config(),
-            crate::prompt::builtin_prompt_catalog(),
-            dir.path().join("events.jsonl"),
-            crate::WorkspaceExecutionHost::default(),
-            WorkspaceAccess::Exclusive,
-            crate::RuntimeLimits::default(),
-            None,
-        );
+        spawn("edit_review_snapshot", vec![main_read, review_read]);
         let (_, allowed) = event_rx.recv().await.unwrap();
         let SlotEvent::Done(result) = allowed else {
             panic!("expected completed slot");

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::HistoryEntry;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -23,6 +24,7 @@ pub(super) enum Compaction {
         summary_output_tokens: Option<u64>,
         messages: Option<u64>,
         summary: String,
+        catalog_changes: Option<String>,
     },
     Ended {
         elapsed_ms: Option<u64>,
@@ -59,6 +61,7 @@ impl Compaction {
                 summary_output_tokens: field("summary_output_tokens").as_u64(),
                 messages: field("checkpointed_messages").as_u64(),
                 summary: capped(entry.text.as_deref(), MAX_BODY_BYTES),
+                catalog_changes: super::catalog_changes(entry),
             },
             status @ ("failed" | "cancelled" | "interrupted") => Self::Ended {
                 elapsed_ms: field("elapsed_ms").as_u64(),
@@ -127,16 +130,21 @@ impl Compaction {
         elapsed_seconds: Option<u64>,
     ) -> Vec<Row> {
         let (title, color, body) = match self {
-            Self::Queued => ("Compaction queued", MUTED, Line::default()),
+            Self::Queued => (ui().history_queued(), MUTED, Line::default()),
             Self::Running { provider_limit, .. } => (
                 if *provider_limit {
-                    "Compacting context after provider limit"
+                    ui().history_limit()
                 } else {
-                    "Compacting context"
+                    ui().shell_compacting()
                 },
                 ACCENT,
                 elapsed_seconds.map_or_else(Line::default, |elapsed| {
-                    Row::metric("", elapsed.to_string(), "s elapsed", TranscriptTone::Value)
+                    Row::metric(
+                        "",
+                        elapsed.to_string(),
+                        ui().history_seconds(),
+                        TranscriptTone::Value,
+                    )
                 }),
             ),
             Self::Completed {
@@ -145,16 +153,25 @@ impl Compaction {
                 summary_output_tokens,
                 messages,
                 summary,
+                catalog_changes,
             } => {
                 let frame = CardFrame::timeline(width);
                 let width = frame.content_width();
-                let mut heading = Row::caption("Context compacted", "", ACCENT, width);
+                let mut heading = Row::caption(ui().history_compacted(), "", ACCENT, width);
                 let room = width - heading.line.width();
                 if let Some(elapsed) = elapsed_ms.filter(|_| room > 4) {
                     let timing = Row::metric(" · ", duration(elapsed), "s", TranscriptTone::Value);
                     heading.line.extend(Row::fit(timing, room).spans);
                 }
                 let mut rows = vec![heading];
+                if let Some(changes) = catalog_changes {
+                    rows.push(Row::caption(
+                        ui().history_catalog_changed(),
+                        changes,
+                        MUTED,
+                        width,
+                    ));
+                }
                 if let Some((before, after)) = input_tokens {
                     rows.push(context_tokens(*before, *after, width));
                 }
@@ -162,11 +179,15 @@ impl Compaction {
                     rows.push(summary_tokens(*tokens, width));
                 }
                 if let Some(count) = messages {
-                    let unit = if *count == 1 {
-                        " message summarized"
-                    } else {
-                        " messages summarized"
-                    };
+                    let t = ui();
+                    let unit = format!(
+                        " {}",
+                        if *count == 1 {
+                            t.history_summarized()
+                        } else {
+                            t.history_many_summarized()
+                        }
+                    );
                     rows.push(Row::plain(Row::fit(
                         Row::metric("", count.to_string(), unit, TranscriptTone::Value),
                         width,
@@ -192,9 +213,9 @@ impl Compaction {
                 let diagnostic = (!reason.is_empty()).then(|| single_line(reason));
                 let next = matches!(outcome, End::Failed).then(|| {
                     if *continues {
-                        "Continuing with previous context"
+                        ui().history_previous()
                     } else {
-                        "Retry with /compact retry"
+                        ui().history_retry_compact()
                     }
                     .to_owned()
                 });
@@ -205,15 +226,15 @@ impl Compaction {
                     body.push_span(Span::styled(text, TranscriptTone::Text.style()));
                 }
                 match outcome {
-                    End::Failed => ("Compaction failed", WARNING, body),
-                    End::Interrupted => ("Compaction interrupted", MUTED, body),
-                    End::Cancelled => ("Compaction cancelled", MUTED, body),
+                    End::Failed => (ui().history_compact_error(), WARNING, body),
+                    End::Interrupted => (ui().history_compact_interrupted(), MUTED, body),
+                    End::Cancelled => (ui().history_cancelled(), MUTED, body),
                 }
             }
             Self::Restored => (
-                "Context restored",
+                ui().history_restored(),
                 SUCCESS,
-                Line::from("Using the context from before the latest compaction."),
+                Line::from(ui().history_before()),
             ),
         };
         let frame = CardFrame::timeline(width);
@@ -238,11 +259,12 @@ fn context_tokens(before: u64, after: u64, width: usize) -> Row {
         line.push_span(Span::styled(arrow, muted));
         line.push_span(Span::styled(shorten(&after, room), usage));
         let room = width - line.width();
-        if let Some(unit) = [" input tokens", " tokens"]
+        let t = ui();
+        if let Some(unit) = [t.history_input(), t.history_tokens()]
             .into_iter()
-            .find(|unit| unit.len() <= room)
+            .find(|unit| unit.width() < room)
         {
-            line.push_span(Span::styled(unit, muted));
+            line.push_span(Span::styled(format!(" {unit}"), muted));
         }
     }
     Row::plain(line)
@@ -251,15 +273,17 @@ fn context_tokens(before: u64, after: u64, width: usize) -> Row {
 fn summary_tokens(tokens: u64, width: usize) -> Row {
     let count = shorten(&tokens.to_string(), width);
     let room = width - count.width();
-    let unit = [" output tokens", " tokens", ""]
+    let t = ui();
+    let unit = [t.history_output(), t.history_tokens()]
         .into_iter()
-        .find(|unit| unit.len() <= room)
+        .find(|unit| unit.width() < room)
+        .map(|unit| format!(" {unit}"))
         .unwrap_or_default();
-    let label = "Summary · ";
-    let label = if unit.len() + label.width() <= room {
+    let label = format!("{} · ", t.history_summary());
+    let label = if unit.width() + label.width() <= room {
         label
     } else {
-        ""
+        String::new()
     };
     Row::plain(Row::metric(label, count, unit, TranscriptTone::Value))
 }

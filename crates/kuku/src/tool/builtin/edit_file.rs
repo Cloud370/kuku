@@ -10,8 +10,8 @@ use crate::execution::{FileCommitState, FileMutationFacts, FileMutationKind};
 use crate::tool::ToolResultEnvelope;
 
 use super::common::{
-    ExecutorObservation, FileCancellation, FileScope, IoLimit, ResolvedPath, WriteEvidence,
-    WriteSnapshotLookup, append_text, content_hash, ensure_active, expected_version,
+    EditMatch, ExecutorObservation, FileCancellation, FileScope, IoLimit, ResolvedPath,
+    WriteEvidence, WriteSnapshotLookup, append_text, content_hash, ensure_active, expected_version,
     file_read_error, mutation_preview, plural, publish_file, read_file_as_utf8_bounded,
     require_version, resolve_path, snapshot_stale_error, text_matches,
 };
@@ -95,7 +95,7 @@ fn edit_file_with_evidence(
     }
     let content = match read_file_as_utf8_bounded(&resolved.path, text_bytes, cancelled) {
         Ok(content) => content,
-        Err(err) => return err,
+        Err(error) => return file_read_error(Path::new(&resolved.relative), error),
     };
     let current_hash = content_hash(content.as_bytes());
     if let Err(result) = require_version(&resolved.relative, expected, Some(&current_hash)) {
@@ -242,18 +242,20 @@ fn select_unique_replacement<'a>(
             "old_text is not unique; provide more context or read the intended occurrence",
         )
     };
+    let WriteSnapshotLookup::Found(snapshot) = evidence.find(&resolved.path, false, current_hash)
+    else {
+        return Err(ambiguous());
+    };
+    if snapshot.content_hash != current_hash {
+        return Err(ambiguous());
+    }
     let mut visible = None;
     for candidate in candidates {
         let text = &candidate.old_text;
-        let WriteSnapshotLookup::Found(snapshot) =
-            evidence.find(&resolved.path, false, Some(text), current_hash)
-        else {
-            continue;
-        };
-        if snapshot.content_hash != current_hash {
-            continue;
-        }
-        for offset in snapshot.visible_matches(content, text).take(2) {
+        for hit in snapshot.edit_matches(content, text).take(2) {
+            let EditMatch::Visible(offset) = hit else {
+                return Err(ambiguous());
+            };
             if visible.replace(replacement(offset, candidate)).is_some() {
                 return Err(ambiguous());
             }
@@ -275,7 +277,7 @@ fn require_full_snapshot(
     evidence: &WriteEvidence<'_>,
 ) -> Result<(), ToolResultEnvelope> {
     let relative = &resolved.relative;
-    match evidence.find(&resolved.path, true, None, current_hash) {
+    match evidence.find(&resolved.path, true, current_hash) {
         WriteSnapshotLookup::Found(snapshot) if snapshot.content_hash == current_hash => Ok(()),
         WriteSnapshotLookup::Found(snapshot) => {
             Err(snapshot_stale_error(relative, snapshot.event_id))
@@ -302,8 +304,11 @@ fn all_replacements<'a>(
     content: &'a str,
     candidates: &'a [EditTextCandidate<'_>],
 ) -> impl Iterator<Item = Replacement<'a>> {
-    let stream = |candidate: &'a EditTextCandidate<'_>| {
-        text_matches(content, &candidate.old_text, false)
+    let stream = move |candidate: &'a EditTextCandidate<'_>| {
+        // Only the merged stream can decide which matches overlap a chosen
+        // replacement. A rejected CRLF suffix must not hide a later LF match.
+        let overlapping = candidates.len() > 1 || candidate.old_text.starts_with('\n');
+        text_matches(content, &candidate.old_text, overlapping)
             .map(move |offset| replacement(offset, candidate))
     };
     let mut left = stream(&candidates[0]).peekable();

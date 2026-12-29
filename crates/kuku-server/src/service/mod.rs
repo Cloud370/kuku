@@ -11,7 +11,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -24,7 +24,7 @@ use axum::{Extension, Json, Router};
 use kuku_client::ServiceStatus;
 use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, watch};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
@@ -66,8 +66,6 @@ struct ServiceState {
     identity: Option<Identity>,
     config_source: Option<Arc<ConfigSource>>,
     browser: Option<BrowserAccess>,
-    admission: RwLock<()>,
-    draining: AtomicBool,
     stop: watch::Sender<bool>,
 }
 
@@ -83,8 +81,6 @@ impl ServiceState {
             identity,
             config_source,
             browser,
-            admission: RwLock::new(()),
-            draining: AtomicBool::new(false),
             stop: watch::channel(false).0,
         }
     }
@@ -98,9 +94,11 @@ impl ServiceState {
     }
 
     async fn close_on_signal(&self) {
-        let _admission = self.admission.write().await;
-        if !self.draining.swap(true, Ordering::AcqRel) {
-            if let Err(error) = self.run_manager().await.close_all().await {
+        let manager = self.run_manager().await;
+        let admission = manager.admission();
+        let _guard = admission.gate.write().await;
+        if !admission.draining.swap(true, Ordering::AcqRel) {
+            if let Err(error) = manager.close_all().await {
                 tracing::error!(%error, "session cleanup failed");
             }
         }
@@ -234,18 +232,16 @@ async fn admit(State(service): State<Arc<ServiceState>>, request: Request, next:
     ) {
         return next.run(request).await;
     }
-    let _admission = service.admission.read().await;
-    if service.draining.load(Ordering::Acquire) {
-        return failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "service_draining",
-            "the server is releasing Sessions before restart",
-        );
-    }
+    let manager = service.run_manager().await;
+    let _admission = match manager.admission().enter().await {
+        Ok(guard) => guard,
+        Err(error) => return error.into_response(),
+    };
     next.run(request).await
 }
 
 async fn status(State(service): State<Arc<ServiceState>>) -> Response {
+    let manager = service.run_manager().await;
     let loaded = service
         .config_source
         .as_ref()
@@ -264,8 +260,8 @@ async fn status(State(service): State<Arc<ServiceState>>) -> Response {
             .map(|source| source.path.to_string_lossy().into_owned()),
         config_sha256: loaded.as_ref().map(|config| config.sha256.clone()),
         config_default_model: loaded.map(|config| config.default_model.clone()),
-        busy: service.run_manager().await.active_run_ids(),
-        draining: service.draining.load(Ordering::Acquire),
+        busy: manager.active_run_ids(),
+        draining: manager.admission().draining.load(Ordering::Acquire),
     };
     (
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -302,28 +298,28 @@ async fn restart(
 }
 
 async fn close_for_restart(service: Arc<ServiceState>) -> Response {
-    let _admission = match service.admission.try_write() {
+    let manager = service.run_manager().await;
+    let admission = manager.admission();
+    let _guard = match admission.gate.try_write() {
         Ok(guard) => guard,
         Err(_)
-            if service.admission.try_read().is_ok()
-                && !service.draining.load(Ordering::Acquire) =>
+            if admission.gate.try_read().is_ok() && !admission.draining.load(Ordering::Acquire) =>
         {
-            return restart_busy(service.run_manager().await.active_run_ids());
+            return restart_busy(manager.active_run_ids());
         }
         // NOTE: Wait for a concurrent service shutdown to finish releasing its writers.
-        Err(_) => service.admission.write().await,
+        Err(_) => admission.gate.write().await,
     };
-    if service.draining.load(Ordering::Acquire) {
+    if admission.draining.load(Ordering::Acquire) {
         return StatusCode::ACCEPTED.into_response();
     }
-    let manager = service.run_manager().await;
     let busy = manager.active_run_ids();
     if !busy.is_empty() {
         return restart_busy(busy);
     }
-    service.draining.store(true, Ordering::Release);
+    admission.draining.store(true, Ordering::Release);
     if let Err(error) = manager.close_all().await {
-        service.draining.store(false, Ordering::Release);
+        admission.draining.store(false, Ordering::Release);
         tracing::error!(%error, "managed server could not release Sessions");
         return failure(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -443,14 +439,14 @@ mod tests {
 
     use arc_swap::ArcSwap;
     use kuku::config::{Config, ModelRef};
+    use kuku::{Session, SessionOptions};
     use tokio::sync::Mutex;
 
     use super::{ServiceState, close_for_restart};
     use crate::AppState;
     use crate::run_manager::RunManager;
 
-    #[tokio::test]
-    async fn restart_defers_while_a_session_command_holds_admission() {
+    fn test_service() -> Arc<ServiceState> {
         let config = Config {
             models: Default::default(),
             providers: Default::default(),
@@ -469,8 +465,14 @@ mod tests {
             managed_cli: None,
             authorizer: Arc::new(kuku::permission::TrustedLocal),
         });
-        let service = Arc::new(ServiceState::new(app, None, None, None));
-        let command = service.admission.read().await;
+        Arc::new(ServiceState::new(app, None, None, None))
+    }
+
+    #[tokio::test]
+    async fn restart_defers_while_a_session_command_holds_admission() {
+        let service = test_service();
+        let manager = service.run_manager().await;
+        let command = manager.admission().enter().await.unwrap();
         let mut restart = pin!(close_for_restart(service.clone()));
 
         let Poll::Ready(response) =
@@ -482,5 +484,37 @@ mod tests {
 
         drop(command);
         assert_eq!(202, close_for_restart(service).await.status());
+    }
+
+    #[tokio::test]
+    async fn a_cold_snapshot_cannot_restore_a_writer_after_shutdown() {
+        for restart in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let service = test_service();
+            let mut options = SessionOptions::new(
+                root.path(),
+                root.path().join("home"),
+                (**service.app.config.load()).clone(),
+            );
+            options.session_id = Some("late-snapshot".into());
+            let session = Session::open(options.clone()).await.unwrap();
+            let path = session.events_path().to_owned();
+            session.close().await.unwrap();
+
+            // The GET obtained the manager before reading the journal. Its
+            // decision to restore the writer arrives after shutdown won.
+            let manager = service.run_manager().await;
+            if restart {
+                assert_eq!(202, close_for_restart(service).await.status());
+            } else {
+                service.close_on_signal().await;
+            }
+            let Err(error) = manager.restore_session(&path, options).await else {
+                panic!("late snapshot reopened the Session");
+            };
+            assert_eq!(503, error.status);
+            assert_eq!("service_draining", error.code);
+            assert!(manager.open_session(&path).is_none());
+        }
     }
 }

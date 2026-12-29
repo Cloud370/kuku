@@ -7,13 +7,12 @@ use crate::display::util::truncate;
 fn build_registry(target: &ConnectionArgs) -> Result<AgentRegistry, Box<dyn std::error::Error>> {
     let workspace = target.workspace()?;
     let config_path = super::config_path(target)?;
-    let discovery_config = kuku::config::load_config(&config_path)
-        .ok()
-        .and_then(|f| f.discovery)
+    let discovery_config = kuku::config::load_config(&config_path)?
+        .discovery
         .unwrap_or_default();
     let registry = AgentRegistry::builder()
-        .builtins(&builtin_prompt_catalog())
-        .build_with_discovery(&workspace, &discovery_config)?
+        .builtins(&builtin_prompt_catalog())?
+        .build_with_discovery(&target.data_dir()?, &workspace, &discovery_config)?
         .build();
     Ok(registry)
 }
@@ -34,7 +33,7 @@ pub fn run(args: AgentsArgs, target: &ConnectionArgs) -> Result<(), Box<dyn std:
                     def.source.as_str(),
                     def.connection.as_deref().unwrap_or(""),
                     def.model.as_deref().unwrap_or(""),
-                    def.tool_profile.as_str(),
+                    def.tools.len(),
                     truncate(&def.description, 60),
                 );
             }
@@ -51,8 +50,10 @@ pub fn run(args: AgentsArgs, target: &ConnectionArgs) -> Result<(), Box<dyn std:
                 println!("connection:      {connection}");
                 println!("model:           {model}");
             }
-            println!("tool_profile:    {}", def.tool_profile.as_str());
-            println!("max_turns:       {}", def.max_turns);
+            println!("tools:           [{}]", def.tools.join(", "));
+            if !def.metadata.is_null() {
+                println!("metadata:        {}", def.metadata);
+            }
             println!("hash:            {}", def.hash);
             if let Some(ref path) = def.source_path {
                 println!("source_path:     {path}");

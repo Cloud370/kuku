@@ -1,3 +1,3 @@
 pub mod definition;
-pub(crate) mod loader;
+mod loader;
 pub mod registry;

@@ -1,22 +1,37 @@
-use super::helpers::{
-    append_turn_cancelled, append_turn_completed, append_turn_interrupted, display_summary,
-    now_timestamp,
-};
+use super::helpers::now_timestamp;
 use super::tool_response::{self, ToolResponseError, validate_tool_calls};
-use super::types::{PendingRun, PendingStep, QueuedToolCall, StreamingChunkState, UiEvent};
+use super::types::{ModelStreamState, StepOutcome, ToolCall, TurnState};
 use crate::error::Result;
-use crate::event::{EventPayload, EventStore, ModelStopReason};
+use crate::event::{EventPayload, ModelStopReason};
 use crate::log::{LogLevel, LogRecord, LogScope};
+use crate::provider::chunk::ProviderChunk;
 
-/// Maximum times a model.post_response hook can force-continue (exit code 2)
-/// before the loop is terminated, preventing token-budget exhaustion.
-const MAX_FORCE_CONTINUE: u64 = 3;
+pub(super) fn valid_stream_order(
+    chunk: &ProviderChunk,
+    started: bool,
+    stopped: bool,
+    ended: bool,
+) -> bool {
+    !ended
+        && match chunk {
+            ProviderChunk::StreamStart { .. } => !started && !stopped,
+            ProviderChunk::StreamUsage { .. }
+            | ProviderChunk::Report { .. }
+            | ProviderChunk::Replay { .. }
+            | ProviderChunk::ServerError { .. }
+            | ProviderChunk::StreamEnd => true,
+            _ => !stopped,
+        }
+}
 
-pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<PendingStep> {
+pub(super) async fn finish_streaming(
+    pending: &mut TurnState,
+    mut state: ModelStreamState,
+) -> Result<StepOutcome> {
+    drop(state.stream);
     state.model_permit.take();
-    let StreamingChunkState {
-        mut pending,
-        conversation,
+    let ModelStreamState {
+        retry_step,
         request_id,
         accumulated_text,
         accumulated_thinking,
@@ -31,7 +46,6 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
         stream_ended,
         mut usage,
         request_timing,
-        handoff_detector,
         thinking_duration_ms,
         provider_attempt,
         ..
@@ -41,7 +55,6 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
     pending.model_request_count += 1;
 
     let has_streamed_tool_calls = !tool_calls.is_empty();
-    let discarded_tool_calls = tool_calls.len() as u64;
     let has_streamed_tool_artifacts = has_streamed_tool_calls
         || !tool_arg_buffers.is_empty()
         || !tool_call_completions.is_empty()
@@ -55,6 +68,7 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
             &pending.admitted_tool_call_ids,
         )
     });
+    let valid_terminal = stream_ended && !terminal_stream_invalid;
     let declared_tool_use = matches!(stop_reason, Some(ModelStopReason::ToolUse));
     let tool_error = match (&validated_tool_calls, declared_tool_use) {
         (Some(Err(error)), _) => Some(*error),
@@ -63,7 +77,7 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
     };
     let argument_rejection = match tool_error {
         Some(ToolResponseError::InvalidArguments { index, problem })
-            if stream_ended && !terminal_stream_invalid && declared_tool_use =>
+            if valid_terminal && declared_tool_use =>
         {
             let tool = tool_calls
                 .iter()
@@ -71,7 +85,6 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
                 .and_then(|call| {
                     pending
                         .resolved
-                        .as_ref()?
                         .registry
                         .iter()
                         .find(|definition| definition.name == call.name)
@@ -85,18 +98,15 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
         }
         _ => None,
     };
-    let regenerate = argument_rejection.is_some() && tool_response::can_regenerate(&pending);
-    let final_stop_reason = tool_response::stop_reason(
-        stop_reason,
-        terminal_stream_invalid,
-        validated_tool_calls.as_ref(),
-    );
+    let retry_step = retry_step
+        .filter(|_| argument_rejection.is_some() && tool_response::can_regenerate(pending));
+    let final_stop_reason =
+        tool_response::stop_reason(stop_reason, !valid_terminal, validated_tool_calls.as_ref());
     let is_success = matches!(
         final_stop_reason,
         ModelStopReason::EndTurn | ModelStopReason::ToolUse
     );
-    let terminal_measured = stream_ended && !terminal_stream_invalid;
-    if pending.query.runtime_execution.is_some() && !terminal_measured {
+    if !valid_terminal {
         if let Some(usage) = &mut usage {
             usage.output_tokens = None;
         }
@@ -107,272 +117,168 @@ pub(super) async fn finish_streaming(mut state: StreamingChunkState) -> Result<P
         ts: now_timestamp()?,
         request_id: request_id.clone(),
         text: accumulated_text.clone(),
-        thinking: (!accumulated_thinking.is_empty()).then(|| accumulated_thinking.clone()),
-        stop_reason: Some(final_stop_reason.clone()),
+        thinking: (!accumulated_thinking.is_empty()).then_some(accumulated_thinking),
+        stop_reason: final_stop_reason.clone(),
         input_tokens_total: usage.as_ref().and_then(|usage| usage.input_tokens),
         output_tokens_total: usage.as_ref().and_then(|usage| usage.output_tokens),
     };
-    if let Some(execution) = pending.query.runtime_execution {
-        let timing = request_timing.filter(|_| terminal_measured);
-        let elapsed_us = timing.as_ref().and_then(|timing| timing.elapsed_us);
-        let generation_us = timing.and_then(|timing| timing.generation.elapsed_us());
-        let cost = accounting.cost(usage.as_ref().filter(|_| terminal_measured));
-        let measurement = EventPayload::Unknown(serde_json::json!({
-            "kind": "runtime.model_usage", "ts": now_timestamp()?,
-            "agent": pending.conversation.as_str(), "turn": pending.turn,
-            "request_id": request_id, "attempt": provider_attempt, "usage": usage, "elapsed_us": elapsed_us, "cost": cost,
-            "generation_us": generation_us,
-        }));
-        super::provider::runtime_session(&pending, execution)?.commit_model_facts(
-            pending.conversation.as_str(),
-            execution,
-            provider_replay
-                .into_iter()
-                .filter(|_| final_stop_reason != ModelStopReason::InvalidResponse)
-                .chain(argument_rejection)
-                .chain([measurement, response]),
-        )?;
+    let execution = pending.execution;
+    let session = pending.session.clone();
+    let timing = request_timing.filter(|_| is_success);
+    let elapsed_us = timing.as_ref().and_then(|timing| timing.elapsed_us);
+    let ttft_us = timing.and_then(|timing| timing.ttft_us);
+    let cost = accounting.cost(usage.as_ref().filter(|_| valid_terminal));
+    let measurement = EventPayload::Unknown(serde_json::json!({
+        "kind": "runtime.model_usage", "ts": now_timestamp()?,
+        "agent": pending.conversation.as_str(), "turn": pending.turn,
+        "request_id": request_id, "attempt": provider_attempt, "usage": usage, "elapsed_us": elapsed_us, "cost": cost,
+        "ttft_us": ttft_us, "thinking_duration_ms": thinking_duration_ms,
+    }));
+    let facts = provider_replay
+        .into_iter()
+        .filter(|_| final_stop_reason != ModelStopReason::InvalidResponse)
+        .chain(argument_rejection)
+        .chain([measurement, response]);
+    let proposed = is_success && !tool_calls.is_empty();
+    let batch = if proposed {
+        Some(super::batch::propose(
+            pending,
+            &request_id,
+            tool_calls,
+            super::batch::Origin::Model,
+            facts,
+        )?)
     } else {
-        EventStore::open(&pending.events_path)?.append(response)?;
-    }
+        drop(tool_calls);
+        session.commit_model_facts(pending.conversation.as_str(), execution, facts)?;
+        None
+    };
 
+    pending.unsettled_usage = None;
     if let Some(ref u) = usage {
         if let Err(error) = accumulate_usage(&mut pending.cumulative, u) {
-            append_turn_interrupted(
-                &pending.events_path,
-                &conversation,
-                pending.turn,
-                "usage_overflow",
-            )?;
             pending.flush_runtime_logs();
-            return Ok(PendingStep::Failed(error));
+            return Err(error);
         }
-        persist_runtime_model_usage_log(&mut pending, &request_id, u)?;
-    }
-
-    if matches!(final_stop_reason, ModelStopReason::Length) {
-        return super::recovery::schedule(
-            pending,
-            request_id,
-            discarded_tool_calls,
-            usage.as_ref(),
-        )
-        .await;
+        persist_runtime_model_usage_log(pending, &request_id, u)?;
     }
 
     if !is_success {
-        if regenerate {
-            return tool_response::regenerate(pending, &request_id);
+        if let Some(step) = retry_step {
+            drop((accumulated_text, accounting));
+            tool_response::record_regeneration(pending, &request_id)?;
+            return Box::pin(step.regenerate(pending)).await;
         }
         let diagnostic = tool_error
             .filter(|_| final_stop_reason == ModelStopReason::InvalidResponse)
             .map(ToolResponseError::message);
         let failure = super::provider::record_terminal_stop(
-            &mut pending,
+            pending,
             &request_id,
             provider_attempt,
             &final_stop_reason,
             diagnostic,
         )?;
-        return Ok(PendingStep::Failed(failure));
+        return Err(failure);
     }
 
     if !accumulated_text.trim().is_empty() {
         pending.feedback_before_wait = false;
     }
-    let has_tool_calls = !tool_calls.is_empty();
-    if has_tool_calls {
-        pending.tool_rounds += 1;
-    }
-
-    {
-        let mut store = EventStore::open(&pending.events_path)?;
-        if !pending.conversation.is_main() && !accumulated_text.is_empty() {
-            store.append(EventPayload::MessageAssistant {
-                ts: now_timestamp()?,
-                conversation: pending.conversation.as_str().to_string(),
-                turn: pending.turn,
-                message_id: request_id.clone(),
-                text: accumulated_text.clone(),
-            })?;
-        }
-
-        if let Some(detector) = handoff_detector {
-            if let Some(summary) = detector.finish() {
-                let trimmed = summary.trim().to_string();
-                let final_summary = if trimmed.is_empty() {
-                    EventStore::replay(&pending.events_path)?
-                        .iter()
-                        .rev()
-                        .find_map(|e| match &e.payload {
-                            EventPayload::MessageUser {
-                                conversation,
-                                text,
-                                source,
-                                delivery,
-                                ..
-                            } if conversation == pending.conversation.as_str() => {
-                                Some(crate::context::replay::render_input(
-                                    text,
-                                    source,
-                                    delivery.as_ref(),
-                                ))
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "handoff summary unavailable".to_string())
-                } else {
-                    trimmed
-                };
-                store.append(EventPayload::Handoff {
-                    turn: pending.turn,
-                    ts: now_timestamp()?,
-                    request_id: request_id.clone(),
-                    summary: final_summary,
-                    keep_turns: pending.handoff_keep_turns,
-                })?;
-            }
-        }
-
-        if let Some(ref plugin_reg) = pending.plugin_registry {
-            let hooks = plugin_reg.hooks_for(crate::plugin::HookEvent::ModelPostResponse);
-            if !hooks.is_empty() && super::tool_exec::runtime_hooks_allowed(&pending.query)? {
-                let input = crate::plugin::executor::HookInput {
-                    event: "model.post_response".into(),
-                    session_dir: pending
-                        .events_path
-                        .parent()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into(),
-                    extra: serde_json::json!({
-                        "text": &accumulated_text,
-                        "stop_reason": &final_stop_reason,
-                    }),
-                };
-                let sd = pending.events_path.parent().unwrap().to_path_buf();
-                let ws = pending.workspace.clone();
-                let results =
-                    crate::plugin::executor::execute_hooks(hooks, &input, &sd, &ws).await?;
-                for r in &results {
-                    if r.exit_code == 2 {
-                        pending.request_num += 1;
-                    }
-                    if let Some(ref ctx) = r.output.additional_context {
-                        pending.hook_context.push(ctx.clone());
-                    }
-                }
-                super::tool_exec::record_plugin_hooks(
-                    &pending.events_path,
-                    pending.turn,
-                    "model.post_response",
-                    &results,
-                )?;
-                if pending.force_continue_count < MAX_FORCE_CONTINUE
-                    && results.iter().any(|r| r.exit_code == 2)
-                {
-                    pending.force_continue_count += 1;
-                    if !pending.hook_context.is_empty() {
-                        pending.pending_events.push_back(UiEvent::TextDelta {
-                            text: String::new(),
-                        });
-                        drop(store);
-                        return super::provider::call_provider_step(pending).await;
-                    }
-                }
-            }
-        }
-
-        if !has_tool_calls {
-            drop(store);
-            // A text-only response can report progress before the requested work arrives.
-            // Keep the same turn and let Run wait with its cancellation state intact.
-            if let Some(execution) = pending.query.runtime_execution
-                && super::provider::runtime_session(&pending, execution)?
-                    .has_pending_delegations(conversation.as_str())?
-            {
-                pending.waiting_for_delegation = true;
-                return Ok(PendingStep::Pending {
-                    pending: Box::new(pending),
-                    slot: None,
-                    event: None,
-                });
-            }
-            append_turn_completed(&pending.events_path, &conversation, pending.turn)?;
-            pending.flush_runtime_logs();
-            let total_usage = Some(crate::provider::types::ProviderUsage {
-                input_tokens: pending.cumulative.input_tokens,
-                output_tokens: pending.cumulative.output_tokens,
-                cache_read_input_tokens: pending.cumulative.cache_read_input_tokens,
-                cache_creation_input_tokens: pending.cumulative.cache_creation_input_tokens,
-            });
-            return Ok(PendingStep::Done(
-                super::types::RunOutput {
-                    session_id: pending.session_id.clone(),
-                    conversation: conversation.clone(),
-                    text: accumulated_text,
-                    usage: total_usage.clone(),
-                    turn: pending.turn,
-                    model_request_count: pending.model_request_count,
-                    thinking_duration_ms: pending.thinking_duration_ms,
-                    tool_summary: super::types::ToolSummary {
-                        total_calls: pending.tool_calls,
-                        names: pending.tool_names.clone(),
-                        denied: pending.tool_denied,
-                        errors: pending.tool_errors,
-                        rounds: pending.tool_rounds,
-                    },
-                    plugin_registry: super::tool_exec::end_hook_registry(&pending)?,
-                    session_dir: pending.events_path.parent().unwrap().to_path_buf(),
-                    workspace: pending.workspace.clone(),
-                },
-                total_usage,
-                pending.turn,
-            ));
-        }
-
-        let ts = now_timestamp()?;
-        let facts = tool_calls.iter().map(|tool_call| EventPayload::ToolCall {
-            turn: pending.turn,
-            ts: ts.clone(),
-            conversation: Some(pending.conversation.as_str().to_string()),
-            tool_call_id: tool_call.id.clone(),
-            request_id: request_id.clone(),
-            index: tool_call.index,
-            tool: tool_call.name.clone(),
-            args: tool_call.args.clone(),
-        });
-        if let Some(execution) = pending.query.runtime_execution {
-            super::provider::runtime_session(&pending, execution)?.commit_model_facts(
-                pending.conversation.as_str(),
-                execution,
-                facts,
-            )?;
-        } else {
-            for fact in facts {
-                store.append(fact)?;
-            }
-        }
-    }
     pending.tool_argument_retries = 0;
-
-    for tool_call in tool_calls {
-        pending.admitted_tool_call_ids.insert(tool_call.id.clone());
-        let display = display_summary(&tool_call.name, &tool_call.args, None);
-        pending
-            .queued_tool_calls
-            .push_back(QueuedToolCall::new(tool_call, display));
+    if let Some(batch) = batch {
+        Ok(StepOutcome::Batch(batch))
+    } else {
+        decide(pending, Some(&accumulated_text)).await
     }
+}
 
-    Ok(PendingStep::Pending {
-        pending: Box::new(pending),
-        slot: None,
-        event: None,
+pub(super) async fn decide(
+    pending: &mut TurnState,
+    candidate: Option<&str>,
+) -> Result<StepOutcome> {
+    use crate::session::runtime::TextBoundary;
+    use crate::{Action, Turn};
+
+    let execution = pending.execution;
+    let session = pending.session.clone();
+    let address = pending.conversation.as_str();
+    let view = Turn::new(&session, address, execution, pending.turn, candidate);
+    let action = session.decide_with(address, |h| h.next(&view))?;
+    let skills = pending
+        .skill_registry
+        .as_ref()
+        .map_or(&[][..], |registry| registry.names());
+    let admission = match action {
+        Action::Model => return Box::pin(super::provider::call_provider_step(pending)).await,
+        Action::Deliver(text) => {
+            match session.text_boundary(address, execution, pending.turn, skills)? {
+                TextBoundary::Finish => return Ok(deliver(pending, text)),
+                TextBoundary::Wait(input) => input,
+            }
+        }
+        Action::WaitFor(request) => {
+            session.wait_for_delegation(address, execution, pending.turn, request, skills)?
+        }
+        Action::Delegate { to, task, values } => {
+            if super::run::find_tool_definition(pending, "delegate").is_none() {
+                return Err(crate::Error::InvalidArgument(
+                    "delegate is not granted to this Agent".into(),
+                ));
+            }
+            let id = format!(
+                "harness_{}_{}",
+                pending.turn,
+                pending.admitted_tool_call_ids.len()
+            );
+            if pending.admitted_tool_call_ids.contains(&id) {
+                return Err(crate::Error::InvalidEventStream(
+                    "delegation call ID already in use".into(),
+                ));
+            }
+            let mut args = serde_json::json!({"to":to,"task":task});
+            if !values.is_empty() {
+                args["values"] = serde_json::to_value(values)?;
+            }
+            let call = ToolCall {
+                id: id.clone(),
+                index: 0,
+                name: "delegate".into(),
+                args,
+            };
+            let batch =
+                super::batch::propose(pending, &id, vec![call], super::batch::Origin::Harness, [])?;
+            return Ok(StepOutcome::Batch(batch));
+        }
+    };
+    if let Some(input) = admission {
+        pending.admitted(input);
+        Ok(StepOutcome::Ready)
+    } else {
+        pending.flush_runtime_logs();
+        Ok(StepOutcome::Paused)
+    }
+}
+
+fn deliver(pending: &mut TurnState, text: String) -> StepOutcome {
+    pending.flush_runtime_logs();
+    if let Some(cursor) = pending.context_cursor.take() {
+        pending.session.inner.remember_context(pending.turn, cursor);
+    }
+    StepOutcome::Done(super::types::TurnOutput {
+        session_id: pending.session_id.clone(),
+        conversation: pending.conversation.clone(),
+        text,
+        usage: Some(std::mem::take(&mut pending.cumulative)),
+        turn: pending.turn,
+        model_request_count: pending.model_request_count,
+        thinking_duration_ms: pending.thinking_duration_ms,
+        tool_summary: std::mem::take(&mut pending.tools),
     })
 }
 
 fn persist_runtime_model_usage_log(
-    pending: &mut PendingRun,
+    pending: &mut TurnState,
     request_id: &str,
     usage: &crate::provider::types::ProviderUsage,
 ) -> Result<()> {
@@ -428,74 +334,7 @@ fn add_usage_total(total: &mut Option<u64>, value: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn advance_pending(
-    mut pending: PendingRun,
-    slot_event_tx: tokio::sync::mpsc::Sender<(String, super::types::SlotEvent)>,
-    active_slot_count: usize,
-) -> Result<PendingStep> {
-    let is_cancelled = {
-        let notified = pending.cancel_token.notified();
-        tokio::pin!(notified);
-        notified.enable()
-    };
-    if is_cancelled {
-        return cancellation_step(pending);
-    }
-
-    // Drain pending_events from previous inline executions (deny/blocked/skill)
-    if let Some(event) = pending.pending_events.pop_front() {
-        return Ok(PendingStep::Pending {
-            pending: Box::new(pending),
-            slot: None,
-            event: Some(event),
-        });
-    }
-
-    if let Some(error) = pending.pending_error.take() {
-        pending.flush_runtime_logs();
-        return Ok(PendingStep::Failed(error));
-    }
-
-    if let Some(queued) = pending.queued_tool_calls.pop_front() {
-        return super::runtime_tools::advance(pending, queued, slot_event_tx, active_slot_count)
-            .await;
-    }
-
-    if pending.query.runtime.is_some() && super::runtime_tools::should_yield(&pending)? {
-        return super::runtime_tools::yield_step(pending);
-    }
-    super::provider::call_provider_step(pending).await
-}
-
-pub(super) fn cancellation_step(mut pending: PendingRun) -> Result<PendingStep> {
-    append_turn_cancelled(
-        &pending.events_path,
-        &pending.conversation,
-        pending.turn,
-        "user_cancelled",
-    )?;
+pub(super) fn cancellation_step(pending: &mut TurnState) -> Result<StepOutcome> {
     pending.flush_runtime_logs();
-    Ok(PendingStep::Done(
-        super::types::RunOutput {
-            session_id: pending.session_id.clone(),
-            conversation: pending.conversation.clone(),
-            text: String::new(),
-            usage: None,
-            turn: pending.turn,
-            model_request_count: pending.model_request_count,
-            thinking_duration_ms: pending.thinking_duration_ms,
-            tool_summary: super::types::ToolSummary {
-                total_calls: pending.tool_calls,
-                names: pending.tool_names.clone(),
-                denied: pending.tool_denied,
-                errors: pending.tool_errors,
-                rounds: pending.tool_rounds,
-            },
-            plugin_registry: super::tool_exec::end_hook_registry(&pending)?,
-            session_dir: pending.events_path.parent().unwrap().to_path_buf(),
-            workspace: pending.workspace.clone(),
-        },
-        None,
-        pending.turn,
-    ))
+    Ok(StepOutcome::Cancelled)
 }

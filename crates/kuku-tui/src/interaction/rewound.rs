@@ -1,4 +1,5 @@
 use crate::app::App;
+use crate::i18n::ui;
 use crate::jobs::{Job, Selection};
 use crate::transcript::{RewindGroupAction, RewindGroupRequest};
 
@@ -34,7 +35,7 @@ impl App {
         action: RewindGroupAction,
     ) -> bool {
         if selection != self.selection() {
-            self.problem("Selected rewind group is no longer available");
+            self.problem(ui().actions_group_gone());
             return false;
         }
         let available = self
@@ -49,7 +50,7 @@ impl App {
                 RewindGroupAction::Retry => choice.can_retry,
             });
         if !available {
-            self.problem("Selected rewind group action is no longer available");
+            self.problem(ui().actions_action_gone());
             return false;
         }
         self.activate_readonly_rewind_group(rewind_event_id, action)

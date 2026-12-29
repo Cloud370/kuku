@@ -1,15 +1,47 @@
+use crate::i18n::ui;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use kuku_client::{Action, Error, InputSource, MessageDraft, Target};
 use ratatui::style::Style;
 
 use crate::app::{App, KeyboardFocus, PendingStage, QueueAction};
+use crate::contextual::ContextControl;
 use crate::jobs::{Job, Selection};
 use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap_bounded};
 use crate::menu::PromptKind;
+use crate::selection::RequestAction;
 use crate::text::{shorten, single_line};
 
 impl App {
+    pub(crate) fn open_current_request(&mut self) -> bool {
+        if self.modal.is_some() {
+            return false;
+        }
+        if let Some(id) = self
+            .pane()
+            .pending_request_id()
+            .filter(|id| !self.request_reply_pending(&self.active, id))
+            .map(str::to_owned)
+        {
+            return self.focus_context_control(ContextControl::Request {
+                target: self.selection().target,
+                request_id: id,
+            });
+        }
+        if let Some((target, id)) = self.first_approval(true) {
+            return self.open_approval_for(&target, &id);
+        }
+        let Some(question) = self
+            .question_list()
+            .into_iter()
+            .find(|request| request.agent == self.active.agent)
+        else {
+            return false;
+        };
+        let id = question.id.clone();
+        self.answer_question(&self.selection().target, &id)
+    }
+
     pub(super) fn inline_key(&mut self, key: KeyEvent) -> bool {
         match self.pane().keyboard_focus {
             KeyboardFocus::Queue => self.queue_key(key),
@@ -35,66 +67,47 @@ impl App {
             pane.selected_queue_input = Some(id);
             pane.keyboard_focus = KeyboardFocus::Queue;
         } else {
-            self.problem("Selected input is no longer queued");
+            self.problem(ui().shell_queue_gone());
         }
-    }
-
-    pub(crate) fn focus_request(&mut self) {
-        let Some(id) = self.pending_request_id() else {
-            self.problem(if self.pane().request_state_unconfirmed() {
-                "Request state is unconfirmed · Ctrl+R to reconnect"
-            } else {
-                "No request is waiting for this Agent"
-            });
-            return;
-        };
-        self.activate_request_id(self.selection().target, id);
     }
 
     pub(crate) fn activate_request_id(&mut self, target: Target, request_id: String) -> bool {
-        if self.selection().target != target
-            || self.pending_request_id().as_deref() != Some(request_id.as_str())
+        if self
+            .question_list()
+            .iter()
+            .any(|request| request.id == request_id)
         {
-            self.problem("This request is no longer waiting for this Agent");
+            return self.answer_question(&target, &request_id);
+        }
+        self.focus_permission(target, request_id, None)
+    }
+
+    pub(super) fn focus_permission(
+        &mut self,
+        target: Target,
+        request_id: String,
+        choice: Option<bool>,
+    ) -> bool {
+        if self.selection().target != target
+            || self.pane().pending_request_id() != Some(request_id.as_str())
+        {
+            self.problem(ui().actions_gone());
             return false;
         }
         if self.request_reply_pending(&self.active, &request_id) {
-            self.problem("A reply to this request is already pending");
-            return false;
-        }
-        if self.open_approval(&request_id) {
-            return true;
-        }
-        if !self.focus_request_id(target, request_id.clone()) {
-            return false;
-        }
-        if self
-            .pane()
-            .question()
-            .is_some_and(|request| request.id == request_id)
-        {
-            self.answer_question();
-        }
-        true
-    }
-
-    pub(crate) fn focus_request_id(&mut self, target: Target, request_id: String) -> bool {
-        let current = self.pending_request_id();
-        if self.selection().target != target || current.as_deref() != Some(request_id.as_str()) {
-            self.problem("This request is no longer waiting for this Agent");
+            self.problem(ui().app_answer_pending());
             return false;
         }
         let pane = self.pane_mut();
-        pane.focused_request = Some(request_id);
-        pane.permission_choice = None;
+        if choice.is_some() || pane.focused_permission_id() != Some(request_id.as_str()) {
+            pane.permission_choice = choice;
+        }
+        pane.focused_request = Some(request_id.clone());
         pane.request_scroll = 0;
         pane.selected_queue_input = None;
         pane.keyboard_focus = KeyboardFocus::Request;
+        self.open_approval(&request_id);
         true
-    }
-
-    fn pending_request_id(&self) -> Option<String> {
-        self.pane().pending_request_id().map(str::to_owned)
     }
 
     fn queue_key(&mut self, key: KeyEvent) -> bool {
@@ -113,7 +126,7 @@ impl App {
                     ids[next as usize].clone()
                 });
             if current.is_some_and(|id| !ids.contains(id)) {
-                self.problem("Selected input is no longer queued");
+                self.problem(ui().shell_queue_gone());
                 return true;
             }
             if let Some(id) = next {
@@ -145,31 +158,21 @@ impl App {
     }
 
     fn request_key(&mut self, key: KeyEvent) -> bool {
-        let focused = self.pane().focused_request.clone();
-        let current = self.pending_request_id();
-        if focused.is_none() || focused != current {
+        if Shortcut::ENTER.matches(key) {
+            self.wait_for_enter_release = true;
+        }
+        let Some(focused) = self.pane().focused_permission_id() else {
             self.pane_mut().keyboard_focus = KeyboardFocus::Composer;
-            self.problem("This request is no longer waiting for this Agent");
+            self.problem(ui().actions_gone());
             return true;
-        }
-        if self.pane().question().is_some() {
-            if Shortcut::ENTER.matches(key) {
-                self.answer_question();
-            }
-            return true;
-        }
-        if key.code == KeyCode::PageUp {
-            let page = self.pane().request_detail_page_size.max(1);
-            let end = self.request_scroll_end(page);
-            let pane = self.pane_mut();
-            pane.request_scroll = pane.request_scroll.saturating_sub(page).min(end);
-            return true;
-        }
-        if key.code == KeyCode::PageDown {
-            let page = self.pane().request_detail_page_size.max(1);
-            let end = self.request_scroll_end(page);
-            let pane = self.pane_mut();
-            pane.request_scroll = pane.request_scroll.saturating_add(page).min(end);
+        };
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = self.pane().request_detail_page_size.max(1) as isize;
+            self.scroll_permission(if key.code == KeyCode::PageUp {
+                -page
+            } else {
+                page
+            });
             return true;
         }
         if Shortcut::UP.matches(key) || Shortcut::DOWN.matches(key) {
@@ -186,7 +189,14 @@ impl App {
             let Some(allow) = self.pane().permission_choice else {
                 return true;
             };
-            let request_id = focused.expect("validated request");
+            if !self.approval_choice_visible(
+                &self.active,
+                focused,
+                RequestAction::Permission(allow),
+            ) {
+                return true;
+            }
+            let request_id = focused.to_owned();
             self.issue(
                 self.active.clone(),
                 Action::ReplyPermission { request_id, allow },
@@ -196,22 +206,21 @@ impl App {
         true
     }
 
-    fn request_scroll_end(&self, page: usize) -> usize {
+    pub(super) fn scroll_permission(&mut self, amount: isize) {
         let Some(request) = self.pane().permission() else {
-            return 0;
+            return;
         };
-        let details = format!(
-            "Summary: {}\nCandidate:\n{}",
-            single_line(&request.summary),
-            request.candidate
-        );
+        let page = self.pane().request_detail_page_size.max(1);
+        let offset = self.pane().request_scroll.saturating_add_signed(amount);
+        let details =
+            ui().actions_summary(single_line(&request.summary), request.candidate.as_str());
         let total = wrap_bounded(
             render_literal(&details, Style::default()),
             usize::from(self.request_area.width).max(1),
-            usize::MAX,
+            offset.saturating_add(page),
         )
         .len();
-        total.saturating_sub(page)
+        self.pane_mut().request_scroll = offset.min(total.saturating_sub(page));
     }
 
     pub(crate) fn queue_mutation_pending(&self, input_id: &str) -> bool {
@@ -235,11 +244,11 @@ impl App {
             .listed_queued_input(&input_id)
             .map(|entry| entry.input.clone())
         else {
-            self.problem("Selected input is no longer queued");
+            self.problem(ui().shell_queue_gone());
             return;
         };
         if self.queue_mutation_pending(&input_id) {
-            self.problem("A change to this queued input is already pending");
+            self.problem(ui().app_change_pending());
             return;
         }
         if !self.require_service() {
@@ -249,24 +258,24 @@ impl App {
             InputSource::User => {}
             source if kuku_client::can_withdraw_input(source) => {
                 let preview = shorten(&single_line(&input.text), 140);
-                let source = crate::text::input_label(&input.source, "You");
+                let source = crate::text::input_label(&input.source, ui().shell_you());
                 let impact = if matches!(input.source, InputSource::Delegation { .. }) {
-                    "The task will be removed and the sender notified."
+                    ui().actions_withdraw_task()
                 } else {
-                    "The message will not be delivered."
+                    ui().actions_withdraw_message()
                 };
                 self.prompt(
                     PromptKind::WithdrawAgentInput {
                         selection: self.selection(),
                         input_command_id: input_id,
                     },
-                    "Withdraw queued Agent message?",
+                    ui().actions_withdraw(),
                     format!("{source}\n{impact}\n\n{preview}"),
                 );
                 return;
             }
             _ => {
-                self.problem("This input cannot be withdrawn");
+                self.problem(ui().actions_cannot_withdraw());
                 return;
             }
         }
@@ -292,9 +301,9 @@ impl App {
                     && kuku_client::can_withdraw_input(&entry.input.source)
             })
         {
-            self.problem("Selected Agent message is no longer queued");
+            self.problem(ui().actions_agent_gone());
         } else if self.queue_mutation_pending(&input_id) {
-            self.problem("A change to this queued input is already pending");
+            self.problem(ui().app_change_pending());
         } else if self.require_service() {
             self.issue_withdrawal(input_id, None);
         }
@@ -306,7 +315,7 @@ impl App {
             .insert((selection.target.clone(), input_id.clone()));
         self.effects
             .push(Job::QueuedDraft(selection, input_id, action));
-        self.confirmation("Reading queued attachments…");
+        self.confirmation(ui().actions_attachments());
     }
 
     pub(crate) fn queued_draft_loaded(
@@ -332,7 +341,7 @@ impl App {
                 QueueAction::Edit => {}
             },
             Ok(_) => {}
-            Err(error) => self.problem(format!("Could not read queued attachments · {error}")),
+            Err(error) => self.problem(ui().actions_attachments_failed(error.to_string())),
         }
     }
 

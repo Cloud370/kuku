@@ -137,7 +137,7 @@ async fn concurrent_configuration_between_boundary_and_snapshot_reopens_on_new_r
     assert_eq!(2, segments_after.len());
     assert_eq!(
         "route-b",
-        segments_after[1]["route_selectors"]["query_connection"]
+        segments_after[1]["route_selectors"]["connection"]
     );
     assert_eq!("configuration", segments_after[1]["reason"]);
     assert!(

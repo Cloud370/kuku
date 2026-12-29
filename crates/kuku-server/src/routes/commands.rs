@@ -133,13 +133,14 @@ fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<
                 return super::workspaces::resolve_workspace(prompts_dir).map(Some);
             }
         }
-        Command::Configure { config } | Command::CreateAgent { config } => {
+        Command::Configure { config } | Command::CreateAgent { config, .. } => {
             validate_agent_workspace(workspace, config)?;
         }
         Command::ReplaceQueued {
             input_command_id,
             text,
             image_markers,
+            ..
         } => {
             validate_command_id(input_command_id)?;
             if image_markers.len() > kuku::execution::MAX_INPUT_IMAGES {
@@ -152,12 +153,14 @@ fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<
                 ));
             }
         }
-        Command::ReplyQuestion { .. }
+        Command::RenameAgent { .. }
+        | Command::ReplyQuestion { .. }
         | Command::ReplyPermission { .. }
         | Command::Withdraw { .. }
         | Command::RewindMessage { .. }
         | Command::HistoryJump { .. }
         | Command::SetContextLimit { .. }
+        | Command::Memory { .. }
         | Command::Compact
         | Command::RestoreContext
         | Command::ReviewJobCleanup { .. }

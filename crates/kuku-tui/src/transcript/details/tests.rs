@@ -73,6 +73,10 @@ fn collapse_auto_group(transcript: &mut Transcript) {
     assert!(transcript.toggle_detail(&key));
 }
 
+fn agent_page(entries: Value) -> Value {
+    json!({"agents":entries, "has_more":false, "next_after":null})
+}
+
 fn delegation_journal() -> Journal {
     let mut journal = Journal::default();
     journal.tool(
@@ -83,7 +87,7 @@ fn delegation_journal() -> Journal {
     journal.tool(
         "list_agents",
         json!({}),
-        json!({"status":"ok","summary":"session operation committed","structured":[{"address":"writer","status":"running"}]}),
+        json!({"status":"ok","summary":"session operation committed","structured":agent_page(json!([{"address":"writer","status":"running"}]))}),
     );
     journal
 }
@@ -97,7 +101,6 @@ fn delegation_transcript() -> Transcript {
 fn delegation_action(transcript: &Transcript, tool_name: &str) -> DetailKey {
     let entry = transcript
         .message_entries("main")
-        .into_iter()
         .find(|entry| entry.label.contains(tool_name))
         .unwrap();
     transcript
@@ -164,8 +167,8 @@ fn mixed_twenty_four_tools_compact_by_operation_and_remain_individually_inspecta
     journal.tool("read_file", json!({"path":"missing.txt"}), json!({"status":"error","summary":"File is missing","model_content":"No such file: missing.txt"}));
     journal.tool(
         "ask_user",
-        json!({"question":"Continue?"}),
-        json!({"status":"ok","summary":"session operation committed"}),
+        json!({"question":"Continue?","options":["Yes","No"],"required":true}),
+        json!({"status":"ok","summary":"question submitted"}),
     );
     journal.push(
         7,
@@ -251,7 +254,6 @@ fn first_tool_message_opens_its_details_instead_of_its_group_heading() {
         .expect("group heading is visible");
     let first_tool = transcript
         .message_entries("main")
-        .into_iter()
         .find(|entry| entry.detail.contains("first.txt"))
         .expect("first tool message is available");
     let action = transcript
@@ -362,7 +364,7 @@ fn an_agent_listing_keeps_its_row_and_surface_when_it_finishes() {
         json!({
             "type":"tool_result", "tool_call_id":"check", "status":"ok",
             "summary":"session operation committed",
-            "structured":[{"address":"v4flash-tester","status":"idle"}]
+            "structured":agent_page(json!([{"address":"v4flash-tester","status":"idle"}]))
         }),
     );
     let result = journal.0.pop().unwrap();
@@ -415,7 +417,10 @@ fn delegation_groups_only_its_own_checks_and_keeps_the_result_separate_from_hist
         json!({"type":"assistant","reasoning_preview":"Planning the next step","text":""});
     let snapshot =
         json!([{"address":"main","status":"running"},{"address":"writer","status":"running"}]);
-    let check = |entries: Value| json!({"status":"ok","summary":"session operation committed","structured":entries,"model_content":entries.to_string()});
+    let check = |entries: Value| {
+        let page = agent_page(entries);
+        json!({"status":"ok","summary":"session operation committed","structured":page,"model_content":page.to_string()})
+    };
     journal.push(7, "main", thought.clone());
     journal.tool(
         "delegate",
@@ -558,26 +563,26 @@ fn missing_read_has_one_default_diagnostic_and_keeps_originals_in_its_details() 
 #[test]
 fn agent_listings_show_recorded_status_and_preserve_the_original_result() {
     let mut journal = Journal::default();
-    let sample = json!([
+    let sample = agent_page(json!([
         {"address":"main","status":"running"},
-        {"address":"reviewer","status":"idle","reply_available":true},
-    ]);
+        {"address":"reviewer","status":"idle"},
+    ]));
     let source = sample.to_string();
     for _ in 0..3 {
         journal.tool("list_agents", json!({}), json!({"status":"ok", "summary":"session operation committed", "structured":sample, "model_content":source}));
     }
-    let waiting = json!([
+    let waiting = agent_page(json!([
         {"address":"main","status":"running"},
         {"address":"reviewer","status":"waiting","needs_approval":true,"pending_inputs":1},
         {"address":"audit","status":"idle","last_error":"Stopped with an error"},
         {"address":"another","status":"idle"},
-    ]);
+    ]));
     journal.tool("list_agents", json!({}), json!({"status":"ok", "summary":"session operation committed", "structured":waiting, "model_content":waiting.to_string()}));
     let mut split_page = Transcript::default();
     split_page.apply(journal.0[1].clone(), None);
     let without_call = text(&split_page.project(90, 10));
     assert!(without_call.contains("2 agents"));
-    assert!(!without_call.contains("reply_available"));
+    assert!(!without_call.contains("next_after"));
 
     let mut transcript = journal.load();
     let view = transcript.project(108, 28);
@@ -585,7 +590,7 @@ fn agent_listings_show_recorded_status_and_preserve_the_original_result() {
     for term in [
         "List Agents ×3",
         "2 agents",
-        "reviewer (Idle, reply available)",
+        "reviewer (Idle)",
         "4 agents · 2 need attention",
         "reviewer (Waiting for approval, 1 queued)",
         "audit (Last run failed)",
@@ -593,7 +598,7 @@ fn agent_listings_show_recorded_status_and_preserve_the_original_result() {
     ] {
         assert!(compact.contains(term), "missing {term}\n{compact}");
     }
-    assert!(!compact.contains("reply_available") && !compact.contains("preset"));
+    assert!(!compact.contains("next_after") && !compact.contains("preset"));
     let row = line(&view, "List Agents ×3");
     assert!(card_text(&view.lines[row].to_string()).starts_with("List Agents ×3"));
     let group = transcript.detail_at(row).unwrap().clone();
@@ -605,8 +610,33 @@ fn agent_listings_show_recorded_status_and_preserve_the_original_result() {
         .clone();
     assert!(transcript.toggle_detail(&member));
     let detail = text(&transcript.project(108, 28));
-    assert!(detail.contains("Raw result") && detail.contains("reply_available"));
+    assert!(detail.contains("Raw result") && detail.contains("next_after"));
     assert_eq!(source, transcript.tools()[1].details);
+}
+
+#[test]
+fn agent_listing_distinguishes_pending_questions_from_suspended_work() {
+    let mut journal = Journal::default();
+    let page = agent_page(json!([
+        {"address":"main","status":"running"},
+        {"address":"worker","status":"running","needs_reply":true},
+        {"address":"reviewer","status":"waiting","needs_reply":true},
+        {"address":"writer","status":"waiting","needs_approval":true,"needs_reply":true}
+    ]));
+    journal.tool(
+        "list_agents",
+        json!({}),
+        json!({"status":"ok","summary":"session operation committed","structured":page}),
+    );
+    let view = text(&journal.load().project(160, 12));
+    for term in [
+        "4 agents · 3 need attention",
+        "worker (Running, Question pending)",
+        "reviewer (Waiting for reply)",
+        "writer (Waiting for approval)",
+    ] {
+        assert!(view.contains(term), "missing {term}\n{view}");
+    }
 }
 
 #[test]
@@ -619,7 +649,7 @@ fn an_open_listing_group_reads_each_agent_check_once() {
             json!({
                 "status":"ok",
                 "summary":"session operation committed",
-                "structured":[{"address":name,"status":"idle","reply_available":true}]
+                "structured":agent_page(json!([{"address":name,"status":"idle"}]))
             }),
         );
     }
@@ -630,14 +660,14 @@ fn an_open_listing_group_reads_each_agent_check_once() {
         .detail_at(line(&view, "List Agents ×2"))
         .unwrap()
         .clone();
-    let last_result = "tester-b (Idle, reply available)";
+    let last_result = "tester-b (Idle)";
     assert_eq!(1, text(&view).matches(last_result).count());
-    assert!(text(&view).contains("Agent · tester-b (Idle, reply available)"));
+    assert!(text(&view).contains("Agent · tester-b (Idle)"));
     assert!(transcript.toggle_detail(&key));
     let opened = text(&transcript.project(95, 24));
     assert_eq!(1, opened.matches(last_result).count());
-    assert!(opened.contains("Agent check · tester-a (Idle, reply available)"));
-    assert!(opened.contains("Agent check · tester-b (Idle, reply available)"));
+    assert!(opened.contains("Agent check · tester-a (Idle)"));
+    assert!(opened.contains("Agent check · tester-b (Idle)"));
     assert!(!opened.contains("Agent · tester-b"));
 }
 
@@ -647,7 +677,7 @@ fn mixed_inspection_results_keep_the_same_heading_when_opened() {
     journal.tool(
         "list_agents",
         json!({}),
-        json!({"status":"ok","summary":"session operation committed","structured":[{"address":"main","status":"running"}]}),
+        json!({"status":"ok","summary":"session operation committed","structured":agent_page(json!([{"address":"main","status":"running"}]))}),
     );
     journal.tool(
         "find_files",
@@ -694,13 +724,13 @@ fn query_counts_preserve_observed_types_even_when_a_row_was_clipped() {
     journal.tool(
         "query_session",
         json!({"conversation":"reviewer", "after":16}),
-        json!({"status":"ok", "summary":"4 events returned", "model_content":source}),
+        json!({"status":"ok", "summary":"不依赖英文摘要", "structured":{"events":[{"kind":"message.user"},{"kind":"model.error"},{"kind":"runtime.model_retry"},{}]}, "model_content":source}),
     );
     journal.tool("query_session", json!({"conversation":"reviewer", "after":22}), json!({"status":"error", "summary":"query_session failed", "model_content":"Session read was denied"}));
     journal.tool(
         "query_session",
         json!({"conversation":"reviewer", "after":22}),
-        json!({"status":"ok", "summary":"0 events returned", "model_content":"[]"}),
+        json!({"status":"ok", "summary":"没有结果", "structured":{"events":[]}, "model_content":"[]"}),
     );
     let mut transcript = journal.load();
     let compact = transcript.project(86, 30);
@@ -733,7 +763,7 @@ fn query_counts_preserve_observed_types_even_when_a_row_was_clipped() {
 #[test]
 fn a_full_window_of_agent_listings_keeps_default_paint_compact() {
     let mut journal = Journal::default();
-    let snapshot = json!([{"address":"reviewer","status":"idle","reply_available":true}]);
+    let snapshot = agent_page(json!([{"address":"reviewer","status":"idle"}]));
     let result = json!({"status":"ok", "summary":"session operation committed", "structured":snapshot, "model_content":snapshot.to_string()});
     for _ in 0..super::MAX_RECORDS {
         journal.tool("list_agents", json!({}), result.clone());
@@ -743,7 +773,7 @@ fn a_full_window_of_agent_listings_keeps_default_paint_compact() {
         let view = transcript.project(width, 20);
         assert!(view.lines.len() <= 9, "{}", text(&view));
         assert!(text(&view).contains("Agent · reviewer"));
-        assert!(!text(&view).contains("reply_available"));
+        assert!(!text(&view).contains("next_after"));
     }
     assert!(
         transcript
@@ -937,7 +967,8 @@ fn thinking_before_a_tool_has_its_own_expandable_transcript_row() {
     journal.read(7, "main", "hello.py");
     let mut transcript = journal.load();
     let view = transcript.project(64, 10);
-    assert!(text(&view).contains("Assistant   View thinking ›"));
+    assert!(text(&view).contains("View thinking ›"));
+    assert!(!text(&view).contains("Assistant   View thinking"));
     let choice = transcript
         .visible_detail_choices()
         .into_iter()

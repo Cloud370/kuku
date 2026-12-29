@@ -60,12 +60,8 @@ impl<'de> Deserialize<'de> for StoredEvent {
             .and_then(Value::as_u64)
             .ok_or_else(|| de::Error::custom("stored event is missing numeric id"))?;
 
-        match EventPayload::from_json_object(object) {
-            Some(payload) => Ok(Self { id, payload }),
-            None => Ok(Self {
-                id,
-                payload: EventPayload::Unknown(value),
-            }),
-        }
+        let payload = EventPayload::from_stored_value(value)
+            .ok_or_else(|| de::Error::custom(format!("invalid payload for event {id}")))?;
+        Ok(Self { id, payload })
     }
 }

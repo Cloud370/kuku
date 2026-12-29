@@ -8,7 +8,6 @@ use super::{app, key, mouse, render, screen, text_position};
 use crate::app::{App, Modal};
 use crate::jobs::Job;
 use crate::menu::{Choice, ChoiceKind, PickerKind};
-use crate::model_default::SAVE_SCOPE;
 
 fn model_default_confirmation(header: String) -> App {
     let mut app = app();
@@ -39,7 +38,7 @@ fn normalized_screen(screen: &str) -> String {
 fn compact_screen(screen: &str) -> String {
     screen
         .chars()
-        .filter(|character| !character.is_whitespace())
+        .filter(|character| !character.is_whitespace() && *character != '│')
         .collect()
 }
 
@@ -54,7 +53,7 @@ fn model_default_confirmation_shows_scope_and_actions_at_60x20_and_normal_size()
     let mut app = model_default_confirmation(header);
 
     let minimum = normalized_screen(&screen(&mut app, 60, 20));
-    assert!(minimum.contains(SAVE_SCOPE));
+    assert!(minimum.contains("Sets the starting model for new Sessions."));
     assert!(minimum.contains("Model: gpt-4"));
     assert!(compact_screen(&minimum).contains(&compact_screen(&config_path.display().to_string())));
     assert!(minimum.contains("Connection: openai"));
@@ -62,7 +61,7 @@ fn model_default_confirmation_shows_scope_and_actions_at_60x20_and_normal_size()
     assert!(minimum.contains("Cancel"));
 
     let normal = normalized_screen(&screen(&mut app, 100, 30));
-    assert!(normal.contains(SAVE_SCOPE));
+    assert!(normal.contains("Sets the starting model for new Sessions."));
     assert!(normal.contains("Save as default"));
     assert!(normal.contains("Cancel"));
 }
@@ -83,7 +82,10 @@ fn model_default_confirmation_scrolls_long_paths_without_hiding_scope_or_actions
         let header = format!("Model: gpt-4\nConnection: openai\nConfig: {config_path}");
         let mut app = model_default_confirmation(header);
         let first_page = normalized_screen(&screen(&mut app, 60, 20));
-        assert!(compact_screen(&first_page).contains(&compact_screen(SAVE_SCOPE)));
+        assert!(
+            compact_screen(&first_page)
+                .contains(&compact_screen("Sets the starting model for new Sessions."))
+        );
         assert!(first_page.contains("Save as default"));
         assert!(first_page.contains("Cancel"));
 
@@ -91,7 +93,14 @@ fn model_default_confirmation_scrolls_long_paths_without_hiding_scope_or_actions
             Event::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
             &Buffer::empty(Rect::new(0, 0, 60, 20)),
         );
-        let last_page = normalized_screen(&screen(&mut app, 60, 20));
+        let mut last_page = normalized_screen(&screen(&mut app, 60, 20));
+        for _ in 0..3 {
+            if compact_screen(&last_page).contains("final-config.toml") {
+                break;
+            }
+            key(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+            last_page = normalized_screen(&screen(&mut app, 60, 20));
+        }
         assert!(
             compact_screen(&last_page).contains("final-config.toml"),
             "prefix component length {temp_component_length}:\n{last_page}"
@@ -101,7 +110,10 @@ fn model_default_confirmation_scrolls_long_paths_without_hiding_scope_or_actions
         } else {
             saw_wrapped_filename = true;
         }
-        assert!(compact_screen(&last_page).contains(&compact_screen(SAVE_SCOPE)));
+        assert!(
+            compact_screen(&last_page)
+                .contains(&compact_screen("Sets the starting model for new Sessions."))
+        );
         assert!(last_page.contains("Save as default"));
         assert!(last_page.contains("Cancel"));
     }
@@ -122,13 +134,13 @@ fn model_default_confirmation_requires_full_minimum_frame_and_escape_is_safe() {
         "Model: gpt-4\nConnection: openai\nConfig: {}",
         directory.path().join("config.toml").display()
     );
-    for (width, height) in [(59, 20), (60, 19), (30, 10)] {
+    for (width, height) in [(32, 20), (60, 10), (30, 10)] {
         let mut app = model_default_confirmation(header.clone());
         let rendered = normalized_screen(&screen(&mut app, width, height));
         assert!(!rendered.contains("Save as default"), "{width}x{height}");
         assert!(rendered.contains("Cancel"), "{width}x{height}");
         assert!(
-            compact_screen(&rendered).contains("resizetoenableSave"),
+            compact_screen(&rendered).contains("Enlargethiswindow"),
             "{width}x{height}"
         );
         let Some(crate::app::Modal::Picker(picker)) = &app.modal else {
@@ -154,7 +166,7 @@ fn model_default_loading_and_error_states_do_not_render_confirmation_actions() {
     let mut loading = app();
     let picker = loading.picker(PickerKind::ModelDefault, Vec::new());
     picker.loading = true;
-    picker.header = SAVE_SCOPE.into();
+    picker.header = "Sets the starting model for new Sessions.".into();
     let loading_screen = normalized_screen(&screen(&mut loading, 60, 20));
     assert!(loading_screen.contains("Loading"));
     assert!(!loading_screen.contains("Save as default"));
@@ -162,7 +174,7 @@ fn model_default_loading_and_error_states_do_not_render_confirmation_actions() {
     let mut failed = app();
     let picker = failed.picker(PickerKind::ModelDefault, Vec::new());
     picker.problem = Some("preparation failed".into());
-    picker.header = SAVE_SCOPE.into();
+    picker.header = "Sets the starting model for new Sessions.".into();
     let error_screen = normalized_screen(&screen(&mut failed, 60, 20));
     assert!(error_screen.contains("preparation failed"));
     assert!(!error_screen.contains("Save as default"));
@@ -197,7 +209,7 @@ fn model_default_pointer_actions_survive_redraw_between_press_and_release() {
 
 #[test]
 fn model_default_resize_below_minimum_invalidates_save_hits_without_queuing_save() {
-    for (width, height) in [(59, 20), (60, 19), (30, 10)] {
+    for (width, height) in [(32, 20), (60, 10), (30, 10)] {
         let mut app = model_default_confirmation("Model: gpt-4".into());
         let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
         let buffer = terminal

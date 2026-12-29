@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{OutputChunk, OutputStream};
 use ratatui::style::{Color, Style};
 use ratatui::text::Line;
@@ -174,7 +175,7 @@ impl OutputViewer {
         lines.extend(self.output_lines(width));
         if self.loading {
             lines.push(Line::styled(
-                "Reading saved output…",
+                ui().service_read_output(),
                 Style::default().fg(MUTED),
             ));
         }
@@ -188,9 +189,7 @@ impl OutputViewer {
     pub(crate) fn output_lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         if let Some(chunk) = &self.chunk {
-            for segment in &chunk.segments {
-                lines.extend(render_literal(&segment.text, stream_style(segment.stream)));
-            }
+            return chunk_lines(chunk);
         } else if let Some(formatted) = self.tool.formatted_lines(width) {
             lines.extend(formatted);
         } else if !self.tool.diff.is_empty() {
@@ -205,26 +204,7 @@ impl OutputViewer {
     }
 
     pub(crate) fn numbered_output_lines(&self, width: usize, total: usize) -> Vec<Line<'static>> {
-        let lines = if let Some(chunk) = &self.chunk {
-            let mut lines = vec![Line::default()];
-            for segment in &chunk.segments {
-                let mut rows =
-                    render_literal(&segment.text, stream_style(segment.stream)).into_iter();
-                if let Some(first) = rows.next() {
-                    lines.last_mut().expect("output line").extend(first.spans);
-                }
-                lines.extend(rows);
-            }
-            if lines
-                .last()
-                .is_some_and(|line| line.spans.iter().all(|span| span.content.is_empty()))
-            {
-                lines.pop();
-            }
-            lines
-        } else {
-            self.output_lines(width)
-        };
+        let lines = self.output_lines(width);
         wrap_numbered(lines, width, usize::MAX, self.first_line, total)
     }
 
@@ -233,35 +213,35 @@ impl OutputViewer {
             return Line::styled(crate::text::single_line(error), Style::default().fg(ERROR));
         }
         let exit = if self.previous.is_some() {
-            "Back"
+            ui().setup_back()
         } else {
-            "Close"
+            ui().actions_close()
         };
         let Some(chunk) = &self.chunk else {
             let name = if self.tool.output_id.is_some() {
-                "S Name · "
+                &format!("{} · ", ui().service_output_name())[..]
             } else {
                 ""
             };
             return Line::styled(
-                format!(
-                    "{name}{}/{} Scroll · {} {exit}",
+                ui().service_output_scroll(
+                    name.to_string(),
                     Shortcut::PAGE_UP.label,
                     Shortcut::PAGE_DOWN.label,
                     Shortcut::ESCAPE.label,
+                    exit.to_string(),
                 ),
                 Style::default().fg(MUTED),
             );
         };
         Line::styled(
-            format!(
-                "{} · {} Name · {}/{} · {} Refresh · {} {exit}",
+            ui().service_output_keys(
                 page_caption(chunk),
                 Shortcut::NAME_OUTPUT.label,
-                Shortcut::PAGE_UP.label,
-                Shortcut::PAGE_DOWN.label,
+                format!("{}/{}", Shortcut::PAGE_UP.label, Shortcut::PAGE_DOWN.label),
                 Shortcut::REFRESH_OUTPUT.label,
                 Shortcut::ESCAPE.label,
+                exit.to_string(),
             ),
             Style::default().fg(ACCENT),
         )
@@ -272,6 +252,25 @@ impl OutputViewer {
     }
 }
 
+// Segments are transport boundaries. Only a newline in the captured text ends a row.
+pub(crate) fn chunk_lines(chunk: &OutputChunk) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::default()];
+    for segment in &chunk.segments {
+        let mut rows = render_literal(&segment.text, stream_style(segment.stream)).into_iter();
+        if let Some(first) = rows.next() {
+            lines.last_mut().expect("output line").extend(first.spans);
+        }
+        lines.extend(rows);
+    }
+    if lines
+        .last()
+        .is_some_and(|line| line.spans.iter().all(|s| s.content.is_empty()))
+    {
+        lines.pop();
+    }
+    lines
+}
+
 fn stream_style(stream: OutputStream) -> Style {
     Style::default().fg(match stream {
         OutputStream::Stdout => Color::Reset,
@@ -280,20 +279,17 @@ fn stream_style(stream: OutputStream) -> Style {
 }
 
 fn page_caption(chunk: &OutputChunk) -> String {
-    let mut text = format!(
-        "{}–{} / {} bytes",
-        chunk.offset, chunk.next_offset, chunk.total_bytes
-    );
+    let mut text = ui().service_range(chunk.offset, chunk.next_offset, chunk.total_bytes);
     if chunk.capture_truncated {
-        text.push_str(" · capture truncated");
+        text.push_str(&format!(" · {}", ui().service_truncated()));
     }
     if chunk.cleanup_incomplete {
-        text.push_str(" · cleanup incomplete");
+        text.push_str(&format!(" · {}", ui().service_incomplete_cleanup()));
     } else if !chunk.complete {
-        text.push_str(" · capturing");
+        text.push_str(&format!(" · {}", ui().service_capturing()));
     }
     if chunk.lossy_utf8 {
-        text.push_str(" · decoding replaced bytes");
+        text.push_str(&format!(" · {}", ui().service_replaced()));
     }
     text
 }
@@ -350,6 +346,31 @@ mod tests {
         assert_eq!(None, viewer.scroll(1));
     }
 
+    #[test]
+    fn segments_preserve_real_line_breaks_even_across_stream_changes() {
+        let mut chunk = output(0, "one\n", true);
+        for (stream, text) in [
+            (OutputStream::Stderr, "warn\n"),
+            (OutputStream::Stdout, "two"),
+            (OutputStream::Stderr, "!\n\n"),
+            (OutputStream::Stdout, "three\n"),
+        ] {
+            let mut next = output(chunk.next_offset, text, false);
+            next.segments[0].stream = stream;
+            chunk.segments.extend(next.segments);
+            chunk.next_offset = next.next_offset;
+        }
+        let rows = super::chunk_lines(&chunk);
+        assert_eq!(
+            rows.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["one", "warn", "two!", "", "three"]
+        );
+        assert_eq!(
+            rows[2].spans.last().unwrap().style.fg,
+            Some(crate::theme::WARNING)
+        );
+    }
+
     fn rendered(viewer: &mut OutputViewer) -> String {
         viewer
             .render_lines(28, 8)
@@ -376,7 +397,6 @@ mod tests {
             complete: true,
             capture_truncated: false,
             cleanup_incomplete: false,
-            filtered: false,
             lossy_utf8: false,
             has_more,
         }

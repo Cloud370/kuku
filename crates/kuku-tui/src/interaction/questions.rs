@@ -1,0 +1,157 @@
+use crate::i18n::ui;
+use crossterm::event::KeyEvent;
+use kuku_client::{Action, Target};
+
+use super::{Address, App, Modal, Prompt, PromptKind, Shortcut};
+
+impl App {
+    pub(super) fn save_question_draft(&mut self, mut prompt: Box<Prompt>) {
+        let PromptKind::Question {
+            target,
+            request,
+            choice,
+        } = &mut prompt.kind
+        else {
+            return;
+        };
+        if !prompt.editor.text().is_empty() {
+            *choice = None;
+            prompt.instructions_top = 0;
+            self.questions
+                .drafts
+                .insert((target.clone(), request.id.clone()), prompt);
+        }
+    }
+
+    pub(crate) fn answer_question(&mut self, target: &Target, id: &str) -> bool {
+        let Some(request) = self
+            .question_list()
+            .into_iter()
+            .find(|request| request.id == id && self.question_target(request) == *target)
+        else {
+            self.problem(ui().actions_question_gone());
+            return false;
+        };
+        let request = Box::new(request.clone());
+        let prompt = self
+            .questions
+            .drafts
+            .remove(&(target.clone(), id.to_owned()))
+            .unwrap_or_else(|| {
+                Box::new(Prompt {
+                    title: ui().actions_question(request.agent.as_str()),
+                    instructions: String::new(),
+                    kind: PromptKind::Question {
+                        request,
+                        target: target.clone(),
+                        choice: None,
+                    },
+                    instructions_top: 0,
+                    editor: Default::default(),
+                })
+            });
+        self.deactivate_context_focus();
+        self.focus_composer();
+        self.modal_selection.clear();
+        self.modal = Some(Modal::Prompt(prompt));
+        true
+    }
+
+    fn switch_question(&mut self, direction: isize) {
+        let Some(Prompt {
+            kind: PromptKind::Question { request, .. },
+            ..
+        }) = self.question_prompt()
+        else {
+            return;
+        };
+        let questions = self.question_list();
+        let Some(index) = questions.iter().position(|item| item.id == request.id) else {
+            return;
+        };
+        if questions.len() < 2 {
+            return;
+        }
+        let next =
+            questions[(index as isize + direction).rem_euclid(questions.len() as isize) as usize];
+        let (target, id) = (self.question_target(next), next.id.clone());
+        if let Some(Modal::Prompt(prompt)) = self.modal.take() {
+            self.save_question_draft(prompt);
+        }
+        self.answer_question(&target, &id);
+    }
+
+    pub(super) fn question_key(&mut self, key: KeyEvent) {
+        if let Some(direction) = Shortcut::tab_offset(key) {
+            self.switch_question(direction);
+            return;
+        }
+        let Some(Modal::Prompt(prompt)) = &mut self.modal else {
+            return;
+        };
+        let PromptKind::Question {
+            request, choice, ..
+        } = &mut prompt.kind
+        else {
+            return;
+        };
+        if Shortcut::ENTER.matches(key) {
+            self.submit_answer();
+        } else if prompt.editor.text().is_empty()
+            && (Shortcut::UP.matches(key) || Shortcut::DOWN.matches(key))
+        {
+            let count = request.options.len();
+            let current = choice.map_or(0, |index| index + 1);
+            let step = if Shortcut::DOWN.matches(key) {
+                1
+            } else {
+                count
+            };
+            *choice = ((current + step) % (count + 1)).checked_sub(1);
+            prompt.instructions_top = usize::MAX;
+        } else if super::edit(&mut prompt.editor, key, self.modal_editor_width, true) {
+            *choice = None;
+        }
+    }
+
+    fn submit_answer(&mut self) {
+        let Some(prompt) = self.question_prompt() else {
+            return;
+        };
+        let PromptKind::Question {
+            target,
+            request,
+            choice,
+        } = &prompt.kind
+        else {
+            return;
+        };
+        let content = choice.map_or_else(
+            || prompt.editor.text(),
+            |index| request.options[index].as_str(),
+        );
+        if content.trim().is_empty() {
+            return;
+        }
+        let text = content.to_owned();
+        let request_id = request.id.clone();
+        let current = self
+            .open_questions()
+            .any(|item| item.id == request_id && self.question_target(item) == *target);
+        let address = Address::new(target.session_id.clone(), target.agent.clone());
+        if let Some(Modal::Prompt(prompt)) = self.modal.take() {
+            self.save_question_draft(prompt);
+        }
+        self.pane_mut().contextual_focus.cursor = None;
+        // Plain terminals can deliver a held Enter as repeated presses. The
+        // next one must not submit the unrelated draft underneath this reply.
+        self.wait_for_enter_release = true;
+        if self.pane().request_state_unconfirmed() {
+            self.problem(ui().actions_draft());
+        } else if !current {
+            self.problem(ui().actions_closed());
+        } else {
+            self.issue(address, Action::ReplyQuestion { request_id, text });
+        }
+    }
+}

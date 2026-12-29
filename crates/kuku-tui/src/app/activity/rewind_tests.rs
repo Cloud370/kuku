@@ -110,7 +110,7 @@ fn reconnect_discards_live_preview_without_changing_drafts_and_rejects_old_targe
     assert!(has_preview(&mut app));
     app.update(Update::WatchReconnecting(
         active.clone(),
-        "service observation ended".into(),
+        kuku_client::Error::ObservationEnded,
     ));
     assert_eq!(ServiceStatus::Reconnecting, app.service_status());
     // The cached attachment predates the streaming phase. Discard its
@@ -118,7 +118,11 @@ fn reconnect_discards_live_preview_without_changing_drafts_and_rejects_old_targe
     // previously observed waiting phase.
     assert_eq!(Activity::Running, app.pane().activity());
     assert!(!has_preview(&mut app));
-    assert!(app.service_problem().unwrap().contains("observation ended"));
+    assert!(
+        app.service_problem()
+            .unwrap()
+            .contains("Live updates stopped")
+    );
     assert_eq!("Keep this draft", app.pane().draft.text());
     app.update(Update::WatchConnected(active.clone()));
     app.update(Update::Observation(
@@ -145,6 +149,7 @@ fn reconnect_discards_live_preview_without_changing_drafts_and_rejects_old_targe
     let reviewer = Address::new(app.active.session.clone(), "reviewer".into());
     app.select(reviewer, true, String::new());
     let unauthorized = || Error::Service {
+        parameters: Default::default(),
         status: 401,
         code: "unauthorized".into(),
         error_message: "Sign in again".into(),
@@ -153,5 +158,9 @@ fn reconnect_discards_live_preview_without_changing_drafts_and_rejects_old_targe
     assert_eq!(ServiceStatus::Connecting, app.service_status());
     app.update(Update::WatchFailed(app.selection(), unauthorized()));
     assert_eq!(ServiceStatus::UpdatesUnavailable, app.service_status());
-    assert!(app.service_problem().unwrap().contains("Sign in again"));
+    assert!(
+        app.service_problem()
+            .unwrap()
+            .contains("Check its sign-in settings")
+    );
 }

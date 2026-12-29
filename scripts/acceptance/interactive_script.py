@@ -66,7 +66,8 @@ def delegated_json(client):
             "type": "send", "text": "Start a different task.",
         })
         assert response.status == 200
-        client.provider.next("Start a different task.").tool("ask_user", "later-question", question="Archive another file?")
+        client.provider.ask(client.provider.next("Start a different task."), "later-question",
+                            "Archive another file?", ["Yes", "No"])
         eventually("unrelated question", lambda: client.snapshot(workspace, session, "archivist")["status"] == "waiting")
         parent.text("Checking.")
         client.provider.delegation_result("archivist", request, "Archive verified.").text("Complete.")
@@ -211,11 +212,12 @@ def concurrent_script_receipts(client, workspace):
 def late_reply_interrupt(client, workspace):
     prompt, answer, output = "Ask me to choose a color", "color=green", "Green recorded."
     with client.command(workspace, "run", "--json", prompt) as process:
-        client.provider.next(prompt).tool("ask_user", "ask-color", question="Which color?")
+        client.provider.ask(client.provider.next(prompt), "ask-color", "Which color?", ["Red", "Blue"])
         stdout, _ = client.finish(process, success=False)
     waiting = json.loads(stdout)
-    assert process.returncode == 3 and waiting["question"]["id"]
-    session, request = waiting["session_id"], waiting["question"]["id"]
+    question, = waiting["questions"]
+    assert process.returncode == 3 and question["turn"] == waiting["turns"]
+    session, request = waiting["session_id"], question["id"]
     service = client.connection()
     snapshot_path = f"/sessions/{session}/snapshot"
     snapshot_query = urlencode({"workspace": workspace, "agent": "main"})
@@ -255,6 +257,7 @@ def late_reply_interrupt(client, workspace):
             continuation.text(output)
             eventually("answer to settle", lambda: client.snapshot(workspace, session)["last_output"] == output)
             original_turn = client.snapshot(workspace, session)["turn"]
+            assert original_turn == question["turn"]
             later_prompt = "Run independently after the question has been answered"
             with client.command(workspace, "run", "--json", "--session", session, later_prompt) as later:
                 call = client.provider.next(later_prompt)
@@ -263,7 +266,7 @@ def late_reply_interrupt(client, workspace):
                 stdout, _ = client.finish(reply)
                 result = json.loads(stdout)
                 assert result["status"] == "idle" and result["turn"] == original_turn
-                assert result["last_output"] == output and result["usage"]["model_requests"] == 1
+                assert result["last_output"] == output and result["usage"]["model_requests"] == 3
                 assert client.snapshot(workspace, session)["status"] == "running"
                 call.text("Independent later reply.")
                 stdout, _ = client.finish(later)

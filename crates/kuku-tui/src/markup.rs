@@ -57,6 +57,19 @@ fn parse_markdown(
     output
 }
 
+/// Bound both the input and the rendered preview when listing many messages.
+pub(crate) fn excerpt(text: &str) -> String {
+    let text = crate::text::cap(text, 768);
+    render_markdown(text, 98, 2)
+        .into_iter()
+        .map(|line| line.to_string())
+        .find(|line| !line.trim().is_empty())
+        .map_or_else(
+            || crate::text::single_line(text),
+            |line| line.trim().to_owned(),
+        )
+}
+
 fn clean_markdown(text: &str) -> String {
     let source = if text.contains("\r\n") {
         Cow::Owned(text.replace("\r\n", "\n"))
@@ -226,7 +239,7 @@ impl Markdown {
             Event::Text(text) | Event::Html(text) => self.text(&text),
             Event::InlineHtml(tag) => self.inline_html(&tag),
             Event::Code(text) | Event::InlineMath(text) => {
-                self.push(&text, Style::default().fg(ACCENT));
+                self.push(&text, Style::default().fg(crate::theme::INLINE_CODE));
             }
             Event::DisplayMath(text) => self.text(&text),
             Event::SoftBreak => self.text(" "),
@@ -380,6 +393,7 @@ impl Markdown {
             style.fg(color).add_modifier(Modifier::UNDERLINED)
         });
         let style = match self.heading {
+            Some(_) if style.fg.is_none() => style.fg(ACCENT).add_modifier(Modifier::BOLD),
             Some(_) => style.add_modifier(Modifier::BOLD),
             None => style,
         };
@@ -418,9 +432,10 @@ impl Markdown {
     fn finish_code(&mut self) {
         let code = self.code.take().expect("code block end");
         let (width, limit, inset) = self.block_area();
-        let rows = match code.markdown() {
-            Some(source) if self.preview_documents => self.render_document(source, width, limit),
-            Some(_) | None => code.render(width, limit, &mut self.syntax_budget),
+        let rows = if let Some(source) = code.markdown().filter(|_| self.preview_documents) {
+            self.render_document(source, width, limit)
+        } else {
+            code.render(width, limit, &mut self.syntax_budget)
         };
         self.append_block(rows, &inset);
     }

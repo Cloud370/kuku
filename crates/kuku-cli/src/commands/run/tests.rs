@@ -65,6 +65,7 @@ fn script_connection_flags_remain_available_on_the_run_command() {
 #[test]
 fn stream_json_permission_lines_include_request_conversation() {
     let request = PermissionRequest {
+        binding: None,
         id: "perm_review".into(),
         conversation: ConversationAddress::parse("review").unwrap(),
         turn: 1,
@@ -80,11 +81,12 @@ fn stream_json_permission_lines_include_request_conversation() {
     let ask: serde_json::Value =
         serde_json::from_str(&permission_ask_line(&request).to_json_line()).unwrap();
     let decision: serde_json::Value = serde_json::from_str(
-        &permission_decision_line(&request, "deny".into(), "noninteractive".into()).to_json_line(),
+        &permission_decision_line(&request, "deny".into(), "host".into()).to_json_line(),
     )
     .unwrap();
     assert_eq!("review", ask["conversation"]);
     assert_eq!("review", decision["conversation"]);
+    assert_eq!("host", decision["source"]);
 }
 
 #[test]

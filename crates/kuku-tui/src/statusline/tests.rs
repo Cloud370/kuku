@@ -24,6 +24,7 @@ fn connected_app() -> App {
 
 fn connected_workspace(workspace: PathBuf) -> App {
     let mut app = App::new(workspace.clone(), None);
+    app.sidebar.show = Some(false); // Exercise the conversation at the requested width.
     app.update(Update::Connected {
         workspace,
         endpoint: "http://127.0.0.1:6789".into(),
@@ -43,7 +44,7 @@ fn load_agent(app: &mut App, status: &str, queued: usize, question: Value, usage
         "session_costs":json!({"reported_nanodollars":usage.costs.reported_nanodollars,"estimated_nanodollars":usage.costs.estimated_nanodollars,"unknown_requests":usage.unknown_cost_requests()}), "agents": [],
         "agent": {
             "address": app.active.agent, "creation_event_id": 1, "config": {}, "status": status,
-            "pending_inputs": queued, "execution_id": 49, "question": question,
+            "pending_inputs": queued, "execution_id": 49, "questions": if question.is_null() { vec![] } else { vec![question] },
             "usage": usage,
         },
     }))
@@ -77,8 +78,8 @@ fn measured_usage() -> UsageTotals {
         },
         "cache_measured_input_tokens": 129_000_000,
         "cache_measured_read_tokens": 96_750_000,
-        "generation_output_tokens": 920,
-        "generation_elapsed_us": 50_000_000,
+        "measured_output_tokens": 920,
+        "measured_elapsed_us": 50_000_000,
         "latest_context": {
             "input_tokens": 89_000,
             "input_limit_tokens": 100_000,
@@ -155,29 +156,43 @@ fn status_line_setting_reports_duplicates_and_unknown_fields() {
 fn short_status_line_fits_complete_graphemes_and_keeps_urgent_segments() {
     let line = render_segments(
         vec![
-            Segment::workspace(Some(Path::new("/dir/开发👩‍💻/最后"))),
-            Segment::labels(vec!["Waiting".into()], WARNING, Priority::Attention),
-            Segment::labels(vec!["Offline".into()], ERROR, Priority::ConnectionProblem),
+            (
+                Field::Workspace,
+                Segment::workspace(Some(Path::new("/dir/开发👩‍💻/最后"))),
+            ),
+            (
+                Field::Cache,
+                Segment::labels(vec!["Waiting".into()], WARNING, Priority::Attention),
+            ),
+            (
+                Field::Connection,
+                Segment::labels(vec!["Offline".into()], ERROR, Priority::ConnectionProblem),
+            ),
         ],
         17,
         SEPARATOR,
     )
     .unwrap();
+    assert!(line.connection);
+    assert_eq!(Some((0, 7)), line.cache);
     assert_eq!(
         vec!["Waiting", SEPARATOR, "Offline"],
-        line.spans
+        line.line
+            .spans
             .iter()
             .map(|span| span.content.as_ref())
             .collect::<Vec<_>>()
     );
     let line = render_segments(
-        vec![Segment::workspace(Some(Path::new(
-            "/dir/e\u{0301}e\u{0301}e\u{0301}/👩‍💻末",
-        )))],
+        vec![(
+            Field::Workspace,
+            Segment::workspace(Some(Path::new("/dir/e\u{0301}e\u{0301}e\u{0301}/👩‍💻末"))),
+        )],
         10,
         SEPARATOR,
     )
     .unwrap();
+    let line = line.line;
     assert!(line.width() <= 10);
     assert!(line.spans[0].content.ends_with("/👩‍💻末"));
 }
@@ -216,13 +231,13 @@ fn question_stays_visible_when_execution_is_hidden_or_the_service_is_offline() {
         0,
         json!({
             "id": "q-1", "agent": "main", "turn": 1, "tool_call_id": "tool-1",
-            "text": "Which test target?",
+            "text": "Which test target?", "required":true, "options":["All"],
         }),
         UsageTotals::default(),
     );
     let custom = StatusLine::parse("workspace").unwrap();
     let rows = screen(&mut app, &custom, 66, 14);
-    assert!(rows.iter().any(|row| row.contains("F2 Reply")));
+    assert!(rows.iter().any(|row| row.contains("Tab Reply")));
     assert!(rows.iter().any(|row| row.contains("Which test target?")));
     assert_eq!("/workspace", rows.last().unwrap().trim());
 
@@ -290,7 +305,10 @@ fn draft_receipt_and_copy_feedback_keep_the_footer_in_place() {
             .filter(|row| row.contains("Copied to clipboard"))
             .count()
     );
-    app.pane_mut().draft.insert("Second input");
+    app.event(
+        crossterm::event::Event::Paste("Second input".into()),
+        &ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 140, 24)),
+    );
     let rows = screen(&mut app, &statusline, 140, 24);
     assert_eq!(footer, rows[23]);
     assert!(rows[19].contains("Draft") && !rows[19].contains("Input accepted"));
@@ -476,7 +494,7 @@ fn default_model_field_keeps_the_resolved_identifier_first_at_every_width() {
             .is_some_and(|remaining| remaining.trim_start().starts_with('·'))
     );
     let lines = layout.render_rows(&app, 80, 20, app.pane().activity());
-    assert_eq!(Some(MODEL), lines[0].spans[0].style.fg);
+    assert_eq!(Some(MODEL), lines[0].line.spans[0].style.fg);
 
     let mut subscription = model;
     subscription.capabilities.subscription_channel =
@@ -507,6 +525,29 @@ fn default_model_field_keeps_the_resolved_identifier_first_at_every_width() {
         "Default".width(),
     );
     assert_eq!(model.fit(exact.width()), exact);
+}
+
+#[test]
+fn model_name_uses_spare_effort_padding_before_it_is_shortened() {
+    let id = "claude-sonnet-4-6";
+    for effort in ["low", "high", "none"] {
+        let model = Segment::model(
+            id.into(),
+            None,
+            Some(effort.into()),
+            Some("turbo".into()),
+            "Default".width(),
+        );
+        let label = format!("{id} {effort}");
+        let slot = id.width() + 1 + "Default".width();
+        for width in label.width()..=slot {
+            let fitted = model.fit(width);
+            assert_eq!(fitted.trim_end(), label, "width {width}");
+            assert_eq!(fitted.width(), width);
+        }
+        let narrow = model.fit(label.width() - 1);
+        assert!(narrow.contains('…') && narrow.ends_with(effort), "{narrow}");
+    }
 }
 
 #[test]

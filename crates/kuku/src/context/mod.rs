@@ -6,15 +6,11 @@ pub mod revert;
 pub(crate) mod runtime;
 
 pub use assembly::{
-    ContextAssembly, ContextInput, EnvironmentSource, HostResponseContract, InstructionSource,
-    MemorySource, ToolSchema, assemble_context, restore_prompt_snapshot,
+    ContextAssembly, ContextInput, EnvironmentSource, InstructionSource, MemorySource, ToolSchema,
+    assemble_context,
 };
 pub use message::{CanonicalMessage, MessageBlock, Role, ToolResult, ToolUse};
-pub use provenance::{
-    AgentRegistryProvenance, FileSource, HistoryRange, PluginRegistryProvenance,
-    PromptCapabilityMetadata, PromptRendererIdentity, RequestProvenance, SkillRegistryProvenance,
-    ToolRegistryProvenance,
-};
+pub use provenance::FileSource;
 pub use replay::rebuild_history;
 
 pub(crate) fn estimate_text_tokens(text: &str) -> u32 {

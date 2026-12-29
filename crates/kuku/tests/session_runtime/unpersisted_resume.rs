@@ -44,7 +44,7 @@ async fn unpersisted_accepted_input_is_kept_with_new_queued_input() {
     session
         .create_agent("create", "main", AgentConfig::default())
         .unwrap();
-    session
+    let original = session
         .send(Input {
             activation: Activation::Enqueue,
             ..Input::new("original-input", "main", "accepted before startup failure")
@@ -61,7 +61,7 @@ async fn unpersisted_accepted_input_is_kept_with_new_queued_input() {
             json!({"operation":"execution_started", "address":"main"}),
             json!({
                 "operation":"inputs_accepted", "address":"main", "turn":null,
-                "input_ids":["original-input"], "message_input_ids":["original-input"]
+                "receipt_ids":[original.event_id], "message_indices":[0]
             }),
         ] {
             writer
@@ -155,14 +155,15 @@ async fn recovery_records_only_the_missing_message_from_a_partially_written_batc
         ("batch-a", "first message already recorded"),
         ("batch-b", "second message awaiting history"),
     ];
-    for (id, text) in INPUTS {
+    let receipts = INPUTS.map(|(id, text)| {
         session
             .send(Input {
                 activation: Activation::Enqueue,
                 ..Input::new(id, "main", text)
             })
-            .unwrap();
-    }
+            .unwrap()
+            .event_id
+    });
     session_options.session_id = Some(session.id().into());
     let events_path = session.events_path().to_path_buf();
     session.close().await.unwrap();
@@ -179,7 +180,7 @@ async fn recovery_records_only_the_missing_message_from_a_partially_written_batc
         append(json!({"operation":"execution_started", "address":"main"}));
         let turn = append(json!({
             "operation":"inputs_accepted", "address":"main", "turn":null,
-            "input_ids":["batch-a", "batch-b"], "message_input_ids":["batch-a", "batch-b"]
+            "receipt_ids":receipts, "message_indices":[0,1]
         }))
         .id;
         writer
@@ -189,11 +190,12 @@ async fn recovery_records_only_the_missing_message_from_a_partially_written_batc
                 turn,
                 text: INPUTS[0].1.into(),
                 source: kuku::InputSource::User,
-                delivery: Some(MessageDelivery {
+                delivery: MessageDelivery {
                     command_id: INPUTS[0].0.into(),
+                    channel: None,
                     steering: false,
                     values: Vec::new(),
-                }),
+                },
                 images: Vec::new(),
             })
             .unwrap();

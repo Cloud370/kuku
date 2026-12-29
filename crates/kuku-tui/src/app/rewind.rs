@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{Error, ImageAttachment, MessageDraft, OutputReference};
 
 use super::{App, Pane};
@@ -19,6 +20,15 @@ pub(super) struct EditedDraft {
 }
 
 impl Pane {
+    pub(super) fn invalidate_rewind_history(&mut self, commit: u64) -> bool {
+        if commit <= self.last_history_change {
+            return false;
+        }
+        self.last_history_change = commit;
+        self.transcript.invalidate_after_rewind();
+        true
+    }
+
     pub(crate) fn original_message(&self) -> Option<u64> {
         self.edited_draft.as_ref().map(|draft| draft.event_id)
     }
@@ -60,7 +70,7 @@ impl App {
     pub(crate) fn browse_message_edits(&mut self, selected: Option<u64>) {
         let pane = self.pane();
         if !pane.exists || pane.busy_or_waiting() {
-            self.problem("Open an idle Session to edit a past message");
+            self.problem(ui().app_idle());
             return;
         }
         if pane.original_message().is_some()
@@ -69,7 +79,7 @@ impl App {
             || pane.value_saving
             || pane.sending
         {
-            self.problem("Finish the current draft action before editing a past message");
+            self.problem(ui().app_finish_draft());
             return;
         }
         if !self.require_service() {
@@ -98,7 +108,7 @@ impl App {
             self.effects.push(Job::History(self.selection(), request));
         } else if self.pane().transcript.selected_edit().is_none() {
             self.pane_mut().transcript.finish_edit_view();
-            self.problem("No earlier user messages");
+            self.problem(ui().app_no_inputs());
         }
     }
 
@@ -140,7 +150,7 @@ impl App {
         if !current {
             self.modal = None;
             self.effects.push(Job::ClosePicker);
-            self.problem("Selected history is no longer current · reopen Conversation branches");
+            self.problem(ui().app_history_changed());
         }
         current
     }
@@ -205,7 +215,7 @@ impl App {
                 pane.start_edited_draft(event_id, &draft.text, draft.images);
                 self.focus_composer();
             }
-            Err(error) => self.problem(format!("Could not load message · {error}")),
+            Err(error) => self.problem(ui().app_message_error(crate::feedback::message(&error))),
         }
     }
 
@@ -216,11 +226,9 @@ impl App {
         let request = HistoryRequest::Recent;
         let selection = self.selection();
         let pane = self.pane_mut();
-        if commit <= pane.last_history_change {
+        if !pane.invalidate_rewind_history(commit) {
             return;
         }
-        pane.last_history_change = commit;
-        pane.transcript.invalidate_after_rewind();
         if pane.history_in_flight.is_some() {
             pane.history_invalidated = true;
             return;
@@ -273,16 +281,14 @@ pub(super) fn rewind_history_header(
     window_limited: bool,
 ) -> String {
     let status = if loading {
-        "Loading earlier turns…"
+        ui().app_loading()
     } else if next_before.is_some() {
-        "↑ at the top loads earlier turns"
+        ui().app_more()
     } else {
-        "All earlier turns loaded"
+        ui().app_all_loaded()
     };
     if window_limited {
-        format!(
-            "{status}\nHistory window limit reached · reopen Conversation branches for recent turns"
-        )
+        ui().app_limit(status.to_string())
     } else {
         status.into()
     }

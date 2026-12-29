@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use crate::config::ProviderFormat;
-use crate::context::{CanonicalMessage, MessageBlock};
+use crate::context::{CanonicalMessage, MessageBlock, Role};
 
 use super::prepare::invalid_response;
 use super::types::ProviderFailure;
@@ -40,18 +40,58 @@ pub(crate) fn native_replay(
     message: &CanonicalMessage,
     protocol: ProviderFormat,
 ) -> Option<&Value> {
+    find_replay(message, Some(protocol)).map(|(_, value)| value)
+}
+
+fn find_replay(
+    message: &CanonicalMessage,
+    protocol: Option<ProviderFormat>,
+) -> Option<(ProviderFormat, &Value)> {
     message.blocks.iter().find_map(|block| match block {
         MessageBlock::ProviderReplay {
             protocol: source,
             value,
-        } if *source == protocol => Some(value),
-        MessageBlock::ProviderReplay { .. }
-        | MessageBlock::Text(_)
-        | MessageBlock::Thinking(_)
-        | MessageBlock::ToolUse(_)
-        | MessageBlock::InputImage(_)
-        | MessageBlock::ToolResult(_) => None,
+        } if protocol.is_none_or(|target| target == *source) => Some((*source, value)),
+        _ => None,
     })
+}
+
+/// Messages and Responses replace the canonical assistant turn. Chat augments it.
+pub(crate) enum AssistantReplay<'a> {
+    Message(&'a Value),
+    Items(&'a [Value]),
+    Chat(&'a Value),
+}
+
+/// Budgeting can use the recorded protocol: preparation rejects mixed protocols.
+pub(crate) fn assistant_replay(
+    message: &CanonicalMessage,
+    protocol: Option<ProviderFormat>,
+) -> Option<AssistantReplay<'_>> {
+    if message.role != Role::Assistant {
+        return None;
+    }
+    let (protocol, value) = find_replay(message, protocol)?;
+    match protocol {
+        ProviderFormat::Anthropic => (value.get("role").and_then(Value::as_str)
+            == Some("assistant")
+            && value.get("content").is_some_and(Value::is_array))
+        .then_some(AssistantReplay::Message(value)),
+        ProviderFormat::OpenAiResponses => {
+            Some(AssistantReplay::Items(value.get("output")?.as_array()?))
+        }
+        ProviderFormat::OpenAiChat => Some(AssistantReplay::Chat(value)),
+    }
+}
+
+pub(crate) fn chat_reasoning(value: &Value, has_tools: bool) -> Option<(&'static str, &Value)> {
+    if let Some(details) = value.get("reasoning_details") {
+        Some(("reasoning_details", details))
+    } else if has_tools {
+        Some(("reasoning_content", value.get("reasoning_content")?))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

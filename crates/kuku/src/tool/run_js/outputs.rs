@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::Path;
 
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -16,59 +15,33 @@ const COMMAND_SIGNATURE: &str = concat!(
     "Set background:true on the outer run_js call for a Job. ",
     "Set title on the outer run_js call. ",
     "Set timeout in seconds within the host limit and the enclosing script deadline. ",
-    "Check exit_code. Failure to run throws. "
+    "A nonzero exit_code is data. Failure to run throws. "
 );
 
 const STREAM_SIGNATURE: &str = concat!(
-    "stdout and stderr are readers. Use await r.stdout.text() or await r.stdout.json() up to 1 MiB, ",
-    "or r.stdout.lines() for async strings. Requires complete output. ",
+    "stdout and stderr are readers. Use await r.stdout.text(), await r.stdout.json() ",
+    "or r.stdout.lines(). Check capture_complete first. ",
+    "Returning a stream gives only {stream,bytes,capture_complete,output_ref}. ",
 );
-
-const CONFIG_CLI_GUIDANCE: &str = include_str!("../../../prompts/tools/config-cli.md");
-
-pub(super) fn describe_config_cli(
-    command: &mut ToolDefinition,
-    program: Option<&Path>,
-    data_dir: &Path,
-) {
-    let mut paragraphs = CONFIG_CLI_GUIDANCE.lines().filter(|line| !line.is_empty());
-    let managed = paragraphs.next().expect("managed CLI guidance");
-    let fallback = paragraphs.next().expect("unmanaged CLI guidance");
-    let common = paragraphs.next().expect("config command guidance");
-    let invocation = program
-        .filter(|path| path.is_absolute() && data_dir.is_absolute())
-        .and_then(Path::to_str)
-        .zip(data_dir.to_str())
-        .map(|(program, data_dir)| {
-            json!({
-                "program": program,
-                "args": ["--require-build", crate::BUILD_VERSION, "--data-dir", data_dir]
-            })
-        });
-    let guidance = invocation.map_or_else(
-        || fallback.to_owned(),
-        |invocation| managed.replace("{{ invocation }}", &invocation.to_string()),
-    );
-    // The nested command adapter keeps this property, including in tools.methods.
-    let property = &mut command.input_schema["properties"]["program"]["description"];
-    let original = property.as_str().unwrap_or_default();
-    *property = json!(format!("{original}\n{guidance} {common}"));
-}
 
 pub(super) fn describe_script_command(definition: &mut ToolDefinition, can_read: bool) {
     if let Some(properties) = definition.input_schema["properties"].as_object_mut() {
         properties.remove("background");
         properties.remove("title");
     }
+    definition.description = command_description(&definition.input_schema, can_read);
+}
+
+pub(super) fn command_description(schema: &Value, can_read: bool) -> String {
     let access = if can_read {
-        "For raw bytes use tools.output_chunks({id:r.output_ref.id}). "
+        "For raw pages iterate (await tools.read_output({id:r.output_ref.id})).chunks(). "
     } else {
-        "Larger captures still return a reference. This Agent has no read_output access. "
+        "Only inline data can be read here. Keep output_ref for larger captures. "
     };
-    let program = definition.input_schema["properties"]["program"]["description"]
+    let program = schema["properties"]["program"]["description"]
         .as_str()
         .unwrap_or_default();
-    definition.description = [COMMAND_SIGNATURE, STREAM_SIGNATURE, access, program, "\n"].concat();
+    [COMMAND_SIGNATURE, STREAM_SIGNATURE, access, program, "\n"].concat()
 }
 
 struct Draft {
@@ -187,8 +160,10 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         ("append_output", "Append UTF-8 text to an open script output.", json!({"id":{"type":"string"},"text":{"type":"string"}}), json!(["id","text"])),
         ("finish_output", "Finish a derived output and return its immutable output reference and capture status.", json!({"id":{"type":"string"}}), json!(["id"])),
     ].into_iter().map(|(name, description, properties, required)| ToolDefinition {
-        name:name.into(), description:description.into(),
-        input_schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
-        read_only:false, max_result_chars:1024,risk:"session".into(),
+        name: name.into(),
+        description: description.into(),
+        input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
+        read_only: false,
+        risk: "session".into(),
     }).collect()
 }

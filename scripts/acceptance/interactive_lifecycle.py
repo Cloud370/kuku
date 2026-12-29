@@ -4,11 +4,12 @@ import difflib
 import json
 import os
 import re
+import sys
 import threading
 import time
 from urllib.parse import urlencode
 
-from interactive_fixture import is_composer_heading, InstalledClient, Response, TOOL_OUTPUT, TOOL_PROGRAM, Terminal, eventually, http_fixture, json_response, run_cases
+from interactive_fixture import history, is_composer_heading, InstalledClient, TOOL_OUTPUT, TOOL_PROGRAM, Terminal, eventually, http_fixture, json_response, run_cases
 from interactive_history import cross_session_input_history, edit_message_in_transcript, paginated_rewind, rewind_failed_input, rewind_files
 from interactive_model_recovery import assert_live_elapsed, assert_testing_navigation, assert_wide_setup, recovery_cases
 from interactive_rendering import has_selected_queued_input, queued_input_click_position
@@ -24,8 +25,11 @@ def lifecycle_checks(binary, bridge, directory):
                  for name, operation in (
                      ("background-job", background_job_recovery),
                      ("background-job-timeout", background_job_timeout),
+                     ("host-jobs", host_jobs),
+                     ("job-reader", job_reader),
                      ("defaults", persistent_model_default),
                      ("model-search", model_picker_search),
+                     ("provider-removal", provider_removal),
                      ("keyboard-queue", keyboard_queue_withdrawal),
                      ("rewind", readonly_rewind),
                      ("edit-message", edit_message_in_transcript),
@@ -43,8 +47,10 @@ def lifecycle_checks(binary, bridge, directory):
 
 def verify_restored_tool(terminal, job, history):
     def titles(screen):
-        return [line for line in screen.splitlines() if line.lstrip(" ╭─│").startswith(TOOL_PROGRAM)]
+        return [line for line in screen.splitlines() if line.lstrip().startswith("▸ " + TOOL_PROGRAM)]
 
+    terminal.press("\x0f")
+    terminal.expect("Ctrl+O hide")
     if job is not None:
         terminal.press("\x0f")
         terminal.expect("Ctrl+O show")
@@ -101,6 +107,183 @@ def background_job_recovery(client, *, explicit=False):
     client.provider.assert_idle()
 
 
+def host_jobs(client):
+    workspace = client.workspace("work-host-jobs")
+    prompt, draft = "Check the report", "draft held by main"
+    with client.terminal(workspace) as terminal:
+        terminal.expect("New session", state="Ready")
+        terminal.submit(prompt)
+        parent, child, request = client.provider.delegate(client.provider.next(prompt), "audit", "Verify numbers")
+        parent.text("Waiting for verification.")
+        client.gated_tool(workspace, child, "cross-proof", background=True)
+        pending = client.provider.next("cross-proof")
+        job = json.loads(pending.tool_result("cross-proof")["content"])["job_id"]
+        terminal.type(draft)
+        screen = terminal.expect(f"{job}  @audit", also=("One running", draft))["screen"]
+        session = client.session(workspace)
+
+        def cursor():
+            def committed(agent):
+                query = urlencode({"workspace": workspace, "agent": agent})
+                snapshot = client.request("GET", f"/sessions/{session}/snapshot?{query}").as_json()
+                return snapshot["cursor"], history(client, workspace, session, agent)
+            return tuple(map(committed, ("main", "audit")))
+
+        before = cursor()
+        terminal.click_text(screen, f"{job}  @audit")
+        terminal.expect("Background jobs", also=("All Agents", TOOL_PROGRAM, "Go to audit", draft))
+        terminal.press("x")
+        terminal.expect("Go to audit", absent=("Cancel job", f"Cancel {job}"))
+        terminal.press("a")
+        terminal.expect("No jobs for this Agent", also=("@main", draft), absent=(f"{job}  @audit",))
+        terminal.press("a")
+        terminal.expect("Go to audit", also=(draft,))
+        terminal.press("\r")
+        terminal.expect("Restore", also=(TOOL_PROGRAM, "@audit", "Running"))
+        terminal.press("\x1b")
+        terminal.expect(draft, also=("Agent main",), absent=("Background jobs",))
+
+        terminal.press("\x10/language\r")
+        terminal.expect("› English")
+        terminal.press("\x1b[A")
+        terminal.expect("正在预览", also=("全部 Agent", draft))
+        terminal.press("\x1b")
+        terminal.expect("All Agents", also=(draft,))
+        terminal.press("\x10/language\r")
+        terminal.expect("› English")
+        terminal.press("\x1b[A\r")
+        terminal.expect("已保存界面语言", also=(draft,))
+        terminal.request("resize", rows=18, cols=72)
+        terminal.press("\x10/jobs\r")
+        terminal.expect("后台任务", also=("运行中", "@audit", TOOL_PROGRAM, draft))
+        assert cursor() == before, "Host operations changed the committed Session"
+        client.provider.assert_idle()
+        pending.tool("wait_job", "wait-cross-proof", job_id=job)
+        client.release_tool(workspace)
+        terminal.expect("已完成", also=(TOOL_OUTPUT, "@audit"))
+        terminal.press("\x1b")
+        terminal.expect(draft, absent=("后台任务",))
+        result = client.provider.next("wait-cross-proof").expect_tool_output("wait-cross-proof", TOOL_OUTPUT)
+        result.expect_prefix(pending)
+        result.text("Verified.")
+        delivered = client.provider.delegation_result("audit", request, "Verified.")
+        delivered.expect_prefix(parent)
+        delivered.text("One verified report.")
+        terminal.expect("One verified report.", also=(draft,))
+        terminal.exit_cleanly("\x03\x03")
+    with client.terminal(workspace) as terminal:
+        terminal.expect("新会话", also=("成员  Jobs  变更", "等待第一条消息"))
+        terminal.exit_cleanly()
+    client.provider.assert_idle()
+    print("Cross-Agent jobs, mouse, focus, zoom, narrow layout and language preview/reopen left both cursors intact.")
+
+
+def job_reader(client):
+    workspace = client.workspace("work-job-reader")
+    script = workspace / "stream-output.py"
+    script.write_text(
+        "import time, pathlib\n"
+        "for i in range(320): print(f'record-{i:03d} ' + 'z' * 44)\n"
+        "deadline = time.monotonic() + 60\n"
+        "while not pathlib.Path('more').exists() and time.monotonic() < deadline: time.sleep(.05)\n"
+        "print('final-checkpoint')\n"
+        "while not pathlib.Path('late').exists() and time.monotonic() < deadline: time.sleep(.05)\n"
+        "print('appended-before-cancel')\n"
+        "pathlib.Path('printed').touch()\n"
+        "time.sleep(max(0, deadline - time.monotonic()))\n", encoding="utf-8")
+    with client.terminal(workspace) as terminal:
+        terminal.expect("New session", state="Ready")
+        start = terminal.expect("Agents  Jobs  Changes", also=("+  ×",))["screen"]
+        terminal.click_text(start, "+  ×")
+        screen = terminal.expect("All Agents", also=(" ━━━ ",))["screen"]
+
+        handle = " ━━━ "
+
+        def divider(screen):
+            y, row = next((y, row) for y, row in enumerate(screen.splitlines(), 1) if handle in row and "├" in row)
+            return row.index("├") + 1, y
+
+        def drag(x, y, dx, dy):
+            terminal.press(f"\x1b[<0;{x};{y}M\x1b[<32;{x+dx};{y+dy}M\x1b[<0;{x+dx};{y+dy}m")
+
+        x, y = divider(screen)
+        drag(x, y - 1, -6, 0)
+        eventually("sidebar width changed", lambda: divider(terminal.request("screen")["screen"])[0] == x - 6)
+        drag(x, y, 0, 4)
+        eventually("sidebar split moved", lambda: divider(terminal.request("screen")["screen"])[1] > y)
+        split = terminal.expect("−  ×", also=(handle,))["screen"]
+        terminal.click_text(split, "−  ×")
+        single = terminal.expect("+  ×", also=("Agent",), absent=(handle,))["screen"]
+        terminal.click_text(single, "+  ×")
+        split = terminal.expect(handle, also=("All Agents",))["screen"]
+        terminal.click_text(split, "×")
+        terminal.expect("New session", absent=(handle, "All Agents"))
+        terminal.press("/sidebar\r")
+        terminal.expect(handle, also=("All Agents",))
+        prompt = "Run a streaming report."
+        terminal.submit(prompt)
+        client.provider.next(prompt).tool("run_command", "stream", program=sys.executable,
+                                          args=["-u", script.name], title="Stream a report", background=True)
+        pending = client.provider.next("stream")
+        receipt = json.loads(pending.tool_result("stream")["content"])
+        assert "command" not in receipt
+        job = receipt["job_id"]
+        terminal.type("preserved draft")
+        terminal.press("\x10/jobs\r")
+        screen = terminal.expect("record-319", also=("X Cancel job", "stream-output.py", "@main"))["screen"]
+        row = next(y for y, line in enumerate(screen.splitlines(), 1) if "record-319" in line)
+        terminal.press(f"\x1b[<64;12;{row}M")
+        terminal.expect("record-316", also=("End",), absent=("record-319",))
+        terminal.press("\r")
+        terminal.expect("stream-output.py", also=("End",))
+        def first_page():
+            screen = terminal.request("screen")["screen"]
+            if "record-000" in screen:
+                return "record-319" not in screen
+            terminal.press("\x1b[5~")
+            return False
+
+        eventually("read across retained output pages", first_page)
+        (workspace / "more").touch()
+        terminal.press("\x1b[F")
+        terminal.expect("final-checkpoint", also=("record-319",))
+        terminal.press("x")
+        terminal.expect(f"Cancel {job} for main?", also=("› Keep running", "Files already written"))
+        terminal.press("\r")
+        terminal.expect("Running", also=("final-checkpoint",), absent=("Keep running",))
+        client.provider.assert_idle()
+        pending.tool("wait_job", "settle", job_id=job)
+        terminal.press("\x1b[5~")
+        terminal.expect("End", absent=("final-checkpoint",))
+        (workspace / "late").touch()
+        eventually("additional output while paused", (workspace / "printed").exists)
+        terminal.press("x")
+        terminal.expect("› Keep running", also=("Files already written",))
+        terminal.press("\x1b[C\r")
+        terminal.expect("Cancelled", also=("End", "User requested stop"),
+                        absent=("Keep running", "X Cancel job", "appended-before-cancel"))
+
+        def final_page():
+            if "appended-before-cancel" in terminal.request("screen")["screen"]:
+                return True
+            terminal.press("\x1b[6~")
+            return False
+
+        eventually("PageDown to output appended before cancellation", final_page)
+        terminal.press("\x1b[F")
+        terminal.expect("final-checkpoint", also=("appended-before-cancel", "Cancelled"))
+        terminal.press("\x1b")
+        terminal.expect("preserved draft", absent=("Background jobs",))
+        finished = client.provider.next("settle")
+        receipt = finished.tool_result("settle")["content"]
+        assert "cancel" in receipt.lower() and receipt.count("Stop source: user.") == 1
+        finished.text("Report stopped.")
+        terminal.expect("Report stopped.", also=("preserved draft",))
+        terminal.exit_cleanly("\x03\x03")
+    client.provider.assert_idle()
+    print("Split and width drag, bounded output paging, follow, cancellation and draft return passed.")
+
+
 def background_job_timeout(client):
     workspace = client.workspace("work-background-timeout")
     prompt = "Run a background command with a deadline"
@@ -116,7 +299,8 @@ def background_job_timeout(client):
         pending.tool("wait_job", "wait-bounded-command", job_id=job_id)
         terminal.expect(f"Waiting for {job_id}")
         finished = client.provider.next("wait-bounded-command")
-        assert "timed out" in finished.tool_result("wait-bounded-command")["content"].lower()
+        receipt = finished.tool_result("wait-bounded-command")["content"]
+        assert "timed out" in receipt.lower() and receipt.count("Stop source: timeout.") == 1
         assert all(f'<kuku_job_result id="{job_id}">' not in text for text in finished.user_texts()), (
             "Job outcome was delivered twice"
         )
@@ -131,6 +315,7 @@ def background_job_timeout(client):
     query = urlencode({"workspace": workspace, "agent": "main"})
     job = client.request("GET", f"/sessions/{session}/jobs/{job_id}?{query}").as_json()
     assert job["status"] == "timed_out" and job["finished_at"] is not None
+    assert job["result"]["stop_source"] == "timeout" and not job["result"]["cleanup_incomplete"]
     facts = job["result"]["structured"]
     assert facts["termination"] == "timed_out" and facts["capture_complete"], facts
     assert not (workspace / "tool-result.txt").exists()
@@ -146,9 +331,9 @@ def focus_action(terminal, action):
         before = focused()
         if before and f"▶ {action}" in before:
             return
-        terminal.press("\x1bOQ")
+        terminal.press("\t")
         try:
-            eventually("F2 to focus the next visible action", lambda: (
+            eventually("Tab to focus the next visible action", lambda: (
                 after if (after := focused()) is not None and after != before else None
             ))
         except AssertionError as error:
@@ -168,23 +353,70 @@ def first_run_credential_repair(binary, bridge, directory):
         environment["KUKU_HOME"] = str(login / ".kuku")
     else:
         environment.pop("KUKU_HOME")
+    # A separate empty data directory exercises the localized first-run dialog
+    # without reaching a provider or writing a model or credential.
+    fresh = directory / "language"
+    fresh.mkdir()
+    zh = {**environment, "KUKU_HOME": str(fresh)}
+    with Terminal(bridge, binary, project, zh) as terminal:
+        terminal.expect("语言 / Language", also=("简体中文", "English"))
+        terminal.press("\x1b[B\r")
+        screen = terminal.expect("模型初始化", also=("查找并测试模型", "API 测试可能计费", "编辑配置文件"))["screen"]
+        assert any(row.startswith(" ") and "╭" in row and "模型初始化" in row for row in screen.splitlines())
+        terminal.press("\r")
+        terminal.expect("选择供应商", also=("新建自定义连接",))
+        terminal.press("\r\r")
+        terminal.expect("请输入供应商的 API 地址", also=("Esc 返回上一步",))
+        terminal.press("https://example.invalid")
+        terminal.expect("https://example.invalid")
+        terminal.press("\x1b")
+        terminal.expect("› 新建自定义连接")
+        terminal.press("\r")
+        terminal.expect("https://example.invalid")
+        terminal.press("\x03")
+        terminal.expect("/model", also=("等待配置",), absent=("查找并测试模型",))
+        terminal.exit_cleanly()
+    assert not (fresh / "config.toml").exists()
+    with Terminal(bridge, binary, project, zh) as terminal:
+        terminal.request("resize", rows=20, cols=60)
+        terminal.expect("模型初始化", also=("Ctrl+P  配置指南",), absent=("语言 / Language",))
+        terminal.press("\x03")
+        terminal.expect("/model", also=("等待配置",), absent=("查找并测试模型",))
+        terminal.exit_cleanly()
+    # A damaged or unresolvable file must not be treated as a first run.
+    config = fresh / "config.toml"
+    for original in (
+        'api_key = "private-sample"\n[model.',
+        'default_model = { connection = "absent", model = "private-sample" }',
+    ):
+        config.write_text(original, encoding="utf-8")
+        with Terminal(bridge, binary, project, zh) as terminal:
+            terminal.expect("当前配置无效", also=("kuku config validate",),
+                            absent=("private-sample", "模型初始化", "语言 / Language"))
+            terminal.exit_cleanly()
+        assert config.read_text(encoding="utf-8") == original
     for workspace, legacy_key in ((login, None), (project, "fixture-unused-legacy-key")):
         env = environment if legacy_key is None else {**environment, "OPENROUTER_API_KEY": legacy_key}
         with Terminal(bridge, binary, workspace, env) as terminal:
             terminal.request("resize", rows=20, cols=60)
+            if legacy_key is None:
+                terminal.expect("语言 / Language", also=("English", "简体中文"))
+                terminal.press("\x1b[A\r")
             terminal.expect("Set up a model", rows=20)
             terminal.expect_first_model_settings()
             terminal.press("\r")
             terminal.expect("Choose a provider")
-            terminal.press("\x1b[A")
+            terminal.press("\x1b[B")
             terminal.expect("› Preset · ChatGPT subscription")
-            terminal.press("\x1b[A")
+            terminal.press("\x1b[B")
+            terminal.expect("› Preset · DeepSeek official")
+            terminal.press("\x1b[B")
             terminal.expect("› Preset · OpenRouter")
             terminal.press("\r\r\r")
             terminal.expect("Paste your API key")
             terminal.press("\x03")
             terminal.expect("New session", also=("/model", "Set up a model"),
-                            absent=("kuku service offline", "F2 Reconnect", "Enter send"))
+                            absent=("kuku service offline", "Reconnect", "Enter send"))
             terminal.press("\x0c")
             terminal.expect_first_model_settings()
             terminal.press("\x1b")
@@ -248,7 +480,7 @@ def first_run_credential_repair(binary, bridge, directory):
             terminal.press("\r")
             terminal.expect("› Save and continue")
             terminal.press("\r")
-            terminal.expect("New session", state="Ready")
+            terminal.expect("New session", state="Ready", absent=("Save and continue", "Model setup"))
             client.provider.assert_idle()
             catalog = client.request("GET", "/models").as_json()
             selected = {"connection": "test-anthropic", "model": "claude-sonnet-4-6"}
@@ -315,7 +547,7 @@ def shared_model_editor(binary, bridge, directory):
         with client.terminal(workspace) as terminal:
             terminal.request("resize", rows=32, cols=110)
             terminal.expect_first_model_settings()
-            terminal.expect("Set up a model", also=("Esc exit",))
+            terminal.expect("Set up a model", also=("Esc Set up later",))
             terminal.press("\r")
             providers = terminal.expect("› New custom connection", also=("Esc previous step",))["screen"]
             assert providers.index("New custom connection") < providers.index("Preset")
@@ -360,9 +592,9 @@ def shared_model_editor(binary, bridge, directory):
             terminal.press("\x1b[A")
             terminal.expect("› Save and continue")
             terminal.request("resize", rows=32, cols=110)
-            terminal.expect("› Save and continue", also=("└" + "─" * 108 + "┘",), rows=32)
+            terminal.expect("› Save and continue", also=("kuku   /   Model setup", "╰", "╯"), rows=32)
             terminal.press("\r")
-            terminal.expect("New session", state="Ready", absent=("Connected", "F2 Restart"))
+            terminal.expect("New session", state="Ready", absent=("Connected", "Restart local service", "Save and continue", "Model setup"))
             terminal.submit("Use the first saved default")
             first = client.provider.next("Use the first saved default")
             assert first.request["model"] == "beta"
@@ -374,8 +606,8 @@ def shared_model_editor(binary, bridge, directory):
             draft = "keep the unsent draft"
             terminal.type(draft)
             terminal.press("\x0c")
-            terminal.expect("Add model or connection")
-            terminal.press("Add model or connection\r")
+            terminal.expect("Alt+A Add")
+            terminal.press("\x1ba")
             terminal.expect("Set up a model")
             terminal.press("\r")
             terminal.expect(f"Existing · {endpoint.removeprefix('http://')}", absent=("Existing · custom",))
@@ -391,7 +623,7 @@ def shared_model_editor(binary, bridge, directory):
             terminal.press("\x1b[A\r")
             terminal.expect("gamma", state="Model route")
             terminal.press("gamma")
-            terminal.expect("/ gamma", also=("›gamma",))
+            terminal.expect("/ gamma", also=("› gamma",))
             terminal.expect("Alt+E Edit")
             terminal.press("\x1be")
             terminal.expect("Set up a model")
@@ -410,7 +642,7 @@ def shared_model_editor(binary, bridge, directory):
             terminal.press("\x1b[A\r")
             terminal.expect("gamma", state="Model route", also=("delta",))
             terminal.press("\x1b")
-            terminal.expect(draft, absent=("Connected", "F2 Restart", "Model route"))
+            terminal.expect(draft, absent=("Connected", "Restart local service", "Model route"))
             assert len(list((client.home / "credentials").iterdir())) == 1
             catalog = client.request("GET", "/models").as_json()
             connection = endpoint.removeprefix("http://")
@@ -425,9 +657,18 @@ def shared_model_editor(binary, bridge, directory):
 
             terminal.press("\x0c")
             terminal.expect("gamma", state="Model route", also=("delta",))
+            terminal.press("gamma\x1bx")
+            terminal.expect("Remove this model only", also=("Remove entire provider",))
+            terminal.press("\r")
+            terminal.expect("Confirm removal", also=("› Cancel", "gamma", "external credentials"))
+            terminal.press("\x1b[A\r")
+            terminal.expect("delta", state="Model route", also=("alpha", "beta"), absent=("› gamma", "Confirm removal"))
+            assert "gamma" not in config.read_text(encoding="utf-8")
+            assert {item["model"] for item in client.request("GET", "/models").as_json()["models"]} == {"alpha", "beta", "delta"}
+            assert len(list((client.home / "credentials").iterdir())) == 1
             terminal.press("delta")
-            match = terminal.expect("/ delta", also=("›delta",))["screen"]
-            terminal.click_text(match, "›delta")
+            match = terminal.expect("/ delta", also=("› delta",))["screen"]
+            terminal.click_text(match, "› delta")
             terminal.expect(draft, also=("delta",), absent=("Model route", "Model settings"))
             terminal.press("\r")
             terminal.expect("Model route changed", also=("beta → delta", "Enter Send", draft))
@@ -461,7 +702,7 @@ def shared_model_editor(binary, bridge, directory):
                     return False
 
             eventually("a replacement kuku service", replaced_service)
-            terminal.expect(draft, state="Finished", absent=("Connected", "F2 Restart"))
+            terminal.expect(draft, state="Finished", absent=("Connected", "Restart local service"))
             terminal.exit_cleanly("\x03\x03")
         assert ("GET", "/gateway/models") in addresses and ("POST", "/gateway/messages") in addresses
         (client.directory / "review-layout.json").write_text(
@@ -510,15 +751,14 @@ def setup_probe_progress(binary, bridge, directory):
         if method == "GET" and path == "/api/v1/models":
             return json_response({}, 404)
         assert (method, path) == ("POST", "/v1/chat/completions")
+        raw = body
         body = json.loads(body)
         model, effort = body["model"], body.get("reasoning_effort")
         if body.get("stream"):
             runtime_requests.append((model, effort))
-            chunks = [
-                {"choices": [{"index": 0, "delta": {"content": "Saved effort sent."}}]},
-                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-            ]
-            return Response(200, ("".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n").encode(), "text/event-stream")
+            return instance.provider.generate(raw, {"Content-Type": headers["Content-Type"]}, {
+                "match": {}, "response": {"content": "Saved effort sent."},
+            }, path)
         assert body["max_tokens"] == 4096
         if not trials:
             api_checks.wait()
@@ -578,8 +818,8 @@ def setup_probe_progress(binary, bridge, directory):
                 terminal.expect("Manual configuration", also=("config.toml",))
                 assert not slow_catalog_started.is_set() and not trials
                 terminal.press("\x1b")
-                terminal.expect("Set up a model")
-                terminal.press("\r")
+                terminal.expect("› Edit config file", also=("No requests will be sent",))
+                terminal.press("\x1b[A\r")
                 terminal.expect("› New custom connection")
                 terminal.press("\r")
                 terminal.expect("API URL", also=("API type · Auto",))
@@ -607,7 +847,7 @@ def setup_probe_progress(binary, bridge, directory):
                 for model, effort in (("beta", "low"), ("gamma", "medium")):
                     text, thinking, image = model_cells(save_activity, model)
                     assert text.startswith("Testing ") and re.search(rf"{effort} \d+s$", thinking) and image == "Not tested", save_activity
-                assert save_activity.splitlines()[-2].startswith("│Esc previous step")
+                assert save_activity.splitlines()[-2].strip(" │").startswith("Esc previous step")
                 overall(save_activity, 25, 6)
                 ticking = assert_live_elapsed(terminal, save_activity)
                 wide = assert_wide_setup(terminal)
@@ -625,7 +865,7 @@ def setup_probe_progress(binary, bridge, directory):
                 progress = terminal.expect(
                     "Retry in", also=("Thinking none", "Text reply", "Testing", "API listed 3 values", "Esc previous step"), rows=20,
                 )["screen"]
-                assert progress.splitlines()[-2].startswith("│Esc previous step")
+                assert progress.splitlines()[-2].strip(" │").startswith("Esc previous step")
                 assert not any(row[:2] == ("alpha", "max") for row in trials)
                 release_beta_text.set()
                 terminal.press("\x1b")
@@ -652,7 +892,7 @@ def setup_probe_progress(binary, bridge, directory):
                 assert overview_layout(save_activity) == overview_layout(save_results)
                 for model, levels in (("alpha", "none, max"), ("beta", "low"), ("gamma", "medium")):
                     assert model_cells(save_results, model) == ("Ready", levels, "Not tested"), save_results
-                assert save_results.splitlines()[-2].startswith("│Esc previous step")
+                assert save_results.splitlines()[-2].strip(" │").startswith("Esc previous step")
                 terminal.press("\x1b[B\x1b[B\r")
                 terminal.expect("› Thinking")
                 terminal.press("\r")
@@ -684,6 +924,72 @@ def setup_probe_progress(binary, bridge, directory):
         release_requests.set()
 
 
+def provider_removal(client):
+    workspace = client.workspace("work-provider-removal")
+    config = client.home / "config.toml"
+    original = config.read_text(encoding="utf-8")
+    alternate = original[original.index("[model."):original.index("[discovery]")]
+    alternate = alternate.replace("test-anthropic", '"backup.host"').replace("claude-sonnet-4-6", "backup-model")
+    before = original + "\n" + alternate
+    config.write_text(before, encoding="utf-8")
+    with client.terminal(workspace) as terminal:
+        terminal.request("resize", rows=32, cols=110)
+        terminal.expect("New session", state="Ready")
+        terminal.press("/model\rclaude")
+        terminal.expect("› claude-sonnet-4-6")
+        terminal.press("\x1bx\x1b[B\r")
+        terminal.expect("Use Alt+D", also=("test-anthropic", "› Cancel"), absent=("Confirm removal",))
+        terminal.press("\r")
+        terminal.expect("Remove entire provider")
+        terminal.press("\x1b")
+        terminal.expect("/ claude", state="Model route")
+        terminal.press("\x1b")
+        terminal.expect("New session", absent=("Model route", "Remove entire provider"))
+        terminal.press("/model\rbackup-model")
+        terminal.expect("› backup-model", state="Model route")
+        terminal.press("\r")
+        terminal.expect("backup-model", state="Ready", absent=("Model route",))
+        prompt = "Keep this Session after removing a provider"
+        answer = "Saved through the backup connection."
+        terminal.submit(prompt)
+        call = client.provider.next(prompt)
+        assert call.request["model"] == "backup-model"
+        call.text(answer)
+        terminal.expect(answer, state="Finished")
+        session = client.session(workspace)
+
+        draft = "unsent text"
+        terminal.type(draft)
+        terminal.press("\x0cbackup-model")
+        terminal.expect("› backup-model", state="Model route")
+        terminal.press("\x1bx\x1b[B\r")
+        terminal.expect("Confirm removal", also=("backup.host", "backup-model", "› Cancel", "external credentials"),
+                        absent=("test-key",))
+        terminal.press("\r")
+        terminal.expect("Remove entire provider", absent=("Confirm removal",))
+        assert config.read_text(encoding="utf-8") == before
+        terminal.press("\r")
+        terminal.expect("Confirm removal", also=("› Cancel",))
+        terminal.press("\x1b[A\r")
+        terminal.expect("Model route", also=("› claude-sonnet-4-6",), absent=("› backup-model", "Confirm removal",))
+        saved = config.read_text(encoding="utf-8")
+        assert "backup.host" not in saved and "backup-model" not in saved and original.strip() in saved
+        assert {item["connection"] for item in client.request("GET", "/models").as_json()["models"]} == {"test-anthropic"}
+        terminal.press("\r")
+        terminal.expect(answer, also=(draft,), absent=("Model route",))
+        eventually("the Agent to switch to a remaining provider", lambda:
+                   client.snapshot(workspace, session)["config"].get("connection") == "test-anthropic")
+        terminal.exit_cleanly("\x03\x03")
+    client.cli(workspace, "server", "restart")
+    with client.terminal(workspace) as terminal:
+        terminal.resume(prompt)
+        terminal.expect(answer)
+        assert client.session(workspace) == session
+        terminal.exit_cleanly()
+    client.provider.assert_idle()
+    print("Provider removal protected the default, honored cancellation and kept the Session after restart.")
+
+
 def model_picker_search(client):
     workspace = client.workspace("work-model-search")
     config_path = client.home / "config.toml"
@@ -702,7 +1008,7 @@ max_output_tokens = 4096
         terminal.expect("New session", state="Ready")
         # One write to the PTY: no wait for the async model catalog.
         terminal.press("/model\rdeepseek")
-        terminal.expect("/ deepseek", state="Model route", also=("›fixture-deepseek",),
+        terminal.expect("/ deepseek", state="Model route", also=("› fixture-deepseek",),
                         absent=("fixture-ember", "fixture-quartz", "Model settings"))
         terminal.press("\x1b")
         terminal.expect("Ready", absent=("Model route",))
@@ -710,13 +1016,13 @@ max_output_tokens = 4096
         terminal.press("/model\r")
         terminal.expect("Search models…", state="Model route", also=names)
         terminal.press("ember")
-        terminal.expect("/ ember", state="Model route", also=("›fixture-ember",),
+        terminal.expect("/ ember", state="Model route", also=("› fixture-ember",),
                         absent=("fixture-deepseek", "fixture-quartz", "Model settings"))
         terminal.press("\x1b")
         terminal.expect("Ready", absent=("Model route",))
 
         terminal.press("/model\r\x1b[200~quartz\x1b[201~")
-        terminal.expect("/ quartz", state="Model route", also=("›fixture-quartz",),
+        terminal.expect("/ quartz", state="Model route", also=("› fixture-quartz",),
                         absent=("fixture-deepseek", "fixture-ember", "Model settings"))
         terminal.press("\x1b")
         terminal.expect("Ready", absent=("Model route",))
@@ -724,11 +1030,11 @@ max_output_tokens = 4096
         assert client.request("GET", "/models").as_json()["default_model"] == original
 
         terminal.press("/model\r")
-        terminal.expect("Search models…", also=(f"›{original['model']}", *names))
+        terminal.expect("Search models…", also=(f"› {original['model']}", *names))
         terminal.press("\x1b[B")
-        terminal.expect("›fixture-deepseek", state="Model route")
+        terminal.expect("› fixture-deepseek", state="Model route")
         terminal.press("\x1b[A")
-        terminal.expect(f"›{original['model']}", state="Model route")
+        terminal.expect(f"› {original['model']}", state="Model route")
         terminal.press("\x1b[B\r")
         terminal.expect("fixture-deepseek", state="Ready", absent=("Model route",))
         assert config_path.read_text(encoding="utf-8") == config
@@ -755,7 +1061,7 @@ def persistent_model_default(client):
         screen = terminal.expect(model, state="Model route",
                                  also=(original["connection"], alternate["connection"]))["screen"]
         terminal.press(route['connection'])
-        terminal.expect(f"/ {route['connection']}", also=(f"›{model}",))
+        terminal.expect(f"/ {route['connection']}", also=(f"› {model}",))
         return screen
 
     def reply(terminal, prompt, answer, *, limit, confirm_switch=False):
@@ -794,6 +1100,16 @@ reasoning_efforts = ["none"]
             assert client.request("GET", "/models").as_json()["default_model"] == original
             assert config_path.read_text(encoding="utf-8") == config
 
+            terminal.exit_cleanly()
+
+        with client.terminal(client.workspace("work-remembered-route")) as terminal:
+            terminal.expect("New session", state="Ready", also=(model,))
+            reply(terminal, "Reuse my last main route", "Remembered route verified.", limit=2048)
+            terminal.exit_cleanly()
+
+        with client.terminal(workspace) as terminal:
+            terminal.resume("Use the alternate connection")
+            terminal.expect("The first Agent used the alternate route.")
             model_picker(terminal, original)
             terminal.press("\r")
             terminal.expect("The first Agent used the alternate route.", absent=("Model route",))
@@ -828,7 +1144,7 @@ reasoning_efforts = ["none"]
             terminal.expect("The saved default opened a new Session.")
             reply(terminal, "Verify the reopened Session model", "The reopened Session kept its model.", limit=2048)
             terminal.exit_cleanly()
-    assert alternate_requests == [("POST", "/v1/messages", "fixture-alternate-key")] * 3
+    assert alternate_requests == [("POST", "/v1/messages", "fixture-alternate-key")] * 4
     client.provider.assert_idle()
     (client.directory / "model-default.json").write_text(json.dumps({
         "initial_models_screen": initial_models,

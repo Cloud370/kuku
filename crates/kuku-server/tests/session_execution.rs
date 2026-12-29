@@ -15,11 +15,140 @@ use common::TestServer;
 use common::mock_provider::{self, ControlledProvider, text_response, tool_response};
 use httpmock::Method;
 use kuku::event::{EventPayload, EventStore};
+use kuku_client::{Action, Client, Command, Target};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[tokio::test]
+async fn agent_title_commands_preserve_target_and_retry_identity_after_restart() {
+    let mut provider = ControlledProvider::start().await;
+    let config = mock_provider::make_test_config(provider.port());
+    let model = config.default_model.model.clone();
+    let mut server = TestServer::start(config).await;
+    let id = "agent-titles";
+    server
+        .submit(
+            id,
+            json!({"type":"send","command_id":"initial","text":"start","create":{}}),
+        )
+        .await;
+    provider.next().await.reply(text_response("Ready."));
+    server
+        .wait_for_snapshot(id, "main", |snapshot| snapshot["agent"]["status"] == "idle")
+        .await;
+    let connect = |server: &TestServer| {
+        Client::remote(&server.base_url, server.state.password.as_deref().unwrap()).unwrap()
+    };
+    let client = connect(&server);
+    let target = Target {
+        workspace: server.workspace.path().to_owned(),
+        session_id: id.into(),
+        agent: "reviewer".into(),
+    };
+    let create = Command {
+        target: target.clone(),
+        command_id: "create-reviewer".into(),
+        action: Action::CreateAgent {
+            config: Box::default(),
+            title: Some("检查变更".into()),
+        },
+    };
+    let created = client.submit(&create).await.unwrap();
+    let before = activity_snapshot(&server, id, "main").await;
+    let peer = agent_summary(&before, "reviewer");
+    assert_eq!("检查变更", peer["title"]);
+    assert_eq!(model, peer["model"]);
+    assert!(peer["assignment_task"].is_null());
+    let rename = Command {
+        target: target.clone(),
+        command_id: "rename-reviewer".into(),
+        action: Action::RenameAgent {
+            title: "发布前检查".into(),
+        },
+    };
+    assert!(client.recover(&rename).await.unwrap().is_none());
+    let renamed = client.submit(&rename).await.unwrap();
+    assert!(!renamed.replayed);
+    assert_eq!(None, renamed.status);
+    let mut events =
+        observe_agent_activity(&server, id, "main", before["cursor"].as_u64().unwrap())
+            .await
+            .bytes_stream();
+    let event = seek_frame(&mut events, &mut Vec::new(), "peer rename", |frame| {
+        frame["id"] == renamed.receipt.event_id
+    })
+    .await;
+    assert_eq!("reviewer", event["agent"]);
+    assert_eq!("agent_renamed", event["operation"]);
+    assert_eq!(true, event["state_changed"]);
+    assert!(event["entry"].is_null());
+    drop(events);
+
+    server.restart().await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(0);
+    let client = connect(&server);
+    let agents = client.agents(&target.workspace, id).await.unwrap();
+    let reviewer = agents
+        .iter()
+        .find(|agent| agent.address == "reviewer")
+        .unwrap();
+    assert_eq!(Some("发布前检查"), reviewer.title.as_deref());
+    assert_eq!(Some(&model), reviewer.model.as_ref());
+    assert_eq!(created.receipt.event_id, reviewer.creation_event_id);
+    let latest = Command {
+        target: target.clone(),
+        command_id: "rename-again".into(),
+        action: Action::RenameAgent {
+            title: "发布检查记录".into(),
+        },
+    };
+    client.submit(&latest).await.unwrap();
+    let recovered = client.recover(&rename).await.unwrap().unwrap();
+    assert!(recovered.replayed);
+    assert_eq!(renamed.receipt, recovered.receipt);
+    assert_eq!(
+        created.receipt,
+        client.submit(&create).await.unwrap().receipt
+    );
+
+    let mut changed = create;
+    changed.action = Action::CreateAgent {
+        config: Box::default(),
+        title: None,
+    };
+    assert_eq!(
+        Some("command_conflict"),
+        client.submit(&changed).await.unwrap_err().code()
+    );
+    let mut changed = rename.clone();
+    changed.action = latest.action;
+    assert_eq!(
+        Some("command_conflict"),
+        client.recover(&changed).await.unwrap_err().code()
+    );
+    changed = rename.clone();
+    changed.target.agent = "main".into();
+    assert_eq!(
+        Some("command_conflict"),
+        client.submit(&changed).await.unwrap_err().code()
+    );
+    let other = tempfile::tempdir().unwrap();
+    changed = rename;
+    changed.target.workspace = other.path().to_owned();
+    assert_eq!(
+        Some("session_not_found"),
+        client.submit(&changed).await.unwrap_err().code()
+    );
+
+    let view = client.observation_snapshot(&target).await.unwrap();
+    assert_eq!(Some("发布检查记录"), view.agent.title.as_deref());
+    assert_eq!(reviewer.creation_event_id, view.agent.creation_event_id);
+    assert!(view.agent.turn.is_none());
+    provider.assert_idle();
+}
 
 #[tokio::test]
 async fn agent_roster_creation_identity_survives_service_restart() {
@@ -258,6 +387,8 @@ async fn one_observer_gets_selected_text_and_bounded_activity_from_a_streaming_p
         |frame| frame["agent"] == "reviewer" && frame["operation"] == "turn_settled",
     )
     .await;
+    assert_eq!("turn.completed", end["kind"]);
+    assert_eq!(true, end["state_changed"]);
     assert_eq!("idle", end["settlement"]["status"]);
     assert_eq!(preview, end["settlement"]["output"]);
     assert!(end["entry"].is_null());
@@ -603,13 +734,28 @@ async fn jobs_are_scoped_cancellable_and_readable_after_server_restart() {
     observed["elapsed_ms"] = first_elapsed.into();
     assert_eq!(job, observed);
     assert_eq!(
-        (200, json!({"jobs":[]})),
+        (200, json!({"jobs":[],"next_before":null})),
         job_request(&server, get.clone(), id, "jobs", "main").await
     );
+    let session_jobs: Value = server
+        .request(get.clone(), &format!("/sessions/{id}/jobs"))
+        .query(&[("workspace", server.workspace.path().to_str().unwrap())])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session_jobs["jobs"][0]["agent"], "reviewer");
+    assert_eq!(session_jobs["jobs"][0]["id"], job_id);
     for method in [get.clone(), delete.clone()] {
         let (status, response) = job_request(&server, method, id, &path, "main").await;
         assert_eq!(404, status, "{response}");
         assert_eq!("job_not_found", response["code"]);
+        assert_eq!(
+            response["parameters"],
+            json!({"agent":"main","job_id":job_id})
+        );
     }
 
     let (status, cancelled) = tokio::time::timeout_at(

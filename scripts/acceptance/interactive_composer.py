@@ -4,7 +4,7 @@ import json
 import os
 from urllib.parse import urlencode
 
-from interactive_fixture import eventually
+from interactive_fixture import eventually, wait_for_resized_transcript
 
 
 def startup_info(client):
@@ -31,9 +31,14 @@ def startup_info(client):
                                                   "New session", "claude-sonnet-4-6",
                                                   "/skill: Browse", "Ctrl+L Model", "Ctrl+T Think", "Ctrl+P Help"))
         terminal.request("resize", rows=32, cols=132)
+        wait_for_resized_transcript(terminal, 32, ("Workspace", "preview-review", "Ready"))
+        # The terminal clips rows on shrink even when the app can only observe
+        # the final size. Type at once and check both the draft and the footer.
+        terminal.request("resize", rows=18, cols=52)
+        terminal.request("resize", rows=32, cols=132)
         draft = "check the welcome column"
         terminal.type(draft)
-        screen = terminal.expect(draft, also=("Workspace", "preview-review"), rows=32)["screen"]
+        screen = terminal.expect(draft, also=("Workspace", "preview-review", "Agent main"), rows=32)["screen"]
         workspace_row = next(line for line in screen.splitlines() if line.strip().startswith("Workspace "))
         draft_row = next(line for line in screen.splitlines() if draft in line)
         assert workspace_row.index("Workspace") == draft_row.index(draft), screen
@@ -48,6 +53,24 @@ def startup_info(client):
         terminal.expect("New session", absent=("Actions and Skills",))
         sessions = client.request("GET", f"/sessions?{urlencode({'workspace': workspace})}").as_json()
         assert sessions["sessions"] == []
+        terminal.submit("Use the current catalog")
+        first = client.provider.next("Use the current catalog")
+        first.text("Catalog baseline ready.")
+        terminal.expect("Catalog baseline ready.", state="Finished", absent=("Catalog updated",))
+        add_skill("after-start")
+        terminal.submit("Continue after adding a Skill")
+        changed = client.provider.next("Continue after adding a Skill")
+        assert changed.request["tools"] == first.request["tools"]
+        assert changed.request["messages"][:len(first.request["messages"])] == first.request["messages"]
+        assert "after-start" in json.dumps(changed.request["messages"])
+        changed.text("Catalog update received.")
+        terminal.expect("Catalog update received.", state="Finished", also=("Catalog updated", "Skills"))
+        terminal.submit("Continue with no changes")
+        same = client.provider.next("Continue with no changes")
+        assert json.dumps(same.request["messages"]).count("<kuku_skill_changes>") == 1
+        same.text("Same catalog confirmed.")
+        final = terminal.expect("Same catalog confirmed.", state="Finished")["screen"]
+        assert final.count("Catalog updated") == 1, final
         terminal.exit_cleanly()
 
 
@@ -116,10 +139,17 @@ def agent_setup(client):
         choose_agent_entry(terminal, review, "Service tier · Default")
         service = terminal.expect("Fast", state="Agent service tier", also=("Flex",))["screen"]
         choose_agent_entry(terminal, service, "Fast")
-        terminal.expect("Service tier · Fast", also=("Model · review-model", "Thinking · High", "› Create Agent"))
+        review = terminal.expect("Service tier · Fast", also=("Model · review-model", "Thinking · High",
+                                                              "› Create Agent", "Optional title"))["screen"]
+        choose_agent_entry(terminal, review, "Optional title")
+        terminal.expect("Optional title · @reviewer")
+        terminal.submit("样例复核")
+        terminal.expect("› Create Agent", also=("Optional title · 样例复核", "Service tier · Fast"))
         terminal.press("\r")
-        terminal.expect("Agent reviewer", also=("review-model high priority",), absent=("› Create Agent",))
+        terminal.expect("Subagent 样例复核 · @reviewer", also=("样例复核 ▾", "review-model high priority"),
+                        absent=("› Create Agent",))
         session = client.session(workspace)
+        assert client.snapshot(workspace, session, "reviewer")["title"] == "样例复核"
         original_main_tier = client.snapshot(workspace, session)["config"].get("service_tier")
         terminal.submit("Review at the initial tier")
         call = client.provider.next("Review at the initial tier")
@@ -127,12 +157,12 @@ def agent_setup(client):
         call.text("Initial reviewer tier verified.")
         terminal.expect("Initial reviewer tier verified.", state="Finished")
 
-        terminal.press("/speed\r")
+        terminal.press("/service-tier\r")
         terminal.expect("reviewer · review-model", also=("Follow model default", "flex"))
-        terminal.press("fl")
-        terminal.expect("›flex", also=("Tab Complete",))
+        terminal.press("fx")
+        terminal.expect("› flex", also=("Tab Complete",))
         terminal.press("\t")
-        terminal.expect("/ flex", also=("›flex",))
+        terminal.expect("/ flex", also=("› flex",))
         terminal.press("\r")
         terminal.expect("review-model high flex", absent=("Cache may miss",))
         assert client.snapshot(workspace, session)["config"].get("service_tier") == original_main_tier
@@ -181,25 +211,29 @@ def composer_actions(client):
 
     def reached_builtin_skill(terminal):
         terminal.press("\x1b[6~")
-        return "›/skill:kuku-docs" in terminal.request("screen")["screen"]
+        return "› /skill:kuku-docs" in terminal.request("screen")["screen"]
 
     with client.terminal(workspace) as terminal:
         terminal.request("resize", rows=28, cols=60)
         terminal.expect("Enter sends your first prompt", state="Ready", also=(f"{model} none",))
         terminal.press("/")
-        terminal.expect("›/new", also=("Actions and Skills",))
+        terminal.expect("› /new", also=("Actions and Skills",))
         eventually("the built-in Skill at the end of the action menu", lambda: reached_builtin_skill(terminal))
         terminal.press("\x1b[B")
-        terminal.expect("›/new")
+        terminal.expect("› /new")
         terminal.press("\x1b[A")
-        terminal.expect("›/skill:kuku-docs")
+        terminal.expect("› /skill:kuku-docs")
         terminal.press("\x1b[B")
-        terminal.expect("›/new")
+        terminal.expect("› /new")
         terminal.press("\x7f")
         terminal.expect("New session", absent=("Actions and Skills",))
+        terminal.press("/uf")
+        terminal.expect("› /ultrafast", also=("Actions and Skills",))
+        terminal.press("\x7f\x7f\x7f")
+        terminal.expect("New session", absent=("Actions and Skills",))
         terminal.press("/models")
-        suggestions = terminal.expect("Actions and Skills", also=("›/model ",))["screen"]
-        assert suggestions.count("›/model ") == 1, suggestions
+        suggestions = terminal.expect("Actions and Skills", also=("› /model ",))["screen"]
+        assert suggestions.count("› /model ") == 1, suggestions
         screens.append(("Commands at 60 columns", suggestions))
         terminal.press("\t")
         terminal.expect("/model", absent=("Actions and Skills", "/models"))
@@ -225,10 +259,11 @@ def composer_actions(client):
             terminal.request("resize", rows=28, cols=width)
             screen = thinking(terminal)
             assert "Use default · Model default · None" in screen and "Low ✓" in screen, screen
-            assert position(screen, "Use default")[1] == position(screen, draft)[1], screen
+            assert position(screen, "› Use default")[1] == position(screen, draft)[1] == position(screen, "Thinking ·")[1], screen
+            assert position(screen, "Use default")[1] == position(screen, "Low ✓")[1], screen
             assert position(screen, "Esc Close")[0] < position(screen, draft)[0], screen
             terminal.press("\x1b[B\x1b[B\x1b[B")
-            screen = terminal.expect("›Medium", also=("Low ✓", draft))["screen"]
+            screen = terminal.expect("› Medium", also=("Low ✓", draft))["screen"]
             screens.append((f"Thinking at {width} columns", screen))
             terminal.press("\x1b")
             terminal.expect(draft, absent=("Use default",))
@@ -236,8 +271,13 @@ def composer_actions(client):
         terminal.press("X")
         terminal.expect(draft[:-1] + "X" + draft[-1])
         terminal.press("\x03")
+        terminal.exit_cleanly()
+
+    with client.terminal(workspace) as terminal:
+        terminal.expect(f"{model} low", state="Ready")
         terminal.submit(input_text)
         call = client.provider.next(input_text)
+        assert call.request["output_config"]["effort"] == "low"
         session = client.session(workspace)
         query = urlencode({"workspace": workspace, "agent": "main"})
 
@@ -282,6 +322,8 @@ def composer_actions(client):
 
         action(terminal, "/speed turbo")
         custom_speed = terminal.expect("Custom service tier", also=("Probe and use", "Skip probe and use", draft))["screen"]
+        assert position(custom_speed, "Custom service tier")[1] == position(custom_speed, "› Probe and use")[1], custom_speed
+        screens.append(("Custom tier choices", custom_speed))
         assert position(custom_speed, "Skip probe and use")[0] < position(custom_speed, draft)[0], custom_speed
         terminal.press("\x1b[B\r")
         terminal.expect("Next service tier · Turbo", also=(draft,))
@@ -314,3 +356,25 @@ def composer_actions(client):
     client.provider.assert_idle()
     for caption, screen in screens:
         print(f"{caption}\n{screen.rstrip()}")
+
+    # D changed the shared default, leaving the existing Agent's override intact.
+    saved_config = config.read_bytes()
+    with client.terminal(workspace) as terminal:
+        terminal.expect(f"{model} low turbo", state="Ready")
+        terminal.resume(input_text)
+        terminal.expect(f"{model} high", also=(output,))
+        terminal.press("\x14")
+        terminal.expect(f"{model} none")
+        terminal.exit_cleanly()
+    with client.terminal(workspace) as terminal:
+        terminal.expect(f"{model} none", state="Ready")
+        terminal.submit("/thinking")
+        terminal.expect("Use default")
+        terminal.press("\r")
+        terminal.expect(f"{model} low")
+        terminal.exit_cleanly()
+    with client.terminal(workspace) as terminal:
+        terminal.expect(f"{model} low", state="Ready")
+        terminal.exit_cleanly()
+    assert config.read_bytes() == saved_config
+    client.provider.assert_idle()

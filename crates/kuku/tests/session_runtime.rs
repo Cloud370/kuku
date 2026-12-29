@@ -277,6 +277,11 @@ async fn provider_measurements_are_request_bound_and_replay_per_agent() {
         rate
     );
     assert_eq!(rate, main.output_tokens_per_second());
+    let first = sample.ttft_us.unwrap();
+    assert!(first <= sample.elapsed_us.unwrap());
+    assert_eq!(1, main.ttft_requests);
+    assert_eq!(first, main.ttft_total_us);
+    assert_eq!(1, reviewer.ttft_requests);
     assert_eq!(None, reviewer.context_percent());
     assert_eq!(None, reviewer.input_tokens);
     assert_eq!(Some(30), reviewer.output_tokens);
@@ -305,6 +310,12 @@ async fn provider_measurements_are_request_bound_and_replay_per_agent() {
     assert_eq!(Some(20_000.0 / 89_760.0 * 100.0), main.context_percent());
     assert_eq!(None, main.output_tokens_per_second());
     assert_eq!(rate, main.average_output_tokens_per_second());
+    // The second route reports no output count, but still streams text.
+    assert_eq!(2, main.ttft_requests);
+    assert_eq!(
+        first + main.latest_request.as_ref().unwrap().ttft_us.unwrap(),
+        main.ttft_total_us
+    );
     assert_eq!(Some(0.0), main.cache_hit_percent());
     assert_eq!(10_000, main.cache_measured_input_tokens);
     assert_eq!(0, main.cache_measured_read_tokens);
@@ -654,9 +665,9 @@ async fn command_output_failure_after_a_side_effect_stops_model_dispatch() {
         let server = MockServer::start_async().await;
         let workspace = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let session = Session::open(options(&server, workspace.path(), data.path()))
-            .await
-            .unwrap();
+        let mut reopen = options(&server, workspace.path(), data.path());
+        let session = Session::open(reopen.clone()).await.unwrap();
+        reopen.session_id = Some(session.id().into());
         std::os::unix::fs::symlink(
             session.events_path().parent().unwrap(),
             workspace.path().join("capture"),
@@ -665,15 +676,19 @@ async fn command_output_failure_after_a_side_effect_stops_model_dispatch() {
         let first = fixture(
             &server,
             |r| tool_count(r) == 0,
-            json!({"tool_calls":[tool("command","run_command",common::shell_args(&format!(
-                "printf ran > ran.txt && {rename} && printf captured"
-            )))]}),
+            json!({"tool_calls":[
+                tool("command","run_command",common::shell_args(&format!(
+                    "printf ran >> ran.txt && {rename} && printf captured"
+                ))),
+                tool("second", "write_file", json!({"path":"second.txt","content":"never"})),
+                tool("third", "write_file", json!({"path":"third.txt","content":"never"}))
+            ]}),
             "tool_calls",
         )
         .await;
         let next = fixture(
             &server,
-            |r| tool_count(r) > 0,
+            |r| tool_count(r) == 3,
             json!({"content":"continued"}),
             "stop",
         )
@@ -709,12 +724,58 @@ async fn command_output_failure_after_a_side_effect_stops_model_dispatch() {
         );
         first.assert_hits_async(1).await;
         next.assert_hits_async(0).await;
-        assert!(session.events(0, 256).unwrap().iter().any(|event| matches!(&event.payload,
-            EventPayload::ToolResult { tool_call_id, status, summary, structured: Some(value), .. }
+        let events = session.events(0, 256).unwrap();
+        assert!(events.iter().any(|event| matches!(&event.payload,
+            EventPayload::ToolResult { tool_call_id, status, summary, model_content, structured: Some(value), .. }
                 if tool_call_id == "command" && status == "error" && summary.starts_with(&format!("failed: output {operation}:"))
                     && value["output_persistence_failed"] == true && value["cleanup_incomplete"] == false
+                    && value["started"] == true && value["termination"] == "exited" && value["exit_code"] == 0
+                    && model_content.contains("\"exit_code\":0") && model_content.contains("\"started\":true")
                     && value.get("output_id").is_none() && value.get("output_ref").is_none()
         )), "{operation} failure must leave a durable result without an output reference");
+
+        let cancelled: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::ToolResult {
+                    tool_call_id,
+                    status,
+                    model_content,
+                    ..
+                } if status == "cancelled" && model_content.contains("before dispatch") => {
+                    Some(tool_call_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cancelled, ["second", "third"]);
+        drop(session);
+
+        let resumed = Session::open(reopen).await.unwrap();
+        assert!(!resumed.agent("main").unwrap().resume_blocked);
+        resumed.advance("main").unwrap();
+        let done = settled_with_output(&resumed, "main", "continued").await;
+        assert_eq!(done.status, AgentStatus::Idle, "{done:?}");
+        let events = resumed.events(0, 256).unwrap();
+        let dispatched: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched" => {
+                    value["tool_call_id"].as_str()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dispatched, ["command"]);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("ran.txt")).unwrap(),
+            "ran"
+        );
+        assert!(!workspace.path().join("second.txt").exists());
+        assert!(!workspace.path().join("third.txt").exists());
+        first.assert_hits_async(1).await;
+        next.assert_hits_async(1).await;
+        resumed.close().await.unwrap();
     }
 }
 
@@ -909,6 +970,14 @@ async fn presets_select_the_final_tools_and_accept_an_explicit_model_pair() {
         } else {
             assert_eq!("explicit", body["model"]);
             assert_eq!(vec!["ask_user"], names);
+            let guidance = body["messages"].to_string();
+            assert!(guidance.contains("Trace the requested behavior"));
+            for unavailable in ["find_files", "search_text", "read_file"] {
+                assert!(
+                    !guidance.contains(unavailable),
+                    "unexpected {unavailable} in guidance"
+                );
+            }
         }
     }
 }

@@ -11,14 +11,88 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from interactive_fixture import (
-    InstalledClient, Response, StreamPause, eventually, has_standalone_assistant_rail,
+    InstalledClient, Response, StreamPause, eventually,
     is_composer_heading, run_cases, wait_for_resized_transcript,
 )
 from interactive_responses import responses_reasoning
 
 
+def ui_lab(client):
+    """Record a real Session and replay its tool and streamed reply without the service."""
+    client.env.update(LANGUAGE="en", LC_ALL="en_US.UTF-8", LANG="en_US.UTF-8")
+    workspace = client.workspace("work-lab")
+    recording = client.directory / "session.jsonl"
+    note = workspace / "sample.txt"
+    private_note = "Private memory not opened in the terminal"
+    (client.home / "memory.md").write_text(f"# Personal notes\n- {private_note}\n", encoding="utf-8")
+    prompt, draft = "Save a sample note", "unsent private draft"
+    first, last = "Midstream text", "Final marker."
+    with client.terminal(workspace) as sender:
+        sender.expect("Ready")
+        sender.submit(prompt)
+        opening = client.provider.next(prompt)
+        # Attach a second client mid-turn, as a developer would with /resume.
+        with client.terminal(workspace, "lab", "--record", recording) as terminal:
+            terminal.request("resize", cols=164, rows=46)
+            terminal.resume(prompt)
+            terminal.expect(prompt, also=("Recording", "Agents  Jobs  Changes", "@main"), absent=("New session",))
+            opening.tool("write_file", "save-note", path=note.name, content="sample")
+            call = client.provider.next("save-note")
+            call.tool_result("save-note")
+            assert note.read_text(encoding="utf-8") == "sample"
+            with call.streaming_text(first, "\n\n" + last):
+                terminal.expect(first, also=("Recording", note.name), absent=(last,))
+                terminal.type(draft)
+                # Leave a visible interval for the replay controls, even on slower PTYs.
+                client.provider.assert_idle(1.5)
+            terminal.expect(last, state="Finished", also=(draft,))
+            snapshot = client.snapshot(workspace, client.session(workspace))
+            assert snapshot["last_output"].strip() == first + "\n\n" + last
+            assert private_note in json.dumps(snapshot["memory"]["supplied"])
+            terminal.press("\x03")
+            terminal.exit_cleanly()
+        sender.expect(last, state="Finished")
+        sender.exit_cleanly()
+
+    saved = recording.read_bytes()
+    assert saved and draft.encode() not in saved, "Recording missing or contains an unsent draft"
+    assert private_note.encode() not in saved, "Recording contains private memory from the snapshot"
+    assert client.connection()["token"].encode() not in saved, "Recording contains the service token"
+    if os.name == "posix":
+        assert recording.stat().st_mode & 0o077 == 0, "Recording is accessible to other users"
+    with client.terminal(workspace, "lab", "--record", recording) as terminal:
+        eventually("refusal to overwrite a recording",
+                   lambda: terminal.request("screen")["exit_code"] not in (None, 0))
+    assert recording.read_bytes() == saved, "Recording was overwritten"
+
+    client.stop()
+    note.unlink()
+    (client.home / "config.toml").write_text("[invalid", encoding="utf-8")
+    with client.terminal(workspace, "lab", "--replay", recording, color=True, confirm_permissions=False) as terminal:
+        terminal.request("resize", cols=164, rows=46)
+        terminal.expect(first, also=("Replay", prompt, note.name, "Agents  Jobs  Changes", "@main"), absent=(last, draft))
+        terminal.press(" ")
+        terminal.press("xyz123\r")
+        # Remain on the partial reply past the recorded gap, ignoring normal input.
+        client.provider.assert_idle(2.5)
+        terminal.expect(first, absent=(last, draft, "xyz123"))
+        terminal.press(" ")
+        finished = terminal.expect(last, also=("Replay", first, "▎ " + prompt, "✦ " + first), absent=(draft, "xyz123"))
+        assert "╭─ Assistant" not in finished["screen"] and "╭─ You" not in finished["screen"]
+        codes = terminal.request("screen", styled=True)["styled"]
+        assert "38;2;114;218;194" in codes and "48;2;13;18;23" in codes, "Lost Ink accent or sidebar"
+        terminal.press("r")
+        terminal.expect(first, also=("Replay",), absent=(last,))
+        terminal.expect(last)
+        terminal.exit_cleanly("\x1b")
+    assert not client.discovery.exists(), "Replay started a managed service"
+    assert not note.exists(), "Replay executed a recorded tool"
+    assert recording.read_bytes() == saved, "Replay modified the recording"
+    client.provider.assert_idle()
+
+
 def select_message_action(terminal, screen, action):
-    choice = re.compile(r"(?P<selected>› | {2})(?P<label>Copy|Source|Thinking|Expand|Full output)(?= {2}|$)")
+    choice = re.compile(r"(?P<selected>› | {2})(?P<label>Copy|Source|Thinking|Expand|Full output)(?= · | {2}|$)")
 
     def action_rows(value):
         lines = value.splitlines()
@@ -229,7 +303,7 @@ def client_clock_history(client):
         terminal.submit(prompt)
         client.provider.next(prompt).reply([
             {"type": "text", "text": first},
-            {"type": "tool_use", "id": "clock-read", "name": "read_file", "input": {"path": "clock.txt"}},
+            {"type": "toolCall", "id": "clock-read", "name": "read_file", "arguments": {"path": "clock.txt"}},
         ])
         client.provider.next("clock-read").expect_tool_output("clock-read", "clock fixture").text(final)
         terminal.expect(final, state="Finished")
@@ -265,6 +339,8 @@ def client_clock_history(client):
                            for row in rows[start + 1:end]), (kind, expected, screen)
 
         utc = clocks(timezone.utc)
+        assert "T+" not in terminal.request("screen")["screen"]
+        terminal.press("\x0f")
         screen = terminal.expect(final, also=tuple(utc.values()),
                                  absent=tuple(f"{clock}Z" for clock in utc.values()))["screen"]
         verify_clock_rows(screen, utc)
@@ -273,6 +349,8 @@ def client_clock_history(client):
 
     with patch.dict(client.env, {"TZ": "CST-8"}), client.terminal(workspace) as terminal:
         terminal.resume(prompt)
+        terminal.expect(final, state="Finished")
+        terminal.press("\x0f")
         local = clocks(timezone(timedelta(hours=8)))
         screen = terminal.expect(final, also=tuple(local.values()), absent=tuple(utc.values()))["screen"]
         verify_clock_rows(screen, local)
@@ -302,8 +380,8 @@ def reading_activity_history(client):
     def read_batch(call, paths, separator=None):
         content = [{"type": "text", "text": separator}] if separator else []
         content.extend({
-            "type": "tool_use", "id": path.removesuffix(".txt"),
-            "name": "read_file", "input": {"path": path}
+            "type": "toolCall", "id": path.removesuffix(".txt"),
+            "name": "read_file", "arguments": {"path": path}
         } for path in paths)
         call.reply(content)
         next_call = client.provider.next(paths[-1].removesuffix(".txt"))
@@ -321,10 +399,13 @@ def reading_activity_history(client):
                 if re.search(rf"\bTurn {turn}\b", row) and re.search(rf"\b{count} tools?\b", row)]
 
     def prompt_row(screen):
-        row = next((index for index, row in enumerate(screen.splitlines())
-                    if row.lstrip().startswith("│") and first_prompt in row), None)
-        assert row is not None, screen
-        return row
+        # Short screens reclaim the blank row above the session heading.
+        rows = screen.splitlines()
+        heading = next((index for index, row in enumerate(rows) if "↑ Turn 1" in row), None)
+        row = next((index for index, row in enumerate(rows)
+                    if row.lstrip().startswith("▎ ") and first_prompt in row), None)
+        assert heading is not None and row is not None and heading < row, screen
+        return row - heading
 
     with client.terminal(workspace) as terminal:
         terminal.request("resize", cols=140, rows=44)
@@ -367,7 +448,7 @@ def reading_activity_history(client):
         # acknowledged its new dimensions, but the app may not have redrawn.
         wait_for_resized_transcript(
             terminal, 112, ("Final file verified.", "8 tools", "1 tool"),
-            predicate=lambda screen: any(row.lstrip().startswith("│") and first_prompt in row
+            predicate=lambda screen: any(row.lstrip().startswith("▎ ") and first_prompt in row
                                          for row in screen.splitlines()),
         )
         terminal.press("\x1b[5~")
@@ -388,6 +469,17 @@ def reading_activity_history(client):
 
         terminal.request("resize", cols=140, rows=14)
         short = wait_for_resized_transcript(terminal, 14, ("Reading history", "8 tools", first_prompt))
+
+        # Reach the current boundary, then cross to the adjacent Turn at the
+        # very same mouse position. No wheel or keyboard event between clicks.
+        bottom = terminal.click_text(short, "↓ Turn 1")
+        end = terminal.expect(checkpoints[-1], also=("↓ Turn 1", "Reading history"))["screen"]
+        assert terminal.click_text(end, "↓ Turn 1") == bottom
+        latest = terminal.expect("Final file verified.", also=("↓ Turn 2", "Reading history"))["screen"]
+        top = terminal.click_text(latest, "↑ Turn 2")
+        start = terminal.expect(second_prompt, also=("↑ Turn 2", "Click for previous turn"))["screen"]
+        assert terminal.click_text(start, "↑ Turn 2") == top
+        short = terminal.expect(first_prompt, also=("↑ Turn 1", "Reading history", "8 tools"))["screen"]
 
         def scroll(previous, key):
             terminal.press(key)
@@ -424,26 +516,66 @@ def reading_activity_history(client):
     print("Latest activity defaults, explicit fold choices, and exact history summary visibility preserved.")
 
 
+def open_writer_card(terminal, columns):
+    action = "Open →" if columns == 44 else "Open agent →"
+
+    def aligned_cards(screen):
+        agent = next((row for row in screen.splitlines()
+                      if row.lstrip().startswith("▸ Agent writer") and action in row), "")
+        code = next((row for row in screen.splitlines() if "╭─ python" in row and "╮" in row), "")
+        if not agent or not code:
+            return False
+        pane = len(agent.partition("│")[0]) if "│" in agent else columns
+        # The PTY can still show the aligned 100-column frame after growing to 174.
+        # The default sidebar takes at most 40 columns in a redrawn frame.
+        if columns - pane > 40:
+            return False
+        gutter = 1 if pane < 72 else 2 if pane < 110 else 3
+        # Center 110 text columns plus the two-column guides on either side.
+        transcript_width = min(pane - 2 * gutter, 114)
+        left = (pane - transcript_width) // 2
+        right = left + transcript_width - 3
+        return (agent.index("▸") == left
+                and agent.index("→") == right
+                and code.index("╭") == left + 2
+                and code.index("╮") == right)
+
+    scene = wait_for_resized_transcript(terminal, 48, (action, "Agent writer"), predicate=aligned_cards)
+    terminal.click_text(scene, action)
+
+
 def targeted_delegation(client):
     workspace = client.workspace("work-reply-only")
     prompt = "Delegate a reply-only Markdown sample"
+    title = "文档示例"
+    recipient = f"{title} ▾"
+    identity = f"{title} · @writer"
     task = "Generate a Markdown sample in your reply."
     result = "# Proof of delivery"
+
+    def agent_header(screen):
+        rows = screen.splitlines()
+        assert not rows[0].partition("│")[0].strip() and "kuku" in rows[1], screen
+        return rows[2]
+
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
         terminal.submit(prompt)
         call = client.provider.next(prompt)
         schemas = {tool["name"]: tool["input_schema"] for tool in call.request["tools"]}
         assert set(schemas["delegate"]["properties"]) == {
-            "task", "name", "to", "instructions", "tools", "connection", "model", "preset", "workspace",
+            "task", "name", "title", "to", "instructions", "tools", "connection", "model", "preset", "workspace",
             "reasoning_effort", "service_tier", "values",
         }
         assert schemas["delegate"]["required"] == ["task"]
-        assert not schemas["list_agents"]["properties"]
-        parent, child, request = client.provider.delegate(call, "writer", task, tools=[])
+        listing = schemas["list_agents"]
+        assert set(listing["properties"]) == {"after", "limit"} and not listing.get("required"), listing
+        assert listing["properties"]["limit"]["maximum"] == 32, listing
+        parent, child, request = client.provider.delegate(call, "writer", task, title=title, tools=[])
         assert not child.request.get("tools"), "Reply-only delegation exposed tools"
         child_context = json.dumps(child.request["messages"])
-        assert "<kuku_memory_guidance>" not in child_context
+        # Shared memory policy stays in the frozen prefix, even with no tools.
+        assert "<kuku_memory_guidance>" in child_context
         parent.text("Waiting for the writer.")
         terminal.expect("Agent writer", also=("Waiting for the writer.", "Thinking · None"),
                         absent=("· Fast", "· Ultra Fast"))
@@ -456,42 +588,31 @@ def targeted_delegation(client):
         for columns in (44, 100, 174):
             # Keep the delegation, progress, result and final answer visible together.
             terminal.request("resize", cols=columns, rows=48)
-            def aligned_cards():
-                screen = terminal.request("screen")["screen"]
-                agent = next((row for row in screen.splitlines()
-                              if row.lstrip().startswith("╭─ Agent writer") and "Open" in row), "")
-                code = next((row for row in screen.splitlines() if "╭─ python" in row and "╮" in row), "")
-                if not agent or not code:
-                    return False
-                gutter = 1 if columns < 72 else 2 if columns < 110 else 3
-                transcript_width = columns - 2 * gutter
-                return (agent.index("╭") == gutter
-                        and agent.index("→") == gutter + transcript_width - 3
-                        and code.index("╭") == gutter + 2
-                        and code.index("╮") == gutter + transcript_width - 3)
-            try:
-                eventually(f"Agent card and code block align at {columns} columns", aligned_cards)
-            except AssertionError as error:
-                raise AssertionError(terminal.request("screen")["screen"]) from error
-            action = "Open →" if columns == 44 else "Open agent →"
-            scene = terminal.expect(action, state="Agent writer")["screen"]
-            terminal.click_text(scene, action)
-            back = terminal.expect("F2 Back", state="writer ▾", also=("Proof of delivery",))["screen"]
-            assert "Agent writer" in back.splitlines()[1], back
-            writer_heading = next(row for row in back.splitlines() if "writer ▾" in row)
+            open_writer_card(terminal, columns)
+            back = terminal.expect(recipient, state="Proof of delivery", also=(identity,))["screen"]
+            assert f"↳  Subagent {identity}" in agent_header(back), back
+            writer_heading = next(row for row in back.splitlines() if recipient in row)
             assert is_composer_heading(writer_heading), back
             if columns == 100:
-                terminal.click_text(back, "writer ▾")
-                terminal.expect("Switch Agent", also=("Create Agent",))
+                terminal.click_text(back, recipient)
+                menu = terminal.expect("Switch Agent", also=(f"{title} ▴",))["screen"]
+                terminal.click_text(menu, f"{title} ▴")
+                back = terminal.expect(recipient, absent=("Switch Agent",))["screen"]
+                terminal.click_text(back, recipient)
+                menu = terminal.expect("Switch Agent", also=("Create Agent", "Rename conversation", "/previous"))["screen"]
+                assert "/previous" in menu.partition("Switch Agent")[2]
+                terminal.press(title)
+                filtered = terminal.expect(f"› {identity}", also=("Switch Agent",), absent=("Create Agent",))["screen"]
+                assert "/previous" not in filtered.partition("Switch Agent")[2]
                 terminal.press("\x1b")
-                back = terminal.expect("F2 Back", state="writer ▾", absent=("Switch Agent",))["screen"]
-            terminal.click_text(back, "F2 Back")
-            terminal.press("\r")
+                terminal.expect(recipient, absent=("Switch Agent",))
+            terminal.press("/previous\r")
             main = terminal.expect("main ▾", state="Received the delegated document.")["screen"]
-            assert "Agent main" in main.splitlines()[1], main
+            assert "Agent main" in agent_header(main), main
             main_heading = next(row for row in main.splitlines() if "main ▾" in row)
             assert is_composer_heading(main_heading), main
-            assert main_heading.index("⢎⡱") == writer_heading.index("⢎⡱"), main
+            for heading, name in [(main_heading, "main"), (writer_heading, title)]:
+                assert heading.lstrip(" │").startswith((f"Send to {name} ▾", f"To {name} ▾")), heading
         terminal.exit_cleanly()
     client.provider.assert_idle()
 
@@ -515,7 +636,7 @@ def file_change_cards(client):
             "3 + - Prepared the example.", "5 + - Checked the greeting.",
             '1 - print("Hello")', '1 + print("Welcome")',
         ))["screen"]
-        blank_row = re.compile(r"\b2 \+ +│")
+        blank_row = re.compile(r"│ 2 \+ *(?:│|$)", re.MULTILINE)
         assert not blank_row.search(screen), screen
         # The short one-line edit has the same compact and expanded text.
         # Expand the write card first so the second click uses an observed
@@ -573,7 +694,7 @@ def markdown_inline_elements(client):
                        lambda: open_log.read_text().splitlines() == [second, first])
         terminal.request("resize", cols=36, rows=38)
         screen = terminal.expect("中文勾选项", also=("保留待办项", "B Manual", "H₂O", "Msg"), rows=38)["screen"]
-        operate_on_assistant(terminal, screen, "<sup>", "Source")
+        operate_on_assistant(terminal, screen, "x²", "Source")
         terminal.expect("x<sup>2</sup>")
         terminal.request("resize", cols=70, rows=38)
         terminal.expect("x<sup>2</sup>", also=("H<sub>2</sub>O",), rows=38)
@@ -621,8 +742,8 @@ def named_output_cards(client):
         after_command.tool(
             "run_js", "summarize-log",
             title="Summarize saved replay",
-            code=f"""const chunk = await tools.read_output({{id: {json.dumps(reference['id'])}}});
-await tools.write_file({{path: "summary.txt", content: chunk.result.segments[0].text}});
+            code=f"""const chunk = await tools.read_output({{id: {json.dumps(reference['id'])}, offset: 0}});
+await tools.write_file({{path: "summary.txt", content: chunk.segments.map(part => part.text).join("")}});
 await tools.run_command({json.dumps(host_invocation)});
 try {{ await tools.run_command({{program: "kuku-deliberately-missing-fixture"}}); }} catch {{}}
 await tools.read_file({{path: "summary.txt"}});
@@ -670,10 +791,10 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         assert "partial" not in closed_rows[title_row], display
         terminal.click_text(display, title)
         display = terminal.expect("program missing", also=(
-            "│   │ Status · partial", "Actions · 5/7 completed",
-            "Added    summary.txt", "Edited   summary.txt", "Output · 1 field",
-            "verified · 2 fields", "Input · JavaScript", "const chunk =",
-        ), absent=("return {verified:", '"verified": {'))["screen"]
+            "    Status · partial", "Actions · 5/7 completed",
+            "Added    summary.txt", "Edited   summary.txt", "▸ Output · 1 field",
+            "verified · 2 fields", "▸ Input · JavaScript",
+        ), absent=("const chunk =", "return {verified:", '"verified": {'))["screen"]
         positions = display.splitlines()
         assert closed_rows[title_row] == positions[title_row], display
         returned = next(i for i, line in enumerate(positions) if "Output · 1 field" in line)
@@ -681,29 +802,41 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         source = next(i for i, line in enumerate(positions) if "Input · JavaScript" in line)
         host = next(i for i, line in enumerate(positions) if "Actions ·" in line)
         assert source < host < first_action < returned, display
-        assert positions[source].index("Input ·") == positions[host].index("Actions ·"), display
-        assert positions[host].index("Actions ·") == positions[returned].index("Output ·"), display
-        assert positions[first_action].index("Added ") > positions[host].index("Actions ·"), display
-        assert "│   │   │ verified · 2 fields" in positions[returned + 1], display
+
+        def indent(line, label):
+            prefix = line[:line.index(label)]
+            assert not prefix.strip(), line
+            return len(prefix)
+
+        section = indent(positions[host], "Actions ·")
+        status = next(line for line in positions if "Status · partial" in line)
+        assert indent(status, "Status · partial") == section, display
+        assert indent(positions[source], "▸ Input ·") == section, display
+        assert indent(positions[returned], "▸ Output ·") == section, display
+        assert positions[first_action].index("Added ") > section, display
+        value = indent(positions[returned + 1], "verified · 2 fields")
+        assert value > section, display
         closed_row = returned
         terminal.click_text(display, "Output · 1 field")
-        display = terminal.expect('"verified": {', also=('"path": "summary.txt"', "Output · 1 field"),
+        display = terminal.expect('"verified": {', also=('"path": "summary.txt"', "▾ Output · 1 field"),
                                   absent=("return {verified:",))["screen"]
         rows = display.splitlines()
         returned = next(i for i, line in enumerate(rows) if "Output · 1 field" in line)
-        assert returned == closed_row and "│   │ Output" in rows[returned], display
-        assert "│   │   │ 1 {" in rows[returned + 1], display
+        assert returned == closed_row and indent(rows[returned], "▾ Output ·") == section, display
+        assert indent(rows[returned + 1], "1 {") == value, display
         terminal.click_text(display, "Input · JavaScript")
-        display = terminal.expect("return {verified:", also=("Input · JavaScript",),
+        display = terminal.expect("return {verified:", also=("▾ Input · JavaScript",),
                                   absent=('"verified": {',))["screen"]
+        opened = next(line for line in display.splitlines() if "▾ Input · JavaScript" in line)
+        assert indent(opened, "▾ Input ·") == section, display
         terminal.click_text(display, "Input · JavaScript")
-        terminal.expect("Input · JavaScript", also=("const chunk =",), absent=("return {verified:",))
+        terminal.expect("▸ Input · JavaScript", absent=("const chunk =", "return {verified:"))
         read_row = "output bytes 9..15"
         display = terminal.expect(read_row, also=("Output · 1 field",))["screen"]
         terminal.click_text(display, read_row)
         viewer = terminal.expect("Read saved output", state="S Name", also=(
             f"9–15 / {reference['bytes']} bytes",))["screen"]
-        assert any(line.strip() == "screen" for line in viewer.splitlines()), viewer
+        assert any(line.partition("│")[0].strip() == "screen" for line in viewer.splitlines()), viewer
         assert log not in viewer, viewer
         terminal.press("\x1b")
         display = terminal.expect(read_row, also=("Output · 1 field",), absent=("S Name",))["screen"]
@@ -715,8 +848,8 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
                 if host_command not in row:
                     continue
                 detail = rows[index + 1:index + 6]
-                if (any(line.count("│") >= 2 and "Output · 1 line" in line for line in detail)
-                        and any(line.count("│") >= 2 and "View output" in line for line in detail)):
+                if (any("│" in line and "Output · 1 line" in line for line in detail)
+                        and any("│" in line and "View output" in line for line in detail)):
                     return True
             return False
 
@@ -852,11 +985,11 @@ def windows_diagnostic(client):
         screen = terminal.expect(diagnostic, also=("Check complete.", "exit 1"))["screen"]
         assert "␍" not in screen and "�" not in screen and "command exited" not in screen and "View output" not in screen
         rows = screen.splitlines()
-        header = next(i for i, line in enumerate(rows) if line.lstrip().startswith("╭─ cmd.exe "))
+        header = next(i for i, line in enumerate(rows) if line.lstrip().startswith("▸ cmd.exe "))
         assert command not in rows[header] and "exit 1" in rows[header], screen
         assert command in rows[header + 1] and "Command" in rows[header + 1], screen
         assert "Output" in rows[header + 2] and diagnostic in rows[header + 3], screen
-        assert rows[header + 4].lstrip().startswith("╰"), screen
+        assert not rows[header + 4].lstrip().startswith("│ "), screen
         terminal.click_text(screen, "cmd.exe ")
         expanded = terminal.expect("View arguments", state=diagnostic)["screen"]
         terminal.click_text(expanded, "View arguments")
@@ -984,7 +1117,7 @@ def published_reasoning(client):
         assert hidden not in settled and hidden not in notes
         outside_notes = len(notes.splitlines())
         note_row = next(i for i, row in enumerate(notes.splitlines()) if "Note 5" in row)
-        last_note = max(int(row.rsplit("Note ", 1)[1].strip()) for row in notes.splitlines() if "│ Note " in row)
+        last_note = max(map(int, re.findall(r"│ Note (\d+)", notes)))
         reopened.press(f"\x1b[<65;5;{outside_notes}M")
         scrolled = reopened.expect(f"Note {last_note + 3}", also=("Note 5", "Reading history"), rows=17)["screen"]
         moved = next(i for i, row in enumerate(scrolled.splitlines()) if "Note 5" in row)
@@ -1200,26 +1333,37 @@ def scroll_mixed_table(client):
         editor_row = next(i for i, row in enumerate(finished) if "Enter send" in row)
         turn_row = next(i for i, row in enumerate(finished) if "Turn 1" in row and "in" in row)
         last_reply = next(row for row in finished if "After table 15" in row)
-        left = last_reply.index("│")
-        assert finished[turn_row].index("╰") == left, finished
+        left = last_reply.index("After table")
+        assert finished[turn_row].index("Turn 1") == left, finished
         terminal.type("preserve draft")
         def rows():
             return [line.rstrip() for line in terminal.request("screen")["screen"].splitlines()]
-        saw_border = False
+        saw_border = saw_paragraph_break = False
         for _ in range(22):
             old = rows()
             terminal.press("\x1b[<64;10;10M")
             frame = eventually("the table viewport to scroll", lambda: (r if (r := rows()) != old else None))
             saw_border |= any("┌" in line for line in frame)
-            assert all(line.strip().startswith("│") and line.strip().endswith("│")
-                       for line in frame if "Before table" in line or "After table" in line), frame
-            assert not has_standalone_assistant_rail(frame), frame
+            paragraphs = [i for i, line in enumerate(frame) if "Before table" in line or "After table" in line]
+            if paragraphs:
+                # The first reply mark never becomes a vertical border on wrapped paragraphs.
+                for index in paragraphs:
+                    assert re.search("Before table|After table", frame[index]).start() == left, frame
+                for row in frame[paragraphs[0]:paragraphs[-1] + 1]:
+                    assert "│" not in row[:left], frame
+                    saw_paragraph_break |= not row.strip()
+                assert all(not frame[i].endswith("│") for i in paragraphs), frame
             if any("Before table 01" in line for line in frame):
                 break
         assert "preserve draft" in frame[editor_row], frame
-        floating = next(row for row in frame if "Turn 1" in row and any(hint in row for hint in ("History", "Alt+↑", "New", "Ctrl+End")))
-        assert floating.index("Turn 1") == frame[editor_row].index("preserve draft"), frame
-        assert saw_border and any("preserve draft" in line for line in frame)
+        floating = next(row for row in frame if "↓ Turn 1" in row and "Ctrl+End" in row)
+        start = floating.index("↓ Turn 1")
+        top = next(i for i, row in enumerate(frame) if "↑ Turn 1" in row)
+        assert top > 0 and "kuku" in frame[top - 1], frame
+        assert frame[top].index("↑ Turn 1") == start and "Click to go to start" in frame[top], frame
+        assert "  End " in floating, frame
+        assert start == frame[editor_row].index("preserve draft") and not floating[:start].strip(), frame
+        assert saw_border and saw_paragraph_break and any("preserve draft" in line for line in frame)
         terminal.press("\x1b[1;5F")
         terminal.expect("After table 15", state="preserve draft")
         terminal.press("\x03")

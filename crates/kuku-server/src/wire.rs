@@ -6,10 +6,11 @@ use base64::Engine;
 use kuku::UiEvent;
 use kuku::event::{EventPayload, StoredEvent};
 use kuku::execution::OutputReference;
-use kuku::execution::{ImageMarker, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES};
+use kuku::execution::{ImageMarker, InputImage, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES};
 use kuku::session::{
     AgentConfig, AgentSnapshot, Input, InputStatus, InputTiming, Receipt, ReplyPreview,
 };
+use kuku_client::ImageAttachment;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,13 +31,14 @@ pub(crate) struct CommandRequest {
 pub(crate) enum Command {
     Send {
         text: String,
+        channel: Option<String>,
         #[serde(default)]
         timing: SendTiming,
         original_message: Option<u64>,
         #[serde(default)]
         values: Vec<OutputReference>,
         #[serde(default)]
-        images: Vec<SendImage>,
+        images: Vec<ImageAttachment>,
         bootstrap_skill: Option<String>,
         create: Option<Box<AgentConfig>>,
         config_patch: Option<Box<AgentConfig>>,
@@ -47,6 +49,10 @@ pub(crate) enum Command {
     CreateAgent {
         #[serde(default)]
         config: Box<AgentConfig>,
+        title: Option<String>,
+    },
+    RenameAgent {
+        title: String,
     },
     Configure {
         config: Box<AgentConfig>,
@@ -54,6 +60,7 @@ pub(crate) enum Command {
     ReplyQuestion {
         request_id: String,
         text: String,
+        channel: Option<String>,
     },
     ReplyPermission {
         request_id: String,
@@ -65,6 +72,7 @@ pub(crate) enum Command {
     ReplaceQueued {
         input_command_id: String,
         text: String,
+        channel: Option<String>,
         #[serde(default)]
         image_markers: Vec<ImageMarker>,
     },
@@ -82,6 +90,9 @@ pub(crate) enum Command {
         session: bool,
         tokens: Option<std::num::NonZeroU32>,
     },
+    Memory {
+        action: kuku::memory::MemoryAction,
+    },
     Compact,
     RestoreContext,
     Advance,
@@ -90,17 +101,14 @@ pub(crate) enum Command {
     },
     Cancel {
         execution_id: u64,
+        #[serde(default)]
+        requester: kuku::StopRequester,
     },
     Interrupt {
         execution_id: u64,
+        #[serde(default)]
+        requester: kuku::StopRequester,
     },
-}
-
-#[derive(Deserialize)]
-pub(crate) struct SendImage {
-    #[serde(flatten)]
-    marker: ImageMarker,
-    data: String,
 }
 
 impl Command {
@@ -120,7 +128,7 @@ impl Command {
         }
     }
 
-    pub(crate) fn decode_images(&self) -> kuku::Result<Vec<(&ImageMarker, Vec<u8>)>> {
+    pub(crate) fn decode_images(&self) -> kuku::Result<Vec<(InputImage, Vec<u8>)>> {
         let Self::Send { images, text, .. } = self else {
             return Ok(Vec::new());
         };
@@ -140,10 +148,14 @@ impl Command {
                         "each encoded image must be at most 1 MiB before base64".into(),
                     ));
                 }
-                base64::engine::general_purpose::STANDARD
+                let bytes = base64::engine::general_purpose::STANDARD
                     .decode(&image.data)
-                    .map(|bytes| (&image.marker, bytes))
-                    .map_err(|_| kuku::Error::InvalidArgument("invalid base64 image".into()))
+                    .map_err(|_| kuku::Error::InvalidArgument("invalid base64 image".into()))?;
+                let mut input = InputImage::from_bytes(&bytes)?.with_marker(image.marker.clone());
+                if let Some(directory) = &image.source_dir {
+                    input = input.with_source_dir(directory)?;
+                }
+                Ok((input, bytes))
             })
             .collect()
     }
@@ -151,6 +163,7 @@ impl Command {
     pub(crate) fn input(&self, command_id: &str, address: &str) -> kuku::Result<Option<Input>> {
         let Self::Send {
             text,
+            channel,
             timing,
             bootstrap_skill,
             config_patch,
@@ -169,6 +182,7 @@ impl Command {
             ));
         }
         let mut input = Input::new(command_id, address, text);
+        input.channel.clone_from(channel);
         input.bootstrap_skill.clone_from(bootstrap_skill);
         input.timing = match timing {
             SendTiming::Steer => InputTiming::NextStep,
@@ -231,25 +245,31 @@ pub(crate) fn event_agent(payload: &EventPayload) -> Option<&str> {
 }
 
 pub(crate) fn agent_summary(agent: &AgentSnapshot) -> Value {
+    // The SDK binds preset and Session defaults when committing each configuration.
+    let effective = agent.active_config.as_ref().unwrap_or(&agent.config);
     json!({
         "address": agent.address,
+        "title": agent.title,
+        "model": effective.model.as_deref().filter(|model| !model.trim().is_empty()),
         "creation_event_id": agent.creation_event_id,
         "status": agent.status,
         "pending_inputs": agent.pending_inputs,
         "assignment": agent.assignment,
+        "assignment_task": agent.assignment_task,
         "pending_delegations": agent.pending_delegations,
         "admitted_task": agent.admitted_task,
         "queued_task": agent.queued_task,
         "execution_id": agent.execution_id,
         "turn": agent.turn,
         "permission": agent.permission,
-        "question": agent.question,
+        "questions": agent.questions,
         "last_output_preview": agent.last_output.as_deref().map(agent_preview),
         "last_error_preview": agent.last_error.as_deref().map(agent_preview),
     })
 }
 
-pub(crate) fn history_entry(event: &StoredEvent, turns: &TurnLookup) -> Option<Value> {
+#[cfg(test)]
+fn history_entry(event: &StoredEvent, turns: &TurnLookup) -> Option<Value> {
     history_entry_for_agent(event, turns, event_agent(&event.payload).unwrap_or("main"))
 }
 
@@ -269,13 +289,15 @@ pub(crate) fn history_entry_for_agent(
             images,
             ..
         } => {
+            // The reply already has its own history entry at delivery.
+            if matches!(source, kuku::InputSource::QuestionReply { .. }) {
+                return None;
+            }
             let mut entry = json!({"ts":ts,"type":"user","turn":turn,"text":text,"source":source});
-            if let Some(delivery) = delivery
-                && !delivery.values.is_empty()
-            {
+            if !delivery.values.is_empty() {
                 entry["values"] = json!(delivery.values);
             }
-            if delivery.as_ref().is_some_and(|delivery| delivery.steering) && source.is_user() {
+            if delivery.steering && source.is_user() {
                 entry["steering"] = json!(true);
             }
             if !images.is_empty() {
@@ -308,11 +330,6 @@ pub(crate) fn history_entry_for_agent(
         } => {
             json!({"ts":ts,"type":"error","turn":turn,"code":kind,"text":message,"request_id":request_id})
         }
-        EventPayload::ModelRecovery { turn, ts, .. } => json!({
-            "ts":ts,"type":"retry",
-            "turn":turn,
-            "retry":retry_metadata(&event.payload)?,
-        }),
         EventPayload::ToolCall {
             turn,
             ts,
@@ -347,11 +364,11 @@ pub(crate) fn history_entry_for_agent(
         EventPayload::TurnCancelled {
             turn,
             ts,
-            reason,
+            stop_source,
             stop_event_id: None,
             ..
         } if !turns.explicitly_stopped(agent, *turn) => {
-            json!({"ts":ts,"type":"status","turn":turn,"status":"cancelled","text":reason})
+            json!({"ts":ts,"type":"status","turn":turn,"status":"cancelled","stop_source":stop_source})
         }
         EventPayload::TurnInterrupted {
             turn,
@@ -379,6 +396,8 @@ pub(crate) fn history_entry_for_agent(
                         "job_id":record["job_id"],
                         "status":record["status"],
                         "summary":record["result"]["summary"],
+                        "stop_source":record["result"]["stop_source"],
+                        "cleanup_incomplete":record["result"]["cleanup_incomplete"],
                         "elapsed_ms":record["elapsed_ms"],
                         "output_id":output_id(result),
                     });
@@ -419,10 +438,15 @@ pub(crate) fn history_entry_for_agent(
                 _ => interaction_entry(record)?,
             }
         }
+        EventPayload::Unknown(value)
+            if value["kind"] == "runtime.step_prepared" && value["catalog_changes"].is_array() =>
+        {
+            json!({"type":"catalog_changed","turn":value["turn"],"catalog_changes":value["catalog_changes"]})
+        }
         EventPayload::Unknown(value) if value["kind"] == "runtime.model_retry" => json!({
             "type":"retry",
             "turn":value["turn"],
-            "retry":retry_metadata(&event.payload)?,
+            "retry":retry_metadata(value)?,
         }),
         EventPayload::Unknown(value)
             if matches!(
@@ -444,6 +468,7 @@ pub(crate) fn history_entry_for_agent(
                 "estimated_input_tokens_after":value["estimated_input_tokens_after"],
                 "summary_output_tokens":value["summary_output_tokens"],
                 "checkpointed_messages":value["checkpointed_messages"],
+                "catalog_changes":value["catalog_changes"],
                 "text":value["summary"],
             })
         }
@@ -473,63 +498,50 @@ pub(crate) fn history_entry_for_agent(
     Some(entry)
 }
 
-pub(crate) fn retry_metadata(payload: &EventPayload) -> Option<Value> {
-    match payload {
-        EventPayload::Unknown(record) if record["kind"] == "runtime.model_retry" => Some(json!({
-            "source":"runtime.model_retry",
-            "phase":record["phase"].as_str()?,
-            "attempt":record["attempt"],
-            "failed_attempt":record["failed_attempt"],
-            "max_attempts":record["max_attempts"],
-            "failed_kind":record["failed_kind"],
-            "reason":record["reason"],
-            "request_id":record["request_id"],
-            "from_request_id":record["from_request_id"],
-            "to_request_id":record["to_request_id"],
-            "delay_ms":record["delay_ms"],
-            "ts":record["ts"],
-            "will_retry":record["will_retry"],
-            "message":record["message"],
-            "status":record["status"],
-            "stop_reason":record["stop_reason"],
-        })),
-        EventPayload::ModelRecovery {
-            ts,
-            from_request_id,
-            to_request_id,
-            reason,
-            attempt,
-            max_attempts,
-            ..
-        } => Some(json!({
-            "source":"model.recovery",
-            "phase":"started",
-            "attempt":attempt,
-            "max_attempts":max_attempts,
-            "reason":reason,
-            "from_request_id":from_request_id,
-            "to_request_id":to_request_id,
-            "ts":ts,
-        })),
-        _ => None,
-    }
+pub(crate) fn retry_metadata(record: &Value) -> Option<Value> {
+    Some(json!({
+        "source":"runtime.model_retry",
+        "phase":record["phase"].as_str()?,
+        "attempt":record["attempt"],
+        "failed_attempt":record["failed_attempt"],
+        "max_attempts":record["max_attempts"],
+        "failed_kind":record["failed_kind"],
+        "request_id":record["request_id"],
+        "delay_ms":record["delay_ms"],
+        "ts":record["ts"],
+        "will_retry":record["will_retry"],
+        "message":record["message"],
+        "status":record["status"],
+        "stop_reason":record["stop_reason"],
+    }))
 }
 
-pub(crate) fn committed_frame(
+#[cfg(test)]
+fn committed_frame(
     event: &StoredEvent,
     target: Option<&str>,
     include_agent_activity: bool,
     turns: &TurnLookup,
 ) -> Value {
+    committed_frame_for_agent(event, None, target, include_agent_activity, turns)
+}
+
+pub(crate) fn committed_frame_for_agent(
+    event: &StoredEvent,
+    turn_owner: Option<&str>,
+    target: Option<&str>,
+    include_agent_activity: bool,
+    turns: &TurnLookup,
+) -> Value {
     let kind = event.payload.kind_name();
-    let agent = event_agent(&event.payload);
+    let agent = event_agent(&event.payload).or(turn_owner);
     let mut value = json!({"type":"committed","id":event.id,"kind":kind});
     if let Some(agent) = agent {
         value["agent"] = json!(agent);
     }
     let matches = target.is_none_or(|target| agent.unwrap_or("main") == target);
     if matches {
-        if let Some(entry) = history_entry(event, turns) {
+        if let Some(entry) = history_entry_for_agent(event, turns, agent.unwrap_or("main")) {
             value["entry"] = entry;
         }
         match &event.payload {
@@ -548,11 +560,26 @@ pub(crate) fn committed_frame(
                 value["turn"] = record["turn"].clone();
                 value["request_id"] = record["request_id"].clone();
             }
+            EventPayload::Unknown(_) if kind == "runtime.context_segment" => {
+                // The selected Agent's frozen memory may have changed.
+                value["state_changed"] = json!(true);
+            }
             EventPayload::Unknown(record) if kind == "runtime.tool_dispatched" => {
                 value["tool_call_id"] = record["tool_call_id"].clone();
             }
             _ => {}
         }
+    }
+    // Hosts need a single invalidation signal when a peer starts a Job.
+    // Never project its tool result into another Agent's transcript.
+    if (matches || include_agent_activity)
+        && let EventPayload::ToolResult {
+            structured: Some(data),
+            ..
+        } = &event.payload
+        && data["kind"] == "job"
+    {
+        value["operation"] = json!("job_started");
     }
     if !matches && include_agent_activity {
         match &event.payload {
@@ -566,10 +593,20 @@ pub(crate) fn committed_frame(
         }
     }
     if let EventPayload::Unknown(payload) = &event.payload {
-        if kind == "runtime.operation" && payload["record"]["operation"] != "session_closed" {
+        // A publication intent reserves a file change. Refresh observers only
+        // once the corresponding memory or mode receipt is durable.
+        if kind == "runtime.operation"
+            && !matches!(
+                payload["record"]["operation"].as_str(),
+                Some("session_closed" | "memory_publishing" | "memory_mode_publishing")
+            )
+        {
             value["state_changed"] = json!(true);
             let record = &payload["record"];
             value["operation"] = record["operation"].clone();
+            if (matches || include_agent_activity) && record["operation"] == "question_replied" {
+                value["request_id"] = record["request_id"].clone();
+            }
             if matches {
                 match record["operation"].as_str() {
                     Some("message_rewind" | "history_jump") => {
@@ -577,7 +614,7 @@ pub(crate) fn committed_frame(
                     }
                     Some("inputs_accepted") => {
                         value["delivery"] =
-                            json!({"status":"accepted","input_ids":record["input_ids"]});
+                            json!({"status":"accepted","receipt_ids":record["receipt_ids"]});
                         let turn = record["turn"].as_u64().unwrap_or(event.id);
                         value["turn"] = json!(turn);
                         if turn == event.id {
@@ -606,18 +643,22 @@ pub(crate) fn committed_frame(
                 value["cleanup_pending"] = record["cleanup_pending"].clone();
             }
             if record["operation"] == "turn_settled" {
-                value["settlement"] = if !matches && include_agent_activity {
-                    json!({
+                if let Some((_, turn)) = event.payload.completed_turn() {
+                    value["kind"] = json!("turn.completed");
+                    value["turn"] = json!(turn);
+                }
+                if matches {
+                    value["settlement"] = json!({
+                        "status":record["status"],"turn":record["turn"],"output":record["output"],
+                        "error":record["error"],"usage":record["usage"],
+                    });
+                } else if include_agent_activity {
+                    value["settlement"] = json!({
                         "status":record["status"],"turn":record["turn"],
                         "output":record["output"].as_str().map(agent_preview),
                         "error":record["error"].as_str().map(agent_preview),
-                    })
-                } else {
-                    json!({
-                        "status":record["status"],"turn":record["turn"],"output":record["output"],
-                        "error":record["error"],"usage":record["usage"],
-                    })
-                };
+                    });
+                }
             }
         }
     }
@@ -663,8 +704,7 @@ pub(crate) fn agent_activity_frame(
         }
         UiEvent::ThinkingDelta { .. }
         | UiEvent::ModelProgress { .. }
-        | UiEvent::ModelRequest { .. }
-        | UiEvent::ModelRecovery { .. } => peer_event_value(event)?,
+        | UiEvent::ModelRequest { .. } => peer_event_value(event)?,
         _ => return None,
     };
     Some(live_payload(event, agent, execution_id, turn, cursor))
@@ -736,8 +776,11 @@ fn interaction_entry(record: &Value) -> Option<Value> {
         })),
         "question_replied" => Some(json!({
             "type":"question_reply",
+            "turn":record["turn"],
             "request_id":record["request_id"],
             "text":record["input"]["text"],
+            "command_id":record["input"]["command_id"],
+            "question_text":record["input"]["source"]["identity"]["question"],
         })),
         "permission_replied" | "script_permission_replied" => Some(json!({
             "type":"permission_reply",
@@ -756,6 +799,7 @@ fn interaction_entry(record: &Value) -> Option<Value> {
             Some(json!({
                 "type":"status",
                 "status":"interrupted",
+                "stop_source":record["stop_source"],
                 "execution_id":stopped["execution_id"],
                 "turn":stopped["turn"],
                 "text":stopped["text"],
@@ -813,6 +857,112 @@ mod retry_tests {
     }
 
     #[test]
+    fn non_successful_settlements_keep_the_operation_frame() {
+        let turns = TurnLookup::Closed(Arc::default());
+        for (status, turn) in [
+            ("idle", None),
+            ("stopped", Some(7)),
+            ("interrupted", Some(7)),
+        ] {
+            let event = StoredEvent {
+                id: 19,
+                payload: EventPayload::Unknown(json!({
+                    "kind":"runtime.operation",
+                    "record":{"operation":"turn_settled","address":"main",
+                        "turn":turn,"status":status,"output":null}
+                })),
+            };
+            let frame = super::committed_frame(&event, Some("main"), false, &turns);
+            assert_eq!("runtime.operation", frame["kind"]);
+            assert_eq!("turn_settled", frame["operation"]);
+            assert_eq!(true, frame["state_changed"]);
+            assert_eq!(status, frame["settlement"]["status"]);
+            assert_eq!(json!(turn), frame["settlement"]["turn"]);
+        }
+    }
+
+    #[test]
+    fn peer_settlement_requires_activity_and_only_includes_a_preview() {
+        let turns = TurnLookup::Closed(Arc::default());
+        let text = format!("{}private suffix", "x".repeat(512));
+        for (status, field) in [("idle", "output"), ("interrupted", "error")] {
+            let event = StoredEvent {
+                id: 19,
+                payload: EventPayload::Unknown(json!({
+                    "kind":"runtime.operation",
+                    "record":{"operation":"turn_settled","address":"worker","turn":7,
+                        "status":status,(field):text,"usage":{"model_requests":3}}
+                })),
+            };
+            let peer = super::committed_frame(&event, Some("main"), false, &turns);
+            assert_eq!(19, peer["id"]);
+            assert_eq!(true, peer["state_changed"]);
+            assert_eq!("turn_settled", peer["operation"]);
+            assert!(peer.get("entry").is_none());
+            assert!(peer.get("settlement").is_none());
+            let preview = super::committed_frame(&event, Some("main"), true, &turns);
+            assert_eq!(&text[..512], preview["settlement"][field]);
+            assert!(preview["settlement"].get("usage").is_none());
+            for target in [Some("worker"), None] {
+                let full = super::committed_frame(&event, target, false, &turns);
+                assert_eq!(text, full["settlement"][field]);
+                assert_eq!(3, full["settlement"]["usage"]["model_requests"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_job_invalidates_peer_host_lists_without_publishing_tool_content() {
+        let turns = TurnLookup::Closed(Arc::default());
+        let event = StoredEvent {
+            id: 19,
+            payload: EventPayload::ToolResult {
+                turn: 7,
+                ts: String::new(),
+                conversation: "review".into(),
+                tool_call_id: "build".into(),
+                status: "ok".into(),
+                summary: "private summary".into(),
+                model_content: "private content".into(),
+                truncated: false,
+                structured: Some(json!({"kind":"job","job_id":"job-3","title":"private command"})),
+            },
+        };
+        let peer = super::committed_frame(&event, Some("main"), true, &turns);
+        assert_eq!("job_started", peer["operation"]);
+        assert!(peer["entry"].is_null());
+        assert!(!peer.to_string().contains("private"));
+        assert!(super::committed_frame(&event, Some("main"), false, &turns)["operation"].is_null());
+    }
+
+    #[test]
+    fn peer_question_activity_closes_the_exact_request_without_exposing_answer_text() {
+        let turns = TurnLookup::Closed(Arc::default());
+        let event = StoredEvent {
+            id: 12,
+            payload: EventPayload::Unknown(json!({
+                "kind":"runtime.operation",
+                "record":{"operation":"question_replied","request_id":"q-9","turn":9,
+                    "input":{"target":"worker","text":"private choice","command_id":"answer",
+                        "source":{"kind":"question_reply","identity":{
+                            "request":"q-9","turn":9,"question":"private question","required":false
+                        }}}}
+            })),
+        };
+        let hidden = super::committed_frame(&event, Some("main"), false, &turns);
+        assert!(hidden.get("request_id").is_none());
+        let peer = super::committed_frame(&event, Some("main"), true, &turns);
+        assert_eq!("worker", peer["agent"]);
+        assert_eq!("q-9", peer["request_id"]);
+        assert!(!peer.to_string().contains("private"));
+        let selected = super::committed_frame(&event, Some("worker"), true, &turns);
+        assert_eq!("question_reply", selected["entry"]["type"]);
+        assert_eq!("private choice", selected["entry"]["text"]);
+        assert_eq!("private question", selected["entry"]["question_text"]);
+        assert_eq!(9, selected["entry"]["turn"]);
+    }
+
+    #[test]
     fn history_preserves_author_and_purpose_including_job_notifications() {
         let turns = TurnLookup::Closed(Arc::default());
         let message = |source| StoredEvent {
@@ -823,7 +973,12 @@ mod retry_tests {
                 turn: 7,
                 text: "Input to the model".into(),
                 source,
-                delivery: None,
+                delivery: kuku::event::types::MessageDelivery {
+                    command_id: "input".into(),
+                    channel: None,
+                    steering: false,
+                    values: Vec::new(),
+                },
                 images: Vec::new(),
             },
         };
@@ -841,15 +996,16 @@ mod retry_tests {
         let EventPayload::MessageUser { delivery, .. } = &mut result.payload else {
             unreachable!()
         };
-        *delivery = Some(kuku::event::types::MessageDelivery {
+        *delivery = kuku::event::types::MessageDelivery {
             command_id: "result".into(),
+            channel: None,
             steering: true,
             values: vec![kuku::OutputReference {
                 id: "out-1".into(),
                 offset: 3,
                 bytes: 42,
             }],
-        });
+        };
         let entry = history_entry(&result, &turns).unwrap();
         assert_eq!(
             entry["values"],
@@ -888,6 +1044,45 @@ mod retry_tests {
     }
 
     #[test]
+    fn memory_publication_advances_the_cursor_but_only_the_receipt_refreshes_the_view() {
+        let frame = |id, operation: &str| {
+            let record = if operation == "memory_mode_publishing" {
+                json!({"operation":operation,"command_id":"mode-change"})
+            } else {
+                json!({"operation":operation,"address":"reviewer"})
+            };
+            let event = StoredEvent {
+                id,
+                payload: EventPayload::Unknown(
+                    json!({"kind":"runtime.operation", "record":record}),
+                ),
+            };
+            super::committed_frame(
+                &event,
+                Some("reviewer"),
+                false,
+                &TurnLookup::Closed(Arc::default()),
+            )
+        };
+        for (start, finish) in [
+            ("memory_publishing", "memory_updated"),
+            ("memory_mode_publishing", "memory_mode"),
+        ] {
+            let intent = frame(10, start);
+            assert_eq!(10, intent["id"]);
+            if start == "memory_publishing" {
+                assert_eq!("reviewer", intent["agent"]);
+            } else {
+                assert!(intent.get("agent").is_none());
+            }
+            assert!(intent.get("state_changed").is_none());
+            let receipt = frame(11, finish);
+            assert_eq!(finish, receipt["operation"]);
+            assert_eq!(true, receipt["state_changed"]);
+        }
+    }
+
+    #[test]
     fn late_script_console_publication_reaches_the_owning_agent() {
         let event = StoredEvent {
             id: 10,
@@ -906,64 +1101,71 @@ mod retry_tests {
     }
 
     #[test]
-    fn started_retry_projection_preserves_metadata() {
-        let payload = EventPayload::Unknown(json!({
-            "kind":"runtime.model_retry","agent":"main","turn":7,"phase":"started",
-            "request_id":"request-2","failed_kind":"transport","attempt":2,
-            "delay_ms":5000,"ts":"2025-01-01T00:00:00Z"
-        }));
-        let retry = retry_metadata(&payload).unwrap();
-        assert_eq!("runtime.model_retry", retry["source"]);
-        assert_eq!("started", retry["phase"]);
-        assert_eq!(2, retry["attempt"]);
-        assert_eq!("transport", retry["failed_kind"]);
-        assert_eq!("request-2", retry["request_id"]);
-        assert_eq!(5000, retry["delay_ms"]);
-        assert_eq!("2025-01-01T00:00:00Z", retry["ts"]);
+    fn catalog_change_is_one_agent_scoped_entry_without_private_request_fields() {
+        let event = StoredEvent {
+            id: 19,
+            payload: EventPayload::Unknown(json!({
+                "kind":"runtime.step_prepared","agent":"reviewer","turn":4,"request_id":"r",
+                "catalog_changes":["tools","skills"], "settings":"private"
+            })),
+        };
+        let turns = TurnLookup::Closed(Arc::default());
+        let frame = super::committed_frame(&event, Some("reviewer"), false, &turns);
+        assert_eq!(frame["entry"]["type"], "catalog_changed");
+        assert_eq!(
+            frame["entry"]["catalog_changes"],
+            json!(["tools", "skills"])
+        );
+        assert_eq!(
+            frame["entry"],
+            super::history_entry(&event, &turns).unwrap()
+        );
+        assert!(!frame.to_string().contains("private"));
+        let other = super::committed_frame(&event, Some("main"), true, &turns);
+        assert!(other.get("entry").is_none());
+    }
+
+    #[test]
+    fn started_retry_history_preserves_provider_metadata() {
+        let event = StoredEvent {
+            id: 8,
+            payload: EventPayload::Unknown(json!({
+                "kind":"runtime.model_retry","agent":"main","turn":7,"phase":"started",
+                "request_id":"request-2","failed_kind":"transport","attempt":2,
+                "delay_ms":5000,"ts":"2025-01-01T00:00:00Z"
+            })),
+        };
+        let entry = history_entry(&event, &TurnLookup::Closed(Arc::default())).unwrap();
+        let entry: kuku_client::HistoryEntry = serde_json::from_value(entry).unwrap();
+        assert_eq!(entry.kind, kuku_client::HistoryKind::Retry);
+        assert_eq!(entry.turn, Some(7));
+        let retry: kuku_client::RetryMetadata =
+            serde_json::from_value(entry.details["retry"].clone()).unwrap();
+        assert_eq!(retry.source, kuku_client::RetrySource::Provider);
+        assert_eq!(retry.phase, kuku_client::RetryPhase::Started);
+        assert_eq!(retry.attempt, Some(2));
+        assert_eq!(
+            retry.failed_kind,
+            Some(kuku_client::RetryFailureKind::Transport)
+        );
+        assert_eq!(retry.request_id.as_deref(), Some("request-2"));
+        assert_eq!(retry.delay_ms, Some(5000));
+        assert_eq!(retry.ts.as_deref(), Some("2025-01-01T00:00:00Z"));
     }
 
     #[test]
     fn retry_projection_retains_future_phase_and_authoritative_stop_decision() {
-        let payload = EventPayload::Unknown(json!({
+        let payload = json!({
             "kind":"runtime.model_retry","agent":"main","turn":7,
             "phase":"future_phase","attempt":2,"failed_attempt":1,
             "max_attempts":4,"failed_kind":"future_kind","will_retry":false,
             "stop_reason":"future_policy","message":"Service unavailable","status":503
-        }));
+        });
         let retry = retry_metadata(&payload).unwrap();
         assert_eq!("future_phase", retry["phase"]);
         assert_eq!("future_kind", retry["failed_kind"]);
         assert_eq!(false, retry["will_retry"]);
         assert_eq!("future_policy", retry["stop_reason"]);
         assert_eq!(503, retry["status"]);
-    }
-
-    #[test]
-    fn recovery_projection_preserves_its_own_attempt_and_request_ids() {
-        let payload = EventPayload::ModelRecovery {
-            conversation: "main".into(),
-            turn: 7,
-            ts: "2025-01-01T00:00:00Z".into(),
-            from_request_id: "failed-request".into(),
-            to_request_id: "recovery-request".into(),
-            reason: kuku::event::ModelStopReason::Length,
-            attempt: 2,
-            max_attempts: 4,
-            failed_max_output_tokens: Some(4096),
-            retry_max_output_tokens: Some(2048),
-            output_tokens_total: Some(4096),
-            discarded_tool_calls: 0,
-            notice: "recovered".into(),
-            prompt_path: "prompt.md".into(),
-            prompt_hash: "hash".into(),
-        };
-        let retry = retry_metadata(&payload).unwrap();
-        assert_eq!("model.recovery", retry["source"]);
-        assert_eq!("started", retry["phase"]);
-        assert_eq!(2, retry["attempt"]);
-        assert_eq!(4, retry["max_attempts"]);
-        assert_eq!("length", retry["reason"]);
-        assert_eq!("failed-request", retry["from_request_id"]);
-        assert_eq!("recovery-request", retry["to_request_id"]);
     }
 }

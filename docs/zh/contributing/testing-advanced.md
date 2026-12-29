@@ -2,6 +2,29 @@
 
 日常检查按[测试指南](testing.md)选择。改动需要对应证据时再运行本页场景。使用待测 checkout，每次付费尝试使用唯一的 `--run-id`。[验收脚本](../../../scripts/acceptance/run.py)用各子命令的 `--help` 列出参数。
 
+## TUI 录制与回放
+
+在工作区打开 `kuku`，用 `/resume` 查看正在运行的 Session 或之前的会话。正式 TUI 会跟随后续输出。打开会话不会发起模型请求。已存历史保留最终结果，无法还原流式文本和临时进度。
+
+要在界面改动前后比较同一段动态过程，先构建可选的开发功能，再录一小段交互。每次录制用新的文件名。
+
+```bash
+cargo build --locked -p kuku-app --features ui-lab --bin kuku
+target/debug/kuku lab --record target/session.jsonl
+target/debug/kuku lab --replay target/session.jsonl
+```
+
+录制会打开真实 TUI，沿用普通[连接参数](../reference/cli.md#连接与工作区选项)。使用 `/resume` 或发送测试消息，正常退出即可结束录制。实际发送可能产生费用或执行工具。文件包含客户端看到的快照、近期对话历史和带时间的更新，包括流式输出与工具结果。录制时会从 Memory 快照中去掉笔记正文和编辑记录。对话和工具结果仍可能引用笔记或其他隐私内容。切换 Session 或 Agent 也可能录入对应内容。请私下保管，未经检查不要提交或分享。
+
+离线回放使用同一套 TUI，按当前终端尺寸重新排版。按**空格**暂停或继续，按 **R** 重播，按 **Esc** 退出。播完停在最后一帧。回放展示会话事件，无法还原未发送的草稿、按键和本地菜单，这些交互直接在正式客户端检查。比较不同版本时保持同一份录制和终端尺寸，再缩窄窗口检查换行。
+
+默认构建不包含录制与回放。只有显式录制才启动写入线程。写盘跟不上时停止录制，真实会话继续运行。安装版用例会使用受控的本地服务，验证流式输出和离线回放。
+
+```bash
+cargo test --locked -p kuku-tui --features ui-lab --lib recording
+python3 scripts/acceptance/run.py interactive --cases ui-lab
+```
+
 ## 安装验收操作
 
 未指定 `--binary` 或 `--archive` 时，[安装验收入口](testing.md#安装客户端验收)一次构建调试版客户端和 PTY 辅助程序。仅浏览器场景需要仓库指定的 Node 版本和内嵌 Web 资源。安装位置、服务数据目录和工作区都在 checkout 之外，可通过 `--scratch-base` 选择位置。运行记录包含二进制哈希、终端类型和实际选择的场景。
@@ -36,6 +59,8 @@ cargo test --release -p kuku-tui stream_layout_profile -- --ignored --nocapture
 
 ### 付费安装验收
 
+用 `--expected-revision` 指定 Git 提交（`--intent` 必填），用 `--expected-version` 指定发行版本。两种付费模式都会在预留预算前核对安装的二进制文件是否符合指定值。
+
 使用已授权的[账本与凭据文件](#凭据与运行产物)。发行包真实交接场景核对实际文件修改和测试结果、工具执行期间更换客户端，以及终端、浏览器和脚本客户端之间的交接。证据见 `live-result.json`。[真实场景](../../../scripts/acceptance/interactive_live.py)
 
 ```bash
@@ -49,7 +74,7 @@ python3 scripts/acceptance/run.py --run-id LIVE_RUN_ID interactive \
 python3 scripts/acceptance/run.py --run-id INTENT_RUN_ID interactive \
   --intent openrouter --intent-case delegation --binary PATH_TO_BINARY \
   --intent-model MODEL --intent-effort EFFORT --intent-upstream UPSTREAM \
-  --revision EXPECTED_GIT_COMMIT --scratch-base PATH_OUTSIDE_CHECKOUT \
+  --expected-revision EXPECTED_GIT_COMMIT --scratch-base PATH_OUTSIDE_CHECKOUT \
   --secrets CREDENTIAL_FILE --ledger AUTHORIZED_LEDGER
 ```
 
@@ -92,12 +117,25 @@ review_dir="$(mktemp -d "$PWD/target/kuku-review.XXXXXX")"
 ln "$PWD/target/debug/kuku" "$review_dir/kuku"
 tmux -L kuku-review -f /dev/null new-session -d -s kuku-review -c "$PWD"
 tmux -L kuku-review set-option -g default-terminal tmux-256color
+tmux -L kuku-review set-environment -gu NO_COLOR
 tmux -L kuku-review set-option -t kuku-review mouse on
 tmux -L kuku-review set-option -s escape-time 10
 tmux -L kuku-review set-option -s set-clipboard on
+```
+
+在独立的 tmux 服务上配置颜色，新开的窗口也会继承。外层终端支持真彩色且报告 `xterm-256color` 时，启动窗口内的客户端前再运行以下命令。
+
+```sh
+tmux -L kuku-review set-option -as terminal-features ',xterm-256color:RGB'
+tmux -L kuku-review set-environment -g COLORTERM truecolor
+```
+
+启动预览，检查颜色输出，再接入会话。
+
+```sh
 tmux -L kuku-review respawn-pane -k -t kuku-review \
-  env -u NO_COLOR "$review_dir/kuku" --workspace "$PWD"
-tmux -L kuku-review capture-pane -p -t kuku-review
+  "$review_dir/kuku" --workspace "$PWD"
+tmux -L kuku-review capture-pane -pe -t kuku-review
 tmux -L kuku-review attach -t kuku-review
 ```
 

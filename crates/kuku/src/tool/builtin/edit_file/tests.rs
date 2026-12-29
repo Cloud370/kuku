@@ -1,4 +1,4 @@
-use super::super::test_helpers::{read_snapshot_event, workspace};
+use super::super::test_helpers::{read_snapshot_event, stored_read_event, workspace};
 use super::*;
 use crate::tool::builtin::common::FileScope;
 
@@ -216,6 +216,129 @@ fn edit_file_blocks_sensitive_paths() {
         &[],
     );
     assert_eq!(edit.status, "blocked");
+}
+
+#[test]
+fn exact_edit_checks_all_visible_pages_of_the_current_version_before_disambiguating() {
+    let dir = workspace();
+    let path = dir.path().join("config.ini");
+    let original = "[prod]\nuser=a\nretry=3\n[dev]\nuser=a\nretry=3\n";
+    std::fs::write(&path, original).unwrap();
+    let read = |id, start, limit| {
+        let result = crate::tool::builtin::read_file(
+            &serde_json::json!({"path":"config.ini","start_line":start,"limit":limit}),
+            FileScope::Unprepared(dir.path()),
+            &crate::conversation::address::ConversationAddress::MAIN,
+            &[],
+            id,
+            &crate::RuntimeLimits::default(),
+            &|| false,
+        );
+        assert_eq!("ok", result.status);
+        let mut facts = result.structured.unwrap();
+        facts["context_visible"] = true.into();
+        stored_read_event(id, &result.model_content, facts)
+    };
+    let args = serde_json::json!({
+        "path": "config.ini", "old_text": "user=a\nretry=3", "new_text": "user=a\nretry=10",
+        "expected_version": content_hash(original.as_bytes()),
+    });
+
+    // The first occurrence crosses a boundary. The other fits in a single page.
+    let both = [read(1, 1, 2), read(2, 3, 4)];
+    let ambiguous = edit_file(&args, dir.path(), &both);
+    assert_eq!("error", ambiguous.status);
+    assert!(ambiguous.model_content.contains("not unique"));
+    assert_eq!(original, std::fs::read_to_string(&path).unwrap());
+
+    // A shortened page may hide part of the first match. It must neither
+    // select that match on its own nor make the other one look unique.
+    let mut clipped = read(2, 3, 1);
+    let crate::event::EventPayload::ToolResult {
+        structured: Some(facts),
+        ..
+    } = &mut clipped.payload
+    else {
+        unreachable!()
+    };
+    facts["context_visible"] = false.into();
+    let mut uncertain = vec![read(1, 1, 2), clipped];
+    assert_eq!("error", edit_file(&args, dir.path(), &uncertain).status);
+    uncertain.push(read(3, 4, 3));
+    assert_eq!("error", edit_file(&args, dir.path(), &uncertain).status);
+    assert_eq!(original, std::fs::read_to_string(&path).unwrap());
+
+    // Neither a gap nor a page from another version can complete a match.
+    let gap = [read(1, 1, 2), read(2, 4, 1)];
+    assert_eq!("error", edit_file(&args, dir.path(), &gap).status);
+    std::fs::write(&path, original.replace("[dev]", "[old]")).unwrap();
+    let stale = read(2, 3, 1);
+    std::fs::write(&path, original).unwrap();
+    let mixed = [read(1, 1, 2), stale];
+    assert_eq!("error", edit_file(&args, dir.path(), &mixed).status);
+    assert_eq!(original, std::fs::read_to_string(&path).unwrap());
+
+    let first = [read(1, 1, 2), read(2, 3, 1)];
+    assert_eq!("ok", edit_file(&args, dir.path(), &first).status);
+    assert_eq!(
+        original.replacen("retry=3", "retry=10", 1),
+        std::fs::read_to_string(path).unwrap()
+    );
+}
+
+#[test]
+fn oversized_line_prefix_can_veto_but_never_locate_a_duplicate_edit() {
+    let dir = workspace();
+    let path = dir.path().join("README.md");
+    let source = format!("same hidden\nsame{}hidden\n", "界".repeat(14_000));
+    std::fs::write(&path, &source).unwrap();
+    let read = |line| {
+        let result = crate::tool::builtin::read_file(
+            &serde_json::json!({"path":"README.md","start_line":line,"limit":1}),
+            FileScope::Unprepared(dir.path()),
+            &crate::conversation::address::ConversationAddress::MAIN,
+            &[],
+            line,
+            &crate::RuntimeLimits::default(),
+            &|| false,
+        );
+        let mut facts = result.structured.unwrap();
+        if line == 2 {
+            let prefix = result
+                .model_content
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("2\t")
+                .unwrap();
+            assert!(prefix.starts_with("same界"));
+            assert_eq!(facts["start_byte"], facts["end_byte"]);
+            assert_eq!(
+                facts["prefix_end_byte"],
+                "same hidden\n".len() + prefix.len()
+            );
+            assert_eq!(facts["raw_text"], "");
+        }
+        facts["context_visible"] = true.into();
+        stored_read_event(line, &result.model_content, facts)
+    };
+    let pages = [read(1), read(2)];
+    let edit = |old_text: &str, events: &[StoredEvent]| {
+        edit_file(
+            &serde_json::json!({"path":"README.md","old_text":old_text,"new_text":"changed"}),
+            dir.path(),
+            events,
+        )
+    };
+    assert_eq!("error", edit("same", &pages[1..]).status);
+    assert_eq!("error", edit("same", &pages).status);
+    assert_eq!(source, std::fs::read_to_string(&path).unwrap());
+    // The unshown suffix cannot make an otherwise located match ambiguous.
+    assert_eq!("ok", edit("hidden", &pages).status);
+    assert_eq!(
+        source.replacen("hidden", "changed", 1),
+        std::fs::read_to_string(path).unwrap()
+    );
 }
 
 #[test]
@@ -715,7 +838,7 @@ fn executor_edit_targets_observed_occurrence_and_reports_committed_versions() {
     let original = "same\nhidden\nsame\n";
     std::fs::write(dir.path().join("README.md"), original).unwrap();
     let (_, read) = crate::tool::builtin::read_file_for_executor(
-        &serde_json::json!({"path":"README.md","offset":3,"limit":1}),
+        &serde_json::json!({"path":"README.md","start_line":3,"limit":1}),
         FileScope::Unprepared(dir.path()),
         80,
         u64::MAX,
@@ -783,26 +906,39 @@ fn executor_scope_cannot_disambiguate_unobserved_repeated_text() {
 #[test]
 fn mixed_line_ending_replacements_choose_leftmost_nonoverlapping_match() {
     let dir = workspace();
-    let original = "x\r\nx\nx\n";
-    std::fs::write(dir.path().join("README.md"), original).unwrap();
-    let (_, read) = crate::tool::builtin::read_file_for_executor(
-        &serde_json::json!({"path":"README.md"}),
-        FileScope::Unprepared(dir.path()),
-        80,
-        u64::MAX,
-        &|| false,
-    );
-    let result = edit_file_for_executor(
-        &serde_json::json!({"path":"README.md","old_text":"x\nx","new_text":"changed","replace_all":true}),
-        FileScope::Unprepared(dir.path()),
-        &[read.unwrap()],
-        crate::WorkspaceIoLimits::default().text_bytes,
-        &|| false,
-    );
-    assert_eq!("ok", result.status);
-    assert_eq!(1, result.structured.unwrap()["replacement_count"]);
-    assert_eq!(
-        "changed\nx\n",
-        std::fs::read_to_string(dir.path().join("README.md")).unwrap()
-    );
+    let path = dir.path().join("README.md");
+    for (original, old, expected, count) in [
+        ("x\r\nx\nx\n", "x\nx", "changed\nx\n", 1),
+        ("x\r\nx\nx\nx\n", "x\nx", "changed\nchanged\n", 2),
+        ("x\nx\r\nx\r\nx\n", "x\nx", "changed\r\nchanged\n", 2),
+        ("a\n\nb\r\n\n\nc", "\n\n", "achangedb\r\nchangedc", 2),
+        ("aaaaa", "aa", "changedchangeda", 2),
+    ] {
+        std::fs::write(&path, original).unwrap();
+        let (_, read) = crate::tool::builtin::read_file_for_executor(
+            &serde_json::json!({"path":"README.md"}),
+            FileScope::Unprepared(dir.path()),
+            80,
+            u64::MAX,
+            &|| false,
+        );
+        let result = edit_file_for_executor(
+            &serde_json::json!({"path":"README.md","old_text":old,"new_text":"changed","replace_all":true}),
+            FileScope::Unprepared(dir.path()),
+            &[read.unwrap()],
+            crate::WorkspaceIoLimits::default().text_bytes,
+            &|| false,
+        );
+        assert_eq!("ok", result.status, "{original:?}");
+        assert_eq!(
+            count,
+            result.structured.unwrap()["replacement_count"],
+            "{original:?}"
+        );
+        assert_eq!(
+            expected,
+            std::fs::read_to_string(&path).unwrap(),
+            "{original:?}"
+        );
+    }
 }

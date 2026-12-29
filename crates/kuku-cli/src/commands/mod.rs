@@ -29,6 +29,42 @@ pub fn exit_status(error: &(dyn std::error::Error + 'static)) -> i32 {
 /// Dispatch a script or local configuration command from either binary.
 pub async fn dispatch(command: Command, target: &ConnectionArgs) -> CliResult {
     match command {
+        #[cfg(feature = "ui-lab")]
+        Command::Lab { record, replay } => {
+            if let Some(path) = replay {
+                kuku_tui::replay(&path)?;
+            } else if let Some(path) = record {
+                kuku_tui::record(
+                    target.options().with_channel("kuku TUI"),
+                    kuku_server::BUILD_VERSION,
+                    &path,
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        Command::Acp {
+            allow_mcp,
+            read_only,
+        } => {
+            require_local(target)?;
+            let config = kuku::config::load_config(&config_path(target)?)?.resolve()?;
+            let mut agent = kuku_acp::Agent::new(target.data_dir()?, config);
+            if target.workspace.is_some() {
+                agent.workspace = Some(target.workspace()?);
+            }
+            agent.allow_mcp = allow_mcp;
+            if read_only {
+                agent.permission_mode = kuku::permission::PermissionMode::ReadOnly;
+            }
+            kuku_acp::serve(
+                agent,
+                tokio::io::BufReader::new(tokio::io::stdin()),
+                tokio::io::stdout(),
+            )
+            .await?;
+            Ok(())
+        }
         Command::Run(args) => run::run(args, target).await,
         Command::Reply(args) => run::reply(args, target).await,
         Command::Show(args) => show::run(args, target).await,

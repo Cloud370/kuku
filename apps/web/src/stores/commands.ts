@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { answerKey, useDrafts } from "./drafts";
 import { ApiError, errorMessage } from "@/api/client";
 import { findReceipt, sendCommand } from "@/api/sessions";
 import type { CommandResult, Intent } from "@/api/sessions";
@@ -61,6 +62,11 @@ export const useCommands = create<CommandStore>((set, get) => {
 
   function complete(intent: Intent, result: CommandResult) {
     forget(intent.commandId);
+    if (intent.command.type === "reply_question") {
+      const { answers, editAnswer } = useDrafts.getState();
+      const draft = answers[answerKey(intent, intent.command.request_id)];
+      if (draft?.text === intent.command.text) editAnswer(intent, draft.request, "");
+    }
     set({ outcome: { intent, result } });
     return result;
   }
@@ -70,6 +76,15 @@ export const useCommands = create<CommandStore>((set, get) => {
     try {
       return complete(intent, await sendCommand(intent));
     } catch (error) {
+      if (
+        error instanceof ApiError &&
+        error.code === "reply_not_pending" &&
+        (intent.command.type === "reply_question" || intent.command.type === "reply_permission")
+      ) {
+        // The request closed elsewhere. Do not offer to resend a stale decision.
+        forget(intent.commandId);
+        throw error;
+      }
       return get().check(intent.commandId, errorMessage(error));
     }
   }

@@ -1,76 +1,128 @@
-use super::{admission::input_admissions, resumed_current_input};
-use crate::InputSource;
+use std::collections::HashSet;
+
+use super::select_turns;
 use crate::context::CanonicalMessage;
 use crate::context::runtime::{AdmittedMessage, MessageOrigin};
-use crate::event::{EventPayload, EventStore};
 
 #[test]
-fn compacted_resume_recreates_the_source_input_and_reuses_it_on_retry() {
-    let mut messages = vec![
-        AdmittedMessage {
-            turn: 7,
-            origin: MessageOrigin::Input,
-            message: CanonicalMessage::user_text("older unrelated input"),
-            admitted_at: 7,
-        },
-        AdmittedMessage {
-            turn: 8,
-            origin: MessageOrigin::Runtime,
-            message: CanonicalMessage::user_text("compacted context summary"),
-            admitted_at: 8,
-        },
-    ];
+fn route_change_keeps_whole_recent_turns_and_all_active_input_turns() {
+    let mut messages = [
+        (1, MessageOrigin::Input, "older"),
+        (4, MessageOrigin::Checkpoint, "checkpoint"),
+        (4, MessageOrigin::Input, "continued"),
+        (9, MessageOrigin::Input, "recent"),
+        (9, MessageOrigin::Runtime, "notice"),
+        (11, MessageOrigin::Input, "goal"),
+        (11, MessageOrigin::Input, "constraint"),
+        (11, MessageOrigin::Response, "request"),
+        (11, MessageOrigin::ToolResults, "result"),
+        (14, MessageOrigin::Input, "clarification"),
+        (17, MessageOrigin::Input, "active"),
+    ]
+    .into_iter()
+    .map(|(turn, origin, text)| AdmittedMessage {
+        instructions: None,
+        turn,
+        origin,
+        message: CanonicalMessage::user_text(text),
+        admitted_at: turn,
+    })
+    .collect::<Vec<_>>();
+    let history =
+        |messages: &[AdmittedMessage]| messages.iter().map(|entry| entry.turn).collect::<Vec<_>>();
+    let accepted = HashSet::from([11, 14]);
+    select_turns(&mut messages, 17, &accepted, 2);
+    assert_eq!(history(&messages), [4, 4, 9, 9, 11, 11, 11, 11, 14, 17]);
+    assert_eq!(messages[0].origin, MessageOrigin::Checkpoint);
+    select_turns(&mut messages, 17, &accepted, 0);
+    assert_eq!(history(&messages), [11, 11, 11, 11, 14, 17]);
+    select_turns(&mut messages, 17, &HashSet::new(), 0);
+    assert_eq!(history(&messages), [17]);
+}
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("events.jsonl");
-    let mut writer = EventStore::open(&path).unwrap();
-    for (agent, source) in [
-        ("main", InputSource::User),
-        ("main", InputSource::Agent("helper".into())),
-        ("other", InputSource::User),
-    ] {
-        writer
-            .append(EventPayload::MessageUser {
-                ts: String::new(),
-                conversation: agent.into(),
-                turn: 1,
-                source,
-                text: "accepted work".into(),
-                delivery: None,
-                images: Vec::new(),
-            })
-            .unwrap();
-    }
-    drop(writer);
-    assert!(input_admissions(&messages, 20, Some(1)).next().is_none());
-    let first = resumed_current_input(&mut messages, 20, Some(1), &path, "main")
-        .unwrap()
-        .unwrap();
-    assert_eq!(1, messages[first].turn);
-    assert_eq!(
-        CanonicalMessage::user_text(
-            "<kuku_agent_message from=\"helper\">\naccepted work\n</kuku_agent_message>"
-        ),
-        messages[first].message
-    );
-    assert_eq!(2, messages[first].admitted_at);
-    let message_count = messages.len();
+#[test]
+fn handoff_and_checkpoint_keep_channels_next_to_surviving_user_messages() {
+    use std::sync::Arc;
 
-    let retry = resumed_current_input(&mut messages, 21, Some(1), &path, "main")
-        .unwrap()
-        .unwrap();
-    assert_eq!(first, retry);
-    assert_eq!(message_count, messages.len());
-    assert_eq!(
-        Some(2),
-        input_admissions(&messages, 21, Some(1))
-            .next()
-            .map(|entry| entry.admitted_at)
+    use super::{ContextCommit, OwnedRequestBase, model_history, snapshot_fixture};
+
+    let tui = "<kuku_channel>Input channel for this message: TUI</kuku_channel>";
+    let web = "<kuku_channel>Input channel for this message: Web</kuku_channel>";
+    let messages = [
+        (1, MessageOrigin::InputChannel, tui),
+        (1, MessageOrigin::Input, "old"),
+        (2, MessageOrigin::Delivery, "job"),
+        (2, MessageOrigin::Input, "retained"),
+        (3, MessageOrigin::InputChannel, web),
+        (3, MessageOrigin::Input, "discarded switch"),
+        (4, MessageOrigin::InputChannel, tui),
+        (4, MessageOrigin::Input, "same visible channel"),
+        (5, MessageOrigin::InputChannel, web),
+        (5, MessageOrigin::Input, "new channel"),
+    ]
+    .into_iter()
+    .map(|(turn, origin, text)| AdmittedMessage {
+        instructions: None,
+        turn,
+        origin,
+        message: CanonicalMessage::user_text(text),
+        admitted_at: turn + 10,
+    })
+    .collect::<Vec<_>>();
+    let check = |selected: &[AdmittedMessage]| {
+        assert_eq!(selected.len(), 6);
+        assert_eq!(selected[0].origin, MessageOrigin::Delivery);
+        assert_eq!(selected[1].input_channel(), Some("TUI"));
+        assert_eq!(selected[1].admitted_at, selected[2].admitted_at);
+        assert_eq!(selected[1].turn, 2);
+        assert_eq!(selected[2].message, messages[3].message);
+        assert_eq!(selected[3].message, messages[7].message);
+        assert_eq!(selected[4].input_channel(), Some("Web"));
+        assert_eq!(selected[5].message, messages[9].message);
+    };
+    let mut handoff = messages.clone();
+    select_turns(&mut handoff, 5, &HashSet::from([2, 4]), 0);
+    check(&handoff);
+
+    let segment = Arc::new(snapshot_fixture().0);
+    let mut request = OwnedRequestBase::new(
+        Arc::clone(&segment),
+        model_history(&messages, 5),
+        &messages[9].message,
+        None,
+        9,
+    )
+    .unwrap();
+    let mut commit = ContextCommit {
+        recent_dirs: Default::default(),
+        segment,
+        messages: Arc::new(messages.clone()),
+        source_head: 15,
+        current_input: 9,
+        runtime_date_index: None,
+        prefix_context_head: 8,
+        new_segment: false,
+        memory_reused: true,
+        reason: "initial",
+        checkpointed_messages: 0,
+        checkpoint_file_delta: Default::default(),
+        estimated_input_tokens: 0,
+        context_prepare_us: 0,
+        events_read: 0,
+        input_skills: vec![],
+        confirmed_skills: None,
+        confirmed_tools: None,
+        catalog_changes: vec![],
+    };
+    commit.apply_checkpoint(
+        &mut request,
+        5,
+        "summary".into(),
+        &HashSet::from([2, 3, 7, 9]),
+        messages.len(),
     );
-    assert_eq!(
-        Some(2),
-        input_admissions(&messages, 21, Some(1))
-            .next_back()
-            .map(|entry| entry.admitted_at)
-    );
+    check(&commit.messages[1..]);
+    assert_eq!(commit.checkpointed_messages, 4);
+    assert_eq!(request.current_user_index(), 6);
+    assert_eq!(request.request().history[6], messages[9].message);
 }

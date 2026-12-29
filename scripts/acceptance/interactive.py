@@ -12,8 +12,10 @@ import threading
 import time
 from urllib.parse import urlencode, urlsplit
 
+from ci_plan import UI_LAB
 from interactive_composer import agent_setup, composer_actions, startup_info
 from interactive_permissions import workspace_permissions
+from interactive_questions import expect_decision, inline_questions
 from interactive_stream import profile_markdown_stream
 from interactive_script import delegated_json, remote_authorization_and_script_json
 from interactive_review import dense_transcript, release_review, replay_release_review, write_renderings
@@ -24,6 +26,7 @@ from interactive_rendering import (
     operate_on_assistant,
     reading_activity_history,
     rendering_cases,
+    ui_lab,
 )
 from interactive_fixture import (
     InstalledClient, MarkdownDocument, TOOL_OUTPUT, TOOL_PROGRAM, eventually, http_fixture, install,
@@ -103,6 +106,7 @@ def two_workspaces_and_disconnect(client):
             right.expect("Service status", also=(f"Build {status['version']}", "Local ", "Workspace "))
             right.press("\x1b")
             right.expect("New session", state="Ready", absent=("Service status",))
+            right.press("/sidebar\r")  # Use the full 180 columns for the detailed status line.
             right.submit("right workspace check")
             client.provider.next("right workspace check").tool(
                 "write_file", "write-right-marker", path="right-marker.txt",
@@ -159,12 +163,12 @@ def two_workspaces_and_disconnect(client):
         assert client.session(other)
 
         left.type(prompt)
-        left.expect("Draft", absent=("Connected", "F2 Restart"))
+        left.expect("Draft", absent=("Connected", "Restart local service"))
         left.press("\r")
         call = client.provider.next(prompt)
-        left.expect("Waiting", absent=("Connected", "F2 Restart"))
+        left.expect("Waiting", absent=("Connected", "Restart local service"))
         client.gated_tool(workspace, call, tool_id)
-        left.expect("Running command", absent=("Connected", "F2 Restart"))
+        left.expect("Running command", absent=("Connected", "Restart local service"))
         session = client.session(workspace)
         assert session != client.session(other)
         stdout, _ = client.cli(workspace, "server", "status")
@@ -199,6 +203,7 @@ def two_workspaces_and_disconnect(client):
         assert screen.count(final) == 1, (
             f"Restored terminal must show one durable response (count={screen.count(final)})\n{screen}"
         )
+        reopened.press("/sidebar\r")  # Inspect all usage fields at full width.
         compact = reopened.expect("TPS")["screen"].splitlines()[-1]
         assert "main" in compact and "Context" in compact and "Cache hit 0%" in compact, compact
         for direction in ("in", "out"):
@@ -236,7 +241,7 @@ def fast_markdown_stream(client):
 def configure_statusline(client):
     workspace = client.workspace("work-statusline")
     settings = client.home / "tui.toml"
-    initial = '# Terminal preferences\n[statusline]\nfields = ["agent", "workspace"]\n'
+    initial = '# Terminal preferences\nlanguage = "en"\n[statusline]\nfields = ["agent", "workspace"]\n'
     settings.write_text(initial, encoding="utf-8")
 
     def footer(terminal, predicate):
@@ -245,7 +250,7 @@ def configure_statusline(client):
         def read():
             nonlocal last
             rows = terminal.request("screen")["screen"].splitlines()
-            last = rows[-1].strip() if rows else ""
+            last = rows[-1].partition("│")[0].strip() if rows else ""
             return last if predicate(last) else None
 
         try:
@@ -287,12 +292,25 @@ def configure_statusline(client):
 
             prompt = "Measure status line usage."
             reply = "Measured status line usage."
+            # Exercise both footer widths with the sidebar open.
+            restored.request("resize", rows=32, cols=120)
             restored.submit(prompt)
             client.provider.next(prompt).text(reply, usage={
                 "input_tokens": 44_500, "cache_read_input_tokens": 133_500,
                 "cache_creation_input_tokens": 0, "output_tokens": 205,
             })
             restored.expect(reply, state="Finished")
+            footer(restored, lambda line: "Ctx 92%" in line and "Cache 75%" in line)
+            restored.request("resize", rows=32, cols=140)
+            footer(restored, lambda line: "Context 92% used" in line and "Cache hit 75%" in line)
+            first = client.snapshot(workspace, client.session(workspace))["usage"]
+            assert first["ttft_requests"] == 1, first
+            assert first["ttft_total_us"] == first["latest_request"]["ttft_us"], first
+            assert first["ttft_total_us"] <= first["measured_elapsed_us"], first
+            sidebar = restored.expect("Avg. TTFT")["screen"]
+            assert re.search(r"Cache hit rate +75%", sidebar), sidebar
+            assert "Effective TPS" in sidebar, sidebar
+            restored.press("/sidebar\r")  # Give the status line the full terminal width.
             footer(restored, lambda line: "Context 178K/193K (92%)" in line and "Cache hit 75%" in line)
             followup = "Measure a second request."
             prefix = "Streaming the next measurement."
@@ -306,14 +324,19 @@ def configure_statusline(client):
             }):
                 live = restored.expect(prefix)["screen"].splitlines()[-1]
                 assert "Context 178K/193K (92%)" in live, live
+                # Keep the stream open after first output to distinguish TTFT from total time.
+                time.sleep(0.15)
             restored.expect(tail, state="Finished")
-            footer(restored, lambda line: "Context 106K/193K (55%)" in line and bool(
-                re.search(r"\b[0-9]+(?:\.[0-9]+)?[KMB]? TPS\b", line)
-            ))
+            footer(restored, lambda line: "Context 106K/193K (55%)" in line)
             usage = client.snapshot(workspace, client.session(workspace))["usage"]
-            assert usage["generation_output_tokens"] == 120, usage
-            request_elapsed = usage["latest_request"]["elapsed_us"]
-            assert 0 < usage["generation_elapsed_us"] < request_elapsed - 350_000, usage
+            last = usage["latest_request"]
+            assert 350_000 < last["ttft_us"] < last["elapsed_us"] - 100_000, usage
+            assert usage["ttft_requests"] == 2, usage
+            assert usage["ttft_total_us"] == first["ttft_total_us"] + last["ttft_us"], usage
+            assert usage["measured_output_tokens"] == 325, usage
+            elapsed = first["measured_elapsed_us"] + last["elapsed_us"]
+            assert usage["measured_elapsed_us"] == elapsed, usage
+            footer(restored, lambda line: f"{325_000_000 / elapsed:.1f} TPS" in line)
             restored.request("resize", rows=24, cols=42)
             footer(restored, lambda line: "Ctx 55%" in line and "Cache 47%" in line)
             restored.exit_cleanly()
@@ -321,7 +344,7 @@ def configure_statusline(client):
         client.provider.assert_idle()
     finally:
         settings.unlink(missing_ok=True)
-    print("Status line preserved measured context during generation and timed TPS without the first-output wait.")
+    print("Verified effective TPS, first-output timing, and paired cache usage across two requests.")
 
 
 def preserve_draft_after_interrupt(client):
@@ -352,12 +375,13 @@ def preserve_draft_after_interrupt(client):
 
         with client.terminal(workspace) as reader:
             reader.resume(initial)
-            reopened = reader.expect(prefix, state="Interrupted")["screen"]
+            reopened = reader.expect(prefix, state="Interrupted", also=("User requested stop",))["screen"]
             assert tail not in reopened, reopened
             reader.exit_cleanly()
         terminal.press("\r")
         sent = client.provider.next(draft)
         model_context = json.dumps(sent.request["messages"], ensure_ascii=False)
+        assert model_context.count("Turn cancelled. Stop source: user.") == 1
         assert model_context.count(draft) == 1 and prefix not in model_context and tail not in model_context
         sent.text("Recovered from Esc")
         screen = terminal.expect("Recovered from Esc")["screen"]
@@ -408,7 +432,9 @@ def isolated_job_cleanup(client):
             b = json.loads(stopper.tool_result("job-b")["content"])["job_id"]
             stopper.tool("cancel_job", "stop-a", job_id=a)
             waiter = client.provider.next("stop-a")
-            assert "capture incomplete" in waiter.tool_result("stop-a")["content"]
+            receipt = waiter.tool_result("stop-a")["content"]
+            assert "capture incomplete" in receipt
+            assert "Stop source: agent." in receipt and "Cleanup unconfirmed" in receipt
             waiter.tool("wait_job", "wait-b", job_id=b)
             client.provider.assert_idle(duration=0.2)
             client.release_tool(workspace)
@@ -430,12 +456,13 @@ def isolated_job_cleanup(client):
             a_result = client.request("GET", job_path).as_json()
             assert a_result["status"] == "interrupted"
             assert a_result["result"]["cleanup_incomplete"]
+            assert a_result["result"]["stop_source"] == "agent"
             assert not a_result["result"]["output_persistence_failed"]
             assert client.request("DELETE", job_path).as_json() == a_result
             focus_action(terminal, "Review job cleanup")
             terminal.press("\r")
-            terminal.expect("Review cleanup", also=("Partial output saved", "Read saved output"))
-            terminal.press("\x1b[B\r")
+            terminal.expect("V Review cleanup", also=("Partial output saved", "saved before cancel"))
+            terminal.press("v")
             terminal.expect("Continue after review", also=("Keep paused",))
             client.provider.assert_idle(duration=0.2)
             terminal.press("\x1b[B\r")
@@ -613,22 +640,22 @@ def wait_restart_and_recover_crash(client, workspace, session, title):
     with client.terminal(workspace) as terminal:
         terminal.resume(title)
         terminal.submit(question_prompt)
-        client.provider.next(question_prompt).tool("ask_user", "waiting-fixture", question=question)
+        client.provider.ask(client.provider.next(question_prompt), "waiting-fixture", question, ["First", "Second"])
         terminal.expect(question)
         terminal.exit_cleanly()
     waiting = eventually("the pending question to settle before restart", lambda: (
         snapshot if (snapshot := client.snapshot(workspace, session))["status"] == "waiting" else None
     ))
-    assert waiting["question"]["text"] == question
-    request_id = waiting["question"]["id"]
+    request, = waiting["questions"]
+    assert request["text"] == question and request["required"] is True
     original = client.connection()
     client.cli(workspace, "server", "restart")
     restarted = client.connection()
     assert restarted["instance_id"] != original["instance_id"]
-    assert client.snapshot(workspace, session)["question"]["id"] == request_id
+    assert client.snapshot(workspace, session)["questions"] == [request]
     client.provider.assert_idle(duration=0.2)
 
-    with client.command(workspace, "reply", session, request_id, "--answer", "answer after restart") as process:
+    with client.command(workspace, "reply", session, request["id"], "--answer", "answer after restart") as process:
         client.provider.next("answer after restart").text("durable answer restored")
         client.finish(process)
 
@@ -637,7 +664,7 @@ def wait_restart_and_recover_crash(client, workspace, session, title):
         terminal.resume(title)
         terminal.submit(started)
         crashed_call = client.provider.next(started)
-        terminal.expect("Waiting", absent=("Connected", "F2 Restart"))
+        terminal.expect("Waiting", absent=("Connected", "Restart local service"))
         client.kill(restarted)
         terminal.expect("Reconnecting to kuku service", also=("Ctrl+R",))
     crashed_call.text("Uncommitted response after crash")
@@ -731,7 +758,30 @@ def lost_first_receipt(client):
         )
         client.verify_tool(workspace)
         client.provider.assert_idle(duration=0.2)
-    print("Relaunched client recovered its lost first receipt and ran the tool just once")
+        question_prompt = "Choose how to display the result"
+        with client.command(workspace, "run", "--json", "--session", session, question_prompt) as process:
+            client.provider.ask(client.provider.next(question_prompt), "display", "Which display?", ["Table", "List"])
+            stdout, _ = client.finish(process, success=False)
+            question, = json.loads(stdout)["questions"]
+        committed.clear()
+        partitioned = True
+        answer = "Compact view"
+        args = ("--remote", proxy, "--workspace", str(workspace), "reply", session, question["id"],
+                "--answer", answer, "--command-id", "display-answer")
+        with client.command(workspace, *args, token=connection["token"]) as process:
+            continued = client.provider.next(answer)
+            expect_decision(continued, question, answer)
+            continued.text("Displayed once.")
+            client.finish(process, success=False)
+        eventually("decision committed before relaunch",
+                   lambda: client.snapshot(workspace, session)["last_output"] == "Displayed once.")
+        partitioned = False
+        stdout, _ = client.cli(workspace, *args, token=connection["token"])
+        replayed = json.loads(stdout)
+        assert replayed["replayed"] and replayed["receipt"] == committed[0]["receipt"]
+        assert replayed["state"]["turn"] == question["turn"] and not replayed["state"]["questions"]
+        client.provider.assert_idle(duration=0.2)
+    print("Relaunched clients recovered a lost initial receipt and a lost reply receipt without repeating either.")
 
 
 def send_status_and_recovery(client):
@@ -914,7 +964,7 @@ def delegated_agent_cards(client):
 
         terminal.type("parent draft to keep")
         menu = open_reviewer(terminal)
-        terminal.expect("Agent main · Task", state=task, also=(request,))
+        terminal.expect("Agent main · Task", state=task, also=(request, "Subagent reviewer", "Assigned by @main"))
         assert task in menu, menu
         screens.append(("Switching to the active reviewer with a parent draft", menu))
         terminal.type("reviewer draft to keep")
@@ -989,12 +1039,12 @@ def delegated_agent_cards(client):
         print(f"{caption}\n{screen.rstrip()}")
 
 
-def markdown_document(client, document=None, reference=False):
-    document = MarkdownDocument() if document is None else document
+def markdown_document(client):
+    document = MarkdownDocument()
     workspace = client.workspace("markdown-document")
     outer = f"╭─ {document.label} "
     preview = "Markdown preview"
-    reply_state = "Streaming reply" if reference else "↓  Reply"
+    reply_state = "↓  Reply"
     frames = {}
 
     def check_preview(screen, complete):
@@ -1014,53 +1064,48 @@ def markdown_document(client, document=None, reference=False):
         terminal.submit(document.prompt)
         with document.stream(client.provider) as (opened, inner):
             assert opened.arrived.wait(10), "The provider opener must arrive before its body"
-            frames["opener"] = terminal.expect(outer if reference else preview, state=reply_state)["screen"]
+            frames["opener"] = terminal.expect(preview, state=reply_state)["screen"]
             assert document.intro in frames["opener"] and document.code_anchor not in frames["opener"], frames["opener"]
             opened.release.set()
             assert inner.arrived.wait(10), "The provider must pause with the inner fence still open"
             frames["partial"] = terminal.expect(document.code_anchor, state=reply_state)["screen"]
             assert document.trailer not in frames["partial"], frames["partial"]
-            if not reference:
-                check_preview(frames["partial"], complete=False)
+            check_preview(frames["partial"], complete=False)
 
         frames["complete"] = terminal.expect(document.trailer, state="Finished")["screen"]
-        if reference:
-            before = frames["complete"]
-            assert all(marker in before for marker in (outer, document.heading, document.table)), before
-        else:
-            check_preview(frames["complete"], complete=True)
-            terminal.type(document.draft)
-            terminal.press("\x10")
-            help_screen = terminal.expect(
-                "Help and shortcuts", state="Finished", also=(document.draft,)
-            )["screen"]
-            assert document.draft in help_screen, help_screen
-            terminal.press("\x1b")
+        check_preview(frames["complete"], complete=True)
+        terminal.type(document.draft)
+        terminal.press("\x10")
+        help_screen = terminal.expect(
+            "Help and shortcuts", state="Finished", also=(document.draft,)
+        )["screen"]
+        assert document.draft in help_screen, help_screen
+        terminal.press("\x1b")
 
-            def help_closed():
-                screen = terminal.request("screen")["screen"]
-                if (
-                    document.draft in screen
-                    and preview in screen
-                    and "Finished" in screen
-                    and "Help and shortcuts" not in screen
-                ):
-                    return screen
+        def help_closed():
+            screen = terminal.request("screen")["screen"]
+            if (
+                document.draft in screen
+                and preview in screen
+                and "Finished" in screen
+                and "Help and shortcuts" not in screen
+            ):
+                return screen
 
-            preserved = eventually("shortcut help to close without changing the draft", help_closed)
-            terminal.press("\x03")
-            empty = terminal.expect("Enter send", state="Finished")["screen"]
-            assert document.draft not in empty, empty
-            toggle_source(terminal)
-            frames["source"] = terminal.expect(document.fence, state="Finished")["screen"]
-            source = frames["source"]
-            assert all(
-                marker in source
-                for marker in (document.heading, document.table, "```python")
-            ), source
-            toggle_source(terminal)
-            restored = terminal.expect("╭─ python ", state="Finished", also=(preview,))["screen"]
-            check_preview(restored, complete=True)
+        eventually("shortcut help to close without changing the draft", help_closed)
+        terminal.press("\x03")
+        empty = terminal.expect("Enter send", state="Finished")["screen"]
+        assert document.draft not in empty, empty
+        toggle_source(terminal)
+        frames["source"] = terminal.expect(document.fence, state="Finished")["screen"]
+        source = frames["source"]
+        assert all(
+            marker in source
+            for marker in (document.heading, document.table, "```python")
+        ), source
+        toggle_source(terminal)
+        restored = terminal.expect("╭─ python ", state="Finished", also=(preview,))["screen"]
+        check_preview(restored, complete=True)
         verification = document.verify(client, workspace)
         terminal.exit_cleanly()
 
@@ -1088,8 +1133,8 @@ def skill_real_path(client):
         assert cache.is_dir() and root.parent.samefile(cache), (root, cache)
         files = [("tools-page", "tools.md"), ("skill-page", "skill-format.md")]
         loaded.reply([
-            {"type": "tool_use", "id": call_id, "name": "read_file",
-             "input": {"path": str(root / "references/docs/en/reference" / file), "limit": 7}}
+            {"type": "toolCall", "id": call_id, "name": "read_file",
+             "arguments": {"path": str(root / "references/docs/en/reference" / file), "limit": 7}}
             for call_id, file in files
         ])
         pages = client.provider.next("skill-page")
@@ -1101,6 +1146,150 @@ def skill_real_path(client):
     assert not (workspace / "references").exists()
     client.provider.assert_idle()
     print("The CLI loaded one Skill and read two real reference paths in one tool batch.")
+
+
+def project_memory(client):
+    workspace = client.workspace("work-memory", permissions="ask")
+    provider = client.provider
+    down = "\x1b[B"
+    first = "Always include the median in build reports"
+    proposal = "Always include the build count"
+    rejected = "Always include the oldest build"
+    replacement = "Always include p95 in build reports"
+
+    def on_disk(note):
+        paths = [client.home / "memory.md", *(client.home / "p").rglob("memory.md")]
+        return any(path.is_file() and note in path.read_text(encoding="utf-8") for path in paths)
+
+    def update(terminal, call_id, note, *, suffix="", approval=None, blocked=False):
+        terminal.submit(note + suffix)
+        call = provider.next(note + suffix)
+        assert any(tool["name"] == "update_memory" for tool in call.request["tools"])
+        call.tool("update_memory", call_id, text=note, quote=note)
+        if approval:
+            terminal.expect("Tool approvals (1) · Tab Review")
+            terminal.press("\t")
+            terminal.expect("y  Allow once", also=("n  Deny", "update_memory", note))
+            assert not on_disk(note)
+            terminal.press(approval)
+        result = provider.next(call_id)
+        if approval == "y":
+            terminal.type("keep my draft")
+        result.tool_result(call_id, error=blocked)
+        if blocked:
+            assert not on_disk(note)
+        result.text(f"Processed {call_id}.")
+        terminal.expect(f"Processed {call_id}.")
+
+    def confirm(terminal, keys, title, *details):
+        terminal.press("/memory\r" + keys)
+        terminal.expect(title, also=("Enter Confirm", *details))
+        terminal.press("\r")
+
+    with client.terminal(workspace) as terminal:
+        terminal.expect("New session", state="Ready")
+        update(terminal, "deny-note", "Always include the branch", approval="n", blocked=True)
+        terminal.submit("/perm read-only")
+        terminal.expect("Permissions · Read-only")
+        update(terminal, "read-only-note", "Always include elapsed time", blocked=True)
+        terminal.submit("/perm ask")
+        terminal.expect("Permissions · Ask")
+        update(terminal, "save-note", first, suffix=". Add the maximum today.", approval="y")
+        terminal.expect("Saved · Project · " + first, also=("Memory · /memory",))
+        saved = client.snapshot(workspace, client.session(workspace))["memory"]["updates"][-1]
+        origin = saved["change"]["origin"]
+        assert origin["agent"] == "main" and "maximum today" in origin["excerpt"]
+        terminal.press("\x10/memory\r")
+        terminal.expect("Evidence · main", also=("maximum today", "U Undo"))
+        terminal.press("m")
+        terminal.expect("Suggest only")
+        terminal.press(down + "\r")
+        terminal.expect("Memory · /memory", also=("keep my draft", "Suggest only"), absent=("Enter Apply",))
+        terminal.press("\x03")
+        terminal.expect("Processed save-note.", absent=("keep my draft",))
+        terminal.submit("/perm full")
+        terminal.expect("Permissions · Full access")
+        update(terminal, "reject-note", rejected)
+        terminal.expect("Suggested · Project · " + rejected)
+        assert not on_disk(rejected)
+        confirm(terminal, "d", "Reject suggestion", rejected)
+        terminal.expect("Rejected · Project · " + rejected)
+        update(terminal, "accept-note", proposal)
+        terminal.expect("Suggested · Project · " + proposal)
+        assert not on_disk(proposal)
+        with client.terminal(workspace) as observer:
+            observer.resume("Always include the branch")
+            observer.expect("Suggested · Project · " + proposal)
+            observer.press("/memory\r")
+            observer.expect("A Accept · D Reject", also=(proposal,))
+            confirm(terminal, "a", "Save suggestion", proposal)
+            observer.expect("R Show latest changes")
+            observer.press("r")
+            observer.expect("U Undo", also=(proposal,), absent=("R Show latest changes", "A Accept"))
+            observer.press("\x1b")
+            observer.expect("Saved · Project · " + proposal, also=("Memory · /memory",), absent=("U Undo",))
+            observer.exit_cleanly()
+        terminal.expect("Saved · Project · " + proposal)
+        assert on_disk(proposal)
+        confirm(terminal, "u", "Undo saved change", proposal)
+        terminal.expect("Undone · Project · " + proposal)
+        terminal.exit_cleanly()
+
+    follow_up = "Compare these builds"
+    with client.terminal(workspace) as terminal:
+        terminal.expect("New session", state="Ready")
+        terminal.submit(follow_up)
+        call = provider.next(follow_up)
+        payload = json.dumps(call.request)
+        assert first in payload and all(text not in payload for text in (
+            proposal, rejected, "maximum today", "Always include the branch"))
+        call.text("Compared the builds.")
+        terminal.expect("1 supplied to main", also=("Compared the builds.",))
+        terminal.press("/memory\r")
+        terminal.expect("Supplied to main (1)", also=(first, "Evidence · main", "maximum today", "Suggest only"))
+        terminal.press("\t")
+        terminal.expect("On disk", also=(first, "E Correct", "F Forget", "R Reload"))
+        terminal.press("e\x03")
+        terminal.submit(replacement)
+        terminal.expect("Correct memory", also=(first, replacement, "Enter Confirm"))
+        terminal.press("\r")
+        terminal.expect("Corrected · Project · " + replacement)
+        terminal.exit_cleanly()
+
+    client.cli(workspace, "server", "restart")
+    with client.terminal(workspace) as terminal:
+        terminal.resume(follow_up)
+        terminal.expect("Corrected · Project · " + replacement)
+        terminal.press("/new\r")
+        terminal.expect("New session", state="Ready")
+        terminal.submit("Read current report preferences")
+        call = provider.next("Read current report preferences")
+        payload = json.dumps(call.request)
+        assert replacement in payload and first not in payload and proposal not in payload
+        call.text("Current preference confirmed.")
+        terminal.expect("Current preference confirmed.", also=("1 supplied to main",))
+        terminal.press("/memory\r\t")
+        terminal.expect("On disk", also=(replacement, "F Forget"))
+        terminal.press("f")
+        terminal.expect("Forget memory", also=(replacement, "Enter Confirm"))
+        terminal.press("\r")
+        terminal.expect("Forgotten · Project · " + replacement)
+        assert not on_disk(replacement)
+        terminal.press("/memory\rm")
+        terminal.expect("Suggest only · current", also=("Agent writes off",))
+        terminal.press(down + "\r")
+        terminal.expect("Memory · /memory", also=("Agent writes off",), absent=("Enter Apply",))
+        update(terminal, "disabled-note", "Always include the author", blocked=True)
+        terminal.press("/memory\rn")
+        terminal.expect("Add project memory")
+        terminal.submit(replacement)
+        terminal.expect("Enter Confirm", also=(replacement,))
+        terminal.press("\r")
+        terminal.expect("Saved · Project · " + replacement)
+        assert on_disk(replacement)
+        terminal.exit_cleanly()
+    provider.assert_idle()
+    print("Verified memory permissions, evidence, drafts, suggestions, undo, restart and manual edits.")
 
 
 def main():
@@ -1174,6 +1363,8 @@ def main():
                  ("fast-stream", fast_markdown_stream),
                  ("statusline", configure_statusline),
                  ("permissions", workspace_permissions),
+                 ("memory", project_memory),
+                 ("questions", inline_questions),
                  ("startup-info", startup_info),
                  ("composer-actions", composer_actions),
                  ("agent-setup", agent_setup),
@@ -1205,6 +1396,7 @@ def main():
 
     if options.cases is not None:
         available = dict([*cases, *lifecycle, ("browser", browser)])
+        available[UI_LAB] = lambda: native(UI_LAB, ui_lab)
         names = list(dict.fromkeys(options.cases.split(",")))
         unknown = [name for name in names if name not in available]
         if unknown:

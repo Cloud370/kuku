@@ -8,10 +8,9 @@ use std::time::{Duration, Instant};
 
 use kuku::event::EventPayload;
 use kuku::execution::CommandExecutionFacts;
-use kuku::query::ModelPhase;
 use kuku::{
-    AgentConfig, AgentStatus, Input, NamedValueSource, Observation, OutputRead, Session,
-    SessionOptions, ToolEvent, UiEvent, WorkspaceScriptFacts,
+    AgentConfig, Input, InputOutcome, ModelPhase, NamedValueSource, Observation, OutputRead,
+    Session, SessionOptions, ToolEvent, UiEvent, WorkspaceScriptFacts,
 };
 use serde_json::{Value, json};
 
@@ -185,14 +184,25 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
         no_skills: args.contains_key("no-skills"),
         ..Default::default()
     };
-    let command_id = args
-        .get("command-id")
-        .cloned()
-        .unwrap_or_else(kuku::session::new_session_id);
+    let input = Input::new(
+        args.get("command-id")
+            .cloned()
+            .unwrap_or_else(kuku::session::new_session_id),
+        agent,
+        prompt,
+    );
     let started = Instant::now();
     let mut streaming = StreamMetrics::default();
     let mut observer = session.observe(0);
+    let mut receipt = None;
     let task = async {
+        // An exact retry only reads the original delivery. In particular it cannot
+        // reconfigure the Agent, reseed a value or wake a different queued task.
+        if let Some(previous) = session.input_receipt(&input)? {
+            named_before = inspected_name.map(|name| inspect_named_value(&session, agent, name));
+            receipt = Some(previous);
+            return Ok::<_, kuku::Error>(());
+        }
         match session.agent(agent) {
             Ok(existing) => {
                 if selection.connection.is_none() && selection.model.is_none() {
@@ -201,7 +211,7 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
                 }
                 if existing.config != selection {
                     session.configure_agent(
-                        &format!("configure:{command_id}"),
+                        &format!("configure:{}", input.command_id),
                         agent,
                         selection,
                     )?;
@@ -215,27 +225,9 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
             session.save_named_value(agent, name, source, false).await?;
         }
         named_before = inspected_name.map(|name| inspect_named_value(&session, agent, name));
-        session.send(Input::new(command_id, agent, prompt))?;
-        session.advance(agent)?;
-        loop {
-            let snapshot = session.agent(agent)?;
-            let others_running = session
-                .agents()
-                .iter()
-                .any(|state| state.status == AgentStatus::Running && state.address != agent);
-            match snapshot.status {
-                AgentStatus::Idle if !others_running => return Ok::<_, kuku::Error>(snapshot),
-                AgentStatus::Waiting | AgentStatus::Stopped | AgentStatus::Interrupted
-                    if !others_running =>
-                {
-                    return Ok(snapshot);
-                }
-                AgentStatus::Idle
-                | AgentStatus::Running
-                | AgentStatus::Waiting
-                | AgentStatus::Stopped
-                | AgentStatus::Interrupted => {}
-            }
+        receipt = Some(session.send(input)?);
+        // Keep streaming while workers run. A reviewer can wake a waiting caller.
+        while !session.active_executions().is_empty() {
             if let Some(observation) = observer.next().await? {
                 streaming.observe(observation, agent, started);
             } else {
@@ -244,14 +236,14 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
                 ));
             }
         }
+        Ok(())
     };
     let mut error = None;
     let mut task_deadline_elapsed = false;
-    let snapshot = match tokio::time::timeout(Duration::from_secs(timeout), task).await {
-        Ok(Ok(snapshot)) => Some(snapshot),
+    match tokio::time::timeout(Duration::from_secs(timeout), task).await {
+        Ok(Ok(())) => {}
         Ok(Err(failure)) => {
             error = Some(failure.to_string());
-            session.agent(agent).ok()
         }
         Err(_) => {
             task_deadline_elapsed = true;
@@ -259,9 +251,8 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
             if let Err(failure) = session.cancel(agent).await {
                 error = Some(failure.to_string());
             }
-            session.agent(agent).ok()
         }
-    };
+    }
     while let Some(observation) = observer.try_next()? {
         streaming.observe(observation, agent, started);
     }
@@ -270,7 +261,20 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
     if let Err(failure) = &close {
         error = Some(failure.to_string());
     }
-    let error = error.or_else(|| snapshot.as_ref().and_then(|state| state.last_error.clone()));
+    let snapshot = session.agent(agent).ok();
+    let outcome = match receipt
+        .as_ref()
+        .map(|r| session.input_outcome(r))
+        .transpose()
+    {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            error.get_or_insert_with(|| failure.to_string());
+            None
+        }
+    };
+    let passed = error.is_none() && matches!(outcome, Some(InputOutcome::Completed { .. }));
+    let input_outcome = outcome.map(|outcome| describe_outcome(outcome, &mut error));
     let mut after = 0;
     let mut facts = BTreeMap::<&str, u64>::new();
     let mut settings = Vec::new();
@@ -284,9 +288,7 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
         for event in events {
             after = event.id;
             let key = match &event.payload {
-                EventPayload::ToolCall { conversation, .. }
-                    if conversation.as_deref().unwrap_or("main") == agent =>
-                {
+                EventPayload::ToolCall { conversation, .. } if conversation.as_str() == agent => {
                     Some("tool_calls")
                 }
                 EventPayload::ToolResult {
@@ -295,7 +297,7 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
                     tool_call_id,
                     turn,
                     ..
-                } if conversation.as_deref().unwrap_or("main") == agent => {
+                } if conversation.as_str() == agent => {
                     let selected = structured.as_ref().filter(|_| inspected_name.is_some());
                     if let Some(outcome) = workspace_outcome(selected)? {
                         workspace_outcomes.push(json!({
@@ -306,9 +308,6 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
                 }
                 EventPayload::ModelResponse { conversation, .. } if conversation == agent => {
                     Some("model_responses")
-                }
-                EventPayload::TurnCompleted { conversation, .. } if conversation == agent => {
-                    Some("turns_completed")
                 }
                 EventPayload::Unknown(value)
                     if value["agent"] == agent && value["kind"] == "runtime.step_prepared" =>
@@ -322,18 +321,18 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
                     reports.push(value.clone());
                     None
                 }
-                _ => None,
+                payload => payload
+                    .completed_turn()
+                    .and_then(|(address, _)| (address == agent).then_some("turns_completed")),
             };
             if let Some(key) = key {
                 *facts.entry(key).or_default() += 1;
             }
         }
     }
-    let passed = error.is_none()
-        && snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.status == AgentStatus::Idle && snapshot.pending_inputs == 0
-        });
     let mut result = json!({"session_id":session.id(),"agent":snapshot,"agents":session.agents(),"events_path":session.events_path(),"last_event_id":after,"facts":facts,"provider_settings":settings,"provider_reports":reports,"streaming":streaming,"limits":{"max_requests":limits.max_requests_per_open,"max_agents":limits.max_agents,"max_output_tokens":limits.max_output_tokens_per_request,"max_request_bytes":limits.max_request_bytes,"max_command_seconds":limits.max_command_seconds,"max_context_tokens":max_context_tokens,"automatic_retries":5 * u8::from(limits.retry_transient_provider_errors)},"elapsed_ms":started.elapsed().as_millis(),"cleanup":{"closed":close.is_ok()},"runtime_completed":passed,"error":error});
+    result["receipt"] = json!(receipt);
+    result["input_outcome"] = input_outcome.unwrap_or(Value::Null);
     result["task_deadline_elapsed"] = json!(task_deadline_elapsed);
     result["process_resources"] = json!(process_resources::sample());
     if inspected_name.is_some() {
@@ -348,6 +347,29 @@ pub(crate) async fn execute(args: BTreeMap<String, String>) -> Result<bool, AnyE
     std::fs::write(&output_path, serde_json::to_vec_pretty(&result)?)?;
     println!("{}", serde_json::to_string(&result)?);
     Ok(passed)
+}
+
+fn describe_outcome(outcome: InputOutcome, error: &mut Option<String>) -> Value {
+    let (status, turn) = match outcome {
+        InputOutcome::Queued => ("queued", None),
+        InputOutcome::Withdrawn => ("withdrawn", None),
+        InputOutcome::Accepted { turn } => ("accepted", Some(turn)),
+        InputOutcome::Waiting { turn } => ("waiting", Some(turn)),
+        InputOutcome::Stopped { turn } => ("stopped", Some(turn)),
+        InputOutcome::Interrupted { turn, error: cause } => {
+            error.get_or_insert_with(|| {
+                cause
+                    .clone()
+                    .unwrap_or_else(|| format!("Turn {turn} was interrupted"))
+            });
+            return json!({"status": "interrupted", "turn": turn, "error": cause});
+        }
+        InputOutcome::Completed { turn, output } => {
+            return json!({"status": "completed", "turn": turn, "output": output});
+        }
+    };
+    error.get_or_insert_with(|| format!("input is {status}"));
+    json!({"status": status, "turn": turn})
 }
 
 fn workspace_outcome(value: Option<&Value>) -> serde_json::Result<Option<Value>> {

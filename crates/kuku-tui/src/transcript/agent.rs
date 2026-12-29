@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use kuku_client::Receipt;
@@ -197,7 +198,7 @@ impl AgentRequest {
                 args["to"]
                     .as_str()
                     .or_else(|| args["name"].as_str())
-                    .unwrap_or("(new)"),
+                    .unwrap_or(ui().history_new()),
                 "task",
             ),
             "send_message" => (AgentAction::Send, args["to"].as_str()?, "message"),
@@ -260,15 +261,15 @@ enum AgentAction {
 impl AgentAction {
     fn confirmed(self) -> &'static str {
         match self {
-            Self::Delegate => "Delegated",
-            Self::Send => "Message delivered",
+            Self::Delegate => ui().history_delegated(),
+            Self::Send => ui().history_delivered(),
         }
     }
 
     fn task_label(self) -> &'static str {
         match self {
-            Self::Delegate => "Requested task",
-            Self::Send => "Sent message",
+            Self::Delegate => ui().history_request(),
+            Self::Send => ui().history_sent(),
         }
     }
 }
@@ -319,12 +320,9 @@ impl AgentCard<'_> {
             }
         }
         let marker = if open { "▾" } else { "▸" };
-        let timeline = format!("{marker} Timeline · {} calls", checks + 1);
-        Row::pad_framed_body(&mut rows, &frame);
-        if open {
-            rows.push(Row::plain(frame.divider(&timeline)));
-        } else {
-            rows.push(Row::plain(frame.foot(&timeline)));
+        let timeline = ui().history_timeline(marker.to_string(), checks + 1);
+        rows.push(Row::plain(frame.divider(&timeline)));
+        if !open {
             rows.push(Row::plain(Line::default()));
         }
         rows
@@ -333,7 +331,7 @@ impl AgentCard<'_> {
     pub(super) fn choice_summary(&self) -> String {
         let task = self.task.trim();
         let text = if task.is_empty() { self.action } else { task };
-        shorten(&single_line(text), MAX_CHOICE_CELLS)
+        shorten(&crate::markup::excerpt(text), MAX_CHOICE_CELLS)
     }
 
     pub(super) fn render(
@@ -384,14 +382,15 @@ impl AgentCard<'_> {
                 && !self.task.trim().is_empty()
             {
                 rows.extend(render_rows(
-                    vec![Line::styled("Task", emphasis(MUTED))],
+                    vec![Line::styled(ui().history_task(), emphasis(MUTED))],
                     width,
                     1,
                     body_inset,
                 ));
-                let preview = render_literal(
+                let preview = render_markdown(
                     cap(self.task, MAX_ACTIVITY_BYTES),
-                    Style::new().fg(SURFACE_TEXT),
+                    width.saturating_sub(usize::from(body_inset)),
+                    INSTRUCTION_PREVIEW_ROWS,
                 );
                 rows.extend(
                     render_rows(preview, width, INSTRUCTION_PREVIEW_ROWS, body_inset)
@@ -399,16 +398,16 @@ impl AgentCard<'_> {
                 );
             } else {
                 let (label, text) = if !self.error.is_empty() {
-                    ("Error", self.error)
+                    (ui().history_error(), self.error)
                 } else if !preview.is_empty() {
                     let label = if facts.is_some_and(|facts| facts.status == Activity::Failed) {
-                        "Error"
+                        ui().history_error()
                     } else {
-                        "Reply"
+                        ui().ask_reply()
                     };
                     (label, preview)
                 } else {
-                    ("Message", self.task)
+                    (ui().history_message(), self.task)
                 };
                 if let Some(excerpt) = first_content_line(text) {
                     let mut line = Line::from(Span::styled(format!("{label}  "), emphasis(MUTED)));
@@ -439,7 +438,7 @@ impl AgentCard<'_> {
             if matches!(self.kind, AgentAction::Delegate) {
                 render_section(
                     &mut rows,
-                    "Requested instructions",
+                    ui().history_instructions(),
                     self.instructions,
                     section_width,
                     body_inset,
@@ -447,9 +446,9 @@ impl AgentCard<'_> {
                 );
             } else {
                 let label = match facts.map(|facts| facts.status) {
-                    Some(Activity::Streaming) => "Live Agent reply",
-                    Some(Activity::Failed) => "Latest Agent error",
-                    _ => "Latest Agent reply",
+                    Some(Activity::Streaming) => ui().history_live(),
+                    Some(Activity::Failed) => ui().history_agent_error(),
+                    _ => ui().history_agent_reply(),
                 };
                 if rows.len() > summary_rows && !preview.trim().is_empty() {
                     rows.push(Row::plain(Line::default()));
@@ -479,26 +478,17 @@ impl AgentCard<'_> {
             ))];
             let details = rows.split_off(summary_rows);
             framed.extend(rows.into_iter().map(|row| Row::plain(frame.line(row.line))));
-            Row::pad_framed_body(&mut framed, &frame);
             let label = if expanded {
-                "▾ Details"
+                ui().history_fold()
             } else {
-                "▸ Details"
+                ui().history_details()
             };
-            if details.is_empty() {
-                framed.push(Row::plain(frame.foot(label)));
-            } else {
-                framed.push(Row::plain(frame.divider(label)));
-                framed.extend(
-                    details
-                        .into_iter()
-                        .map(|row| Row::plain(frame.line(row.line))),
-                );
-                framed.extend(Row::frame_padding(&frame));
-                if frame.bordered() {
-                    framed.push(Row::plain(frame.border('╰', '╯')));
-                }
-            }
+            framed.push(Row::plain(frame.divider(label)));
+            framed.extend(
+                details
+                    .into_iter()
+                    .map(|row| Row::plain(frame.line(row.line))),
+            );
             rows = framed;
         }
         if !in_timeline || expanded {
@@ -517,7 +507,7 @@ impl AgentCard<'_> {
         inline.push_span(Span::styled(action.clone(), style));
         if let Some(facts) = facts {
             inline.push_span(Span::styled(
-                format!(" · Agent now {}", facts.status.label()),
+                format!(" · {}", ui().history_current(facts.status.label())),
                 activity_style(facts.status),
             ));
         }
@@ -623,7 +613,7 @@ mod tests {
             json!({
                 "type": "tool_result", "tool_call_id": "check", "status": "ok",
                 "summary": "session operation committed",
-                "structured": [{"address": "reviewer", "status":"running"}]
+                "structured":{"agents":[{"address": "reviewer", "status":"running"}],"has_more":false,"next_after":null}
             }),
         );
         transcript
@@ -856,7 +846,12 @@ mod tests {
             .position(|row| row.trim_matches('│').trim() == "Task")
             .unwrap();
         assert!(rows[label + 1].contains("第一段工作说明。"));
-        assert!(rows[label + 2].contains(tail));
+        assert!(
+            rows[label + 1..]
+                .concat()
+                .replace(['│', ' '], "")
+                .contains(tail)
+        );
         assert!(!rows.iter().any(|row| row.contains("最终限制")));
         let detail = transcript.detail_at(label).unwrap().clone();
         assert!(transcript.toggle_detail(&detail));
@@ -883,6 +878,48 @@ mod tests {
         );
         assert!(
             !rendered.contains("Requested instructions") && !rendered.contains("Requested task")
+        );
+    }
+
+    #[test]
+    fn delegated_markdown_is_readable_in_the_timeline_and_picker_but_copy_keeps_source() {
+        let mut transcript = Transcript::default();
+        let report = "## Test report\n\n**Passed** the `sample`.";
+        apply(
+            &mut transcript,
+            1,
+            json!({
+                "type":"user","source":{"kind":"user"},"text":"**literal**"
+            }),
+        );
+        apply(
+            &mut transcript,
+            2,
+            json!({
+                "type":"user", "source":{"kind":"result","identity":{"agent":"reviewer","request":"delegation-1","status":"completed"}},
+                "text":report
+            }),
+        );
+        let view = lines(&transcript.project(82, 40)).join("\n");
+        assert!(
+            view.contains("**literal**") && view.contains("Test report") && view.contains("Passed"),
+            "{view}"
+        );
+        assert!(
+            !view.contains("## Test") && !view.contains("**Passed**") && !view.contains("`sample`"),
+            "{view}"
+        );
+        let entries: Vec<_> = transcript.message_entries("main").collect();
+        let result = &entries[0];
+        assert!(result.label.contains("@reviewer") && !result.label.contains("delegation-1"));
+        assert_eq!(result.detail, "Test report");
+        assert_eq!(entries[1].detail, "**literal**");
+        assert_eq!(
+            transcript
+                .message_info(&result.id, "main")
+                .unwrap()
+                .copy_text,
+            report
         );
     }
 

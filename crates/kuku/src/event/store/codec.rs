@@ -39,19 +39,11 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
     probe_fields!(
         payload,
         writer,
-        ContextSources {
-            turn,
-            ts,
-            request_id,
-            project_instruction_sources,
-            memory_sources
-        },
         ContextSkills {
             conversation,
             turn,
             ts,
-            catalog_id,
-            bootstrap_loaded
+            catalog_id
         },
         ModelResponse {
             conversation,
@@ -72,23 +64,6 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
             kind,
             message
         },
-        ModelRecovery {
-            conversation,
-            turn,
-            ts,
-            from_request_id,
-            to_request_id,
-            reason,
-            attempt,
-            max_attempts,
-            failed_max_output_tokens,
-            retry_max_output_tokens,
-            output_tokens_total,
-            discarded_tool_calls,
-            notice,
-            prompt_path,
-            prompt_hash
-        },
         ToolCall {
             turn,
             ts,
@@ -104,8 +79,6 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
             ts,
             tool_call_id,
             tool,
-            scope,
-            matcher,
             source
         },
         PermissionRequested {
@@ -136,44 +109,13 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
             summary,
             model_content,
             truncated,
-            files_read,
-            files_changed,
-            commands_run,
-            memory_changed,
             structured
-        },
-        Handoff {
-            turn,
-            ts,
-            request_id,
-            summary,
-            keep_turns
         },
         SessionCreated {
             ts,
             session_id,
             created_at,
             default_model
-        },
-        PromptSnapshot {
-            ts,
-            conversation,
-            snapshot_id,
-            turn,
-            messages,
-            project_instruction_sources,
-            memory_sources,
-            prompt_asset_sources,
-            skills,
-            bootstrap_loaded,
-            provider,
-            model,
-            renderer,
-            tool_registry,
-            agent_registry,
-            skill_registry,
-            plugin_registry,
-            capabilities
         },
         MessageUser {
             ts,
@@ -184,19 +126,7 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
             delivery,
             images
         },
-        MessageAssistant {
-            ts,
-            conversation,
-            turn,
-            message_id,
-            text
-        },
         TurnStarted {
-            ts,
-            conversation,
-            turn
-        },
-        TurnCompleted {
             ts,
             conversation,
             turn
@@ -205,7 +135,7 @@ fn probe_payload(payload: &EventPayload, writer: &mut RecordWriter) -> serde_jso
             ts,
             conversation,
             turn,
-            reason,
+            stop_source,
             stop_event_id
         },
         TurnInterrupted {

@@ -18,8 +18,8 @@ fn load_from_dir_uses_external_system_prompt() {
         builtin_prompt_catalog().blocks["tool-guidance"].text
     );
     assert_eq!(
-        catalog.runtime["recovery"].text,
-        builtin_prompt_catalog().runtime["recovery"].text
+        catalog.runtime["compaction-instruction"].text,
+        builtin_prompt_catalog().runtime["compaction-instruction"].text
     );
 }
 
@@ -38,8 +38,8 @@ fn load_from_dir_all_embedded_when_dir_is_empty() {
         builtin.blocks["tool-guidance"].text
     );
     assert_eq!(
-        catalog.runtime["recovery"].text,
-        builtin.runtime["recovery"].text
+        catalog.runtime["compaction-instruction"].text,
+        builtin.runtime["compaction-instruction"].text
     );
 }
 

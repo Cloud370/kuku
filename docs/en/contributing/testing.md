@@ -12,6 +12,7 @@ Use controlled provider fixtures for routine development and CI. Use [live provi
 | Rust behavior and public contracts | `python3 scripts/acceptance/run.py contract --since HEAD` |
 | Provider encoding, streaming, replay, or settings | `python3 scripts/acceptance/run.py protocol` |
 | Rust changes ready for integration | `python3 scripts/acceptance/run.py integration --since origin/main` |
+| Interactive components, transcript layout, colors or tool presentation | [TUI recording and replay](testing-advanced.md#tui-recording-and-replay) |
 | TUI input, Session navigation, service discovery, embedded browser, or packaging | [Installed client acceptance](#installed-client-acceptance) |
 | Acceptance runner or fixture tooling | `python3 -m unittest discover -s scripts/acceptance -p 'test_*.py'` |
 
@@ -19,26 +20,39 @@ Use `--since BASE` to check changes from the merge base with `BASE`, including s
 
 After formatting the edited Rust files, run `integration` once. It checks formatting, runs Clippy on all targets of the selected packages with warnings denied, and runs `contract` for those packages. Both enable `kuku/test_support`. The workspace check includes the gated runtime suites. `protocol` runs controlled provider fixtures without paid calls.
 
-To focus on the feature-gated provider and query integration suites, use the dedicated Cargo targets.
+To focus on the feature-gated provider and Session execution suites, use the dedicated Cargo targets.
 
 ```bash
-cargo test -p kuku --features test_support --test provider_integration --test query_runtime
+cargo test -p kuku --features test_support --test provider_integration --test session_execution
 ```
 
 Before merging, confirm the selected ready-PR checks pass for the intended revision. Keep a PR check when it tests a distinct failure at a changed boundary. Rust tests cover state and rendering variants. Linux covers shared Unix behavior and representative PTY interactions. Web and shared HTTP changes add browser handoff to that same build. Reuse the contract’s Cargo package selection for the app and PTY helper.
 
 Run Windows checks for native file, process, service and console changes. Add macOS for its process and directory implementations, terminal backend or platform dependencies. Test portable acceptance scripts once on Linux and desktop-specific behavior on the affected platform. Weekly runs cover the full platform matrix. The [release workflow](release.md) runs its own contracts and archive acceptance for the candidate.
 
+## Performance and cache checks
+
+Select checks for the changed path. Reuse the existing [acceptance fixtures and measurements](testing-advanced.md). Keep routine CI deterministic and offline with respect to model services.
+
+- **[What enters context](../architecture/core-direction.md#what-belongs-in-model-context).** For changes to prompts or tool results, compare what the model first sees and how much context grows through completion. Count follow-up reads and model requests. Check both a task that needs an aggregate and one that needs the original evidence. Verify the answer, any reported gaps and the ability to inspect the relevant detail. Include a task that names no tool. Check that shortening file or script content cannot turn it into a runtime receipt. Compare authorization for direct and scripted calls with the same target, arguments, account, source and policy. After restart, recheck pending direct approvals and expire requests owned by a lost script VM.
+- **Context changes.** Capture consecutive provider requests for the same Agent. Compare stable instructions, ordered tool definitions and the previously submitted messages, including tool results. Exercise the next Turn after a background update and after reopening. Fail on an unnecessary rewrite even if the segment ID changed. For a required reset, check its reason and the retained prefix. [Cache continuity](../architecture/core-direction.md#durable-facts-and-cache-continuity)
+- **Model cost.** For changes affecting requests, count foreground and background calls, including child Agents and retries. Separate uncached input, cache reads, cache writes and output. Compare a warm continuation with the cost of a cold miss. Label estimates and missing measurements. Actual provider hit rates belong in live evidence.
+- **Hot paths.** Compare the same workload before and after. Choose the relevant measures, such as first paint, input latency, large Session recovery, slow-disk reads and writes, peak memory or idle CPU. Check how work grows with history size or Agent count. Preserve durability and permission checks. For tool changes, separate catalog setup from repeated Steps and the next Turn. Measure the work behind small previews, full searches and sequential pages as well as bytes shown to the model.
+
+Report the result and any remaining trade-off in the PR. For dependency changes, include the relevant [graph comparison](code-style.md#dependencies).
+
 ## Installed client acceptance
 
 During development, select a relevant scenario. Omit `--cases` for the complete controlled terminal suite.
 
 ```bash
+# Once per checkout or lockfile change, with Node.js 20.15 or newer
+npm ci --prefix scripts/acceptance --ignore-scripts --no-audit --no-fund
 python3 scripts/acceptance/run.py interactive --cases statusline
 python3 scripts/acceptance/run.py interactive --binary PATH_TO_BINARY --cases statusline
 ```
 
-These checks use a local provider and run the real client and service over PTY or ConPTY. For native smoke, browser handoff, release archives, package upgrades, desktop input, and replay, see the [installed client recipes](testing-advanced.md#installed-client-recipes).
+These checks run the real client and service over PTY or ConPTY. Use aiMock on loopback for ordinary model responses and tool calls. Keep interaction scenarios and assertions in kuku. Reserve raw protocol fixtures for cases that need specific wire bytes or failures. The gateway is a test dependency only. For native smoke, browser handoff, release archives, package upgrades, desktop input, and replay, see the [installed client recipes](testing-advanced.md#installed-client-recipes).
 
 ## Test ownership and evidence
 

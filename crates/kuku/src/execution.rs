@@ -3,52 +3,30 @@
 use serde::{Deserialize, Serialize};
 
 mod file;
+mod instruction_dirs;
 mod media;
 mod receipt;
 
+pub(crate) use instruction_dirs::InstructionDirs;
 pub use receipt::{WorkspaceActionDetails, WorkspaceActionReceipt, WorkspaceActionState};
 
 pub use media::{ImageMarker, InputImage, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES};
-pub(crate) use media::{ImageMime, ModelImage, validate_image};
+pub(crate) use media::{ImageMime, ModelImage, decode_image, has_transparency, validate_image};
 
 pub use file::{FileCommitState, FileMutationFacts, FileMutationKind};
 
-/// An interpreter for platform-specific command syntax.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandShell {
-    /// The POSIX shell selected by the host's executable search path.
-    Sh,
-    /// Bash without login or interactive startup flags.
-    Bash,
-    /// Zsh without login or interactive startup flags.
-    Zsh,
-    /// Windows command processor with automatic startup commands disabled.
-    Cmd,
-    /// Windows PowerShell without user profiles or interactive prompts.
-    Powershell,
-    /// PowerShell Core without user profiles or interactive prompts.
-    Pwsh,
+/// A native program and its literal arguments, including explicit interpreter calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInvocation {
+    /// Executable name or path supplied by the caller.
+    pub program: String,
+    /// Literal argument values, including empty strings.
+    pub args: Vec<String>,
 }
 
-/// The requested native program or explicit interpreter invocation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum CommandInvocation {
-    /// Launch a program with literal arguments and no shell expansion.
-    Program {
-        /// Executable name or path supplied by the caller.
-        program: String,
-        /// Literal argument values, including empty strings.
-        args: Vec<String>,
-    },
-    /// Evaluate the original command text with one selected interpreter.
-    Shell {
-        /// Interpreter selected without fallback to another interpreter.
-        shell: CommandShell,
-        /// Original command text passed to the interpreter.
-        command: String,
-    },
+/// Bounded program identity shared by failed captures and script receipts.
+pub(crate) fn command_program_label(program: &str) -> &str {
+    &program[..program.floor_char_boundary(128)]
 }
 
 /// The observed termination of a requested program invocation.

@@ -179,8 +179,19 @@ async fn permission_resume_keeps_the_turn_and_replays_one_summary_after_restart(
             let frame =
                 common::stream::next_json_line(&mut stream, &mut buffer, "terminal summary").await;
             if frame["entry"]["type"] == "turn_summary" {
+                assert_eq!("committed", frame["type"]);
+                assert_eq!("turn.completed", frame["kind"]);
+                assert_eq!("turn_settled", frame["operation"]);
+                assert_eq!(true, frame["state_changed"]);
+                assert_eq!(frame["id"], frame["entry"]["id"]);
+                assert_eq!(turn, frame["turn"]);
+                assert_eq!(turn, frame["settlement"]["turn"]);
+                assert_eq!("idle", frame["settlement"]["status"]);
+                assert_eq!("Fixture answered", frame["settlement"]["output"]);
+                assert_eq!(2, frame["settlement"]["usage"]["model_requests"]);
                 break frame["entry"].clone();
             }
+            assert_ne!("turn.completed", frame["kind"]);
         }
     })
     .await
@@ -320,10 +331,15 @@ async fn stop_racing_a_model_response_counts_only_calls_committed_before_it() {
 }
 
 #[tokio::test]
-async fn a_completed_question_turn_and_its_follow_up_have_distinct_summaries() {
+async fn a_required_question_resumes_the_same_turn_with_one_combined_summary() {
     let (port, provider) = start_provider(
         [
-            tool_response("ask_user", "ask", json!({"question":"Which fact?"})),
+            tool_response(
+                "ask_user",
+                "ask",
+                json!({"question":"Which fact?","options":["recorded","new"],"required":true}),
+            ),
+            text_response("Waiting for a decision."),
             text_response("Answer processed"),
         ]
         .map(ready),
@@ -338,10 +354,8 @@ async fn a_completed_question_turn_and_its_follow_up_have_distinct_summaries() {
         })
         .await;
     let entries = history(&server, id, &[]).await;
-    let previous = summaries(&entries);
-    assert_eq!(1, previous.len());
-    assert_eq!(1, previous[0]["turn_summary"]["tool_calls"]);
-    server.submit(id, json!({"type":"reply_question", "command_id":"answer", "request_id":waiting["agent"]["question"]["id"], "text":"Use the recorded fact"})).await;
+    assert!(summaries(&entries).is_empty());
+    server.submit(id, json!({"type":"reply_question", "command_id":"answer", "request_id":waiting["agent"]["questions"][0]["id"], "text":"Use the recorded fact"})).await;
     server
         .wait_for_snapshot(id, "main", |snapshot| {
             snapshot["agent"]["last_output"] == "Answer processed"
@@ -349,11 +363,12 @@ async fn a_completed_question_turn_and_its_follow_up_have_distinct_summaries() {
         .await;
     let entries = history(&server, id, &[]).await;
     let final_summaries = summaries(&entries);
-    assert_eq!(2, final_summaries.len());
-    assert_eq!(previous[0], final_summaries[0]);
-    assert_ne!(final_summaries[0]["turn"], final_summaries[1]["turn"]);
-    assert_eq!(2, final_summaries[1]["turn_number"]);
-    assert_eq!(0, final_summaries[1]["turn_summary"]["tool_calls"]);
+    assert_eq!(1, final_summaries.len());
+    assert_eq!(waiting["agent"]["turn"], final_summaries[0]["turn"]);
+    assert_eq!(1, final_summaries[0]["turn_number"]);
+    assert_eq!(1, final_summaries[0]["turn_summary"]["tool_calls"]);
+    assert_eq!(21, final_summaries[0]["turn_summary"]["input_tokens"]);
+    assert_eq!(14, final_summaries[0]["turn_summary"]["output_tokens"]);
     provider.abort();
 }
 

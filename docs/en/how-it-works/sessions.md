@@ -1,90 +1,102 @@
 # Sessions
 
-A `Session` owns the persistent journal, Agents, shared writer, retained command outputs, and live execution state for one workspace group. Embed the Rust SDK directly without a daemon or CLI subprocess. See [SDK reference](../reference/sdk.md) for the exact API.
+Use `/resume` to pick up a conversation and `/agents` to choose who receives your next message. Closing the terminal disconnects that client. Work can continue on the server. [Manage Sessions](../guides/manage-sessions.md)
+
+To check on a review after reconnecting, replace `SESSION_ID` with your Session ID.
+
+```bash
+kuku list SESSION_ID
+kuku show SESSION_ID --agent reviewer
+```
+
+The first command lists Agents, their status and queued inputs. The second shows the reviewer's last saved answer. To check a particular submission in Rust, [follow its receipt](../reference/sdk.md#follow-an-input). A later answer can already be on screen.
 
 ## Identity and ownership
 
-Agents have flat, stable Session-local addresses (`main`, `reviewer`, `agent-3`). Once created, an address is never reassigned. Every new Agent starts with a clean context. A preset can supply its instructions, exact model pair, and tools. Explicit overrides apply only to that Agent.
+Each Agent has a permanent address within its Session, such as `main` or `reviewer`. A new Agent starts with its own context, model settings and tools. Reopening an existing address preserves its history.
 
-Every input has a [trusted source](../reference/events.md#input-sources) and a recipient. The Session uses that source in the queue, transcript and model context, including after reopen. A provider's `user` role can carry several kinds of input. Labels inside message text cannot change the author or grant permissions.
+Each input records its recipient and [trusted source](../reference/events.md#input-sources). A message that quotes another Agent or a permission grant keeps its original author and grants no access.
 
 ## Delivery, scheduling, and observation
 
-Creation, configuration, input delivery, replies, and targeted cancellation all take a caller-supplied `command_id`. Repeating the same ID and payload returns the original durable receipt; reusing an ID with different payload fails. Delivery, model admission, and Turn completion are recorded as separate facts.
+Suppose you ask an Agent to fix a test, then add “Keep the public API unchanged.”
 
-- **Activation**: `Activation::Wake` wakes an eligible idle Agent. `Activation::Enqueue` lets the host schedule advancement. A running Agent can still admit eligible input at the selected boundary.
-- **Timing**: Running Agents admit eligible inputs in receipt order at safe boundaries. `InputTiming::NextStep` can enter before the next model request in the current Turn (once the in-flight response and dispatched tools settle), or in the next Turn if the current Turn finishes first. `InputTiming::NextTurn` always waits for the next Turn, even if a later `NextStep` input gets admitted earlier.
-- **Retries**: Technical retries reuse the prepared request and apply only to recognized transient provider errors *before* stream output starts. Once output begins, no automatic retry happens.
-- **Turn progression**: By default a Turn runs tool Steps until the model finishes, pauses/stops, or hits a configured resource limit.
-- **Concurrency & cancellation**: Each Agent has at most one active execution chain, while distinct Agents run concurrently. Targeted cancellation references the observed execution ID and pauses queued inputs. Resume by advancing explicitly or sending a new waking input from the user or host. Targeted interruption instead requests continuation of the existing queue after successful cleanup, without retrying the interrupted Turn. Queued inputs can be withdrawn by receipt ID; if withdrawal races with admission, it reports what actually happened. Cancelling a native output lookup records a cancelled result. An unresolved call that may have side effects blocks advancement on its active branch.
-- **Observation**: Execution is decoupled from observers. `agent_view` returns a snapshot, queued inputs, and committed cursor; `events(after, limit)` pages through committed records; `observe(after)` combines a resumable durable cursor with bounded live deltas keyed by Agent and execution ID. Slow observers get a lag notice and can always fall back to durable reads.
+- With `InputTiming::NextStep`, the Agent can take that instruction into the current Turn before its next model request. A request already in flight and its retries keep their original input. During a [batch approval](permissions.md#sdk-and-service), the message waits in the queue. If the Turn finishes first, the message stays queued.
+- Use `InputTiming::NextTurn` for a separate task. Later `NextStep` messages can join the current Turn ahead of it.
+- Withdraw a queued message by command ID. Once the Agent has admitted it, send a correction. Several messages admitted to one Turn share its outcome.
+
+Before the next request, kuku delivers the ready messages for that Agent together, in queue order. User input, messages from different Agents, replies and completed Jobs can share a request. Each keeps its sender and receipt. The host sees every source in that batch when it authorizes a tool. A follow-up from you cannot hide the origin of another request. A new assignment or an image gets its own delivery. If the batch reaches the input budget, the rest stays queued. kuku never waits for more results to fill a batch. Background results do not interrupt foreground commands or scripts.
+
+In the SDK, retry a lost acknowledgement with the same `command_id` and payload. Conflicting reuse fails. `Activation::Wake` wakes an eligible idle Agent. `Activation::Enqueue` leaves activation to the host. A running Agent can still accept queued input. Each Agent works on one Turn at a time. Different Agents can run concurrently.
+
+Targeted cancellation pauses the queue. Resume explicitly or send a new waking input from the user or host. Targeted interruption lets eligible queued work continue after cleanup. Stopping a retry retires its old inputs. New messages keep their place in the queue. [Unconfirmed effects](permissions.md#recovery-and-side-effects) can block both paths.
+
+Work continues without observers. If you lose live updates, resume from the last [committed cursor](../reference/events.md). If `session.needs_harness(address)?` is true, the Agent is available for inspection but cannot advance. [Supply its Harness](../reference/sdk.md#delegate-without-calling-a-model) when reopening. This also applies to a Harness first used after Agent creation.
 
 ## Delegated work
 
-Each [`delegate`](../reference/tools.md#session-coordination-tools) call starts a separate request within the Session. The delegating Agent can keep working. If it finishes its own steps first, the runtime keeps that Turn open and waits without polling the model or holding a model slot. Ordinary messages and independent background Jobs add no such dependency.
+Each successful [delegation](../reference/tools.md#session-coordination-tools) gives the sender a request ID. The recipient works in its own Turn and can reply even with no tools. Rewinding the assignment cancels it. A later answer to unrelated work stays with the recipient. If the Harness cannot delegate, the sender's Turn is interrupted with the reason.
 
-The recipient answers normally. The runtime delivers one terminal result per request to its delegating Agent, even when different Agents reuse the same recipient. It matches the request ID across nested work and reopen. Failure, cancellation and withdrawal have distinct outcomes. A pending question or approval leaves the request open. The matching answer has its own place even when the ordinary queue is full. Once committed, it cannot be withdrawn or replaced as a queued message. On recovery, the Agent resumes the admitted work before taking another assignment. Retrying a failed execution does not send another result for the settled request. Abandoning interrupted work by switching history cancels its assignment.
+`WaitFor(request)` selects that request's result, even if several reviews went to the same Agent. A ready reply can be used immediately. Otherwise the sender waits without calling a model. The Harness can still respond to an ordinary `NextStep` message from a user, host or Agent, or to a question reply. The review remains outstanding. Withdrawing the message before admission preserves the wait.
 
-The result enters the delegator's inbox for admission at a safe boundary and wakes an eligible idle Agent. An explicit stop, a pending decision or host-controlled scheduling still applies. Reopening restores saved results and leaves activation to the host.
+An open request gets one [outcome](../reference/events.md#input-sources), even when the ordinary queue is full. Reopening restores pending requests and queued replies. If the coordinator receives a review and then fails, a retry gives it both the task and that review before it decides what to do. If a Harness delivers before an optional review finishes, the late result stays in the reviewer's history. It cannot wake the sender or join an unrelated Turn.
 
 ## Background Jobs
 
-Long-running commands or workspace scripts can detach into a **Session Job** after the process or script worker starts. The Job belongs to the initiating Agent and keeps the original execution deadline after a Turn finishes or a client disconnects. The foreground observation window decides when to return its handle. [Tool arguments and Job handles](../reference/tools.md#session-jobs)
+A long command or script can return a [Job handle](../reference/tools.md#session-jobs) while it runs. An incoming message can make the handle available sooner. A foreground script that detects steering stops before dispatching another operation. Earlier writes remain. A question reply alone leaves independent foreground work running.
 
-Eligible next-step messages can expose an already-started foreground command or script before its observation window expires. An Agent observing a Job can handle incoming work at the next safe boundary. Elapsed Job time, the age of the latest available output frame and its byte count are sampled when a model request is already needed. Console output and command output use the same retained range reader.
+The handle is the tool result. The owner gets the outcome separately, through its inbox, `wait_job` or `cancel_job`. No polling is needed. A Job keeps its original deadline across Turn completion and client disconnects.
 
-Hitting the observation window does not trigger a model request by itself. When the Job ends, the Session records its terminal state and delivers a bounded result plus any retained output ID to the owning Agent's inbox. An explicit `wait_job` or `cancel_job` can deliver that result instead. Deadline expiry cancels the owned work and records a timeout when cleanup is confirmed. The Agent picks it up at the next safe boundary without polling; clients render it as runtime feedback (not as a human rewind target) and can inspect or cancel live Jobs while the Session is open. [Terminal controls](../reference/cli.md#terminal-interface) · [SDK methods](../reference/sdk.md#workspace-execution)
-
-- A targeted stop of an Agent's current execution leaves detached Jobs running.
-- `Session::cancel(agent)` stops that Agent **and** cancels its Jobs.
-- Closing a Session cancels all live Jobs and waits for cleanup and durable writes.
-- If the process dies before a Job settles, reopening marks it `interrupted` — check actual side effects before re-running.
-A Job's durable completion separates its execution outcome, cleanup uncertainty, and retained output. Cancelling a Job returns its own terminal snapshot. Waiting for another Job continues independently. If cleanup is unconfirmed, its owning Agent can inspect the Job and wait for work already dispatched. New side effects and ordinary queued inputs for that Agent wait for an explicit Job review. The review is durable and preserves the original cleanup facts. A capture or output-file failure alone stays with its Job. A failure to commit the Session journal stops new execution in that Session.
+- Stopping one execution leaves detached Jobs running. `Session::cancel(agent)` also cancels that Agent's Jobs. Closing the Session cancels all live Jobs.
+- If the service stops during `wait_job` or `cancel_job`, reopening records the Job outcome before closing the interrupted call. A closed call does not prove that cancellation succeeded. Check the Job for its outcome and any required cleanup review.
+- After a process crash, check any Job marked `interrupted` before retrying. A stop request or process signal alone cannot tell you what completed.
+- If cleanup is unconfirmed, inspect the Job and review it explicitly before the Agent takes ordinary queued work or starts new side effects. Review preserves the cleanup record. A capture failure affects that Job. A failed journal commit stops new work across the Session.
 
 ## Storage and journal sealing
 
-Each [Session directory](../reference/file-layout.md#session-layout) holds one authoritative `events.jsonl` and its retained outputs. A single shared writer holds an OS file lock and appends synchronized records. Opening repairs any truncated tail line. Sealed prefixes carry an inline runtime checkpoint so reopening restores state directly and replays only the uncompressed tail; changing the model request byte limit keeps the checkpoint usable (startup context rebuilds lazily at the active limit when needed). If a checkpoint is unusable, kuku falls back to full replay. Packed frames are integrity-checked on read. [Measured reopen time and memory](performance.md#reopening-a-large-session)
+[To restore a conversation](../reference/file-layout.md#session-layout), copy the committed `events.jsonl` into an empty Session directory. It includes [Skill snapshots](../reference/skill-format.md#runtime-snapshotting) and the results the model saw. Copy `outputs/` too if you need the original bytes. Workspace files and credentials stay separate.
+
+One writer holds the OS lock. Opening repairs a truncated final line. A sealed journal can load a checkpoint and replay only the tail, falling back to full replay if needed. [Reopen performance](performance.md#reopening-a-large-session)
 
 ### When the journal compacts
 
-kuku checks whether to seal `events.jsonl` on a clean Session close after all work and writes settle (`Session::close()` in the SDK, or when the server closes an idle Session — exiting a TUI only disconnects the client).
-
-- First seal triggers at **32 MiB** of committed journal data.
-- Subsequent seals require the uncompressed tail to reach **both** **32 MiB** and the current on-disk size of the sealed prefix (e.g. a 65 MiB prefix waits for at least 65 MiB of new tail).
-- The compressed file replaces the journal atomically only if it is smaller. Full logical history remains readable via [kuku events](../reference/cli.md#kuku-events).
+On a clean Session close, kuku can seal older entries to save disk space. The first seal requires **32 MiB** of committed data. Later seals require a new tail of at least **32 MiB** and at least the size of the sealed prefix. Kuku replaces the file atomically only when smaller. [`kuku events`](../reference/cli.md#kuku-events) still reads the full history.
 
 ## Model context and compaction
 
-Provider-visible system text, prelude, tools, and admitted canonical messages are frozen into a **context segment**. Messages are admitted once per segment; each prepared Step records segment/message boundaries, resolved route/settings, correlation, and request hash without duplicating full wire requests. Reopening on the same route and capabilities keeps the committed prefix intact.
+Use `/compact` when the Agent is idle to summarize completed work. It leaves an interrupted Turn intact and starts no new Turn or reply. Use `/compact undo` to restore the previous context and keep later messages. The SDK equivalents are `Session::compact_command` and `Session::restore_context_command`. A failed or cancelled attempt leaves the previous context in place.
 
-- **Automatic compaction** starts when the next prompt reaches the configured share of the model’s input budget. The [default threshold](../reference/config.md#handoff) is 95% after reserving output space. At a settled tool boundary, compaction replaces completed work in model context with a handoff and keeps the still-active user input. The handoff ends with confirmed changed paths. Retrieve original tool results from the Session when needed.
-- **Overflow fallback**: If a provider rejects a request for context size *before* streaming starts and auto-compaction is enabled, the Agent can make one compaction attempt and issue a smaller replacement request in the same Turn (the rejected call still counts against request budgets).
-- **Manual compaction & undo**: When idle, run `Session::compact_command` or `/compact` to create the same handoff without starting a new Turn or reply. Failed or canceled attempts leave existing context untouched. `Session::restore_context_command` or `/compact undo` restores the context from before the latest active checkpoint while keeping later visible messages.
-- **Route and capability snapshots.** Each Agent segment records its connection and exact model ID, effective settings, and provider capabilities. API-key rotation can leave the segment intact. A passive change to the endpoint, protocol, model, profile, or capabilities stops projection or dispatch when the recorded route can no longer be used. Select a pair with `configure_agent` or a configured input to open a successor segment that carries portable text and tool history. New Sessions take their default from the running service's config.
+Automatic compaction can start after all tool calls have results, by default at [95% of the input budget](../reference/config.md#handoff). The summary includes a bounded list of confirmed file changes. Active user constraints and inputs the task model has yet to see stay in context.
 
-Behavioral Prompt assets stay separate from context selection and provider translation. Protocol-native continuation data stays tied to its assistant response and never silently crosses incompatible protocols.
+- **What the Agent sees next.** Kuku keeps the latest pending tool batch together and prefers the full results. Compaction can wait at the threshold. A hard limit may shorten result previews, preserving calls, exact arguments and IDs. The preview identifies the original `tool.result` and explains how to read saved output.
+- **What the summarizer sees.** It reuses the existing prefix when it fits. If the prefix is too large or the provider rejected the request for size, it gets a separate transcript. Long text, arguments and results may be shortened there. If space is still tight, kuku omits intermediate Steps and keeps the beginning, recent evidence and the latest batch.
+- **If the provider rejects the request for size before streaming.** Automatic compaction can try once to produce a smaller replacement. The rejected request counts against the budget. Kuku summarizes the input already sent. Incoming messages stay queued and leave that summary intact.
+
+If automatic compaction fails, work can continue with the old context only if it still fits. Check the [compaction record](../reference/events.md#record-kinds) to see whether kuku can continue.
+
+On reopen, the same route and capabilities preserve the [recorded request prefix](../architecture/prompt-assembly.md). Rotating a key can keep it intact. If a changed endpoint, model or protocol makes the old route unusable, select a working connection and model. Portable text and tool history carry over. Provider-specific continuation data requires a compatible route.
 
 ## Message rewind
 
-Each submitted message has its own history position, including when several inputs are admitted at one model step. Editing a message prepares a local draft. Sending it records the history rewind and replacement delivery together and retains the old branch. A model request already prepared for a branch keeps its original input.
+Edit an earlier message to branch from just before it. Sending the edit preserves the old branch. You can also return to the end of a finished Turn. Switching can pause current work and keeps queued messages and existing Jobs. [History controls](../reference/cli.md#editing-messages-and-switching-branches)
 
-Rewinding to a finished Turn restores the conversation up to the end of that Turn. Rewinding before a message selects the history preceding it. The switch can pause the current Turn and keeps queued inputs, existing background Jobs and the original branch in the same Session. The original branch retains any unconfirmed tool's evidence. The next request reuses the frozen provider prefix and compaction state from that Turn; actual cache TTL depends on the provider.
-
-Optional file restore reverts only verifiable edits made *after* the chosen Turn in the current branch, using versions logged by direct built-in `write_file` and `edit_file` calls (restoring prior contents or removing files created by those calls). Shell and script changes stay on disk, and files whose logged or current content cannot be verified are skipped. Switching back to a previously saved branch restores conversation only. [Terminal controls](../reference/cli.md#editing-messages-and-switching-branches) · [History API](../reference/server-api.md#snapshot-history-and-observation)
+Optional file restore covers only verifiable changes after the chosen Turn made directly with `write_file` or `edit_file`. It restores prior contents or removes files created by those calls. Shell and script changes stay on disk. Switching back to a saved branch restores only the conversation.
 
 ## Waiting and replies
 
-- Pending permission: answer with `reply_permission` using the exact `request_id` and Agent. [Tool permissions](permissions.md)
-- `ask_user`: persists the question once, yields after the current tool batch, and resumes only on a matching `reply_question`.
+[Answer the original question](../guides/manage-sessions.md#continue-a-session-or-reply-to-a-waiting-agent) using its Agent and request ID. A regular message adds context and leaves the question open. A required question stays open under the same ID if the Agent retries in a new Turn. The Agent can keep working on independent steps while it waits. The first option is a recommendation. kuku never selects it for you. If several clients reply, the first recorded answer wins. Tool approvals are separate.
 
-Waiting Agents do not poll the model or hold a model concurrency permit. Unrelated, conflicting, or stale replies never authorize actions.
+| Question | What happens while you decide |
+|---|---|
+| Required | The Agent can do independent work. Delivery waits for your answer. |
+| Optional | The task can finish without an answer. You can still reply later. |
+
+A required reply received during generation reaches the Harness before delivery. It can answer without another model request. If you withdraw a follow-up before admission, the original wait remains. Waiting uses no model slot.
+
+An optional answer keeps the original question and Turn ID. It can wake an eligible idle Agent, but cannot replace or duplicate a result owed to a delegator. Reopening restores outstanding questions.
 
 ## Output and cleanup
 
-Command `stdout`/`stderr` stream from the first byte into bounded frames in a Session-owned file. The model first sees a bounded preview (or recognized build/test summary) with a retained output reference and explicit truncation/filtering flags, and can inspect further via `read_output`. Retained output reads have their own bounded capacity, so long-running commands do not occupy their permits. If output exceeds quota, kuku keeps draining the pipes and marks the capture incomplete.
+When a preview is too short, use `read_output` with its reference. The Session saves command output in bounded frames and flags incomplete captures when the quota is exhausted. Keep important logs as [named values](../reference/tools.md#named-session-values). Ordinary captures may expire. Saving a new value under the same name leaves earlier shared references intact. Save deliverables as workspace files.
 
-Agents can bind captures to [named Session values](../reference/tools.md#named-session-values). Plain captures may age out, whereas named values and references attached to delivered inputs retain their bytes across reopens (updating a name leaves already-delivered references intact). Write long-lived deliverables as normal workspace files.
-
-Cancellation cleans up process trees via Unix process groups and Windows Job objects (deliberate sandbox escape is outside the trusted local boundary; inherited pipes have a cleanup deadline). Incomplete cleanup is persisted. Job cancellation returns the affected Job. Session close reports Jobs whose cleanup could not be confirmed while closing.
-
-`Session::close().await` cancels live Jobs, waits for cleanup, and releases the writer lock. Reopening never auto-wakes Agents or replays interrupted side effects. Provider traces are optional diagnostic logs stored separately from Session facts.
+`Session::close().await` waits for cleanup and durable writes, reports unconfirmed cleanup and releases the writer lock. Reopening in the SDK leaves scheduling to the host. It never repeats an interrupted action simply because you opened the Session.

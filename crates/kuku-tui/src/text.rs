@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 #[cfg(windows)]
 use std::ffi::OsString;
 use std::path::Path;
@@ -34,32 +35,62 @@ pub(crate) fn single_line(text: &str) -> String {
 }
 
 pub(crate) fn input_label(source: &kuku_client::InputSource, user: &str) -> String {
-    use kuku_client::InputSource;
-    match source {
-        InputSource::User => user.to_owned(),
-        InputSource::Host(name) => format!("Host {}", single_line(name)),
-        InputSource::External(name) => format!("External {}", single_line(name)),
-        InputSource::Job(id) => format!("Job {}", single_line(id)),
-        InputSource::Agent(agent) => format!("Agent {} · Message", single_line(agent)),
+    input_heading(source, user).to_string()
+}
+
+pub(crate) fn input_heading(
+    source: &kuku_client::InputSource,
+    user: &str,
+) -> ratatui::text::Line<'static> {
+    use crate::theme::{ERROR, MODEL, MUTED, SUCCESS, WARNING, emphasis};
+    use kuku_client::{DelegationStatus, InputSource};
+    use ratatui::{
+        style::Style,
+        text::{Line, Span},
+    };
+    let t = ui();
+    let (agent, kind, state, request) = match source {
+        InputSource::User => return Line::raw(user.to_owned()),
+        InputSource::QuestionReply { .. } => return Line::raw(t.shell_answer()),
+        InputSource::Host(name) => return Line::raw(format!("Host {}", single_line(name))),
+        InputSource::External(name) => return Line::raw(t.history_external(single_line(name))),
+        InputSource::Job(id) => return Line::raw(format!("Job {}", single_line(id))),
+        InputSource::Agent(agent) => (agent, t.history_message(), None, None),
         InputSource::Delegation { agent, request } => {
-            format!(
-                "Agent {} · Task · {}",
-                single_line(agent),
-                single_line(request)
-            )
+            (agent, t.history_task(), None, Some(request))
         }
         InputSource::Result {
             agent,
             request,
             status,
         } => {
-            format!(
-                "Agent {} · Result · {status} · {}",
-                single_line(agent),
-                single_line(request)
+            let state = match status {
+                DelegationStatus::Completed => (t.history_completed_state(), SUCCESS),
+                DelegationStatus::Failed => (t.history_failed_state(), ERROR),
+                DelegationStatus::Cancelled => (t.history_cancelled_state(), WARNING),
+                DelegationStatus::Withdrawn => (t.history_withdrawn_state(), MUTED),
+            };
+            (
+                agent,
+                t.history_delegation_result(),
+                Some(state),
+                Some(request),
             )
         }
+    };
+    let secondary = Style::new().fg(MUTED);
+    let mut line = Line::from(vec![
+        Span::styled(format!("Agent {}", single_line(agent)), emphasis(MODEL)),
+        Span::styled(format!(" · {kind}"), secondary),
+    ]);
+    if let Some((state, color)) = state {
+        line.push_span(Span::styled(" · ", secondary));
+        line.push_span(Span::styled(state, emphasis(color)));
     }
+    if let Some(id) = request {
+        line.push_span(Span::styled(format!(" · {}", single_line(id)), secondary));
+    }
+    line
 }
 
 pub(crate) fn single_line_path(path: &Path) -> String {
@@ -160,7 +191,7 @@ pub(crate) fn with_suffix(text: &str, suffix: &str, width: usize) -> String {
 pub(crate) fn effort_label(effort: Option<&str>) -> String {
     let default = kuku::config::ThinkLevel::ProviderDefault.as_str();
     let Some(effort) = effort.filter(|effort| *effort != default) else {
-        return "Default".into();
+        return ui().models_default().into();
     };
     let effort = single_line(effort);
     let mut chars = effort.chars();
@@ -173,8 +204,8 @@ pub(crate) fn service_tier_label(value: Option<&str>) -> String {
     match value {
         Some("priority" | "fast") => "Fast".into(),
         Some("ultrafast") => "Ultra Fast".into(),
-        Some("default" | "standard") => "Standard".into(),
-        None => "Default".into(),
+        Some("default" | "standard") => ui().shell_standard().into(),
+        None => ui().models_default().into(),
         Some(value) => effort_label(Some(value)),
     }
 }
@@ -222,6 +253,26 @@ mod tests {
     use std::time::Duration;
 
     use super::{format_duration_ms, format_elapsed, single_line_path};
+
+    #[test]
+    fn agent_history_labels_use_the_current_language_without_changing_ids() {
+        use kuku_client::{DelegationStatus, InputSource};
+        let result = InputSource::Result {
+            agent: "review".into(),
+            request: "task-1".into(),
+            status: DelegationStatus::Failed,
+        };
+        crate::i18n::Locale::Zh.using(|| {
+            assert_eq!(
+                super::input_label(&result, ""),
+                "Agent review · 结果 · 失败 · task-1"
+            );
+        });
+        assert_eq!(
+            super::input_label(&result, ""),
+            "Agent review · Result · failed · task-1"
+        );
+    }
 
     #[test]
     fn recorded_durations_round_to_readable_units() {

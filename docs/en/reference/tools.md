@@ -1,258 +1,383 @@
 # Tools
 
-This page describes the default public Session tool surface used by CLI and server. Presets or explicit tool selection can narrow it.
+Ask kuku to “run the tests and show me the first failure.” The Agent can run the command, search the saved log and read just the failed assertion. You can also name the tools you want it to use or choose them in an [Agent preset](agent-format.md).
+
+| What you need | Tools to use |
+|---|---|
+| [Find a file or a line of code](#files-and-skills) | `find_files` matches names, `search_text` matches a regex inside files, `read_file` opens a range. |
+| [Find an external tool](#find-and-call-a-tool) | `tool_search` looks up names and arguments. `call_tool` runs a deferred tool. |
+| [Change a file](#change-a-file) | `edit_file` replaces exact text. `write_file` supplies the whole file. `remove_file` deletes one file. |
+| [Run a program](#run-a-native-program) or [work in batches](#javascript-tool-composition) | `run_command` runs one program. `run_js` combines calls and computes a result. Both can return a [Job](#session-jobs). |
+| [Inspect a long result](#retained-tool-output) | `search_output` finds literal text, `read_output` opens the matching bytes and `save_value` [keeps a reference](#named-session-values) for later. |
+| [Ask for help](#session-coordination-tools) | `ask_user` asks for a decision, `delegate` requests a result and `send_message` sends an update. |
+| Recall earlier work | `query_session` searches [this Session](#conversation-and-ledger-inspection). `update_memory` saves [a lasting instruction or project fact](#update_memory). |
+
+Examples such as `read_file({path: "README.md"})` show the tool name and its arguments. In a script, call `await tools.read_file({path: "README.md"})`.
 
 ## Built-In Tools
 
-| Tool | Required args | Optional args | Risk |
+An explicit `tools` list replaces the preset's list. With `tools: []` the Agent can still answer and return delegated work. [CLI flags](cli.md#kuku-run) can narrow the selection. `--no-agents` disables `delegate`, `send_message` and `list_agents`, leaving `ask_user` available. `--no-skills` disables Skill loading and all three Skill tools. Explicitly selecting a tool disabled by these flags fails validation.
+
+| Tool | Required | Optional | Risk |
 |---|---|---|---|
-| `find_files` | none | `path`, `pattern`, `max_depth` | `read` |
-| `read_file` | `path` | `offset`, `limit`, `tail` | `read` |
-| `view_image` | `path` | none | `read` |
-| `stat_file` | `path` | `version` | `read` |
-| `read_output` | `id` or `name` | `offset`, `limit`, `search` | `read` |
-| `search_output` | `text` and either `id` or `name` | `stream`, `offset`, `limit` | `read` |
+| `find_files` | — | `path`, `pattern`, `max_depth`, `after`, `limit` | `read` |
 | `search_text` | `pattern` | `path`, `include`, `view`, `offset`, `limit`, `context` | `read` |
-| `list_models` | none | none | `read` |
-| `fetch_url` | `url` | none | `read` |
-| `query_session` | none | `search`, `kind`, `conversation`, `after`, `from_turn`, `to_turn`, `limit`, `skip_rolled_back` | `read` |
+| `read_file` | `path` | `start_line`, `limit`, `tail`, `reread` | `read` |
+| `stat_file` | `path` | `version` | `read` |
+| `view_image` | `path` | — | `read` |
 | `edit_file` | `path`, `old_text`, `new_text` | `replace_all`, `expected_version`, `brief` | `edit` |
 | `write_file` | `path`, `content` | `expected_version`, `brief` | `edit` |
 | `remove_file` | `path` | `expected_version`, `brief` | `edit` |
 | `run_command` | `program` | `args`, `cwd`, `background`, `timeout`, `title` | `command` |
 | `run_js` | `code` | `background`, `timeout`, `title` | `execute` |
-| `list_jobs` | none | `before` | `session` |
-| `wait_job` | `job_id` | none | `session` |
-| `cancel_job` | `job_id` | none | `session` |
+| [`tool_search`](#find-and-call-a-tool) | `query`, `names` or `source` | `source` filter, `offset`, `limit` | `read` |
+| [`call_tool`](#find-and-call-a-tool) | `name`, `arguments` | — | `execute` (target permissions apply) |
+| `list_jobs` | — | `before`, `limit` | `session` |
+| `wait_job` | `job_id` | — | `session` |
+| `cancel_job` | `job_id` | — | `session` |
+| `fetch_url` | `url` | — | `read` |
+| `search_output` | `text` and either `id` or `name` | `stream`, `offset`, `limit` | `read` |
+| `read_output` | `id` or `name` | `offset`, `limit` | `read` |
 | `save_value` | `name` and either `output_id` or `value` | `replace` | `session` |
-| `list_values` | none | `prefix`, `after`, `limit` | `read` |
-| `remember_memory` | `scope`, `kind`, `text` | none | `edit` |
-| `forget_memory` | `scope`, `text` | none | `edit` |
-
-Tool guidance follows the actual tool selection. Reply-only Agents receive no tool workflow. Collaboration and memory-writing instructions are included only for Agents with the corresponding capabilities. The optional `brief` on file edits and writes is a display label.
-
-`view_image` and user image attachments are available on built-in Chat Completions, Messages, and DeepSeek Responses routes when the selected model declares image input. The tool accepts a workspace PNG or JPEG up to 1 MiB and applies the same path authorization as file reads. Model requests include up to four distinct recent tool images that fit the remaining request byte budget after attachments, newest first. In Chat Completions, tool results remain text; the corresponding images are labeled with their tool call and sent directly after that batch of results. In Messages, a tool image is an image block inside the corresponding tool result. Prefer viewing available images directly when the task depends on visual details. A tool result whose image is omitted still names the snapshot and reports file metadata. Each Agent's prompt states its active input and output modalities and whether it can use `view_image`. A route without image support sends text and states why; the Agent must not guess the contents. [Chat Completions image input](https://api-docs.deepseek.com/guides/vision/) · [DeepSeek Responses image input](https://api-docs.deepseek.com/guides/responses_api/#image-input)
-
-Conditional skill tools:
-
-- `list_skills(offset?, limit?)`
-- `search_skills(query, offset?, limit?)`
-- `use_skill(skill_name)`
-
-Use `list_skills` or `search_skills` for discovery and `use_skill` for instructions and the Skill directory. Read its references with normal file tools. [Skill resources](skill-format.md#skill-resources)
-
-## Session Coordination Tools
-
-| Tool | Required args | Optional args | Risk |
-|---|---|---|---|
-| `ask_user` | `question` | none | `session` |
-| `delegate` | `task` | `to`, `values`, creation options below | `session` |
+| `list_values` | — | `prefix`, `after`, `limit` | `read` |
+| `ask_user` | `question`, `options`, `required` | — | `session` |
+| `delegate` | `task` | `to`, `values`, [creation options](#options-for-a-new-agent) | `session` |
 | `send_message` | `to`, `message` | `wake`, `values` | `session` |
-| `list_agents` | none | none | `session` |
+| `list_agents` | — | `after`, `limit` | `session` |
+| `list_models` | — | `offset`, `limit` | `read` |
+| `list_skills` | — | `offset`, `limit` | `read` |
+| `search_skills` | `query` | `offset`, `limit` | `read` |
+| `use_skill` | `skill_name` | — | `read` |
+| `query_session` | — | `search`, `kind`, `conversation`, `before`, `after`, `from_turn`, `to_turn`, `limit`, `skip_rolled_back` | `read` |
+| `update_memory` | `text` and either `quote` or `source` | `before`, `scope`, `heading`, `suggest` | `session` |
+
+### Find and call a tool
+
+Direct calls, discovery and scripts share the Agent's tool selection. Common tools include full definitions. For **deferred** tools, the model first sees names and short descriptions, or counts by source for a large directory. Looking up a definition leaves the original tool list and messages in place.
+
+The default tool set includes `tool_search` and `call_tool` from the first request. If a host limits the tool set, selected deferred tools make both available. A scriptable external tool alone adds only search. An empty selection exposes neither.
+
+A new directory replaces the previous directory. A revision can indicate changed parameters, permissions or a server upgrade even when the names match. Check the current definition when you need a tool. An update requires no action.
+
+Use a keyword query such as `tool_search({query: "echo", source: "repo"})` or supply 1–16 exact `names`. The optional `source` is a server key, `host` or `builtin`. To browse one source, pass just `source` and any paging options. Pages default to 6 definitions, at most 16. If the MCP server itself is named `host` or `builtin`, use `mcp:host` or `mcp:builtin` as its source. Copy the tool name unchanged.
+
+If a result lists names without schemas, ask for one definition in a separate call with `names: [name], limit: 1`. A single definition can exceed the shared preview target. The model request still has to fit. A spelling suggestion never runs a tool on your behalf.
+
+Inside a script, `tools.tool_search` lists only methods you can call there, with their JavaScript arguments and return behavior. If a single external schema exceeds the script reply limit, look up that exact name with top-level `tool_search`.
+
+Copy the returned `name` exactly, including case and punctuation. Follow `input_schema`. Call a declared tool directly. Only deferred tools (`deferred: true`) use `call_tool` at the top level. This example uses the [MCP test server](../../../crates/kuku/tests/mcp_stdio/server.py) registered as `repo`. Its `Second.echo` tool requires a string called `operation`. [Connect a server](sdk.md#connect-an-mcp-stdio-server)
 
 ```js
-delegate({task: "Check PATH handling on Windows", name: "reviewer"})
-send_message({to: "reviewer", message: "Include Windows 10"})
-delegate({to: "reviewer", task: "Review the fix"})
-list_agents()
+tool_search({names: ["mcp__repo__Second.echo"]})
+call_tool({name: "mcp__repo__Second.echo", arguments: {operation: "structured"}})
 ```
 
-- **New Agent** — Omit `to` to create an Agent with independent context and deliver its first `task`. Omit `name` for an automatic address. A name conflict fails without sending the task to the existing Agent.
-- **Existing Agent** — Supply its address in `to`. Include only `task` and optional `values` with that address. The Agent handles the task in a new Turn with its own context and settings.
-- **Ordinary message** — `send_message` returns a delivery receipt. It wakes an eligible idle recipient by default. Set `wake: false` to queue the message for a later Turn without interrupting ongoing work or waking the recipient. The runtime does not send the recipient's answer back automatically.
-- **Status** — `list_agents()` returns a compact snapshot of the Agents in this Session.
+In [QuickJS](#javascript-tool-composition), call a `scriptable: true` tool by that same name, even when deferred. Use brackets for names with punctuation. To run the same example in a script, paste this into `run_js` as its `code`.
 
-`delegate` acknowledges dispatch with the recipient and request ID. The runtime [delivers the matching result](../how-it-works/sessions.md#delegated-work) automatically. The recipient can finish with a normal answer. The result preview, including any notice, is limited to the smaller of `max_preview_bytes` and `max_input_bytes` (8,192 bytes by default). For longer answers, use [`read_output`](#retained-tool-output) with the supplied ID to read the full text. If retention fails, the result flags the truncation.
+```javascript
+const name = "mcp__repo__Second.echo";
+const found = await tools.tool_search({names: [name]});
+const tool = found.tools.find(t => t.name === name);
+if (!tool?.scriptable) return {name, error: "Unavailable in this script"};
+const reply = await tools[name]({operation: "structured"});
+return "data" in reply ? reply.data : reply;
+```
 
-Creation options are `name`, `instructions`, `tools`, `preset`, `connection`, `model`, `reasoning_effort`, `service_tier` and `workspace`. Use `instructions` for standing guidance. Put the immediate assignment and relevant context in `task`. A [preset](agent-format.md) can supply the defaults. Omit `tools` for the preset's tools or, without a preset, all available tools. An explicit list selects exactly those tools, as in the [SDK](sdk.md#operations). With `tools: []` the Agent can answer without tools and its result still returns automatically.
+External tools put the actual inline value in `data`, which can be `null`. If `data` is absent, check `capture_complete` and keep the entire `output_ref`. The ID can refer to a larger capture. [Read by byte range](#retained-tool-output) from `offset` up to, but excluding, `offset + bytes`, limiting each page to the remaining bytes.
 
-Supply `connection` and the exact `model` ID together for an explicit selection. Omit both to use the preset's selection or the Session default. Use `list_models()` if the route is uncertain or configuration changed. It lists registered routes from the current runtime configuration, with reasoning, service tiers, declared media and effective image input. It has no search or pagination parameters. If an exceptionally large catalog does not fit, it reports how many rows were omitted; `kuku config models` lists the configured pairs. It neither probes a provider nor changes the Session default. Creation validates the exact selection again. The model sees the available model selection and `view_image` support. The structured receipt also records `event_id`, `workspace` and, when available, `effective_tools` and modalities.
+Keep large record IDs as strings when the tool accepts them. JavaScript can round integers outside ±9,007,199,254,740,991. For those replies, read the original digits as text from the indicated range. The script gets a `hint` explaining why `data` was omitted. To send a larger numeric ID, call the tool directly using its original digits.
 
-`ask_user` persists a question and yields at the current tool-batch boundary. The host replies to its exact request identity through the SDK, CLI `reply`, or server response endpoint. Question and authorization waiting semantics are defined in [Sessions](../how-it-works/sessions.md#waiting-and-replies).
+### What needs approval
 
-`--no-agents` (or `AgentConfig.no_agents`) removes `delegate`, `send_message`, and `list_agents` while retaining `ask_user`. See [CLI](cli.md#kuku-run) for host flags.
+The risk label describes the tool. [Permissions](../how-it-works/permissions.md) decide whether an action can run. For example, `list_jobs` and `cancel_job` both have the `session` label, but only the first is read-only.
 
-## Conversation and Ledger Inspection
+- **Full access** allows actions subject to host policy and built-in safeguards. **Ask** requires approval for actions that are not read-only, including writes, commands and delegation. **Read-only** blocks those actions.
+- The host can also deny an action or ask for approval in any mode. In the TUI, press `Tab` from the composer to [review the request](../how-it-works/permissions.md#review-a-request). Check the Agent, directory and final arguments. Answering `ask_user` cannot approve an action.
+- Discovery grants no permission. For `call_tool` and scripts, approval covers the actual tool, server and account scope where applicable, final arguments and working directory. A changed binding cannot reuse an old approval.
+- The host checks `run_js` and each operation it calls. The permission mode applies to each operation, so a script can read files and then pause for approval at a write. Earlier writes remain if a later action fails or you stop the script.
 
-`query_session` reads historical session events that are no longer in the visible conversation context.
+Submit independent calls together. File reads can overlap. A read following a workspace change in the batch waits for it. Check each result separately. Other Agents and programs can still change shared files, so use `expected_version` when the version matters.
 
-Important filters:
+### Continue to the next page
 
-- `conversation`: limit to one conversation address
-- `kind`: limit to one event kind
-- `after`: only events with id greater than this value
-- `from_turn` and `to_turn`: relative turn window
-- `skip_rolled_back`: defaults to `true`
+Omit the cursor on the first call. Keep the same filters and view. A page can be shorter than `limit`, and the last page can be exactly full.
 
-`query_session` is for historical recall, not for data already present in the current messages.
+In a paged text result from `read_file`, `find_files`, `search_text` or `list_models`, look for the final `<kuku_page>` line. It gives the next argument or marks the end. A tag inside a numbered line belongs to the file. Quoted paths are JSON strings. Copy the structured path or cursor directly. If a scan was incomplete, narrow the search before drawing conclusions.
+
+In JSON results and QuickJS, follow `has_more` and copy the returned value into the next call.
+
+| Tool | Pass back | Unit |
+|---|---|---|
+| `read_file` | `next_start_line` as `start_line` | First line to read, starting at 1 |
+| `find_files`, `list_agents`, `list_values` | `next_after` as `after` | Entries after a path, Agent address or name |
+| `list_jobs`, `query_session` | `next_before` as `before` | Older Jobs or events |
+| `list_models`, `list_skills`, `search_skills`, `tool_search` | `next_offset` as `offset` | Entries to skip, starting at 0 |
+| `search_text` | `next_offset` as `offset` | Matching lines in `lines`, matching files in `files` and `count` |
+| `read_output`, `search_output` | `next_offset` as `offset` | Bytes to skip. Search `limit` counts matches. |
+
+## Files and Skills
+
+### Find and read files
+
+Relative paths start in the Agent's workspace. If you know the file, open it directly. Otherwise, search by name or content and use the returned path.
+
+- `find_files({path: "docs", limit: 10})` lists immediate entries as strings in `paths`. A glob such as `find_files({pattern: "docs/**/*.md"})` searches recursively. `max_depth: 0` means direct children, `1` adds one level. Common build and dependency directories are skipped. Keep the trailing `/` on directories when passing `next_after` as `after`. `page_count` counts this page, `entry_count` the scan.
+- `stat_file({path: "README.md", version: true})` checks existence, size when available and type (`file`, `directory`, `other` or `missing`). Only set `version: true` when you need a regular file's SHA-256 `content_hash`.
+
+**Search by content.** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` searches by regex. Set `path` to one file or directory. A line with several hits counts once.
+
+Both `find_files.pattern` and `search_text.include` start at `path`. With `path: "src"`, `"*.rs"` matches Rust files anywhere under `src`, `"./*.rs"` matches only its direct children, and `"api/*.rs"` matches files directly under `src/api`. Use returned paths as they are.
+
+| `view` | What you see | `offset` and `limit` count |
+|---|---|---|
+| `"lines"` (default) | Read hits from `matches`. With `context: 2`, `context_lines` also gives up to two lines on either side. Check `context_truncated` for gaps. Only hits count. | Matching lines |
+| `"files"` | One path per matching file | Matching files |
+| `"count"` | One `{path, match_count}` per matching file, with its full count | Matching files |
+
+For example, `search_text({path: "app.log", pattern: "ERROR", view: "count"})` gives a total without paging through every hit. `match_count` and `file_count` describe this page. `total_match_count` and `total_file_count` cover all verified files in the scan.
+
+`find_files` and `search_text` default to 100 results per page. The scan can continue past the page limit. If `scan_complete: false`, even an empty result is partial. Narrow the scope and check `scan_limit` or `unchecked_file`. A directory search counts files skipped for invalid UTF-8. If you explicitly request such a file, the search is incomplete.
+
+**Read by line.** `read_file({path: "app.log"})` shows a small file in full. For large files the first page previews up to 80 lines within about 4 KiB and may sample the end separately.
+
+- `read_file({path: "app.log", start_line: 41, limit: 20})` requests lines 41–60. Setting either option uses the larger page budget (32 KiB by default, including line numbers and notices). If there are more lines, the footer gives the next `start_line`. If the first preview shows only a line prefix, the next page tries that line with the larger budget. If a full page still cannot hold it, the result marks the gap and continues at the following line when available.
+- An empty file returns `[Empty file]`. Starting past the end reports the requested line and the total line count. In scripts, both cases have empty `raw_text` and no next page. If a page cannot fit its first line, the script gets an error with the line number. Try `tools.read_file({path, stream: true})` and `.lines()` for lines up to 128 KiB.
+- `read_file({path: "app.log", tail: 20})` previews the last 20 lines without numbers or a version. Omit `start_line` and `limit`.
+- If the same Agent can still see the requested lines from the same version, kuku can point to the earlier read (`cached: true`). Set `reread: true` to show them again.
+
+Numbered pages covering the current version without gaps count as a full read for [edits](#change-a-file). End samples, line prefixes, `tail` previews and text omitted from the model's view do not count. For large calculations, [stream the file inside a script](#javascript-tool-composition).
+
+### Change a file
+
+| Intent | What the Agent needs |
+|---|---|
+| Replace one occurrence | `edit_file` can replace `old_text` directly if it occurs exactly once. For repeated text, include more surrounding text or read a range that singles out one occurrence in the current version. |
+| Replace all occurrences | `edit_file` with `replace_all: true` requires a full read or the Agent's own confirmed full write of this version. |
+| Create or overwrite | `write_file` creates missing parent directories in the workspace. Overwriting requires the same full-file knowledge as `replace_all`. A partial edit alone cannot establish it. |
+| Remove a regular file | Supply `expected_version`, or use a version the Agent has already seen or written in full. For a binary file, use `stat_file({path, version: true})` and pass its `content_hash`. A final symlink is rejected. |
+
+A clipped line or an evicted page can hide a second match. If kuku cannot rule that out, use a longer, unique `old_text` or read the complete current version before retrying.
+
+For example, `edit_file({path: "settings.toml", old_text: "retries = 2", new_text: "retries = 3"})` preserves unrelated changes. To require an unchanged file, add `expected_version` from a read or confirmed write. Use the returned `sha256:` string or all 64 hexadecimal digits. For edits and overwrites this check is additional to the requirements above.
+
+kuku verifies the version again at write time. It preserves CRLF when matching and replacing LF text in a CRLF file. `brief` labels the change for display. A successful edit shows a preview or the first changed line.
+
+Check `structured.reason_code` in the [result](#reading-a-tool-result). For `snapshot_required` or `full_snapshot_required`, read the missing content. For `snapshot_stale` or `old_text_not_visible`, reread the current file and verify the target. An edit that exceeds its [resource limits](sdk.md#limits-and-accounting) returns `resource_limit` before changing the file.
+
+### Images, downloads and Skills
+
+- `view_image` opens a workspace PNG or JPEG with ordinary file-read permissions. The source can be up to 32 MiB and 33,554,432 pixels. Files up to 1 MiB keep their original bytes. For larger files, kuku prepares a preview of at most 1 MiB, keeps transparency and reports both sets of dimensions. The original file stays untouched. The Session retains the bytes prepared for viewing. In the result, `structured.preview` indicates a conversion. `structured.source` and `structured.view` report width, height, byte count and MIME type. It requires an image-capable model and a route that accepts tool images (Chat Completions, Messages, or the official OpenAI and DeepSeek Responses endpoints, including ChatGPT subscriptions). Some routes only accept user attachments. After attachments, up to four distinct recent tool images fit into a request, newest first, subject to the byte budget. If only metadata arrives, the Agent cannot judge the image.
+- `fetch_url` accepts an HTTP(S) URL up to 8,192 bytes without a username or password. Check `structured.status` for the HTTP status, including errors. Use `structured.output_ref.id` with [`read_output`](#retained-tool-output) for the body. The body must fit both the 50 MiB download limit and the available [output quota](sdk.md#limits-and-accounting) (8 MiB per output by default, including storage overhead). Cancellation discards the partial download.
+- `list_skills` browses this Turn's catalog, including [packaged Skills](package-format.md) when enabled. `search_skills` searches names, descriptions, headings and text. `offset` skips entries from zero. The default and maximum `limit` are 20 and 50 for listing, 10 and 25 for search. `use_skill` loads instructions and the directory, or confirms that revision is already loaded. If the instructions do not fit alongside other results, call `use_skill` on its own in the same Turn. A Skill only counts as loaded when the full instructions reach the model. Reading [Skill resources](skill-format.md#skill-resources) still needs the appropriate file tools and permissions.
 
 ## Run a native program
 
-Pass the executable as `program` and one literal string per argument in `args`. Omit `args` for a program with no arguments. Empty strings, spaces, quotes, and shell metacharacters can be parts of arguments. The working directory defaults to the Agent's workspace. Use `cwd` for a different workspace-relative or absolute directory. Prefix an executable path relative to `cwd` with `./` on any platform. Standard input supplies EOF.
+`run_command` starts `program` directly. Each `args` entry is one literal argument, even if it contains spaces, quotes or shell characters. Omit `args` for no arguments. Standard input returns EOF.
 
 ```json
-{"program":"git","args":["status","--short"]}
+{"program":"git","args":["status","--short"],"title":"Check local changes"}
 ```
 
-Use a shell only for operations that need its syntax or when the user explicitly requests it. This also applies to commands launched through `run_js`. Pass an interpreter available on the current platform as `program`. Executable names such as `node` use the service process’s search path. If the local service predates a PATH change, run `kuku server restart` from the updated environment when the service is idle.
+- `cwd` defaults to the Agent's workspace and accepts absolute or workspace-relative paths. Use `./` for executables relative to `cwd` on any platform. Bare names use the service's `PATH`. If the local service missed a `PATH` change, run `kuku server restart` from the updated environment once it is idle.
+- Commands inherit the environment of the kuku process that runs them. A shell variable such as `$HOME` stays literal in `args`. To set a variable for one command, use the target platform's interpreter, for example `{"program":"bash","args":["-c","RUST_LOG=debug cargo test"]}`. Later calls start with the host environment again. On Windows with PowerShell 7, use `{"program":"pwsh","args":["-NoProfile","-NonInteractive","-Command","$env:RUST_LOG='debug'; cargo test; exit $LASTEXITCODE"]}`.
+- For shell syntax or a script, pass the interpreter explicitly, for example `{"program":"sh","args":["./verify.sh"]}`. Windows batch files also need an interpreter, for example `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}`.
+- **Check `termination`, `exit_code` and `capture_complete`.** Tool status `ok` can accompany a nonzero exit code. A shell reports its own exit code, so preserve failures when combining checks. Output on stderr alone does not indicate failure. If saving the output fails, check the recorded process result before retrying. The program may already have changed files.
 
-On Windows, batch files require an explicit interpreter. For example, run `npm.cmd` with `{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}`.
+With `read_output` available, commands returning more than 2 KiB or 40 lines give the Agent a preview and an output ID. The default preview budget is 8 KiB, including the reference. A shortened preview can still point to a complete capture.
 
-```json
-{"program":"sh","args":["./verify.sh"]}
-```
-
-The [embedding host](sdk.md#workspace-execution) can set a process deadline. The same [Session Job](#session-jobs) behavior applies to commands and scripts. An optional top-level `title` explains the action's purpose on its card and while its Job is running.
-
-In the TUI, the command's details expose the actual invocation: the program and arguments, or the selected shell and command text.
-
-An exited process can return tool status `ok` with a nonzero `exit_code`. A shell invocation reports the outer shell's exit code. Preserve each required check's failure when composing commands or pipelines. The command card shows elapsed time and flags stderr separately from the exit status. Check `termination`, `exit_code`, and `capture_complete` in the structured facts.
-
-When the Agent has `read_output`, short command output appears inline. Output above 2 KiB or 40 lines returns a bounded view and retained output reference. The view gives recognized build/test evidence or describes each stream's observed prefix, including bounded samples for multiline text. For JSON Lines, the view can show observed keys and how to process the data through an available script. Use `read_output` to inspect a relevant range. The TUI can show an excerpt independently.
-
-For recognized human output from a long native Cargo build, check, Clippy, test, or ordinary Pytest run, the view can summarize progress and successful test lines while showing diagnostics and failing assertions. A summary names its rule and gives an example byte range to reopen. The structured `output_summary` includes the stream and half-open merged offsets for its source ranges. The raw capture remains available through `read_output`. Explicit machine-readable modes, test discovery, and incomplete captures use the generic preview.
-
-Long plain TypeScript compiler reports can group repeated errors by exact code and message. Each group includes its count and sample source locations. Pretty and multiline diagnostics use the generic preview.
-
-Long plain `go test` reports can count package results while retaining test failures and compiler diagnostics with their source ranges. JSON, verbose and unrecognized reports use the generic preview.
-
-Long `node --test` spec reports can summarize test counts and retain failing assertions, TODO diagnostics, and their source ranges. Other reporters and unrecognized reports use the generic preview.
-
-Long Git short status and line-oriented porcelain v1 can group rows by staged, unstaged, conflicting, untracked and ignored state. The view keeps counts, representative rows with Git quoting, and a hint for filtering each raw status row in `run_js`. Other Git status formats use the generic preview. [Git status formats](https://git-scm.com/docs/git-status#_output)
-
-The default Session preview is bounded to 8 KiB, including its summary and retained reference. A complete capture can still have a truncated preview. For a long, failed command with complete capture, the generic preview includes the end of stderr or stdout when stderr is empty. Recognized test counts and selected build or test lines can accompany the excerpt. Missing executables, start failures, timeouts, and cancellation have separate termination values. Recognized Rust test and pytest summaries carry program-reported counts and bounded evidence. [SDK execution facts](sdk.md#workspace-execution)
+Recognized Cargo and pytest reports highlight diagnostics and failing tests. Plain `tsc`, `go test`, `node --test` spec and Git short or porcelain v1 status reports can also be summarized. `output_summary` identifies the stream and byte ranges behind a summary. Other formats get a preview, often with sample rows or JSON keys. For a long failed command with a complete capture, the generic preview includes the end of stderr or, if empty, stdout. [Read the relevant range](#retained-tool-output) without rerunning the command.
 
 ## Session Jobs
 
-A top-level `run_command` or `run_js` returns its outcome when it settles within the observation window, which starts once the process or script worker starts. The default foreground window is 10 seconds. Use `background: true` for a one-second window and continue independent work if the call returns a Job. If execution is still running at the boundary, the tool returns a handle with `structured.kind: "job"` and `structured.job_id`. The handle includes `on_session_close: "cancel"` and the original budget in `timeout_ms`. Use `timeout` in seconds to request a different budget within the host limit. A deadline with confirmed cleanup produces `timed_out`.
+A top-level `run_command` or `run_js` can return either a finished result or a **Job handle**. Give the action a short `title` (up to 80 characters) so you can recognize it later.
 
-[Job lifetime and result delivery](../how-it-works/sessions.md#background-jobs) · [Permissions](../how-it-works/permissions.md)
+| Setting | What it controls |
+|---|---|
+| Default | Once the program or script starts, kuku waits up to 10 seconds by default for a direct result. New input can bring back a handle sooner. |
+| `background: true` | Shortens that wait to 1 second. A fast command can still return its result directly. |
+| `timeout` | Total lifetime in positive whole seconds, including the wait to start. Defaults to 300, capped by the host (3,600 by default). The [host](sdk.md#workspace-execution) can also limit each process. |
 
-- `list_jobs({})` returns up to 25 of the current Agent's Job summaries, newest first. Pass the returned `next_before` as `before` for the next page.
-- `wait_job({job_id})` waits for one of the current Agent's Jobs to settle. Use it when the next action needs that result.
-- `cancel_job({job_id})` requests cancellation of one of the current Agent's Jobs and waits for cleanup.
+If `structured.kind` is `"job"`, keep `job_id`. The handle records the original `timeout_ms` and may include an `output_id` for reading progress. The Agent can continue other work. kuku delivers the outcome automatically, even if the initiating Turn has ended.
 
-When the target settles, both control tools return the bounded completion receipt used for automatic delivery, including terminal status, elapsed time when known and the available result or failure details. A pending `wait_job` can also return `kind: "wait_yielded"` when a next-step message or another owned Job outcome arrives. Its receipt identifies the incoming source and the observed target. The new input arrives separately at the next eligible Step. If the model tries to wait before replying to user steering, the first pending wait returns a current `wait_snapshot`. A later wait can subscribe normally. SDK `Session::wait_job` waits for the specified terminal state. Use retained output references to inspect captures. The SDK Job lookup provides the full execution facts. [Job API for embedding hosts](sdk.md#workspace-execution)
+- `list_jobs({limit: 5})` lists this Agent's five newest Jobs. Pages default to 25 Jobs, which is also the maximum.
+- `wait_job({job_id: "job-7"})` waits when the next step depends on that Job. If new input interrupts the wait, `wait_yielded` identifies the source in `incoming_source`. For a Job, `identity` is its ID. The first wait after a follow-up can return `wait_snapshot` with the current status. Check the message before deciding whether to reply or keep waiting.
+- `cancel_job({job_id: "job-7"})` requests cancellation and waits for cleanup. Both control tools return a completion receipt once the Job settles, with status, available timing and result details.
 
-## JavaScript tool composition
-
-`run_js({code})` runs a fresh async JavaScript function body. Use top-level `await`, standard JavaScript built-ins and the methods listed in `tools.methods`. Use the outer `background: true` option to start a [Session Job](#session-jobs). Each call has its own variables. Module loading (`import`, `import()`, `require`), Node.js globals and browser APIs such as `fetch` are unavailable. Run a project script with `run_command` and its installed interpreter.
-
-For short delays use `await new Promise(resolve => setTimeout(resolve, 250))`. The delay is in milliseconds. `clearTimeout(id)` cancels a pending callback. Timers share the script lifetime and stop on return or cancellation. Pending timers are bounded by the script's queue limit. Waiting on a timer alone consumes the JavaScript time budget. For a Job's completion, use automatic delivery or `wait_job`.
-
-Syntax and runtime errors include a line and column in the submitted `code` when the engine identifies the location. An error that identifies a missing `tools.name(...)` method points to `tools.methods` and suggests calling the named tool separately if the Agent has it as a top-level tool. If host actions already ran, the result also shows a bounded set of observed outcomes, including command termination and retained output references, published file changes and their commit states, and saved outputs. Use these facts to resume from completed work. When `read_output` is available, use the returned ID and byte offset to read retained bytes under the usual authorization.
-
-Most host methods return `{status, result, truncated}`. Check for `status: "ok"` before using the structured `result`. An unsuccessful action includes an `error` message. Check `truncated` before treating a listing or page as complete. For example, `tools.read_file({path})` exposes raw file text in `result.raw_text`, the SHA-256 `content_hash` and the half-open byte range from `start_byte` to `end_byte`. A script can use these observed ranges for a subsequent edit without returning file contents to the model. Complete read coverage of the same file version also supports overwrite and removal. A script can edit or overwrite the exact version of its own confirmed full write within the same invocation. The actions still pass through host authorization and version checks.
-
-Return a small JSON value to give the model the evidence it needs. A script that finishes without a value can use `console.log(...values)` to return bounded text. The bounded console log is readable by output ID while a script Job runs. The script result includes `console_output_ref` when it published console text. An explicit value, including `null`, takes precedence as the return value. To process large captures, iterate `tools.output_lines({id, stream: "stdout"})` and keep only the state needed for the computation. The original bytes remain available through [retained output](#retained-tool-output). Each call owns its JavaScript variables until it finishes. Persist selected results as a [named value](#named-session-values) or write a requested deliverable to the workspace.
-
-`await tools.run_command({program, args?, cwd?, timeout?})` waits for the command to settle. To detach the script, set `background: true` on the outer `run_js` call. A process exit with an integer code resolves to `{exit_code, duration_ms, capture_complete, output_ref, stdout, stderr}`, including on nonzero exit. Actions such as a denied dispatch, a launch failure, a timeout or cancellation reject with an error. The error includes `status` and carries `termination`, `signal`, or `output_ref` when available. A native launch failure also carries a bounded `program` label, which can appear with the termination in the script’s recovery evidence.
-
-For either stream, `await run.stdout.text()` reads the complete decoded text up to 1 MiB, and `await run.stdout.json()` parses that text as JSON. Use `for await (const line of run.stderr.lines())` to stream decoded text without LF or CRLF terminators. Lines can contain up to 128 KiB each. The helpers reject incomplete or lossy output. Use `tools.output_chunks({id: run.output_ref.id})` to inspect retained partial output or raw bytes. Reads that page through retained output use the authorized `read_output` method.
-
-Returning `run.stdout` or `run.stderr` as JSON produces a string for an empty complete stream or for complete, losslessly decoded text already included in the command response. Other streams produce `{stream, bytes, capture_complete, output_ref}`. Use the reference for a separate authorized read. The script return size limit applies to the serialized value.
-
-For example, check a Git working tree and return a count derived from the complete status output.
-
-```javascript
-const run = await tools.run_command({program: "git", args: ["status", "--porcelain"]});
-const {exit_code, duration_ms, capture_complete, output_ref} = run;
-if (exit_code !== 0 || !capture_complete) {
-  return {exit_code, duration_ms, capture_complete, output_ref};
-}
-const entries = (await run.stdout.text()).split("\n").filter(Boolean).length;
-return {exit_code, duration_ms, entries, output_ref};
-```
-
-`output_chunks({id, offset?, limit?, search?})` iterates the bounded output pages with original stream segments and raw bytes. The default scan window is 65,536 bytes, with at most 80,000 bytes per request. `output_lines({id, stream?, offset?, limit?})` iterates decoded lines without their trailing newline and takes unfiltered pages. Both accept `name` in place of `id` and keep reading the original output ID once the iterator resolves the name. Each line carries its stream, byte offsets and completeness flags. Script host methods report denied, failed and cancelled actions independently of the script's return value.
-
-`await tools.output_text({id, stream?})` reads up to 1 MiB of complete, lossless text from one retained stream. It accepts `name` in place of `id` and defaults to `stdout`, which also holds fetched text and named values. It uses the same `read_output` authorization as the iterators. For a JSON response, use `JSON.parse(await tools.output_text({id}))` and return the fields needed in the next model step.
-
-Call `search_output({id, text, stream?, offset?, limit?})` directly or use `await tools.search_output(...)` in `run_js`. It finds exact UTF-8 bytes in retained output. It accepts `name` in place of `id` and uses the same `read_output` authorization. Each request scans up to 8 MiB of new retained bytes in Rust and returns up to 32 matches by default, with a maximum of 128. The direct tool returns the search result as JSON. In `run_js`, check `status` before reading `result`. Continue with the returned `output_id` and `next_offset` while `has_more` is true, including on empty pages. Read matching bytes with `read_output({id, offset, limit})` using the reported offsets.
-
-Matches are ordered by completion in the capture. Each match gives `stream`, `offset` and exclusive `end_offset` in the merged byte coordinates. A match can span frames of one stream, so filter by its stream when reading back a range interleaved with the other stream. `capture_complete` describes the original capture, separately from whether the scan has more pages.
-
-For a large derived result, take `result.id` from `await tools.create_output({})`, then `await tools.append_output({id, text})` for each batch of UTF-8 text. Check each action's status. Call `await tools.finish_output({id})` and check `result.capture_complete` before relying on the new `result.output_ref`. The original capture remains available independently.
-
-An output draft belongs to the current script invocation. See the [authorization rules for draft actions](../how-it-works/permissions.md).
-
-When a script's JSON return exceeds the inline limit, kuku saves the complete value as retained output if it fits the Session's output quota. The result includes an `output_ref`; an Agent with `read_output` access can inspect the saved value by ID without repeating the script.
+Disconnecting a client leaves Jobs running. Closing the Session cancels them (`on_session_close: "cancel"`). A stop request identifies who asked to stop. Check the actual outcome separately, including `timed_out`, exit code or signal. If cleanup is unconfirmed, review the Job and its effects before retrying. [Job lifetime and delivery](../how-it-works/sessions.md#background-jobs)
 
 ## Retained Tool Output
 
-`read_output` reads retained output by ID or the current Agent's named value by exact name. With a running command's output ID, it returns the complete capture frames available at the time of the read. Every call passes host authorization. The limits below apply to the direct tool. For the script reader's schema, see `tools.methods`.
+Commands, downloads, scripts, external tools and long delegated replies can leave output in the Session. Inspect it without repeating the action. Choose either `id` (for example `out_42`) or a [saved `name`](#named-session-values). The Agent must own the output or have a shared reference. The host authorizes each search and read separately.
 
-Retained outputs use Session-local IDs such as `out_42`. The number comes from the durable reservation event. The same ID follows the capture into a Job, named value or Agent handoff, and stays assigned to that capture after reopening the Session.
-
-| Argument | Contract |
+| Direct call | Starting point and limits |
 |---|---|
-| `id` | Exact output ID from a tool result, such as `out_42`. Use exactly one of `id` and `name`. |
-| `name` | Exact name of a saved value owned by the Agent |
-| `offset` | Nonnegative raw byte offset across stdout and stderr in capture order; defaults to `0` |
-| `limit` | Positive raw byte budget. Defaults to 8 KiB (`8192`) and is capped at 32 KiB (`32768`). |
-| `search` | Optional literal filter: `1`–`4096` UTF-8 bytes, no longer than `limit` |
+| `search_output({id: "out_42", text: "FAILED"})` | Find literal UTF-8 text, optionally in `stdout` or `stderr` only. Scan up to 8 MiB of new bytes per call. `limit` counts matches, default 32, maximum 128. |
+| `read_output({id: "out_42", offset: 4096, limit: 1024})` | Open a range starting at byte 4,096. `limit` counts raw bytes, default 8 KiB, maximum 32 KiB. |
 
-The result is complete JSON in `model_content`, at most 64 KiB; `structured` contains the same value. Encoding overhead or replacement of invalid UTF-8 can reduce the returned page below the requested scan limit. The tool keeps the reader's raw byte offsets and never cuts the JSON text. A search that cannot fit the result bound even at its minimum scan window returns an error asking for a shorter literal.
+Both start at byte **0** by default. Literals must be 1–4,096 UTF-8 bytes. Offsets count stdout and stderr together in capture order. Search matches include `stream`, `offset` and an exclusive `end_offset`. A match can span chunks of one stream with the other stream in between. Check the `stream` of each entry in `segments` when reading that range.
 
-`segments` preserve stream identity, capture order, raw offsets and byte lengths. `next_offset` and `has_more` control continuation; always pass `next_offset` to the next read instead of adding `limit`. Literal search can retain overlap between scan windows. An empty matching page with `has_more: true` still requires continuation. `filtered` identifies search results and `lossy_utf8` reports replacement of invalid or split UTF-8 bytes.
+**Continue with the returned cursor.** While `has_more` is true, reuse `output_id` as `id` and `next_offset` as `offset`, even after an empty page. A direct read also has a 64 KiB JSON limit, so a page can be shorter than requested. To read a hit, start at its `offset` and request `end_offset - offset` bytes, paging if necessary. Each reader chooses its own offset. Viewing a log in the UI does not advance the Agent's position.
 
-The text view removes ANSI color codes. On Windows, it reads UTF-8 first and tries the host OEM code page for intact text lines on either pipe. Binary data and partial characters can still require replacement. Whenever the display text differs from the captured bytes, `raw_bytes` carries the original bytes. Otherwise its UTF-8 text represents those bytes directly. SDK callers can use `OutputSegment::as_bytes()` for either case.
+**Check what was captured.** On a read, `complete` means the writer has finished. When `has_more` and `complete` are both false, use `next_offset` later for new data. `capture_truncated` means the quota discarded bytes. `cleanup_incomplete` means pipe cleanup reached its deadline. On a search, `capture_complete` describes the capture independently of pagination.
 
-`complete` reports writer finalization. When both `has_more` and `complete` are false, the read has reached the currently available end of the capture. To check for later output, reuse `next_offset`. `capture_truncated` reports discarded output at the capture quota. `cleanup_incomplete` reports a pipe cleanup deadline. `summary` contains the reader's selected build/test lines. See [Output and cleanup](../how-it-works/sessions.md#output-and-cleanup) for capture lifetime and cleanup semantics.
+A byte page can split a UTF-8 character. For text in scripts, use `out.line_records()` or `await out.text()`. To reassemble bytes, use `raw_bytes` where present and the UTF-8 bytes of `text` elsewhere.
 
-Offsets are supplied by each caller. Repeated reads of finalized output do not consume it, and UI reads cannot advance a model cursor. Invalid IDs, argument types, scan limits, or search lengths produce an error without an out-of-range read.
+`segments` preserve order, offsets and byte lengths. Display text strips ANSI colors. Windows can also decode intact lines using the host OEM code page. `lossy_utf8` flags replacement characters.
 
 ## Named Session values
 
-Use `save_value({name, output_id})` to give an existing capture a durable name without copying its bytes, or `save_value({name, value})` to store a literal JSON value of up to 16 KiB. Strings retain their UTF-8 text. Names are case-sensitive, start with an ASCII letter and contain up to 64 ASCII letters, digits, underscores or hyphens.
+Keep a build log for a follow-up, even after reopening the Session. Ordinary captures can [expire](../how-it-works/sessions.md#output-and-cleanup).
 
-Use `list_values({prefix?, after?, limit?})` to discover names, kinds, and references. The result contains `values` and `next_after`. It returns at most 32 entries in name order. Pass `next_after` as `after` to continue. Read contents on demand with `read_output({name})`. Bindings belong to the current Agent and survive closing and reopening the Session. Saving the same source again is idempotent. Supply `replace: true` to bind an existing name to a new source.
+```js
+save_value({name: "build_log", output_id: "out_42"})
+read_output({name: "build_log", limit: 1024})
+delegate({task: "Find the first build failure", values: ["build_log"]})
+```
 
-When these tools are available to a script, call `await tools.save_value({name, value})` to retain a computed value or pass `output_id` to bind a retained output. Use `await tools.list_values()` to discover the current Agent's names. Both methods use the same arguments and authorization as their direct tools.
+- `output_id` names a capture without copying its bytes. Alternatively, pass `value` for up to 16 KiB of JSON. Strings retain their UTF-8 text. Names are case-sensitive, start with an ASCII letter and allow up to 64 ASCII letters, digits, underscores or hyphens.
+- `list_values({prefix: "build"})` returns `values` in name order, up to 32 per page. Pass `next_after` as `after` to continue. Saving the same source again is harmless. Use `replace: true` to change a binding.
+- Names belong to one Agent. `values` on `delegate` or `send_message` accepts up to eight distinct outputs as exact names or whole references (`id`, `offset: 0` and `bytes`). The recipient reads by the shared ID. Replacing the sender's name later leaves the delivered reference intact.
 
-Use `delegate({to, task, values: ["build_log"]})` or `send_message({to, message, values: ["build_log"]})` to share a fixed reference. You can share up to eight exact names or whole-output references in one message. A later replacement of `build_log` leaves the delivered reference intact. The recipient can read that reference by its shared ID.
+## JavaScript tool composition
 
-## Tool Result Envelope
+Use `run_js` to calculate, join or filter data before it reaches the model. Each `code` block runs as a fresh async function body in QuickJS. Use standard JavaScript and top-level `await`. For Node.js or project scripts, use `run_command` with an installed interpreter. QuickJS has no `import`, `require`, Node.js globals or browser APIs such as `fetch`.
 
-Every tool returns the same top-level shape:
+For example, count every occurrence of `TODO` in a file, including several on one line. Paste this into `code` in a workspace with a `README.md`.
+
+```javascript
+const path = "README.md";
+const file = await tools.read_file({path, stream: true});
+let count = 0;
+for await (const line of file.lines()) {
+  count += (line.match(/TODO/g) || []).length;
+}
+return {path, count};
+```
+
+For fresh command output, run the program once. This example counts tracked paths in a Git repository and keeps the reference for follow-up.
+
+```javascript
+const run = await tools.run_command({program: "git", args: ["ls-files"]});
+const {exit_code, capture_complete, output_ref} = run;
+if (exit_code !== 0 || !capture_complete) return {exit_code, capture_complete, output_ref};
+let tracked = 0;
+for await (const line of run.stdout.lines()) tracked++;
+return {tracked, output_ref};
+```
+
+### Check each action
+
+`tools.methods` lists built-in methods and inputs. Find [external tools](#find-and-call-a-tool) with `tools.tool_search` when available. For independent reads, use a small `Promise.all` batch. Await each result before starting work that depends on it.
+
+Built-in tools return their fields directly, for example `(await tools.read_file({path})).raw_text`. A failed action throws an `Error` with `message`, `status` and `tool`. Check any `commit_state`, `output_ref` or `data` before retrying. For partial success, `Promise.allSettled` keeps each rejected call's error in `reason`, including when serialized to JSON. Catching an error leaves the recorded actions and logs intact.
+
+- `await tools.find_files({pattern: "**/*.rs"})` returns `paths`, an array of strings. An empty match list is valid. A path too long for the model preview can occupy a script page on its own. [Page explicitly](#continue-to-the-next-page) with `after: page.next_after` while `page.has_more`. Each call can rescan a changing tree. Check `scan_complete` separately before reporting a total.
+- A file read can support [edits](#change-a-file) in this script only. Pass the snapshot's `content_hash` as `expected_version` to require that version. Omit the argument if you don't need the check. Explicit `expected_version: undefined` fails before dispatch.
+- `await tools.run_command({program, args, cwd, timeout})` waits for exit. Only `program` is required. Put `background` and `title` on the outer `run_js`. An integer exit code, even nonzero, returns `exit_code`, `duration_ms`, `capture_complete`, `output_ref`, `stdout` and `stderr`. Denial, launch failure, timeout or cancellation throws. Check `status` and any `program`, `termination`, `signal` or `output_ref` on the error.
+- For a short delay, use `await new Promise(r => setTimeout(r, 250))` in milliseconds. `clearTimeout(id)` cancels a timer. Timers end with the script. Timer-only waits count toward the JavaScript time budget (30 seconds by default). Host waits count toward the overall deadline and are excluded from this JavaScript budget. To wait for a Job, call `wait_job` outside the script.
+
+### Read and return large results
+
+**For complete data**, call `.text()` or `.json()` with `await`, or iterate `.lines()` with `for await`. The first two read up to 1 MiB. Each line can use up to 128 KiB including the LF or CRLF, which the reader removes.
+
+| Source | Examples |
+|---|---|
+| File snapshot | `const file = await tools.read_file({path})` returns the full `raw_text`, `content_hash` and all three methods. If the snapshot exceeds the limit, the call throws and suggests `stream: true`. |
+| Large file | `const file = await tools.read_file({path, stream: true})` provides all three methods without exposing a first chunk or hash. Omit `start_line`, `limit`, `tail` and `reread`. Each page needs authorization. Streaming supplies no edit evidence. |
+| [Retained output](#retained-tool-output) | `const out = await tools.read_output({id})` then `await out.text()`, `await out.json()` or `out.lines("stderr")`. All three methods default to `stdout`, also used for downloads and saved values. |
+| Command | `await run.stdout.text()`, `await run.stdout.json()` or `run.stderr.lines()`. Both streams support all three methods. Reading beyond inline data requires `read_output`. |
+
+Start at the beginning without filters. These readers throw on gaps, incomplete captures, lossy decoding or a detected file change while streaming. Let the error surface or report what was missing. A partial scan cannot establish a total.
+
+**For a range**, set any of `start_line`, `limit` or `tail` on a file, or `offset` or `limit` on output. Pages omit `.text()`, `.json()` and `.lines()`. **For diagnostics**, use `const out = await tools.read_output({id})` or pass `{name}` instead. Iterate `out.chunks()` or `out.line_records()` with `for await`.
+
+| Inside `run_js` | What you get |
+|---|---|
+| `await tools.read_file({path, start_line: 41, limit: 20})` | The page’s `raw_text`, the entire file’s `content_hash` and, if more lines are available, `next_start_line`. A hash alone does not count as a full read. A `tail` preview has no hash. |
+| `await tools.read_output({id, offset, limit})` | One byte page with `segments`. Script pages default to 65,536 bytes, at most 80,000. |
+| `out.chunks()` | Pages with raw segments, even for partial captures. `complete` means writing ended. Check `capture_truncated` and `cleanup_incomplete` separately. |
+| `out.line_records()` | Records with `text`, `stream`, byte offsets and truncation flags for both streams. Pass `"stdout"` or `"stderr"` to select one. |
+| `await tools.search_output({id, text})` | Inspect `matches` and [continue by byte offset](#retained-tool-output). |
+
+Return a small JSON value. `return run.stdout` always gives `{stream, bytes, capture_complete, output_ref}`. To return the text, use `return await run.stdout.text()`. The same applies to `stderr`. If JSON exceeds the inline limit (16 KiB by default) or nests more than 122 arrays and objects, kuku saves it under `output_ref` when quota permits.
+
+`console.log`, `info`, `debug`, `warn` and `error` share one bounded log. Logging an error does not throw. If the script returns `undefined`, the model receives the log. Any other return value, including `null`, takes priority. Return `{answer, notes}` to show both. While the script Job runs, get its `output_id` from `list_jobs` after the first log entry. Pass it as `id` to `read_output`. When the Job finishes, its structured result identifies the saved log in `console_output_ref`.
+
+If a script fails after logging, the error includes the saved console ID when available. Read it with `read_output` if enabled. A rejected promise left unhandled after the current microtasks run fails the script, including a rejection in an async timer callback. Use `await`, `.catch()` or `Promise.allSettled()` to handle failures explicitly.
+
+To build a large output, start with `const {id} = await tools.create_output({})`, call `await tools.append_output({id, text})` for each UTF-8 batch, then `const saved = await tools.finish_output({id})` in the same script. Check `saved.capture_complete` before using `saved.output_ref`. To keep selected results, use `tools.save_value` and `tools.list_values` with the [same arguments](#named-session-values) as the direct tools.
+
+## Session Coordination Tools
+
+### Ask the user
+
+`ask_user` returns immediately with an `id`, `status: "pending"`, `required` and guidance. Supply a nonempty question and one to four nonempty options, recommended first, within the input byte limit. The user can also type an answer.
+
+```json
+{"question":"Which time zone should the report use?","options":["Local time","UTC"],"required":true}
+```
+
+Set `required` to `true` if the task needs the answer before delivery, or `false` if the user can reply after delivery. Continue independent work while waiting. No option is selected automatically. [Waiting and replies](../how-it-works/sessions.md#waiting-and-replies)
+
+### Request a result or send an update
+
+```js
+delegate({name: "reviewer", title: "Windows launcher", task: "Check how the launcher finds programs on Windows"})
+send_message({to: "reviewer", message: "Include Windows 10"})
+delegate({to: "reviewer", task: "Review the fix"})
+```
+
+- **New Agent.** Omit `to`. The recipient starts with independent context, so include the goal, constraints and relevant material in `task` or `values`. Omit `name` for an automatic address. A name collision fails without assigning the task to the existing Agent.
+- **Follow-up.** Set `to` to the returned address. Supply only `task` and optional `values` alongside it. Omit `title` and all other creation options. The recipient uses its own context and settings in a new Turn.
+- **One-way update.** `send_message` returns a delivery receipt and normally wakes an eligible idle recipient. Set `wake: false` to queue for a later Turn. Use `delegate` when you need a reply.
+
+`list_agents({})` returns up to 32 Agents per page in address order. It shows `status` and, when available, `title`, the active `assignment` and its `assignment_task` excerpt. A delegation receipt includes the recipient's state, address, request ID and a `task_preview` of the work just delivered. The recipient may still be working on an earlier assignment. Match a reply by request ID. An idle Agent may have finished unrelated work.
+
+The recipient can reply normally, even with `tools: []`. The [matching result](../how-it-works/sessions.md#delegated-work) arrives automatically. To wait, the Agent can give a short progress reply without calling tools. `wait_job` accepts only a Job ID. Long answers have a preview capped at the smaller of `max_preview_bytes` and `max_input_bytes` (8 KiB by default), including the notice. Use the attached ID with `read_output` for the rest. The notice says if the full answer is unavailable.
+
+### Options for a new Agent
+
+| Option | Effect |
+|---|---|
+| `title` | Optional display title in the user's language. Choose a topic that remains useful across follow-ups. [Title limits](sdk.md#operations) |
+| `name`, `instructions`, `workspace` | Choose an address, standing instructions and a working directory. The directory defaults to the Session workspace. |
+| `preset`, `tools` | Omit `tools` to use the preset's list or, without a preset, all available tools. |
+| `connection`, `model` | Supply both the connection and exact model ID, or omit both for the preset or Session default. Creation validates the selection. |
+| `reasoning_effort`, `service_tier` | Choose supported settings independently. Set a service tier only when explicitly requested. |
+
+`list_models({})` reads the current configuration without contacting providers or changing defaults. Page through the results with `offset` and `limit` to check the connection, model ID, thinking options, tiers, media and effective image input. If a route is too large to display, see `kuku config models`. The delegation receipt reports the known selection and `view_image` availability. Its structured details include `event_id`, `workspace` and, when available, `effective_tools` and modalities.
+
+## Conversation and Ledger Inspection
+
+Use `query_session` to find earlier [Session events](events.md), including work summarized during compaction. For example, `query_session({conversation: "reviewer", kind: "tool.result", limit: 5})` finds that Agent's five most recent tool results.
+
+- `search` matches text without regard to case. `kind` selects an event type. Specify `"context.skills"` to include Skill catalog records, which are hidden by default.
+- To go back in time, pass `next_before` as `before`. This excludes the boundary event. `after` sets an exclusive lower bound on event IDs. `from_turn` and `to_turn` count back from `0` (most recent), inclusive. `skip_rolled_back` defaults to `true`.
+- `limit` defaults to 20. Recent matches take priority and `events` appear in increasing ID order. Check `scan_complete` and `scan_limit` for gaps, even when `has_more` is false. An `abbreviated` event keeps its ID, kind and available Turn and tool-call identifiers.
+
+## `update_memory`
+
+When the host enables writes for `main`, this direct tool changes one [Memory](../how-it-works/memory.md) item. Supply a single line of `text` without a Markdown list marker and exactly one source of evidence.
+
+| Evidence | When to use it |
+|---|---|
+| `quote` | An exact excerpt from the user's input or recorded answer admitted to this Turn. `scope` defaults to `project`. Use `global` only with an explicit cross-project request. |
+| `source` | A project-relative path verified by `read_file` this Turn. A delegated Agent in the same workspace can supply the read if its result reached this Turn. The file version must still match. |
+
+Use `heading` for a section title without Markdown markers. To replace an item, copy its exact, uniquely identifiable observed text into `before`. To delete it, include `before`, a direct user `quote` and explicit `text: null`. Changing handwritten items requires the user's explicit request.
+
+Set `suggest: true` to request review. [Policy](../how-it-works/permissions.md#memory) can require it. Check `structured.status` for `saved`, `suggested` or `unchanged`. Saves and suggestions also return `id`, `scope`, `before` and `text`.
+
+## Reading a tool result
+
+Match a [`tool.result` record](events.md#record-kinds) to its call by `tool_call_id` within the Agent's Turn. A denied call has a result without dispatch. A Job handle accounts for the original call and the outcome arrives separately.
 
 | Field | Meaning |
 |---|---|
-| `status` | `ok`, `error`, `blocked`, or `cancelled` |
-| `summary` | Short outcome line |
-| `model_content` | Evidence for the next step |
-| `truncated` | Whether the evidence is truncated, including incomplete capture on a command |
-| `structured` | Optional machine-readable detail |
+| `status` | `ok`, `error`, `blocked` or `cancelled` |
+| `summary` | Short description of the outcome |
+| `model_content` | Tool text before the shared batch limit applies |
+| `truncated` | Whether the result was shortened or the command capture was incomplete |
+| `structured` | Optional details such as an exit code, output reference or file error `reason_code` |
 
-Snapshot-related errors from file changes retain `structured.kind: "error"` and add a recovery-oriented `reason_code` such as `snapshot_required`, `full_snapshot_required`, `snapshot_stale`, or `old_text_not_visible`.
-
-Within one advancing Agent, kuku serializes the `read_file`, `stat_file`, `edit_file`, `write_file`, `remove_file`, `remember_memory`, `forget_memory`, `run_command`, and `run_js` slots. Other read-only tools can overlap them. Different Agents can advance concurrently in the same Session. Snapshot hash checks protect file operations against changes between reads and writes, including changes by external processes.
-
-## Notes By Tool
-
-- `find_files` lists immediate entries by default and searches recursively when given a `pattern` glob. `max_depth` overrides the default, with `0` for immediate entries and `1` to search one directory level below. Relative directory paths end in `/`. The scan skips common build directories. Large listings report the total and suggest a narrower query.
-- `read_file` returns a numbered page starting at the 1-based `offset`. The optional `limit` caps the number of lines. A direct model call has a separate byte budget of 32 KiB per page by default, including line numbers and the continuation notice. A page cut by that limit reports where to continue. If the starting line alone exceeds the limit, the result labels a short prefix and gives the next line when available. That prefix does not count as a fully observed line. Exact pages that cover the whole file version together qualify as a complete read for later writes.
-- `read_file({path, tail: 20})` previews the last 20 lines of a UTF-8 file. Omit `offset` and `limit`. It reads a bounded suffix, keeps the newest lines when truncated, and returns unnumbered text (`result.raw_text` in scripts). This preview omits the full-file hash and supplies no write evidence. Use a numbered read for a versioned edit.
-- `stat_file` returns the path type (`file`, `directory`, `other`, or `missing`), existence and available size. With `version: true`, it streams the bytes of a regular file to compute its SHA-256 `content_hash` and returns the hash without the file contents.
-- `search_text` is regex-based. The default `lines` view shows each match with its path, line number, and a bounded excerpt. Use `files` to list paths or `count` to group the current page's matches by file. `offset` counts matching lines from zero. Direct pages use the runtime preview limit (8 KiB by default). Pass `next_offset` to continue the same search. Matching lines take priority over nearby lines requested with `context`. The response reports omitted context and incomplete scans. When the scan knows which file was skipped, `unchecked_file` gives one example and the reason.
-- Listings and text searches report `scan_complete: false` when a budget stops the scan. Text search also reports an incomplete scan when a candidate cannot be read or verified. Counts then cover only the verified portion, and the result starts with a hint to search a smaller path or restrict file types. Invalid UTF-8 files are skipped. An edit that exhausts its input or replacement budget fails with `reason_code: resource_limit` before publication. See [SDK limits](sdk.md#limits-and-accounting).
-- `fetch_url` downloads an HTTP(S) response body up to 50 MiB. The result includes the HTTP status even for an error response. In a Session, the complete body must fit the available output quota. Once the download finishes, the requesting Agent can pass `output_ref.id` to `read_output`. Cancelling a download discards the partial body. A standalone query returns a temporary file path. URLs with embedded passwords are rejected.
-- Web conversion bounds the downloaded HTML, the amount of markup parsed, and the returned summary. Use `fetch_url` and `read_output` for a retained response that exceeds the conversion budget.
-- `query_session` returns JSON with `events`, `omitted_events`, `scan_complete`, and `scan_limit`. Results are ordered by ascending event ID. An abbreviated event keeps its ID, kind, and available Turn and tool-call identifiers, with `abbreviated: true`. The scan keeps the newest matches when older ones would exceed the response budget.
-- `edit_file` can replace known `old_text` directly when it occurs exactly once in the current file. Edits to other parts of the file are preserved. For repeated text, the tool accepts a single match within the observed ranges of the current version. Supply more surrounding text if several locations qualify. `replace_all=true` requires knowledge of the whole file version. LF input is mapped to CRLF only when needed to match a CRLF file, and the replacement preserves that line-ending style. The file hash must still match at write time. A committed edit reports the affected lines in a bounded preview, or the first changed line when a preview is unavailable.
-- `write_file` creates any missing parent directories inside the workspace when it creates a file. It can overwrite a file version that the Agent has fully read or supplied through its own confirmed `write_file` in its effective history. The current path and hash must match that evidence. A partial edit does not establish knowledge of the resulting whole file.
-- `remove_file` removes a regular file when `expected_version` matches the current hash or, if omitted, after a whole-file read of the same version. For a binary file, obtain the hash with `stat_file({path, version: true})` and pass it as `expected_version`. A final symlink is rejected.
-- File tools accept the returned `sha256:` version or the same full 64-digit SHA-256 digest as `expected_version`. The content check uses all digest bits.
-- `edit_file` and `write_file` accept `expected_version` with the `content_hash` of an earlier read or confirmed write as an additional version check. Use this when the operation must fail on any change to the whole file since that observation.
-- `remember_memory` and `forget_memory` write memory files through dedicated APIs.
-
-## Memory Tool Enums
-
-For `remember_memory`:
-
-- `scope`: `global` or `project`
-- `kind`: `how_to_work`, `what_is_true`, or `where_to_look`
-
-For `forget_memory`:
-
-- `scope`: `global` or `project`
+Large batches share a budget for what the model sees. A shortened result still identifies the call and its outcome. Use a narrower file range or the retained output ID for omitted details. Retries and reopens preserve the view already shown.

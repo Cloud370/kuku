@@ -3,11 +3,7 @@ use std::io::Write;
 use super::*;
 
 fn request(offset: u64, limit: usize) -> OutputRead {
-    OutputRead {
-        offset,
-        limit,
-        search: None,
-    }
+    OutputRead { offset, limit }
 }
 
 fn text(chunk: &OutputChunk) -> String {
@@ -58,6 +54,43 @@ async fn output_round_trip_preserves_stream_order_and_byte_ranges() {
 }
 
 #[tokio::test]
+async fn interrupted_frame_cannot_hide_previously_stored_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = OutputWriter::create(dir.path(), "partial", OutputLimits::default())
+        .await
+        .unwrap();
+    writer.write(OutputStream::Stdout, b"first").await.unwrap();
+    // The next write was cancelled between its header and payload.
+    writer
+        .file
+        .write_all(&[OutputStream::Stdout.tag(), 7, 0, 0, 0])
+        .await
+        .unwrap();
+    writer.finish(true).await.unwrap();
+    let chunk = read_output(dir.path(), "partial", request(0, 100)).unwrap();
+    assert_eq!(text(&chunk), "first");
+    assert_eq!(chunk.total_bytes, 5);
+    assert!(chunk.cleanup_incomplete);
+}
+
+#[tokio::test]
+async fn interrupted_capture_never_zero_fills_a_short_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = OutputWriter::create(dir.path(), "short", OutputLimits::default())
+        .await
+        .unwrap();
+    writer.write(OutputStream::Stdout, b"first").await.unwrap();
+    writer.file.flush().await.unwrap();
+    let persisted = writer.file_bytes - 2;
+    writer.file.set_len(persisted).await.unwrap();
+    let path = writer.path.clone();
+
+    let error = writer.finish(true).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::metadata(path).unwrap().len(), persisted);
+}
+
+#[tokio::test]
 async fn output_quota_includes_headers_and_retains_observed_summary() {
     let dir = tempfile::tempdir().unwrap();
     let limits = OutputLimits {
@@ -93,88 +126,36 @@ async fn output_quota_includes_headers_and_retains_observed_summary() {
 }
 
 #[tokio::test]
-async fn output_search_handles_frame_and_incremental_window_boundaries() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut writer = OutputWriter::create(dir.path(), "search", OutputLimits::default())
-        .await
-        .unwrap();
-    writer
-        .write(OutputStream::Stdout, b"hello wor")
-        .await
-        .unwrap();
-    writer
-        .write(OutputStream::Stdout, b"ld and goodbye")
-        .await
-        .unwrap();
-    writer.finish(false).await.unwrap();
-    let first = read_output(
-        dir.path(),
-        "search",
-        OutputRead {
-            offset: 0,
-            limit: 8,
-            search: Some("world".to_string()),
-        },
-    )
-    .unwrap();
-    assert!(first.segments.is_empty());
-    assert!(first.filtered);
-    assert_eq!(4, first.next_offset);
-    let next = read_output(
-        dir.path(),
-        "search",
-        OutputRead {
-            offset: first.next_offset,
-            limit: 8,
-            search: Some("world".to_string()),
-        },
-    )
-    .unwrap();
-    assert!(text(&next).contains("world"));
-    assert!(next.next_offset > first.next_offset);
-    let absent = read_output(
-        dir.path(),
-        "search",
-        OutputRead {
-            offset: 0,
-            limit: 100,
-            search: Some("absent".to_string()),
-        },
-    )
-    .unwrap();
-    assert!(absent.segments.is_empty());
-    assert!(!absent.has_more);
-}
-
-#[tokio::test]
-async fn filtered_read_resumes_a_literal_split_by_the_growing_capture_end() {
+async fn range_reads_resume_across_frames_and_a_growing_capture_end() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = OutputWriter::create(dir.path(), "growing", OutputLimits::default())
         .await
         .unwrap();
     writer
-        .write(OutputStream::Stdout, b"ready: wor")
+        .write(OutputStream::Stdout, b"ready: ")
         .await
         .unwrap();
+    writer.write(OutputStream::Stdout, b"wor").await.unwrap();
     writer.file.flush().await.unwrap();
-    let mut request = OutputRead {
-        offset: 0,
-        limit: 100,
-        search: Some("world".to_string()),
-    };
-    let first = read_output(dir.path(), "growing", request.clone()).unwrap();
-    assert!(!first.complete && !first.has_more && first.segments.is_empty());
-    assert_eq!(6, first.next_offset);
-    request.offset = first.next_offset;
-    let unchanged = read_output(dir.path(), "growing", request.clone()).unwrap();
-    assert!(!unchanged.has_more && unchanged.segments.is_empty());
-    assert_eq!(request.offset, unchanged.next_offset);
+    let read = |offset| read_output(dir.path(), "growing", request(offset, 8)).unwrap();
+    let first = read(0);
+    assert_eq!("ready: w", text(&first));
+    assert_eq!(1, first.segments.len());
+    assert_eq!(8, first.next_offset);
+    assert!(!first.complete && first.has_more);
+    let end = read(first.next_offset);
+    assert_eq!("or", text(&end));
+    assert_eq!(10, end.next_offset);
+    assert!(!end.complete && !end.has_more);
+    let unchanged = read(end.next_offset);
+    assert!(unchanged.segments.is_empty() && !unchanged.complete && !unchanged.has_more);
+    assert_eq!(end.next_offset, unchanged.next_offset);
 
     writer.write(OutputStream::Stdout, b"ld\n").await.unwrap();
     writer.finish(false).await.unwrap();
-    let last = read_output(dir.path(), "growing", request).unwrap();
+    let last = read(unchanged.next_offset);
     assert!(last.complete && !last.has_more);
-    assert_eq!(" world\n", text(&last));
+    assert_eq!("ld\n", text(&last));
     assert_eq!(13, last.next_offset);
 }
 

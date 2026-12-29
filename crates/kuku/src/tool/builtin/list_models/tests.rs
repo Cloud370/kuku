@@ -61,6 +61,8 @@ fn catalog_exposes_configured_modalities_separately_from_runtime_support() {
     );
     assert_eq!(payload["models"][0]["output"], "text");
     assert_eq!(payload["omitted_routes"], 0);
+    assert_eq!(payload["has_more"], false);
+    assert!(payload["next_offset"].is_null());
     let custom_adapter = list_models(&json!({}), &config, false, None);
     assert!(
         custom_adapter
@@ -76,10 +78,50 @@ fn catalog_exposes_configured_modalities_separately_from_runtime_support() {
         custom_payload["models"][0]["image_input"],
         "unsupported_on_route"
     );
-    assert_eq!(
-        list_models(&json!({"query":"fixture"}), &config, true, None).status,
-        "error"
+    for invalid in [
+        json!({"query":"fixture"}),
+        json!({"offset":-1}),
+        json!({"limit":0}),
+    ] {
+        assert_eq!(list_models(&invalid, &config, true, None).status, "error");
+    }
+}
+
+#[test]
+fn model_pages_advance_past_a_route_too_large_to_show() {
+    let mut raw = parse_config_text(CONFIG).unwrap();
+    let routes = raw.model.get_mut("gateway").unwrap();
+    let route = routes["fixture"].clone();
+    routes.insert("g".repeat(MAX_TEXT_BYTES + 1), route.clone());
+    routes.insert("last".into(), route);
+    let config = raw.resolve().unwrap();
+    let mut args = json!({"offset":0, "limit":1});
+    let first = list_models(&args, &config, true, None);
+    assert!(first.model_content.contains("offset=1"));
+    let first = first.structured.unwrap();
+    assert_eq!(first["models"][0]["model"], "fixture");
+    assert_eq!(first["next_offset"], 1);
+    args["offset"] = first["next_offset"].clone();
+    let skipped = list_models(&args, &config, true, None);
+    assert!(skipped.model_content.contains("too large"));
+    assert!(skipped.model_content.contains("offset=2"));
+    let skipped = skipped.structured.unwrap();
+    assert_eq!(skipped["models"], json!([]));
+    assert_eq!(skipped["has_more"], true);
+    assert_eq!(skipped["next_offset"], 2);
+    args["offset"] = skipped["next_offset"].clone();
+    let last = list_models(&args, &config, true, None);
+    assert!(
+        last.model_content
+            .ends_with("<kuku_page>End of model list.</kuku_page>")
     );
+    let last = last.structured.unwrap();
+    assert_eq!(last["models"][0]["model"], "last");
+    assert_eq!(last["has_more"], false);
+    assert!(last["next_offset"].is_null());
+    let beyond = list_models(&json!({"offset":99}), &config, true, None);
+    assert!(!beyond.model_content.contains("No models are configured"));
+    assert_eq!(beyond.structured.unwrap()["models"], json!([]));
 }
 
 #[test]
@@ -111,12 +153,18 @@ fn model_catalog_bounds_both_representations_without_cutting_model_ids() {
         514
     );
     assert!(rows.iter().all(|row| row["model"] != enormous));
-    let shown = rows.iter().find(|row| row["model"] == "fixture");
-    // Alphabetically late routes can omit the long description entirely at this scale.
-    if let Some(row) = shown {
-        assert_eq!(row["purpose_truncated"], true);
-        assert!(row["purpose"].as_str().unwrap().len() <= MAX_PURPOSE_BYTES + '…'.len_utf8());
-    }
+    assert_eq!(payload["next_offset"], rows.len());
+    let next = list_models(
+        &json!({"offset":payload["next_offset"]}),
+        &config,
+        true,
+        None,
+    );
+    let next = next.structured.unwrap();
+    assert_eq!(
+        next["models"][0]["model"],
+        format!("extra-{:03}", rows.len())
+    );
 }
 
 #[test]

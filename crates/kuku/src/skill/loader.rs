@@ -26,7 +26,7 @@ pub(super) fn skill_entries(
 
 fn read_skill(skill_dir: &Path, source: &SkillSource) -> Option<SkillDefinition> {
     let skill_md = skill_dir.join("SKILL.md");
-    if !skill_dir.is_dir() || !skill_md.exists() {
+    if !skill_md.is_file() {
         return None;
     }
     std::fs::read_to_string(skill_md)
@@ -53,7 +53,7 @@ pub(super) fn parse_skill(
             skill_dir.join("SKILL.md").display()
         ))
     })?;
-    let value = serde_yaml::Value::Mapping(mapping.clone());
+    let value = serde_yaml::Value::Mapping(mapping);
 
     let dir_name = skill_dir
         .file_name()
@@ -86,25 +86,10 @@ pub(super) fn parse_skill(
         )));
     }
 
-    let allowed_tools = parse_string_array(&value, "allowed-tools");
-    let disallowed_tools = parse_string_array(&value, "disallowed-tools");
-    let max_turns = value["max-turns"].as_u64().map(|n| n as u32);
-    let model = value["model"].as_str().map(String::from);
     let license = value["license"].as_str().map(String::from);
     let compatibility = value["compatibility"].as_str().map(String::from);
 
-    let known_keys = [
-        "name",
-        "description",
-        "allowed-tools",
-        "disallowed-tools",
-        "max-turns",
-        "model",
-        "license",
-        "compatibility",
-        "metadata",
-    ];
-    let metadata = collect_unknown_metadata(&value, &known_keys);
+    let metadata = collect_metadata(&value);
 
     let mut def = SkillDefinition {
         name,
@@ -113,10 +98,6 @@ pub(super) fn parse_skill(
         source: *source,
         hash: String::new(),
         source_path: Some(skill_dir.display().to_string()),
-        allowed_tools,
-        disallowed_tools,
-        max_turns,
-        model,
         license,
         compatibility,
         metadata,
@@ -145,44 +126,41 @@ pub(crate) fn is_valid_skill_name(name: &str) -> bool {
     true
 }
 
-fn collect_unknown_metadata(value: &serde_yaml::Value, known_keys: &[&str]) -> serde_json::Value {
-    let serde_yaml::Value::Mapping(ref map) = *value else {
-        return serde_json::Value::Null;
-    };
-    let mut meta = serde_json::Map::new();
-    for (key, val) in map {
-        let Some(key_str) = key.as_str() else {
-            continue;
-        };
-        if known_keys.contains(&key_str) || key_str == "metadata" {
-            if key_str == "metadata" {
-                if let Ok(json_val) = serde_json::to_value(val) {
-                    return json_val;
-                }
+fn collect_metadata(value: &serde_yaml::Value) -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    if let Some(mapping) = value.as_mapping() {
+        for (key, value) in mapping {
+            let Some(key) = key.as_str() else {
+                continue;
+            };
+            if !matches!(
+                key,
+                "name" | "description" | "license" | "compatibility" | "metadata"
+            ) && let Ok(value) = serde_json::to_value(value)
+            {
+                fields.insert(key.to_owned(), value);
             }
-            continue;
-        }
-        if let Ok(json_val) = serde_json::to_value(val) {
-            meta.insert(key_str.to_string(), json_val);
         }
     }
-    if meta.is_empty() {
+    if let Some(metadata) = value
+        .get("metadata")
+        .and_then(|v| serde_json::to_value(v).ok())
+    {
+        if fields.is_empty() {
+            return metadata;
+        }
+        // Keep descriptive extensions alongside explicit metadata, which takes precedence.
+        match metadata {
+            serde_json::Value::Object(explicit) => fields.extend(explicit),
+            other => {
+                fields.insert("metadata".into(), other);
+            }
+        }
+    }
+    if fields.is_empty() {
         serde_json::Value::Null
     } else {
-        serde_json::Value::Object(meta)
-    }
-}
-
-fn parse_string_array(value: &serde_yaml::Value, key: &str) -> Option<Vec<String>> {
-    match &value[key] {
-        serde_yaml::Value::Sequence(seq) => {
-            let list: Vec<String> = seq
-                .iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect();
-            Some(list)
-        }
-        _ => None,
+        serde_json::Value::Object(fields)
     }
 }
 
@@ -263,23 +241,29 @@ mod tests {
     }
 
     #[test]
-    fn parse_skill_with_optional_fields() {
+    fn parse_skill_keeps_descriptive_fields_only_in_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let skill_dir = dir.path().join("custom");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(
             skill_dir.join("SKILL.md"),
-            "---\nname: custom\ndescription: Custom skill\nallowed-tools:\n  - read_file\n  - search_text\ndisallowed-tools:\n  - run_command\nmax-turns: 10\nmodel: strong\nlicense: MIT\ncompatibility: linux/macos\n---\n\nInstructions here.\n",
+            "---\nname: custom\ndescription: Custom skill\nallowed-tools:\n  - read_file\n  - search_text\ndisallowed-tools:\n  - run_command\nmax-turns: 10\nmodel: strong\nmetadata: { title: Example }\nlicense: MIT\ncompatibility: linux/macos\n---\n\nInstructions here.\n",
         ).unwrap();
 
         let defs = load_from_dir(dir.path(), SkillSource::User).unwrap();
         assert_eq!(defs.len(), 1);
         let def = &defs[0];
         assert_eq!(def.name, "custom");
-        assert_eq!(def.allowed_tools.as_ref().unwrap().len(), 2);
-        assert_eq!(def.disallowed_tools.as_ref().unwrap().len(), 1);
-        assert_eq!(def.max_turns, Some(10));
-        assert_eq!(def.model.as_deref(), Some("strong"));
+        assert_eq!(
+            def.metadata,
+            serde_json::json!({
+                "title": "Example",
+                "allowed-tools": ["read_file", "search_text"],
+                "disallowed-tools": ["run_command"],
+                "max-turns": 10,
+                "model": "strong",
+            })
+        );
         assert_eq!(def.license.as_deref(), Some("MIT"));
         assert_eq!(def.compatibility.as_deref(), Some("linux/macos"));
         assert_eq!(def.instructions, "Instructions here.");

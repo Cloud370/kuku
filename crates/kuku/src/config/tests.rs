@@ -284,8 +284,8 @@ fn discovery_config_from_toml() {
     let toml = r#"
 [discovery]
 auto_discover = false
-extra_user_paths = ["/opt/skills"]
-extra_project_paths = [".custom/agents"]
+extra_user_paths = ["/opt/shared"]
+extra_project_paths = [".custom"]
 "#;
     let file: ConfigFile = toml::from_str(toml).unwrap();
     let disc = file.discovery.unwrap();
@@ -456,6 +456,7 @@ fn generated_template_sets_behavior_without_choosing_a_model() {
     assert!(file.provider.is_empty());
     assert!(file.default_model.is_none());
     assert!(file.discovery.is_some());
+    assert!(file.plugin.unwrap().enabled);
     let h = file.handoff.unwrap();
     assert!(h.enabled);
     assert!((h.threshold - 0.95).abs() < f64::EPSILON);
@@ -595,7 +596,7 @@ fn no_change_when_complete() {
 }
 
 #[test]
-fn fills_missing_handoff() {
+fn fills_missing_handoff_and_keeps_package_discovery_disabled() {
     let input = r#"
 default_model = { connection = "anthropic", model = "claude-sonnet-4-6" }
 
@@ -613,6 +614,7 @@ api_key = "test-key"
     let (patched, changed) = config_patch_defaults(input).unwrap();
     assert!(changed);
     let file: ConfigFile = toml::from_str(&patched).unwrap();
+    assert!(!file.plugin.unwrap().enabled);
     assert!(file.handoff.is_some());
     let h = file.handoff.unwrap();
     assert!(h.enabled);

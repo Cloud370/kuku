@@ -15,7 +15,6 @@ pub(crate) struct ActivityClock {
     tool: ToolClock,
     animation_started: Option<Instant>,
     elapsed: ElapsedClock,
-    thinking: super::motion::ThinkingFlow,
 }
 
 impl ActivityClock {
@@ -48,12 +47,13 @@ impl ActivityClock {
             .shown_since
             .filter(|_| shown.clock_runs())
             .map(|began| now.duration_since(began).as_secs());
-        let source = if observed == ObservedActivity::Agent(crate::app::Activity::Thinking) {
-            app.pane().transcript.live_thinking()
-        } else {
-            None
-        };
-        frame.thinking = self.thinking.sample(source, step).to_owned();
+        if observed == ObservedActivity::Agent(crate::app::Activity::Thinking)
+            && let Some(summary) = app.pane().transcript.live_thinking()
+        {
+            // Keep the head still as more text arrives. Never scan the full summary per frame.
+            let prefix = &summary[..summary.floor_char_boundary(256.min(summary.len()))];
+            frame.thinking = crate::text::single_line(prefix);
+        }
         frame
     }
 
@@ -117,7 +117,7 @@ impl PhaseClock {
     }
 }
 
-// The first dispatch immediately says "Using tools". A short, isolated
+// The first dispatch immediately shows tool activity. A short, isolated
 // invocation never flashes its name and target. A sustained single call earns
 // a more specific label; explicit Job waits are shown immediately. Clearing a
 // call's target is never delayed, even if a generic transition is coalesced.

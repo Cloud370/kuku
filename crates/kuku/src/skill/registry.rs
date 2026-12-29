@@ -1,7 +1,7 @@
 //! Skill registry with multi-source builder and change detection.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::Result;
 
@@ -71,45 +71,28 @@ impl SkillRegistry {
     pub(crate) async fn materialize_docs(
         &mut self,
         home: &Path,
-        stop: Option<&tokio::sync::watch::Receiver<bool>>,
-    ) -> Result<bool> {
-        let Some(path) = self
-            .install_docs(home, super::bundle::Verify::Entry, stop)
-            .await?
-        else {
-            return Ok(false);
-        };
-        let path = path.to_str().ok_or_else(|| {
-            crate::Error::InvalidArgument("built-in Skill directory must be valid Unicode".into())
-        })?;
-        let definition = self
-            .definitions
-            .get_mut(super::bundle::NAME)
-            .expect("bundled Skill exists");
-        if definition.source_path.as_deref() == Some(path) {
-            return Ok(false);
-        }
-        definition.source_path = Some(path.into());
-        Ok(true)
+        stop: Option<&tokio::sync::watch::Receiver<Option<crate::StopSource>>>,
+    ) -> Result<()> {
+        self.install_docs(home, super::bundle::Verify::Entry, stop)
+            .await
     }
 
-    pub(crate) async fn verify_docs_references(&self, home: &Path) -> Result<()> {
+    pub(crate) async fn verify_docs_references(&mut self, home: &Path) -> Result<()> {
         self.install_docs(home, super::bundle::Verify::References, None)
-            .await?;
-        Ok(())
+            .await
     }
 
     async fn install_docs(
-        &self,
+        &mut self,
         home: &Path,
         verify: super::bundle::Verify,
-        stop: Option<&tokio::sync::watch::Receiver<bool>>,
-    ) -> Result<Option<PathBuf>> {
+        stop: Option<&tokio::sync::watch::Receiver<Option<crate::StopSource>>>,
+    ) -> Result<()> {
         let Some(version) = self.docs_bundle.as_deref() else {
-            return Ok(None);
+            return Ok(());
         };
-        let Some(definition) = self.get(super::bundle::NAME) else {
-            return Ok(None);
+        let Some(definition) = self.definitions.get_mut(super::bundle::NAME) else {
+            return Ok(());
         };
         // Older retained archives did not carry the instruction file. Reconstruct it from
         // the original pinned definition, not from the current build's source.
@@ -119,9 +102,13 @@ impl SkillRegistry {
             serde_json::json!(&definition.description),
             definition.instructions,
         );
-        Ok(Some(
-            super::bundle::materialize(home, version, fallback, verify, stop).await?,
-        ))
+        // A queued selection can be the first use even without any Skill tools.
+        let path = super::bundle::materialize(home, version, fallback, verify, stop).await?;
+        let path = path.to_str().ok_or_else(|| {
+            crate::Error::InvalidArgument("built-in Skill directory must be valid Unicode".into())
+        })?;
+        definition.source_path = Some(path.into());
+        Ok(())
     }
 
     pub(crate) fn docs_bundle(&self) -> Option<&str> {
@@ -159,30 +146,27 @@ impl SkillRegistryBuilder {
         Ok(self)
     }
 
-    /// Build the registry by scanning workspace and discovery config.
+    /// Load standalone Skills from external roots, then native user and project roots.
     pub fn build_with_discovery(
         self,
+        data_dir: &Path,
         workspace: &Path,
         config: &crate::config::DiscoveryConfig,
-    ) -> Result<Self> {
-        let discovered = crate::discovery::discover(workspace, config);
-        Ok(self.with_discovered(discovered.skills))
+    ) -> Self {
+        let dirs = crate::discovery::Resource::Skills.discover(data_dir, workspace, config);
+        self.with_discovered(dirs.external)
+            .with_discovered(dirs.native)
     }
 
     fn with_discovered(mut self, directories: Vec<crate::discovery::DiscoveredEntry>) -> Self {
         for directory in directories {
-            let warn = |error: &std::io::Error| {
-                eprintln!(
-                    "warning: skill discovery in {}: {error}",
-                    directory.path.display()
-                );
-            };
-            let Ok(entries) = super::loader::skill_entries(&directory.path, directory.scope.into())
-                .inspect_err(warn)
-            else {
+            let Some(entries) = directory.best_effort(super::loader::skill_entries(
+                &directory.path,
+                directory.scope.into(),
+            )) else {
                 continue;
             };
-            for definition in entries.filter_map(|entry| entry.inspect_err(warn).ok()) {
+            for definition in entries.filter_map(|entry| directory.best_effort(entry)) {
                 self.add(definition);
             }
         }
@@ -259,8 +243,18 @@ pub fn detect_skill_changes(old: &SkillRegistry, new: &SkillRegistry) -> Option<
     let mut updated: Vec<String> = new_names
         .intersection(&old_names)
         .filter(|name| {
-            (**name == super::bundle::NAME && old.docs_bundle != new.docs_bundle)
-                || new.get(name) != old.get(name)
+            if **name == super::bundle::NAME
+                && let (Some(before), Some(after)) = (old.get(name), new.get(name))
+                && before.source == SkillSource::Builtin
+                && after.source == SkillSource::Builtin
+            {
+                // Extraction is local to this open. Compare the entire pinned
+                // definition except for its regenerated directory.
+                let mut pinned = before.clone();
+                pinned.source_path.clone_from(&after.source_path);
+                return old.docs_bundle != new.docs_bundle || pinned != *after;
+            }
+            new.get(name) != old.get(name)
         })
         .map(|name| (*name).to_string())
         .collect();
@@ -492,10 +486,6 @@ mod tests {
             source: SkillSource::Project,
             hash: String::new(),
             source_path: Some(format!("/skills/{name}")),
-            allowed_tools: None,
-            disallowed_tools: None,
-            max_turns: None,
-            model: None,
             license: None,
             compatibility: None,
             metadata: serde_json::Value::Null,

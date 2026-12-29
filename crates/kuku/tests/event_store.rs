@@ -2,24 +2,20 @@ use std::io::ErrorKind;
 use std::process::Command;
 use std::sync::Arc;
 
-use kuku::context::FileSource;
-use kuku::context::provenance::{
-    PromptCapabilityMetadata, PromptRendererIdentity, ToolRegistryProvenance,
-};
 use kuku::error::Error;
 use kuku::event::{EventPayload, EventStore, StoredEvent};
 
 fn current_event_lines() -> Vec<&'static str> {
     vec![
         r#"{"id":1,"ts":"2026-06-09T00:00:00Z","kind":"session.created","session_id":"s_001","created_at":"2026-06-09T00:00:00Z"}"#,
-        r#"{"id":4,"ts":"2026-06-09T00:00:03Z","kind":"prompt.snapshot","conversation":"main","snapshot_id":"snapshot:main:1","turn":1,"messages":[{"role":"system","content":"You are kuku."},{"role":"user","content":"Please inspect src/lib.rs and summarize changes."}],"project_instruction_sources":[{"path":"/workspace/AGENTS.md","hash":"sha256:agents"}],"memory_sources":[{"path":"/home/user/.kuku/memory.md","hash":"sha256:memory"}],"prompt_asset_sources":[],"skills":{"names":["using-superpowers","test-driven-development"],"hash":"sha256:skills"},"bootstrap_loaded":["using-superpowers","test-driven-development"],"provider":"anthropic","model":"claude-sonnet-4-6","renderer":{"provider":"anthropic","renderer":"anthropic"},"tool_registry":{"hash":"sha256:tools","names":[],"tool_count":0},"capabilities":{"context_budget_tier":"normal","max_context_tokens":200000,"remaining_input_tokens":180000}}"#,
-        r#"{"id":5,"ts":"2026-06-09T00:00:04Z","kind":"message.user","source":{"kind":"user"},"conversation":"main","turn":1,"text":"Please inspect src/lib.rs and summarize changes."}"#,
-        r#"{"id":6,"ts":"2026-06-09T00:00:05Z","kind":"message.assistant","conversation":"main","turn":1,"message_id":"msg_001","text":"I am checking the file now."}"#,
+        r#"{"id":4,"ts":"2026-06-09T00:00:03Z","kind":"turn.started","conversation":"main","turn":1}"#,
+        r#"{"id":5,"ts":"2026-06-09T00:00:04Z","kind":"message.user","source":{"kind":"user"},"delivery":{"command_id":"first","steering":false},"conversation":"main","turn":1,"text":"Please inspect src/lib.rs and summarize changes."}"#,
+        r#"{"id":6,"ts":"2026-06-09T00:00:05Z","kind":"model.response","conversation":"main","turn":1,"request_id":"req_1","text":"I am checking the file now.","stop_reason":"tool_use"}"#,
         r#"{"id":7,"ts":"2026-06-09T00:00:06Z","kind":"tool.call","conversation":"main","turn":1,"tool_call_id":"toolu_read_1","request_id":"req_1","index":0,"tool":"read_file","args":{"path":"src/lib.rs"}}"#,
-        r#"{"id":8,"ts":"2026-06-09T00:00:07Z","kind":"tool.result","conversation":"main","turn":1,"tool_call_id":"toolu_read_1","status":"ok","summary":"Read src/lib.rs","model_content":"Read complete","truncated":false,"files_read":["src/lib.rs"],"files_changed":["src/lib.rs"],"commands_run":["cargo check -p kuku"],"memory_changed":{"scope":"project","action":"remember","count":1},"structured":{"kind":"file_content","path":"src/lib.rs"}}"#,
-        r#"{"id":9,"ts":"2026-06-09T00:00:08Z","kind":"turn.started","conversation":"main","turn":1}"#,
-        r#"{"id":10,"ts":"2026-06-09T00:00:09Z","kind":"turn.completed","conversation":"main","turn":1}"#,
-        r#"{"id":11,"ts":"2026-06-09T00:00:10Z","kind":"turn.cancelled","conversation":"main","turn":2,"reason":"user_cancelled"}"#,
+        r#"{"id":8,"ts":"2026-06-09T00:00:07Z","kind":"tool.result","conversation":"main","turn":1,"tool_call_id":"toolu_read_1","status":"ok","summary":"Read src/lib.rs","model_content":"Read complete","truncated":false,"structured":{"kind":"file_content","path":"src/lib.rs"}}"#,
+        r#"{"id":9,"ts":"2026-06-09T00:00:08Z","kind":"model.response","conversation":"main","turn":1,"request_id":"req_2","text":"Read complete.","stop_reason":"end_turn"}"#,
+        r#"{"id":10,"ts":"2026-06-09T00:00:09Z","kind":"runtime.operation","record":{"operation":"turn_settled","address":"main","turn":1,"status":"idle","output":"Read complete.","usage":{"model_requests":2,"unreported_requests":2}}}"#,
+        r#"{"id":11,"ts":"2026-06-09T00:00:10Z","kind":"turn.cancelled","conversation":"main","turn":2,"stop_source":"user"}"#,
         r#"{"id":12,"ts":"2026-06-09T00:00:11Z","kind":"turn.interrupted","conversation":"main","turn":3,"reason":"approval_required"}"#,
     ]
 }
@@ -30,43 +26,6 @@ fn session_created() -> EventPayload {
         session_id: "s_001".to_string(),
         created_at: "2026-05-13T00:00:00Z".to_string(),
         default_model: None,
-    }
-}
-
-fn prompt_snapshot(turn: u64, content: &str) -> EventPayload {
-    EventPayload::PromptSnapshot {
-        ts: "2026-05-13T00:00:00Z".to_string(),
-        conversation: "main".to_string(),
-        snapshot_id: format!("snapshot:main:{turn}"),
-        turn,
-        messages: vec![kuku::event::types::ContextMessage {
-            role: "user".to_string(),
-            content: content.to_string(),
-        }],
-        project_instruction_sources: vec![],
-        memory_sources: vec![],
-        prompt_asset_sources: vec![],
-        skills: serde_json::json!({"names": [], "hash": "sha256:skills"}),
-        bootstrap_loaded: vec![],
-        provider: "anthropic".to_string(),
-        model: "claude-sonnet-4-6".to_string(),
-        renderer: PromptRendererIdentity {
-            provider: "anthropic".to_string(),
-            renderer: "anthropic".to_string(),
-        },
-        tool_registry: Box::new(ToolRegistryProvenance {
-            hash: "sha256:tools".to_string(),
-            names: vec![],
-            tool_count: 0,
-        }),
-        agent_registry: None,
-        skill_registry: Box::new(None),
-        plugin_registry: Box::new(None),
-        capabilities: PromptCapabilityMetadata {
-            context_budget_tier: "normal".to_string(),
-            max_context_tokens: Some(200000),
-            remaining_input_tokens: Some(180000),
-        },
     }
 }
 
@@ -330,27 +289,6 @@ fn fact_only_events_roundtrip_without_observability_fields() {
 
     store.append(session_created()).unwrap();
     store
-        .append(prompt_snapshot(
-            1,
-            "<kuku_execution_context>workspace: /tmp</kuku_execution_context>",
-        ))
-        .unwrap();
-    store
-        .append(EventPayload::ContextSources {
-            turn: 1,
-            ts: "2026-05-13T00:00:00Z".to_string(),
-            request_id: "req_1".to_string(),
-            project_instruction_sources: vec![FileSource {
-                path: "/workspace/AGENTS.md".to_string(),
-                hash: "sha256:agents".to_string(),
-            }],
-            memory_sources: vec![FileSource {
-                path: "/home/user/.kuku/memory.md".to_string(),
-                hash: "sha256:memory".to_string(),
-            }],
-        })
-        .unwrap();
-    store
         .append(EventPayload::ModelResponse {
             conversation: "main".into(),
             turn: 1,
@@ -358,7 +296,7 @@ fn fact_only_events_roundtrip_without_observability_fields() {
             request_id: "req_1".to_string(),
             text: "answer".to_string(),
             thinking: Some("reasoning".to_string()),
-            stop_reason: None,
+            stop_reason: kuku::event::ModelStopReason::EndTurn,
             input_tokens_total: Some(123),
             output_tokens_total: None,
         })
@@ -375,36 +313,9 @@ fn fact_only_events_roundtrip_without_observability_fields() {
         .unwrap();
 
     let replayed = EventStore::replay(&path).unwrap();
-    assert_eq!(replayed.len(), 5);
+    assert_eq!(replayed.len(), 3);
 
     match &replayed[1].payload {
-        EventPayload::PromptSnapshot { messages, .. } => {
-            assert_eq!(messages.len(), 1);
-            assert!(messages[0].content.contains("<kuku_execution_context>"));
-        }
-        other => panic!("expected prompt.snapshot, got {other:?}"),
-    }
-
-    match &replayed[2].payload {
-        EventPayload::ContextSources {
-            request_id,
-            project_instruction_sources,
-            memory_sources,
-            ..
-        } => {
-            assert_eq!(request_id, "req_1");
-            assert_eq!(project_instruction_sources[0].path, "/workspace/AGENTS.md");
-            assert_eq!(memory_sources[0].hash, "sha256:memory");
-        }
-        other => panic!("expected context.sources, got {other:?}"),
-    }
-
-    match &replayed[3].payload {
-        EventPayload::ModelError { kind, message, .. } => {
-            panic!(
-                "expected model.response before model.error, got model.error kind={kind} message={message}"
-            );
-        }
         EventPayload::ModelResponse {
             text,
             thinking,
@@ -418,7 +329,7 @@ fn fact_only_events_roundtrip_without_observability_fields() {
         other => panic!("expected model.response, got {other:?}"),
     }
 
-    match &replayed[4].payload {
+    match &replayed[2].payload {
         EventPayload::ModelError { kind, message, .. } => {
             assert_eq!(kind, "RateLimited");
             assert_eq!(message, "HTTP 429: rate limited");
@@ -445,45 +356,6 @@ fn open_returns_io_error_for_missing_parent_file_path() {
 
 #[test]
 fn fact_event_json_omits_removed_observability_fields() {
-    use kuku::event::types::ContextMessage;
-
-    let event = StoredEvent {
-        id: 10,
-        payload: EventPayload::PromptSnapshot {
-            ts: "2026-05-18T00:01:00Z".to_string(),
-            conversation: "main".to_string(),
-            snapshot_id: "snapshot:main:2".to_string(),
-            turn: 2,
-            messages: vec![ContextMessage {
-                role: "user".to_string(),
-                content: "<kuku_tool_guidance>use tools</kuku_tool_guidance>".to_string(),
-            }],
-            project_instruction_sources: vec![],
-            memory_sources: vec![],
-            prompt_asset_sources: vec![],
-            skills: serde_json::json!({"names": [], "hash": "sha256:skills"}),
-            bootstrap_loaded: vec![],
-            provider: "anthropic".to_string(),
-            model: "claude-sonnet-4-6".to_string(),
-            renderer: PromptRendererIdentity {
-                provider: "anthropic".to_string(),
-                renderer: "anthropic".to_string(),
-            },
-            tool_registry: Box::new(ToolRegistryProvenance {
-                hash: "sha256:tools".to_string(),
-                names: vec![],
-                tool_count: 0,
-            }),
-            agent_registry: None,
-            skill_registry: Box::new(None),
-            plugin_registry: Box::new(None),
-            capabilities: PromptCapabilityMetadata {
-                context_budget_tier: "normal".to_string(),
-                max_context_tokens: Some(200000),
-                remaining_input_tokens: Some(180000),
-            },
-        },
-    };
     let response = StoredEvent {
         id: 11,
         payload: EventPayload::ModelResponse {
@@ -493,19 +365,17 @@ fn fact_event_json_omits_removed_observability_fields() {
             request_id: "req_2".to_string(),
             text: "hi".to_string(),
             thinking: None,
-            stop_reason: None,
+            stop_reason: kuku::event::ModelStopReason::EndTurn,
             input_tokens_total: Some(7),
             output_tokens_total: None,
         },
     };
 
-    let prelude_json = serde_json::to_value(&event).unwrap();
     let response_json = serde_json::to_value(&response).unwrap();
 
-    assert_eq!(prelude_json["kind"], "prompt.snapshot");
-    assert!(prelude_json.get("provenance").is_none());
+    assert_eq!(response_json["kind"], "model.response");
     assert!(response_json.get("usage").is_none());
-    assert!(response_json.get("stop_reason").is_none());
+    assert_eq!(response_json["stop_reason"], "end_turn");
     assert!(response_json.get("tool_call_count").is_none());
     assert_eq!(response_json["input_tokens_total"], 7);
 }
@@ -538,34 +408,59 @@ fn permission_requested_roundtrips_as_fact_event() {
 }
 
 #[test]
-fn new_writes_use_kind_not_type_at_top_level() {
+fn permission_decisions_record_source_and_denial_reason() {
+    for json in [
+        serde_json::json!({
+            "id": 1, "ts": "t1", "kind": "permission.allow", "turn": 1,
+            "tool_call_id": "tc_1", "tool": "run_command", "source": "host",
+        }),
+        serde_json::json!({
+            "id": 2, "ts": "t2", "kind": "permission.deny", "turn": 1,
+            "tool_call_id": "tc_2", "tool": "run_command", "source": "host",
+            "reason": "read only",
+        }),
+    ] {
+        let event: StoredEvent = serde_json::from_value(json.clone()).unwrap();
+        match &event.payload {
+            EventPayload::PermissionAllow { source, .. } => assert_eq!(source, "host"),
+            EventPayload::PermissionDeny { source, reason, .. } => {
+                assert_eq!(source, "host");
+                assert_eq!(reason, "read only");
+            }
+            other => panic!("expected permission decision, got {other:?}"),
+        }
+        assert_eq!(serde_json::to_value(&event).unwrap(), json);
+    }
+}
+
+#[test]
+fn tool_result_roundtrips_with_structured_facts_and_model_content() {
     let event = StoredEvent {
         id: 8,
-        payload: EventPayload::Unknown(serde_json::json!({
-            "id": 8,
-            "ts": "2026-06-09T00:00:07Z",
-            "kind": "tool.result",
-            "conversation": "main",
-            "turn": 1,
-            "tool_call_id": "toolu_read_1",
-            "status": "ok",
-            "summary": "Read src/lib.rs",
-            "model_content": "Read complete",
-            "truncated": false,
-            "files_read": ["src/lib.rs"],
-            "files_changed": ["src/lib.rs"],
-            "commands_run": ["cargo check -p kuku"],
-            "memory_changed": {"scope": "project", "action": "remember", "count": 1}
-        })),
+        payload: EventPayload::ToolResult {
+            ts: "2026-06-09T00:00:07Z".into(),
+            conversation: "main".into(),
+            turn: 1,
+            tool_call_id: "toolu_read_1".into(),
+            status: "ok".into(),
+            summary: "Read src/lib.rs".into(),
+            model_content: "Read complete".into(),
+            truncated: false,
+            structured: Some(serde_json::json!({"kind": "file_content", "path": "src/lib.rs"})),
+        },
     };
 
     let json = serde_json::to_value(&event).unwrap();
-
-    assert_eq!("tool.result", json["kind"]);
-    assert!(
-        json.get("type").is_none(),
-        "new writes should omit top-level type: {json}"
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "id": 8, "ts": "2026-06-09T00:00:07Z", "kind": "tool.result",
+            "conversation": "main", "turn": 1, "tool_call_id": "toolu_read_1",
+            "status": "ok", "summary": "Read src/lib.rs", "model_content": "Read complete",
+            "truncated": false, "structured": {"kind": "file_content", "path": "src/lib.rs"},
+        })
     );
+    assert_eq!(event, serde_json::from_value(json).unwrap());
 }
 
 #[test]
@@ -579,6 +474,11 @@ fn replay_recognizes_current_event_kinds() {
 
     assert_eq!(10, replayed.len());
     for event in &replayed {
+        if event.id == 10 {
+            assert_eq!(event.payload.kind_name(), "runtime.operation");
+            assert_eq!(event.payload.completed_turn(), Some(("main", 1)));
+            continue;
+        }
         assert!(
             !matches!(event.payload, EventPayload::Unknown(_)),
             "expected recognized kind for event {}: {:?}",

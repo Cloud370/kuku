@@ -8,7 +8,7 @@
 kuku
 ```
 
-On a fresh data directory, choose a provider preset or add a custom connection in the setup flow. Supply credentials in the form you want to use and select one exact model ID. Choose **Save and continue** to save it as the default for new Sessions. Press `F1` during setup to open the configuration guide for your build. [Configuration](configuration.md)
+On a fresh data directory, choose a provider preset or add a custom connection in the setup flow. Supply credentials in the form you want to use and select one exact model ID. Choose **Save and continue** to save it as the default for new Sessions. Press `Ctrl+P` during setup to open the configuration guide for your build. [Configuration](configuration.md)
 
 In the composer, type `Inspect the files in this directory and tell me how to run its tests` and press Enter. Your first message creates a Session. The status line shows the workspace, Agent, and active model.
 
@@ -16,7 +16,7 @@ While the Agent is running, **Enter** sends a follow-up at the next safe model-r
 
 ## Ask for help
 
-After setting up a model, ask `How do I resume my last Session?` The Agent can look up the steps in the docs shipped with your running service. You can also press `F1` or type `/help` for shortcuts, or select `kuku-docs` from the `/` menu and type your question after the `/skill:kuku-docs` prefix. [Use Skills](../guides/use-skills.md#ask-about-kuku)
+After setting up a model, ask `How do I resume my last Session?` The Agent can look up the steps in the docs shipped with your running service. You can also press `Ctrl+P` or type `/help` for shortcuts, or select `kuku-docs` from the `/` menu and type your question after the `/skill:kuku-docs` prefix. [Use Skills](../guides/use-skills.md#ask-about-kuku)
 
 ## Return to the same Session
 

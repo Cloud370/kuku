@@ -1,0 +1,9 @@
+choose-language = Choose the interface language
+system-language = System · { $name }
+language-preview = Preview only. Agent replies and drafts stay unchanged.
+language-confirm = ↑↓ Preview    Enter Apply    Esc Back
+language-start = ↑↓ Preview    Enter Continue    Esc Exit
+language-saved = Interface language saved.
+language-unsaved = Changed in this window. Could not save the preference. { $detail }
+language-conflict = Another window changed the language. Reopen /language to review it.
+preferences-conflict = Settings changed on disk. Open the editor again before saving.

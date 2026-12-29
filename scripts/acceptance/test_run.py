@@ -51,8 +51,10 @@ class AcceptanceTests(unittest.TestCase):
                     response = connection.getresponse()
                     self.assertEqual(200, response.status)
                     self.assertEqual("application/x-ndjson", response.getheader("Content-Type"))
+                    # The client can read flushed bytes before the upstream thread
+                    # signals the pause. Keep the final line gated while checking.
+                    self.assertTrue(pause.arrived.wait(timeout=3))
                     self.assertEqual(first, response.readline())
-                    self.assertTrue(pause.arrived.is_set())
                     self.assertFalse(pause.release.is_set())
                     pause.release.set()
                     self.assertEqual(last, response.read())
@@ -65,10 +67,39 @@ class AcceptanceTests(unittest.TestCase):
         revision = "9bb98c10f4a62302a123c0a31a4f5b93f95a4a16"
         version = "0.1.0-alpha.4"
         ACCEPTANCE.verify_installed_build(f"kuku {version} (9bb98c1)", revision, version)
+        ACCEPTANCE.verify_installed_build(f"kuku {version} ({revision})", revision[:7], version)
+        with self.assertRaisesRegex(ValueError, "--expected-revision"):
+            ACCEPTANCE.verify_installed_build(f"kuku {version} ({revision})", revision[:6], version)
         with self.assertRaisesRegex(ValueError, "Installed revision"):
             ACCEPTANCE.verify_installed_build(f"kuku {version} (62af525)", revision, version)
         with self.assertRaisesRegex(ValueError, "Installed version"):
             ACCEPTANCE.verify_installed_build("kuku 0.1.0 (9bb98c1)", revision, version)
+
+    def test_interactive_checks_reject_disabled_assertions(self):
+        result = subprocess.run([sys.executable, "-B", "-O", str(Path(__file__).with_name("interactive.py")), "--help"],
+                                capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"PYTHONOPTIMIZE", result.stderr)
+
+    def test_paid_checks_forward_build_expectations_and_require_passing_evidence(self):
+        from interactive_intent import run_selected_live
+
+        archive = self.directory / "archive"
+        archive.write_bytes(b"fixture")
+        for selection, report in ((["--live"], "live-result.json"), (["--intent", "deepseek"], "intent/result.json")):
+            args = ACCEPTANCE.parser().parse_args([
+                "interactive", *selection, "--archive", str(archive), "--ledger", "unused", "--secrets", "unused",
+                "--expected-revision", "abc1234", "--expected-version", "0.1.0",
+            ])
+            result = self.directory / report
+            result.parent.mkdir(exist_ok=True)
+            result.write_text('{"passed": false}', encoding="utf-8")
+            checked = mock.Mock()
+            with self.assertRaisesRegex(ValueError, "did not report success"):
+                run_selected_live(args, self.directory, {"run_id": "test"}, self.directory, "bridge", checked)
+            command = checked.call_args.args[0]
+            self.assertEqual(command[command.index("--expected-revision") + 1], "abc1234")
+            self.assertEqual(command[command.index("--expected-version") + 1], "0.1.0")
 
     def budget(self, limit=1):
         budget = ACCEPTANCE.Budget(self.directory / "budget.json")
@@ -799,6 +830,7 @@ class AcceptanceTests(unittest.TestCase):
             ("browser", [], ["-p", "kuku-app"]),
             ("paste", ["--scope", "sdk"], ["-p", "kuku", "-p", "kuku-app"]),
             ("statusline", ["--scope", "terminal"], ACCEPTANCE.cargo_args("terminal")),
+            ("ui-lab", ["--scope", "terminal"], ACCEPTANCE.cargo_args("terminal")),
             ("paste,browser", ["--scope", "workspace", "--embedded-web-assets"], ["--workspace"]),
         ):
             args = ACCEPTANCE.parser().parse_args(["interactive", "--cases", case, "--scratch-base", str(self.directory), *options])
@@ -813,6 +845,7 @@ class AcceptanceTests(unittest.TestCase):
             self.assertEqual(packages, build[start:start + len(packages)])
             self.assertIn("interactive_pty", build)
             self.assertEqual("browser" in case, "kuku-app/embedded-web-assets" in build)
+            self.assertEqual("ui-lab" in case, "kuku-app/ui-lab" in build)
             self.assertEqual(case == "browser", any(command[0].startswith("npm") for command in commands))
             self.assertEqual("debug", record["input"]["profile"])
             self.assertEqual(ACCEPTANCE.config_record(app)["sha256"], record["binary"]["sha256"])

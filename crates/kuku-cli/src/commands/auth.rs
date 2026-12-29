@@ -106,11 +106,21 @@ async fn login(
             .await?,
     );
     let login = loop {
+        let listener = attempt.listen_for_callback()?;
         print_authorization_link(attempt.authorization_url())?;
-        let callback = tokio::task::spawn_blocking(|| {
-            kuku_tui::read_hidden_line("Paste the callback URL: ", 64 * 1024)
-        })
-        .await??;
+        if listener.is_some() {
+            println!(
+                "Sign-in on this device continues automatically. If using another device, paste the full callback URL."
+            );
+        } else {
+            println!("After authorization, copy the full address even if the page cannot connect.");
+        }
+        let callback = wait_for_callback(
+            listener,
+            attempt.callback_expiration(),
+            kuku_tui::read_hidden_line("Paste the callback URL: ", 64 * 1024),
+        )
+        .await?;
         match attempt.complete_or_retry(&callback).await? {
             SubscriptionLoginProgress::Completed(login) => break login,
             SubscriptionLoginProgress::Retry(new_attempt) => {
@@ -133,13 +143,34 @@ async fn login(
     Ok(())
 }
 
+async fn wait_for_callback(
+    listener: Option<impl Future<Output = kuku::Result<String>>>,
+    expiration: impl Future<Output = kuku::Error>,
+    paste: impl Future<Output = io::Result<String>>,
+) -> kuku::Result<String> {
+    // Keep a single hidden input alive if the listener fails during a paste.
+    tokio::select! {
+        url = async {
+            if let Some(listener) = listener {
+                match listener.await {
+                    Err(kuku::Error::Io(_)) => {
+                        eprint!("\r\nAutomatic sign-in stopped. Paste the full callback URL and press Enter. ");
+                    }
+                    result => return result,
+                }
+            }
+            Err(expiration.await)
+        } => url,
+        url = paste => Ok(url?),
+    }
+}
+
 fn print_authorization_link(url: &str) -> io::Result<()> {
     println!("Open the authorization page in your browser.");
     if io::stdout().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb") {
         println!("\x1b]8;;{url}\x1b\\[Open authorization link]\x1b]8;;\x1b\\");
     }
     println!("\n---- Authorization URL ----\n\n{url}\n\n---- End authorization URL ----\n");
-    println!("After authorization, copy the full address even if the page cannot connect.");
     io::stdout().flush()
 }
 
@@ -174,5 +205,87 @@ fn status(status: SubscriptionStatus) -> &'static str {
         SubscriptionStatus::SignedIn => "signed in",
         SubscriptionStatus::PlanDisabled => "plan usage permission needed",
         SubscriptionStatus::SignedOut => "signed out",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn callback_wait_keeps_paste_alive_after_listener_failure() {
+        let (started, editing) = tokio::sync::oneshot::channel();
+        let (failed, resume) = tokio::sync::oneshot::channel();
+        let listener = async {
+            editing.await.unwrap();
+            failed.send(()).unwrap();
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted).into())
+        };
+        let paste = async {
+            started.send(()).unwrap();
+            resume.await.unwrap();
+            Ok("pasted".into())
+        };
+        let callback = timeout(
+            Duration::from_secs(1),
+            wait_for_callback(Some(listener), pending(), paste),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!("pasted", callback);
+    }
+
+    #[tokio::test]
+    async fn callback_wait_drops_hidden_input_when_the_browser_finishes() {
+        let (started, editing) = tokio::sync::oneshot::channel();
+        let (guard, mut released) = tokio::sync::oneshot::channel::<()>();
+        let paste = async move {
+            let _guard = guard;
+            started.send(()).unwrap();
+            pending().await
+        };
+        let listener = async {
+            editing.await.unwrap();
+            Ok("automatic".into())
+        };
+        let callback = timeout(
+            Duration::from_secs(1),
+            wait_for_callback(Some(listener), pending(), paste),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!("automatic", callback);
+        assert_eq!(
+            released.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_wait_times_out_without_a_listener_and_respects_cancel() {
+        let expiration = kuku::Error::InvalidArgument("expired".into());
+        let error = wait_for_callback(
+            None::<std::future::Pending<kuku::Result<String>>>,
+            ready(expiration),
+            pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, kuku::Error::InvalidArgument(reason) if reason == "expired"));
+
+        let cancel = io::Error::from(io::ErrorKind::Interrupted);
+        let error = wait_for_callback(Some(pending()), pending(), ready(Err(cancel)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, kuku::Error::Io(error) if error.kind() == io::ErrorKind::Interrupted)
+        );
     }
 }

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -20,7 +21,6 @@ use motion::Ring;
 
 const PHASE_SLOT: usize = 25;
 const MIN_PHASE_SLOT: usize = 14;
-const RECIPIENT_SLOT: usize = 18;
 const MIN_RECIPIENT_SLOT: usize = 8;
 const METER_SLOT: usize = 12;
 const FIELD_GAP: &str = "  ";
@@ -87,32 +87,32 @@ impl ObservedActivity {
     fn label(self) -> &'static str {
         match self {
             Self::Service(service) => service.label(),
-            Self::Sending => "Sending",
-            Self::PreparingFile => "Preparing file contents",
-            Self::WaitingFor(WaitKind::Permission) => "Waiting for approval",
-            Self::WaitingFor(WaitKind::Question) => "Waiting for answer",
-            Self::ModelFailed => "Model request failed",
-            Self::Compacting => "Compacting context",
-            Self::Agent(Activity::WaitingForModel) => "Waiting for model",
-            Self::Agent(Activity::Streaming) => "Replying",
-            Self::Agent(Activity::ToolArguments) => "Preparing tool call",
-            Self::Agent(Activity::RunningTools) => "Using tools",
-            Self::Agent(Activity::Stopped) => "Turn stopped",
-            Self::Agent(Activity::RetryingModel) => "Retrying",
+            Self::Sending => ui().delivery_sending(),
+            Self::PreparingFile => ui().shell_file_content(),
+            Self::WaitingFor(WaitKind::Permission) => ui().shell_waiting_approval(),
+            Self::WaitingFor(WaitKind::Question) => ui().shell_waiting_answer(),
+            Self::ModelFailed => ui().shell_failed(),
+            Self::Compacting => ui().shell_compacting(),
+            Self::Agent(Activity::WaitingForModel) => ui().activity_model(),
+            Self::Agent(Activity::Streaming) => ui().shell_replying(),
+            Self::Agent(Activity::ToolArguments) => ui().shell_preparing_call(),
+            Self::Agent(Activity::RunningTools) => ui().shell_tools(),
+            Self::Agent(Activity::Stopped) => ui().shell_turn_stop(),
+            Self::Agent(Activity::RetryingModel) => ui().shell_retrying(),
             Self::Agent(activity) => activity.label(),
         }
     }
 
     fn short_label(self) -> &'static str {
         match self {
-            Self::Agent(Activity::WaitingForModel) => "Model wait",
-            Self::Agent(Activity::ToolArguments) => "Preparing call",
-            Self::PreparingFile => "Preparing file",
-            Self::WaitingFor(WaitKind::Permission) => "Need approval",
-            Self::WaitingFor(WaitKind::Question) => "Need answer",
-            Self::ModelFailed => "Model failed",
-            Self::Agent(Activity::Stopped) => "Stopped",
-            Self::Compacting => "Compacting",
+            Self::Agent(Activity::WaitingForModel) => ui().shell_model_wait(),
+            Self::Agent(Activity::ToolArguments) => ui().shell_call_short(),
+            Self::PreparingFile => ui().shell_file_short(),
+            Self::WaitingFor(WaitKind::Permission) => ui().shell_approval_short(),
+            Self::WaitingFor(WaitKind::Question) => ui().shell_answer_short(),
+            Self::ModelFailed => ui().shell_failed_short(),
+            Self::Agent(Activity::Stopped) => ui().activity_stopped(),
+            Self::Compacting => ui().shell_compacting_short(),
             status => status.label(),
         }
     }
@@ -193,7 +193,7 @@ impl ToolActivity {
                 return Some((
                     request,
                     Self {
-                        label: "Waiting for",
+                        label: ui().shell_waiting_for(),
                         target,
                         waiting_target: true,
                         waiting_io: false,
@@ -217,23 +217,23 @@ impl ToolActivity {
             )
         );
         let label = match (phase, name) {
-            (Some(ToolIoPhase::WaitingForCapacity), _) => "Waiting for tool slot",
-            (Some(ToolIoPhase::WaitingForWorker), _) => "Waiting for I/O worker",
-            (Some(ToolIoPhase::ConfirmingAfterTimeout), _) => "I/O timed out · confirming",
-            (_, "wait_job") => "Waiting for",
-            (Some(ToolIoPhase::Executing), "write_file") => "Writing file",
-            (Some(ToolIoPhase::Executing), "edit_file") => "Editing file",
-            (Some(ToolIoPhase::Executing), "read_file") => "Reading file",
-            (Some(ToolIoPhase::Executing), "read_output") => "Reading saved output",
-            (Some(ToolIoPhase::Executing), "search_output") => "Searching saved output",
-            (Some(ToolIoPhase::Executing), "run_command") => "Running command",
-            (Some(ToolIoPhase::Executing), "run_js") => "Running script",
-            (Some(ToolIoPhase::Executing), _) => "Working on files",
-            (_, "write_file") => "Starting write",
-            (_, "edit_file") => "Starting edit",
-            (_, "read_file" | "read_output" | "search_output") => "Starting read",
-            (_, "run_command") => "Starting command",
-            (_, "run_js") => "Starting script",
+            (Some(ToolIoPhase::WaitingForCapacity), _) => ui().shell_slot(),
+            (Some(ToolIoPhase::WaitingForWorker), _) => ui().shell_io(),
+            (Some(ToolIoPhase::ConfirmingAfterTimeout), _) => ui().shell_timeout(),
+            (_, "wait_job") => ui().shell_waiting_for(),
+            (Some(ToolIoPhase::Executing), "write_file") => ui().shell_writing(),
+            (Some(ToolIoPhase::Executing), "edit_file") => ui().shell_editing(),
+            (Some(ToolIoPhase::Executing), "read_file") => ui().shell_reading(),
+            (Some(ToolIoPhase::Executing), "read_output") => ui().shell_read_output(),
+            (Some(ToolIoPhase::Executing), "search_output") => ui().shell_search_output(),
+            (Some(ToolIoPhase::Executing), "run_command") => ui().shell_command(),
+            (Some(ToolIoPhase::Executing), "run_js") => ui().shell_script(),
+            (Some(ToolIoPhase::Executing), _) => ui().shell_files(),
+            (_, "write_file") => ui().shell_start_write(),
+            (_, "edit_file") => ui().shell_start_edit(),
+            (_, "read_file" | "read_output" | "search_output") => ui().shell_start_read(),
+            (_, "run_command") => ui().shell_start_command(),
+            (_, "run_js") => ui().shell_start_script(),
             _ => return None,
         };
         Some((
@@ -259,7 +259,7 @@ impl ToolActivity {
                 &self.target
             };
             let full = format!("{} {target}", self.label);
-            let short = format!("Wait {target}");
+            let short = ui().shell_wait_target(target);
             if full.width() <= room {
                 full
             } else {
@@ -286,7 +286,6 @@ impl ToolActivity {
 pub(crate) struct ActivityFrame {
     status: ObservedActivity,
     ring: Ring,
-    text_step: Option<u128>,
     thinking: String,
     elapsed: Option<u64>,
     phase_elapsed: Option<u64>,
@@ -322,6 +321,9 @@ impl ActivityFrame {
             _ => ACCENT,
         };
         let ring = match status {
+            ObservedActivity::Agent(Activity::Finished) => {
+                Ring::phase("✓", crate::theme::SUCCESS, None)
+            }
             ObservedActivity::Sending => Ring::phase("↑", EXECUTION, step),
             ObservedActivity::Agent(Activity::WaitingForModel) => Ring::phase("…", EXECUTION, step),
             ObservedActivity::Agent(Activity::Thinking) => {
@@ -341,7 +343,6 @@ impl ActivityFrame {
         Self {
             status,
             ring,
-            text_step: step,
             thinking: String::new(),
             elapsed,
             phase_elapsed: None,
@@ -350,28 +351,23 @@ impl ActivityFrame {
     }
 
     pub(super) fn thinking_line(&self, width: usize) -> Line<'static> {
-        let phase_elapsed = if self.status == ObservedActivity::Agent(Activity::Thinking) {
-            self.phase_elapsed
-        } else {
-            None
-        };
-        let elapsed = phase_elapsed
-            .map(|seconds| format_elapsed(Duration::from_secs(seconds)))
-            .filter(|elapsed| elapsed.width() + 1 < width);
-        let left = elapsed
-            .as_ref()
-            .map_or(width, |elapsed| width - elapsed.width() - 1);
-        let mut line = motion::thinking_label(&shorten("Thinking", left), self.text_step);
-        let room = left.saturating_sub(line.width() + 2);
+        let mut label = shorten(ui().activity_thinking(), width);
+        if self.status == ObservedActivity::Agent(Activity::Thinking)
+            && let Some(seconds) = self.phase_elapsed
+        {
+            let elapsed = format_elapsed(Duration::from_secs(seconds));
+            if label.width() + 3 + elapsed.width() <= width {
+                label.push_str(" · ");
+                label.push_str(&elapsed);
+            }
+        }
+        let room = width.saturating_sub(label.width() + 2).min(40);
+        let mut line = Line::styled(label, Style::new().fg(MUTED));
         if room >= 4 && !self.thinking.is_empty() {
             line.push_span(Span::styled(
-                format!("  {}", motion::flow_excerpt(&self.thinking, room)),
-                Style::new().fg(MUTED),
+                format!("  {}", shorten(&self.thinking, room)),
+                Style::new().fg(crate::theme::THINKING),
             ));
-        }
-        if let Some(elapsed) = elapsed {
-            line.push_span(" ".repeat(width - line.width() - elapsed.width()));
-            line.push_span(Span::styled(elapsed, Style::new().fg(MUTED)));
         }
         line
     }
@@ -399,14 +395,16 @@ impl ActivityFrame {
 
 #[cfg(test)]
 #[test]
-fn thinking_preview_yields_space_to_its_right_aligned_timer() {
+fn thinking_preview_stays_bounded_next_to_its_timer() {
     let mut frame = ActivityFrame::new(ObservedActivity::Agent(Activity::Thinking), None, None);
     frame.thinking = "Checking the totals and reconciling 中文 details".to_owned();
     frame.phase_elapsed = Some(18);
     for width in [12, 19, 64] {
         let line = frame.thinking_line(width);
-        assert_eq!(line.width(), width);
-        assert_eq!(line.spans.last().unwrap().content.as_ref(), "18s");
+        assert!(line.width() <= width);
+        if width >= 19 {
+            assert!(line.to_string().starts_with("Thinking · 18s"));
+        }
     }
     assert!(frame.thinking_line(2).width() <= 2);
     frame.status = ObservedActivity::Agent(Activity::RunningTools);
@@ -415,7 +413,7 @@ fn thinking_preview_yields_space_to_its_right_aligned_timer() {
             .thinking_line(64)
             .spans
             .iter()
-            .all(|span| span.content.as_ref() != "18s")
+            .all(|span| !span.content.contains("18s"))
     );
 }
 
@@ -433,19 +431,20 @@ pub(super) fn render_heading(
         ObservedActivity::ModelFailed
             | ObservedActivity::Agent(Activity::Stopped | Activity::Interrupted | Activity::Failed)
     );
+    let t = ui();
     let next_action =
         if terminal_status && !delivery_visible && !run_control_visible && app.available() {
             match app.run_control() {
                 Some(crate::contextual::ContextControl::ReviewBlocked { .. }) => {
-                    Some("View blocked tool".to_owned())
+                    Some((t.shell_blocked(), t.shell_blocked()))
                 }
-                _ if app.can_continue() => Some("Enter continue".to_owned()),
+                _ if app.can_continue() => Some((t.hint_continue(), t.hint_continue())),
                 _ if matches!(
                     app.pane().activity(),
                     Activity::Stopped | Activity::Interrupted | Activity::Failed
                 ) =>
                 {
-                    Some("Send a new message".to_owned())
+                    Some((t.shell_new_message(), t.shell_send()))
                 }
                 _ => None,
             }
@@ -459,7 +458,7 @@ pub(super) fn render_heading(
             (tool.desired_width() + 3).clamp(PHASE_SLOT, PHASE_SLOT + 22)
         })
         .max(frame.status.label().width() + 3);
-    let phase_desired = next_action.as_ref().map_or(phase_desired, |action| {
+    let phase_desired = next_action.map_or(phase_desired, |(action, _)| {
         phase_desired.max(frame.status.label().width() + 3 + 3 + action.width())
     });
     // A healthy send has no delivery row until committed or uncertain. Keep
@@ -475,41 +474,59 @@ pub(super) fn render_heading(
     // While submission feedback consumes its own slot, let the execution
     // phase shorten a little further to retain a usable recipient badge. A
     // 36-column terminal has only 31 cells inside the composer border: the
-    // compact "Model wait" phase, recipient, and Sending all fit there.
+    // compact model wait phase, recipient, and Sending all fit there.
     let minimum_phase = if send_feedback_width > 0 {
         MIN_PHASE_SLOT.min(core_room.saturating_sub(MIN_RECIPIENT_SLOT + gap).max(10))
     } else {
         MIN_PHASE_SLOT
     };
-    let recipient_room =
-        (width / 3)
-            .clamp(MIN_RECIPIENT_SLOT, RECIPIENT_SLOT)
-            .min(core_room.saturating_sub(
-                if next_action.is_some() || frame.tool.as_ref().is_some_and(ToolActivity::immediate)
-                {
-                    phase_desired
-                } else {
-                    minimum_phase
-                } + gap,
-            ));
-    let recipient = app
+    let phase_reserve =
+        if next_action.is_some() || frame.tool.as_ref().is_some_and(ToolActivity::immediate) {
+            phase_desired
+        } else {
+            minimum_phase
+        };
+    let recipient_room = core_room.saturating_sub(phase_reserve + gap);
+    // Keep the destination at the editor's left edge when the phase or its timer changes.
+    let mut line = Line::default();
+    let recipient_hit = app
         .visible_recipient()
-        .filter(|_| recipient_room >= MIN_RECIPIENT_SLOT);
-    let recipient_width = recipient.map_or(0, |_| recipient_room + gap);
+        .filter(|_| recipient_room >= MIN_RECIPIENT_SLOT)
+        .map(|name| {
+            let name = single_line(name);
+            let suffix = if matches!(&app.modal, Some(crate::app::Modal::Picker(p)) if p.kind == crate::menu::PickerKind::Agents) { " ▴" } else { " ▾" };
+            let prefix = if t.shell_recipient().width() + 1 + name.width() + suffix.width()
+                <= recipient_room
+            {
+                t.shell_recipient()
+            } else {
+                t.shell_recipient_short()
+            };
+            let name = shorten_middle(
+                &name,
+                recipient_room.saturating_sub(prefix.width() + 1 + suffix.width()),
+            );
+            line.push_span(Span::styled(format!("{prefix} "), muted));
+            line.push_span(Span::styled(
+                format!("{name}{suffix}"),
+                emphasis(if app.is_subagent() { MODEL } else { ACCENT }),
+            ));
+            let hit = 0..line.width();
+            line.push_span(FIELD_GAP);
+            hit
+        });
+    let recipient_width = line.width();
     let phase_width = (core_room - recipient_width).min(phase_desired);
     let core_width = phase_width + recipient_width;
-    let feedback_limit = width
-        .saturating_sub(core_width + 1)
-        .min((width / 3).max(send_feedback_width))
-        .min(FEEDBACK_LIMIT);
+    let feedback_limit = width.saturating_sub(core_width + 1).min(FEEDBACK_LIMIT);
     let feedback =
         app.displayed_statusline()
             .composer_feedback(app, feedback_limit, delivery_visible);
     let left_width = width - feedback.as_ref().map_or(0, |feedback| feedback.width() + 1);
 
     let key = Shortcut::CYCLE_THINKING.label;
-    let action = " think";
-    let key_width = gap + key.width() + action.width();
+    let action = format!(" {}", t.shell_think_key());
+    let key_width = gap + key.width() + action.width() + usize::from(feedback.is_some()) * gap;
     let show_thinking = left_width >= core_width + key_width
         && app.modal.is_none()
         && app.available()
@@ -522,21 +539,13 @@ pub(super) fn render_heading(
             });
     let thinking_width = if show_thinking { key_width } else { 0 };
     let render_metrics = left_width >= core_width + thinking_width + METER_SLOT + gap;
-    let mut line = frame.ring.line(phase_width);
-    if phase_width > line.width() {
-        line.push_span(" ");
-    }
-    let label_room = phase_width.saturating_sub(line.width());
+    let mark = frame.ring.span(phase_width);
+    let label_room = phase_width.saturating_sub(mark.width() + 1);
     let label = frame.status.label();
     let status = if let Some(tool) = &frame.tool {
         tool.label(label_room)
-    } else if let Some(action) = &next_action {
+    } else if let Some((action, short_action)) = next_action {
         let normal = format!("{label} · {action}");
-        let short_action = if action == "Send a new message" {
-            "Send message"
-        } else {
-            action
-        };
         let short = format!("{} · {short_action}", frame.status.short_label());
         if normal.width() <= label_room {
             normal
@@ -565,35 +574,14 @@ pub(super) fn render_heading(
             label_room,
         )
     };
-    line.push_span(Span::styled(status, Style::new().fg(frame.status.color())));
 
-    if recipient.is_some() || render_metrics || show_thinking {
-        line.push_span(" ".repeat(phase_width - line.width()));
+    line.push_span(mark);
+    if !status.is_empty() {
+        line.push_span(" ");
+        line.push_span(Span::styled(status, Style::new().fg(frame.status.color())));
     }
-    let recipient_hit = recipient.map(|name| {
-        let name = single_line(name);
-        let suffix = " ▾";
-        let long_prefix = "Send to ";
-        let prefix = if long_prefix.len() + name.width() + suffix.width() <= recipient_room {
-            long_prefix
-        } else {
-            "To "
-        };
-        let name = shorten_middle(&name, recipient_room - prefix.len() - suffix.width());
-        let label = format!("{prefix}{name}{suffix}");
-        let start = phase_width + gap;
-        let end = start + label.width();
-        line.push_span(FIELD_GAP);
-        line.push_span(Span::styled(
-            label,
-            emphasis(if app.is_subagent() { MODEL } else { ACCENT }),
-        ));
-        if render_metrics || show_thinking {
-            line.push_span(" ".repeat(start + recipient_room - end));
-        }
-        start..end
-    });
-
+    let activity_width = left_width - thinking_width;
+    let mut phase_elapsed = frame.phase_elapsed;
     if render_metrics {
         let tokens = match frame.status {
             ObservedActivity::Agent(_) | ObservedActivity::PreparingFile => {
@@ -608,28 +596,18 @@ pub(super) fn render_heading(
                 .elapsed
                 .filter(|_| frame.status.clock_runs())
                 .map_or_else(String::new, |seconds| {
-                    format!("Turn {}", format_elapsed(Duration::from_secs(seconds)))
+                    ui().shell_turn_elapsed(format_elapsed(Duration::from_secs(seconds)))
                 }),
         };
         let metric = shorten(&metric, METER_SLOT);
-        if !metric.is_empty() || show_thinking {
-            let padding = if show_thinking {
-                METER_SLOT - metric.width()
-            } else {
-                0
-            };
-            line.push_span(FIELD_GAP);
-            line.push_span(Span::styled(metric, muted));
-            line.push_span(" ".repeat(padding));
+        if !metric.is_empty() && line.width() + 3 + metric.width() <= activity_width {
+            line.push_span(Span::styled(format!(" · {metric}"), muted));
+            // Keep a single clock when the Turn duration is already visible.
+            if tokens.is_none() {
+                phase_elapsed = None;
+            }
         }
     }
-
-    if show_thinking {
-        line.push_span(FIELD_GAP);
-        line.push_span(Span::styled(key, Style::new().fg(SURFACE_TEXT)));
-        line.push_span(Span::styled(action, muted));
-    }
-
     if let Some(jobs) = app
         .pane()
         .snapshot
@@ -639,9 +617,9 @@ pub(super) fn render_heading(
     {
         let label = if jobs == 1 { "job" } else { "jobs" };
         let summary = format!(" · {jobs} {label}");
-        if left_width.saturating_sub(line.width()) >= summary.width() {
+        if activity_width.saturating_sub(line.width()) >= summary.width() {
             line.push_span(Span::styled(summary, muted));
-            if left_width.saturating_sub(line.width()) >= " · /jobs".width() {
+            if activity_width.saturating_sub(line.width()) >= " · /jobs".width() {
                 line.push_span(Span::styled(" · /jobs", muted));
             }
         }
@@ -655,18 +633,23 @@ pub(super) fn render_heading(
         let count = app.pane().parallel_tools();
         if count != 0 {
             let tools = format!("↳{}", count.min(999));
-            if left_width.saturating_sub(line.width()) >= gap + tools.width() {
+            if activity_width.saturating_sub(line.width()) >= gap + tools.width() {
                 line.push_span(FIELD_GAP);
                 line.push_span(Span::styled(tools, Style::new().fg(crate::theme::USAGE)));
             }
         }
     }
-    if let Some(seconds) = frame.phase_elapsed {
+    if let Some(seconds) = phase_elapsed.filter(|seconds| *seconds > 0) {
         let duration = format_elapsed(Duration::from_secs(seconds));
-        if left_width.saturating_sub(line.width()) >= gap + duration.width() {
+        if activity_width.saturating_sub(line.width()) >= gap + duration.width() {
             line.push_span(FIELD_GAP);
             line.push_span(Span::styled(duration, muted));
         }
+    }
+    if show_thinking {
+        line.push_span(" ".repeat(activity_width - line.width() + gap));
+        line.push_span(Span::styled(key, Style::new().fg(SURFACE_TEXT)));
+        line.push_span(Span::styled(action, muted));
     }
     if let Some(feedback) = feedback {
         line.push_span(" ".repeat(width - line.width() - feedback.width()));

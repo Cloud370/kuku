@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::HashMap;
 
 use kuku::adapter::{
@@ -22,20 +23,20 @@ fn check_label(probe: &Probe) -> String {
         Probe::ApiType { candidates, .. } if candidates.len() == 1 => {
             protocol_label(candidates[0]).into()
         }
-        Probe::ApiType { .. } => "API type".into(),
-        Probe::Quotes { .. } => "Route pricing".into(),
+        Probe::ApiType { .. } => ui().setup_api_type().into(),
+        Probe::Quotes { .. } => ui().setup_pricing().into(),
         Probe::Thinking { check, .. } => match check {
-            ReasoningCheck::Discover => "Find thinking values".into(),
-            ReasoningCheck::Level(level) => format!("Thinking {level}"),
+            ReasoningCheck::Discover => ui().setup_find_efforts().into(),
+            ReasoningCheck::Level(level) => ui().setup_thinking_level(level.to_string()),
         },
         Probe::Trial { check, .. } => match check {
             ModelTrial::Text {
                 effort: Some(effort),
                 ..
-            } => format!("Text · {effort}"),
-            ModelTrial::Text { .. } => "Text reply".into(),
-            ModelTrial::ImageInput { .. } => "Image input".into(),
-            ModelTrial::Tools { .. } => "Tools".into(),
+            } => ui().setup_text_test(effort.to_string()),
+            ModelTrial::Text { .. } => ui().setup_reply().into(),
+            ModelTrial::ImageInput { .. } => ui().action_image().into(),
+            ModelTrial::Tools { .. } => ui().setup_tools_test().into(),
         },
     }
 }
@@ -50,7 +51,7 @@ fn label_for(probe: &Probe) -> String {
 
 pub(super) fn display_url(value: &str) -> String {
     url::Url::parse(value).map_or_else(
-        |_| "invalid endpoint".into(),
+        |_| ui().setup_invalid_address().into(),
         |mut url| {
             let _ = url.set_username("");
             let _ = url.set_password(None);
@@ -79,7 +80,7 @@ pub(super) fn render(
         }
         if let Some(models) = &request.cached_models {
             if !matches!(request.progress, ProbeProgress::Finished(_, Ok(_))) {
-                detail = format!("{} cached models · {detail}", models.len());
+                detail = ui().setup_cached(models.len(), detail.to_string());
             }
         }
         line(
@@ -107,7 +108,7 @@ fn render_heading(
             frame,
             area,
             row,
-            &format!("Proxy · {}", display_url(url)),
+            &ui().setup_proxy_name(display_url(url)),
             MUTED,
         );
     }
@@ -126,7 +127,7 @@ pub(super) fn render_test_table(
     } else {
         progress(batch)
     };
-    render_heading(frame, area, row, "Model tests", proxy, &summary);
+    render_heading(frame, area, row, ui().setup_tests(), proxy, &summary);
     *row += 1;
     let rows = group_by_model(batch);
     let visible = visible_tests(&rows, scroll, area.height.saturating_sub(*row + 3));
@@ -146,7 +147,7 @@ pub(super) fn render_test_table(
         .skip(visible.start)
         .take(visible.len())
     {
-        let model = request.probe.model().unwrap_or("Connection");
+        let model = request.probe.model().unwrap_or(ui().setup_connection());
         if previous != Some(model) {
             line(
                 frame,
@@ -192,8 +193,8 @@ pub(super) fn render_test_table(
         line(frame, detail_area, row, &detail, color);
         if let Some((expected, observed)) = image_mismatch(request) {
             for note in [
-                format!("    Expected {}", expected.join(", ")),
-                format!("    Got {}", observed.join(", ")),
+                format!("    {}", ui().setup_expected(expected.join(", "))),
+                format!("    {}", ui().setup_got(observed.join(", "))),
             ] {
                 line(frame, area, row, &note, MUTED);
             }
@@ -270,7 +271,7 @@ pub(super) fn progress(batch: &ProbeBatch) -> String {
         .selected_rows()
         .filter(|row| finished(&row.progress))
         .count();
-    format!("{completed}/{} finished", batch.selected_rows().count())
+    ui().setup_finished(completed.to_string(), batch.selected_rows().count())
 }
 
 fn activity_counts(batch: &ProbeBatch) -> [usize; 4] {
@@ -290,7 +291,12 @@ fn activity_counts(batch: &ProbeBatch) -> [usize; 4] {
 
 fn activity_summary(batch: &ProbeBatch) -> String {
     let [done, running, queued, waiting] = activity_counts(batch);
-    format!("{done:>2} done  {running:>2} running  {queued:>2} queued  {waiting:>2} waiting")
+    ui().setup_queue(
+        format!("{done:>2}"),
+        format!("{running:>2}"),
+        format!("{queued:>2}"),
+        format!("{waiting:>2}"),
+    )
 }
 
 pub(super) fn review_status(batch: &ProbeBatch) -> String {
@@ -318,7 +324,7 @@ pub(super) fn review_detail_hint(batch: &ProbeBatch) -> Option<&'static str> {
     if reasons.next().is_none() {
         Some(reason)
     } else {
-        Some("See test details")
+        Some(ui().setup_details())
     }
 }
 
@@ -350,21 +356,21 @@ pub(super) fn timed_out(progress: &ProbeProgress) -> bool {
 
 fn review_reason(row: &ProbeRow) -> Option<&'static str> {
     match &row.progress {
-        progress if timed_out(progress) => Some("Timed out"),
+        progress if timed_out(progress) => Some(ui().setup_timeout()),
         ProbeProgress::Finished(_, Ok(ProbeResult::Trial(trial)))
             if trial.image_match == Some(false) =>
         {
-            Some("Image unverified")
+            Some(ui().setup_image_unverified())
         }
         ProbeProgress::Finished(_, Ok(ProbeResult::Trial(trial))) if !trial.text_returned => {
-            Some("No text reply")
+            Some(ui().setup_no_text())
         }
         ProbeProgress::Finished(_, Ok(ProbeResult::ApiType(evidence)))
             if !evidence.trial.text_returned =>
         {
-            Some("No text reply")
+            Some(ui().setup_no_text())
         }
-        ProbeProgress::Finished(_, Err(_)) => Some("Request failed"),
+        ProbeProgress::Finished(_, Err(_)) => Some(ui().setup_request_failed()),
         _ => None,
     }
 }
@@ -410,19 +416,19 @@ pub(super) fn cost_summary(batch: &ProbeBatch) -> Option<String> {
     }
     let mut parts = Vec::new();
     if let Some(amount) = reported {
-        parts.push(format!("${amount:.7} reported"));
+        parts.push(ui().setup_reported_price(format!("{amount:.7}")));
     }
     if let Some(amount) = estimated {
-        parts.push(format!("${amount:.7} estimated"));
+        parts.push(ui().setup_estimated_price(format!("{amount:.7}")));
     }
     if unknown > 0 {
         parts.push(if parts.is_empty() {
-            "Unknown".into()
+            ui().setup_unknown().into()
         } else {
-            format!("{unknown} unknown")
+            ui().setup_unknown_count(unknown.to_string())
         });
     }
-    (!parts.is_empty()).then(|| format!("Cost · {}", parts.join(" · ")))
+    (!parts.is_empty()).then(|| ui().setup_cost(parts.join(" · ")))
 }
 
 pub(super) fn seconds_until(until: std::time::Instant) -> u64 {
@@ -437,37 +443,41 @@ fn probe_detail(
     progress: &ProbeProgress,
 ) -> (&'static str, String, ratatui::style::Color) {
     match progress {
-        progress if timed_out(progress) => ("!", "Timed out".into(), WARNING),
-        ProbeProgress::Queued => ("·", "Queued".into(), MUTED),
+        progress if timed_out(progress) => ("!", ui().setup_timeout().into(), WARNING),
+        ProbeProgress::Queued => ("·", ui().setup_queued().into(), MUTED),
         ProbeProgress::Waiting(started) => (
             "…",
-            format!("Testing · {:.1}s", started.elapsed().as_secs_f64()),
+            ui().setup_testing_time_detail(format!("{:.1}", started.elapsed().as_secs_f64())),
             ACCENT,
         ),
         ProbeProgress::RetryWaiting { until, sent } => {
-            let verb = if *sent { "Retry" } else { "Start" };
+            let verb = if *sent {
+                ui().setup_retry()
+            } else {
+                ui().setup_start()
+            };
             (
                 "…",
-                format!("{verb} in {}s", seconds_until(*until)),
+                ui().setup_start_in(verb.to_string(), seconds_until(*until)),
                 WARNING,
             )
         }
         ProbeProgress::Canceled { sent } => (
             "–",
             if *sent {
-                "Stopped · request may have been sent"
+                ui().setup_stopped_probe()
             } else {
-                "Canceled before sending"
+                ui().setup_cancelled()
             }
             .into(),
             MUTED,
         ),
         ProbeProgress::Finished(_, result) => match result {
             Ok(ProbeResult::Catalog(models)) if models.is_empty() => {
-                ("!", "The provider returned no models".into(), WARNING)
+                ("!", ui().setup_no_models().into(), WARNING)
             }
             Ok(ProbeResult::Catalog(models)) => {
-                ("✓", format!("Found {} models", models.len()), SUCCESS)
+                ("✓", ui().setup_found_models(models.len()), SUCCESS)
             }
             Ok(ProbeResult::ApiType(evidence)) => {
                 let api = protocol_label(evidence.format);
@@ -475,9 +485,9 @@ fn probe_detail(
                     ("✓", api.into(), SUCCESS)
                 } else {
                     let status = if evidence.trial.observed_reasoning {
-                        "thinking only"
+                        ui().setup_thinking_only()
                     } else {
-                        "no text"
+                        ui().setup_empty_reply()
                     };
                     ("!", format!("{api} · {status}"), WARNING)
                 }
@@ -488,23 +498,23 @@ fn probe_detail(
                 } => {
                     let count = values.len();
                     let detail = if *declared {
-                        format!("API listed {count} values")
+                        ui().setup_api_count(count)
                     } else {
-                        format!("{count} common values")
+                        ui().setup_common_count(count)
                     };
                     ("✓", detail, SUCCESS)
                 }
                 ReasoningCheckResult::Accepted(trial) => {
                     let detail = if let Some(reported) = &trial.reported_effort {
-                        format!("Usable · Reported {}", crate::text::single_line(reported))
+                        ui().setup_reported(crate::text::single_line(reported))
                     } else if trial.observed_reasoning {
-                        "Usable · Thinking seen".into()
+                        ui().setup_reasoned().into()
                     } else {
-                        "Usable".into()
+                        ui().setup_usable().into()
                     };
                     ("✓", detail, SUCCESS)
                 }
-                ReasoningCheckResult::Rejected(_) => ("–", "Rejected".into(), WARNING),
+                ReasoningCheckResult::Rejected(_) => ("–", ui().probe_rejected().into(), WARNING),
             },
             Ok(ProbeResult::Quotes(quotes)) => {
                 let example = match probe {
@@ -522,61 +532,61 @@ fn probe_detail(
                 match example {
                     Some(quote) => {
                         let pricing = quote.rates.input.zip(quote.rates.output).map_or_else(
-                            || "rates unknown".into(),
-                            |(input, output)| format!("${input}/${output} per 1M in/out"),
+                            || ui().setup_no_rate().into(),
+                            |(input, output)| {
+                                ui().setup_per_million(input.to_string(), output.to_string())
+                            },
                         );
                         (
                             "✓",
-                            format!("{} · {pricing} · {} routes", quote.tag, quotes.len()),
+                            ui().setup_routes_price(
+                                quote.tag.as_str(),
+                                pricing.as_str(),
+                                quotes.len(),
+                            ),
                             SUCCESS,
                         )
                     }
-                    None => (
-                        "✓",
-                        format!("{} routes · route unknown", quotes.len()),
-                        SUCCESS,
-                    ),
+                    None => ("✓", ui().setup_routes(quotes.len()), SUCCESS),
                 }
             }
             Ok(ProbeResult::Trial(trial)) => {
                 if let Some(verified) = trial.tool_round_trip {
                     return if verified {
-                        ("✓", "Tool call and reply verified".into(), SUCCESS)
+                        ("✓", ui().setup_verified_tool().into(), SUCCESS)
                     } else {
-                        ("!", "Tools not verified".into(), WARNING)
+                        ("!", ui().setup_unverified_tool().into(), WARNING)
                     };
                 }
                 let detail = match trial.image_match {
-                    Some(true) => "Verified".into(),
+                    Some(true) => ui().setup_verified().into(),
                     Some(false) => {
                         let reason = if trial.stop_reason == Some(ModelStopReason::Length) {
-                            "output limit"
+                            ui().setup_limit()
                         } else if !trial.text_returned && trial.observed_reasoning {
-                            "thinking only"
+                            ui().setup_thinking_only()
                         } else if !trial.text_returned {
-                            "no answer"
+                            ui().setup_empty()
                         } else if trial.observed_colors.is_empty() {
-                            "no color names"
+                            ui().setup_no_colors()
                         } else {
-                            "colors differ"
+                            ui().setup_colors()
                         };
-                        format!("Not verified · {reason}")
+                        ui().setup_not_verified(reason)
                     }
                     None if !trial.text_returned
                         && trial.stop_reason == Some(ModelStopReason::Length) =>
                     {
-                        "Hit output limit".into()
+                        ui().setup_hit_limit().into()
                     }
                     None if !trial.text_returned && trial.observed_reasoning => {
-                        "Thinking only · no answer".into()
+                        ui().setup_thought_only().into()
                     }
-                    None if !trial.text_returned => "No answer".into(),
+                    None if !trial.text_returned => ui().setup_no_answer().into(),
                     None => match &trial.reported_effort {
-                        Some(effort) => format!("Thinking level · {effort}"),
-                        None if trial.observed_reasoning => {
-                            "Thinking seen · level not reported".into()
-                        }
-                        None => "Received".into(),
+                        Some(effort) => ui().setup_level(effort),
+                        None if trial.observed_reasoning => ui().setup_no_level().into(),
+                        None => ui().setup_received().into(),
                     },
                 };
                 let detail = match probe {
@@ -595,13 +605,8 @@ fn probe_detail(
                             .as_ref()
                             .and_then(|report| report.service_tier.as_deref())
                             .map_or_else(
-                                || "Speed unreported".into(),
-                                |tier| {
-                                    format!(
-                                        "{} reported",
-                                        crate::text::service_tier_label(Some(tier))
-                                    )
-                                },
+                                || ui().setup_no_speed().into(),
+                                |tier| ui().setup_time(crate::text::service_tier_label(Some(tier))),
                             );
                         format!("{speed} · {detail}")
                     }
@@ -615,10 +620,10 @@ fn probe_detail(
             }
             Err(error) if matches!(probe, Probe::Thinking { .. }) => (
                 "!",
-                format!(
-                    "Unknown · {}",
-                    crate::text::shorten_middle(&crate::text::single_line(&error.to_string()), 18)
-                ),
+                ui().setup_no_data(crate::text::shorten_middle(
+                    &crate::text::single_line(&error.to_string()),
+                    18,
+                )),
                 WARNING,
             ),
             Err(error) => ("!", crate::text::single_line(&error.to_string()), WARNING),

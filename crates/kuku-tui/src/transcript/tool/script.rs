@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -30,7 +31,7 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub(super) struct ScriptPreview {
-    facts: WorkspaceScriptFacts,
+    pub(super) facts: WorkspaceScriptFacts,
     read_only: bool,
 }
 
@@ -51,9 +52,9 @@ impl ScriptPreview {
             || self.facts.not_dispatched > 0
             || self.facts.actions.iter().any(|action| !completed(action));
         if incomplete && self.facts.actions.iter().any(completed) {
-            Some(("partial", WARNING))
+            Some((ui().tool_partial(), WARNING))
         } else if incomplete && status == "ok" {
-            Some(("host action incomplete", WARNING))
+            Some((ui().tool_incomplete(), WARNING))
         } else {
             None
         }
@@ -95,11 +96,11 @@ impl ScriptPreview {
         if total == 0 {
             return String::new();
         }
-        let actions = format!("{complete}/{total} host actions completed");
+        let actions = ui().tool_host_done(complete.to_string(), total.to_string());
         match changes {
             0 => actions,
-            1 => format!("{actions} · 1 file change"),
-            _ => format!("{actions} · {changes} file changes"),
+            1 => ui().tool_one_change(actions.to_string()),
+            _ => ui().tool_many_changes(actions.to_string(), changes.to_string()),
         }
     }
 
@@ -150,7 +151,7 @@ impl ScriptPreview {
         lines.extend(self.notes(status));
         lines.extend(self.action_details().map(|line| line.to_string()));
         if self.facts.output_ref.is_some() {
-            lines.push("JSON saved".to_owned());
+            lines.push(ui().tool_json_saved().to_owned());
         }
         lines.join("\n")
     }
@@ -203,14 +204,14 @@ impl ScriptPreview {
             .collect::<Vec<_>>();
         if let Some(output) = &self.facts.output_ref {
             outputs.push(ToolView {
-                name: "Script return".into(),
-                summary: format!("Saved JSON · {} bytes", output.bytes),
+                name: ui().tool_return().into(),
+                summary: ui().tool_saved_size(output.bytes),
                 output_id: Some(output.id.clone()),
                 ..ToolView::default()
             });
         } else if let Some(value) = self.pretty_value() {
             outputs.push(ToolView {
-                name: "Script return".into(),
+                name: ui().tool_return().into(),
                 summary: "JSON".into(),
                 details: value,
                 format: OutputFormat::Json,
@@ -218,29 +219,34 @@ impl ScriptPreview {
                 ..ToolView::default()
             });
         }
+        if let Some(console) = &self.facts.console_output_ref {
+            outputs.push(ToolView {
+                name: "console.log".into(),
+                summary: ui().tool_saved_size(console.bytes),
+                output_id: Some(console.id.clone()),
+                ..ToolView::default()
+            });
+        }
         outputs
     }
 
-    fn notes(&self, status: &str) -> Vec<String> {
+    pub(super) fn notes(&self, status: &str) -> Vec<String> {
         let mut notes = Vec::new();
         if self.facts.timed_out {
-            notes.push("Script timed out".to_owned());
+            notes.push(ui().tool_script_timeout().to_owned());
         } else if status == "cancelled" {
-            notes.push("Script cancelled".to_owned());
+            notes.push(ui().tool_script_cancel().to_owned());
         }
         if self.facts.cleanup_incomplete {
-            notes.push("Cleanup incomplete · Some effects may be unknown".to_owned());
+            notes.push(ui().tool_script_cleanup().to_owned());
         }
         if self.facts.not_dispatched > 0 {
-            notes.push(format!(
-                "{} host actions stopped before dispatch",
-                self.facts.not_dispatched
-            ));
+            notes.push(ui().tool_not_dispatched(self.facts.not_dispatched));
         }
         notes
     }
 
-    fn pretty_value(&self) -> Option<String> {
+    pub(super) fn pretty_value(&self) -> Option<String> {
         (!self.facts.value.is_null()).then(|| {
             serde_json::to_string_pretty(&self.facts.value).expect("JSON value serializes")
         })
@@ -252,37 +258,21 @@ impl Tool {
         if self.script_source.is_empty() {
             return Vec::new();
         }
-        const INPUT_PREVIEW_ROWS: usize = 3;
-        let limit = if open == Some(ScriptDetail::Source) {
-            MAX_VISUAL_ROWS
-        } else {
-            INPUT_PREVIEW_ROWS
-        };
-        let end = self
-            .script_source
-            .split_inclusive('\n')
-            .take(limit + 1)
-            .map(str::len)
-            .sum();
-        let columns = Row::detail_width(width);
-        let lines = file_source(&self.script_source[..end], "javascript");
         let content = if open == Some(ScriptDetail::Source) {
-            render_rows(lines, columns, limit, 0).collect()
+            render_rows(
+                file_source(&self.script_source, "javascript"),
+                Row::detail_width(width),
+                MAX_VISUAL_ROWS,
+                0,
+            )
+            .collect()
         } else {
-            let mut lines = lines.into_iter();
-            let mut preview = lines
-                .by_ref()
-                .take(limit)
-                .map(|line| Row::plain(Row::fit(line, columns)))
-                .collect::<Vec<_>>();
-            if lines.next().is_some() {
-                preview.push(Row::caption("…", "", MUTED, columns));
-            }
-            preview
+            Vec::new()
         };
-        let language = Line::styled("JavaScript", TranscriptTone::Type.style());
+        let language = Line::styled("JavaScript", TranscriptTone::Label.style());
         script_section(
             ScriptDetail::Source,
+            open == Some(ScriptDetail::Source),
             language,
             content,
             Some(self.script_source_lines),
@@ -305,7 +295,7 @@ impl Tool {
         if action.tool == WorkspaceScriptOperation::RunCommand {
             Some(("command", &action.summary))
         } else {
-            Some(("file change", action.result["path"].as_str()?))
+            Some((ui().details_change(), action.result["path"].as_str()?))
         }
     }
 
@@ -329,7 +319,7 @@ impl Tool {
         inline_output: Option<&InlineOutput>,
     ) -> Vec<Row> {
         let mut rows = vec![Row::activity_title(
-            "Script",
+            ui().tool_script(),
             tool_operation_color("run_js"),
             &single_line(&self.request_title),
             width,
@@ -342,7 +332,7 @@ impl Tool {
             if count > 1 {
                 let (mut status, _) = self.status_line();
                 status
-                    .extend(Row::metric(" ×", count.to_string(), "", TranscriptTone::Value).spans);
+                    .extend(Row::metric(" ×", count.to_string(), "", TranscriptTone::Label).spans);
                 body.extend(Row::styled_status(
                     &single_line(self.activity_diagnostic()),
                     status,
@@ -353,7 +343,7 @@ impl Tool {
         }
         if inspect {
             body.extend(Row::styled_status(
-                "Status",
+                ui().tool_status(),
                 self.status_line().0,
                 MUTED,
                 columns,
@@ -390,7 +380,7 @@ impl Tool {
         if !inspect && body.is_empty() {
             body = self.compact_script_rows(columns);
         }
-        rows.extend(body.into_iter().map(|row| row.with_detail_rule(width)));
+        rows.extend(body.into_iter().map(|row| row.indented(body_inset(width))));
         finish_card(rows)
     }
 
@@ -407,14 +397,15 @@ impl Tool {
                     Row::metric(
                         " · ",
                         format!("{complete}/{total}"),
-                        " actions completed",
-                        TranscriptTone::Value,
+                        format!(" {}", ui().tool_actions_completed()),
+                        TranscriptTone::Label,
                     )
                     .spans,
                 );
             }
         }
-        let mut rows = vec![Row::caption("Status", "", MUTED, width).with_summary(status, width)];
+        let mut rows =
+            vec![Row::caption(ui().tool_status(), "", MUTED, width).with_summary(status, width)];
         if let Some(script) = script {
             let actions = &script.facts.actions;
             if let Some(action) = actions
@@ -434,12 +425,17 @@ impl Tool {
                 }
             }
             let output = if script.facts.output_ref.is_some() {
-                Some(Line::styled("Saved JSON", TranscriptTone::Type.style()))
+                Some(Line::styled(
+                    ui().tool_saved(),
+                    TranscriptTone::Label.style(),
+                ))
             } else {
                 (!script.facts.value.is_null()).then(|| value_summary(&script.facts.value))
             };
             if let Some(output) = output {
-                rows.push(Row::caption("Output", "", MUTED, width).with_summary(output, width));
+                rows.push(
+                    Row::caption(ui().setup_output(), "", MUTED, width).with_summary(output, width),
+                );
             }
         }
         if rows.len() == 1 {
@@ -451,10 +447,16 @@ impl Tool {
                 let summary = Row::metric(
                     "JavaScript · ",
                     lines.to_string(),
-                    if lines == 1 { " line" } else { " lines" },
-                    TranscriptTone::Value,
+                    if lines == 1 {
+                        format!(" {}", ui().shell_line())
+                    } else {
+                        format!(" {}", ui().shell_lines())
+                    },
+                    TranscriptTone::Label,
                 );
-                rows.push(Row::caption("Input", "", MUTED, width).with_summary(summary, width));
+                rows.push(
+                    Row::caption(ui().setup_input(), "", MUTED, width).with_summary(summary, width),
+                );
             }
         }
         rows
@@ -471,7 +473,7 @@ impl Tool {
         let open_action = open.and_then(ScriptDetail::action);
         let mut rows = Vec::new();
         for note in script.notes(status) {
-            rows.extend(render_preview(&note, WARNING, width, 1, 0));
+            rows.extend(render_preview(&note, SURFACE_TEXT, width, 1, 0));
         }
         if status != "ok" {
             let reason = self
@@ -481,30 +483,37 @@ impl Tool {
                     !line.trim().is_empty() && !line.starts_with("Host action results observed:")
                 })
                 .unwrap_or_else(|| self.summary());
-            rows.extend(render_preview(reason, WARNING, width, MAX_WARNING_ROWS, 0));
+            rows.extend(render_preview(
+                reason,
+                SURFACE_TEXT,
+                width,
+                MAX_WARNING_ROWS,
+                0,
+            ));
         }
         rows.extend(self.script_source_rows(width, open));
         let (complete, total) = script.action_counts();
         if total != 0 {
-            let mut heading = Line::styled("Actions", TranscriptTone::Text.emphasized());
+            let mut heading =
+                Line::styled(ui().welcome_actions(), TranscriptTone::Text.emphasized());
             heading.extend(
                 Row::metric(
                     " · ",
                     format!("{complete}/{total}"),
-                    " completed",
-                    TranscriptTone::Value,
+                    format!(" {}", ui().tool_completed()),
+                    TranscriptTone::Label,
                 )
                 .spans,
             );
             let changes = script.file_change_count();
             if changes > 0 {
                 let unit = if changes == 1 {
-                    " file change"
+                    format!(" {}", ui().tool_change_one())
                 } else {
-                    " file changes"
+                    format!(" {}", ui().tool_change_many())
                 };
                 heading.extend(
-                    Row::metric(" · ", changes.to_string(), unit, TranscriptTone::Value).spans,
+                    Row::metric(" · ", changes.to_string(), unit, TranscriptTone::Label).spans,
                 );
             }
             rows.push(Row::plain(Row::fit(heading, width)));
@@ -532,10 +541,17 @@ impl Tool {
                         .filter(|output| output.target == OutputTarget::ScriptAction(index)),
                 ));
             }
-            rows.extend(actions.into_iter().map(|row| row.with_detail_rule(width)));
+            rows.extend(
+                actions
+                    .into_iter()
+                    .map(|row| row.indented(body_inset(width))),
+            );
         }
         rows.extend(script.return_rows(width, open == Some(ScriptDetail::Return)));
-        if script.facts.output_ref.is_some() || script.facts.actions.iter().any(has_output) {
+        if script.facts.output_ref.is_some()
+            || script.facts.console_output_ref.is_some()
+            || script.facts.actions.iter().any(has_output)
+        {
             rows.push(Row::open_output(OutputTarget::Script, width));
         }
         rows
@@ -561,6 +577,7 @@ impl ScriptPreview {
         };
         script_section(
             ScriptDetail::Return,
+            open,
             value_summary(value),
             content,
             count,
@@ -571,18 +588,28 @@ impl ScriptPreview {
 
 fn script_section(
     detail: ScriptDetail,
+    open: bool,
     summary: Line<'static>,
     content: Vec<Row>,
     lines: Option<usize>,
     width: usize,
 ) -> Vec<Row> {
-    let mut heading = Row::linked_label(detail.label(), width).with_summary(summary, width);
+    let marker = if open { "▾" } else { "▸" };
+    let mut heading = Row::plain(Line::styled(
+        crate::text::shorten(&format!("{marker} {}", detail.label()), width),
+        TranscriptTone::Label.style(),
+    ))
+    .with_summary(summary, width);
     if let Some(lines) = lines {
         append_line_count(&mut heading.line, width, lines);
     }
     heading.script_detail = Some(detail);
     std::iter::once(heading)
-        .chain(content.into_iter().map(|row| row.with_detail_rule(width)))
+        .chain(
+            content
+                .into_iter()
+                .map(|row| row.indented(2 * body_inset(width))),
+        )
         .collect()
 }
 
@@ -600,19 +627,19 @@ fn return_preview(value: &Value, width: usize) -> Vec<Row> {
             } else {
                 single_line(key)
             };
-            Row::caption(&name, "", TranscriptTone::Field.color(), width)
+            Row::caption(&name, "", TranscriptTone::Text.color(), width)
                 .with_summary(value_summary(value), width)
         })
         .collect::<Vec<_>>();
     if fields.len() > FIELDS {
         let count = fields.len() - FIELDS;
         let remaining = if count == 1 {
-            " more field"
+            format!(" {}", ui().tool_more_field())
         } else {
-            " more fields"
+            format!(" {}", ui().tool_more_fields())
         };
         rows.push(Row::plain(Row::fit(
-            Row::metric("", count.to_string(), remaining, TranscriptTone::Value),
+            Row::metric("", count.to_string(), remaining, TranscriptTone::Label),
             width,
         )));
     }
@@ -622,32 +649,50 @@ fn return_preview(value: &Value, width: usize) -> Vec<Row> {
 fn value_summary(value: &Value) -> Line<'static> {
     let count = |label, count: usize, singular, plural| {
         let unit = if count == 1 { singular } else { plural };
-        Row::metric(label, count.to_string(), unit, TranscriptTone::Value)
+        Row::metric(label, count.to_string(), unit, TranscriptTone::Label)
     };
-    let kind = TranscriptTone::Type.style();
+    let kind = TranscriptTone::Label.style();
     match value {
-        Value::Object(fields) => count("", fields.len(), " field", " fields"),
-        Value::Array(items) => count("", items.len(), " item", " items"),
-        Value::String(text) if text.is_empty() => Line::styled("Empty text", kind),
+        Value::Object(fields) => count(
+            "",
+            fields.len(),
+            format!(" {}", ui().tool_field()),
+            format!(" {}", ui().tool_fields()),
+        ),
+        Value::Array(items) => count(
+            "",
+            items.len(),
+            format!(" {}", ui().tool_item()),
+            format!(" {}", ui().tool_items()),
+        ),
+        Value::String(text) if text.is_empty() => Line::styled(ui().tool_empty_text(), kind),
         Value::String(text) => {
-            let mut line = Line::styled("Text", kind);
-            line.extend(count(" · ", text.lines().count(), " line", " lines").spans);
+            let mut line = Line::styled(ui().setup_text(), kind);
+            line.extend(
+                count(
+                    " · ",
+                    text.lines().count(),
+                    format!(" {}", ui().shell_line()),
+                    format!(" {}", ui().shell_lines()),
+                )
+                .spans,
+            );
             line
         }
         Value::Null => Line::styled("null", kind),
-        Value::Bool(flag) => Line::styled(flag.to_string(), TranscriptTone::Value.style()),
-        Value::Number(number) => Line::styled(number.to_string(), TranscriptTone::Value.style()),
+        Value::Bool(flag) => Line::styled(flag.to_string(), TranscriptTone::Label.style()),
+        Value::Number(number) => Line::styled(number.to_string(), TranscriptTone::Label.style()),
     }
 }
 
 fn action_change(action: &WorkspaceScriptActionFacts) -> Option<(&str, FileChange)> {
     let path = action.result["path"].as_str()?;
     let change = FileChange::from_result(&action.result, action.truncated)?;
-    (action.status == WorkspaceScriptActionStatus::Ok || change.unconfirmed)
+    (action.status == WorkspaceScriptActionStatus::Ok || change.unconfirmed())
         .then_some((path, change))
 }
 
-fn recorded_change(action: &WorkspaceScriptActionFacts) -> bool {
+pub(super) fn recorded_change(action: &WorkspaceScriptActionFacts) -> bool {
     matches!(
         action.tool,
         WorkspaceScriptOperation::EditFile
@@ -657,7 +702,7 @@ fn recorded_change(action: &WorkspaceScriptActionFacts) -> bool {
         || action.result["commit_state"] == "published_unconfirmed")
 }
 
-fn action_rows(
+pub(super) fn action_rows(
     index: usize,
     action: &WorkspaceScriptActionFacts,
     width: usize,
@@ -695,7 +740,7 @@ fn action_rows(
             let indent = body_inset(width);
             rows.push(
                 Row::caption(
-                    "Content preview unavailable",
+                    ui().tool_no_preview(),
                     "",
                     MUTED,
                     width.saturating_sub(usize::from(indent)),
@@ -716,7 +761,7 @@ fn command_action_heading(command: &CommandPreview, invocation: &str, width: usi
     let mut status = Line::from(Span::styled(state, tool_status(color)));
     status.extend(command.elapsed_metric().spans);
     Row::styled_status(
-        &format!("Run {invocation}"),
+        &ui().tool_run_invocation(invocation.to_string()),
         status,
         tool_operation_color("run_command"),
         width,
@@ -745,11 +790,7 @@ fn script_action_output(index: usize, action: &WorkspaceScriptActionFacts) -> Op
     };
     let command = CommandPreview::from_result(&action.result);
     let view = ToolView {
-        name: format!(
-            "Script action {} · {}",
-            index + 1,
-            tool_title(action.tool.name())
-        ),
+        name: ui().tool_script_action(index + 1, tool_title(action.tool.name())),
         summary: action_detail(action).to_string(),
         output_id: Some(output_id.to_owned()),
         output_range,
@@ -761,20 +802,9 @@ fn script_action_output(index: usize, action: &WorkspaceScriptActionFacts) -> Op
     })
 }
 
-fn file_change_view(action: &WorkspaceScriptActionFacts) -> Option<ToolView> {
+pub(super) fn file_change_view(action: &WorkspaceScriptActionFacts) -> Option<ToolView> {
     let (path, change) = action_change(action)?;
-    let summary = if change.unconfirmed {
-        format!("{} · Durability unconfirmed", change.stats())
-    } else {
-        change.stats()
-    };
-    Some(ToolView {
-        name: format!("{} {}", change.verb(), single_line(path)),
-        invocation: path.to_owned(),
-        summary,
-        format: OutputFormat::Change(change),
-        ..ToolView::default()
-    })
+    Some(change.view(path))
 }
 
 fn is_read_only(facts: &WorkspaceScriptFacts) -> bool {
@@ -825,7 +855,7 @@ fn completed(action: &WorkspaceScriptActionFacts) -> bool {
 }
 
 fn action_detail(action: &WorkspaceScriptActionFacts) -> Line<'static> {
-    let operation = Style::new().fg(tool_operation_color(action.tool.name()));
+    let operation = TranscriptTone::Text.style();
     let muted = TranscriptTone::Label.style();
     if action.tool == WorkspaceScriptOperation::ReadFile
         && action.status == WorkspaceScriptActionStatus::Ok
@@ -837,7 +867,7 @@ fn action_detail(action: &WorkspaceScriptActionFacts) -> Line<'static> {
             FileRead::from_result(&action.result, action.truncated),
         ) {
             let mut line = Line::from(vec![
-                Span::styled("Read ", operation),
+                Span::styled(format!("{} ", ui().history_read()), operation),
                 Span::raw(single_line(&capped(Some(path), MAX_DETAIL_BYTES))),
                 Span::styled(" · ", muted),
             ]);
@@ -852,7 +882,7 @@ fn action_detail(action: &WorkspaceScriptActionFacts) -> Line<'static> {
         if let (Some(path), Some(entries)) = (facts["path"].as_str(), facts["entry_count"].as_u64())
         {
             let mut line = Line::from(vec![
-                Span::styled("Find ", operation),
+                Span::styled(format!("{} ", ui().tool_find()), operation),
                 Span::styled(
                     single_line(&capped(Some(path), MAX_DETAIL_BYTES)),
                     TranscriptTone::Text.style(),
@@ -870,11 +900,15 @@ fn action_detail(action: &WorkspaceScriptActionFacts) -> Line<'static> {
                     muted,
                 ));
             }
-            let unit = if entries == 1 { " entry" } else { " entries" };
-            line.extend(Row::metric(" · ", entries.to_string(), unit, TranscriptTone::Value).spans);
+            let unit = if entries == 1 {
+                format!(" {}", ui().tool_entry())
+            } else {
+                format!(" {}", ui().tool_entries())
+            };
+            line.extend(Row::metric(" · ", entries.to_string(), unit, TranscriptTone::Label).spans);
             if action.truncated {
                 line.push_span(Span::styled(
-                    " · listing shortened",
+                    format!(" · {}", ui().tool_omitted()),
                     TranscriptTone::Warning.style(),
                 ));
             }
@@ -883,9 +917,9 @@ fn action_detail(action: &WorkspaceScriptActionFacts) -> Line<'static> {
     }
     if let Some(change) = changed_file(action) {
         let verb = match change.kind {
-            FileMutationKind::FileEdit => "Edited",
-            FileMutationKind::FileWrite => "Wrote",
-            FileMutationKind::FileRemove => "Removed",
+            FileMutationKind::FileEdit => ui().tool_edited(),
+            FileMutationKind::FileWrite => ui().tool_wrote(),
+            FileMutationKind::FileRemove => ui().tool_removed(),
         };
         let mut line = Line::from(vec![
             Span::styled(format!("{verb} "), operation),
@@ -894,7 +928,7 @@ fn action_detail(action: &WorkspaceScriptActionFacts) -> Line<'static> {
         if change.commit_state == FileCommitState::PublishedUnconfirmed {
             line.push_span(Span::styled(" · ", muted));
             line.push_span(Span::styled(
-                "durability unconfirmed",
+                ui().tool_unconfirmed(),
                 Style::new().fg(WARNING),
             ));
         }
@@ -931,24 +965,24 @@ fn action_detail(action: &WorkspaceScriptActionFacts) -> Line<'static> {
         Span::styled(state, tool_status(status_color)),
     ]);
     let truncation = if action.result["capture_complete"] == false {
-        Some("capture incomplete")
+        Some(ui().tool_capture())
     } else if action.truncated {
-        Some("evidence truncated")
+        Some(ui().tool_evidence())
     } else {
         None
     };
     if let Some(truncation) = truncation {
         line.push_span(Span::styled(" · ", muted));
-        line.push_span(Span::styled(truncation, Style::new().fg(WARNING)));
+        line.push_span(Span::styled(truncation, muted));
     }
     if !summary.is_empty() {
         line.push_span(Span::styled(" · ", muted));
-        line.push_span(Span::raw(summary));
+        line.push_span(Span::styled(summary, muted));
     }
     line
 }
 
-fn changed_file(action: &WorkspaceScriptActionFacts) -> Option<FileMutationFacts> {
+pub(super) fn changed_file(action: &WorkspaceScriptActionFacts) -> Option<FileMutationFacts> {
     if !matches!(
         action.result["kind"].as_str(),
         Some("file_edit" | "file_write" | "file_remove")
@@ -966,26 +1000,26 @@ fn command_state(termination: CommandTermination, result: &Value) -> Cow<'static
     match termination {
         CommandTermination::Exited => result["exit_code"]
             .as_i64()
-            .map(|code| format!("exit {code}"))
+            .map(|code| ui().tool_exit(code.to_string()))
             .or_else(|| {
                 result["signal"]
                     .as_i64()
-                    .map(|signal| format!("signal {signal}"))
+                    .map(|signal| ui().tool_signal(signal.to_string()))
             })
-            .map_or(Cow::Borrowed("exit status unavailable"), Cow::Owned),
-        CommandTermination::ProgramMissing => "program missing".into(),
-        CommandTermination::StartFailed => "could not start".into(),
-        CommandTermination::TimedOut => "timed out".into(),
+            .map_or(Cow::Borrowed(ui().tool_exit_missing()), Cow::Owned),
+        CommandTermination::ProgramMissing => ui().history_missing().into(),
+        CommandTermination::StartFailed => ui().history_start_failed().into(),
+        CommandTermination::TimedOut => ui().history_timeout().into(),
         CommandTermination::Cancelled => "cancelled".into(),
     }
 }
 
-fn status_label(status: WorkspaceScriptActionStatus) -> &'static str {
+pub(super) fn status_label(status: WorkspaceScriptActionStatus) -> &'static str {
     match status {
-        WorkspaceScriptActionStatus::Ok => "completed",
-        WorkspaceScriptActionStatus::Error => "error",
-        WorkspaceScriptActionStatus::Blocked => "blocked",
-        WorkspaceScriptActionStatus::Cancelled => "cancelled",
-        WorkspaceScriptActionStatus::Unknown => "effects unknown",
+        WorkspaceScriptActionStatus::Ok => ui().tool_step_done(),
+        WorkspaceScriptActionStatus::Error => ui().tool_error_state(),
+        WorkspaceScriptActionStatus::Blocked => ui().tool_blocked(),
+        WorkspaceScriptActionStatus::Cancelled => ui().tool_cancelled(),
+        WorkspaceScriptActionStatus::Unknown => ui().tool_effects(),
     }
 }

@@ -32,7 +32,7 @@ async fn history_restore_applies_only_the_approved_native_file_versions() {
 await tools.read_file({path:"overlap.txt"});
 const edited = await tools.edit_file({path:"overlap.txt",old_text:"native",new_text:"script"});
 const created = await tools.write_file({path:"script-only.txt",content:"script-only\n"});
-return [edited.status, created.status];
+return [edited.replacement_count, created.bytes_written];
 "#}),
             )],
             vec![],

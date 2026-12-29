@@ -8,11 +8,13 @@ use wreq::header::HeaderValue;
 use wreq::{Method, RequestBuilder, Response};
 
 use crate::local::{LocalError, LocalService};
+use crate::pending::{PendingStore, Submission};
 use crate::subscription::SubscriptionScope;
 use crate::{
     Acknowledgement, AgentConfig, AgentSummary, ApiError, Command, EventPage, HistoryDestinations,
-    HistoryPage, JobSnapshot, MessageDraft, ModelDefaultPlan, NamedValue, NamedValueSource,
-    OutputChunk, RewindGroupPage, ServiceStatus, SessionSummary, Snapshot, Subscription, Target,
+    HistoryPage, JobPage, JobSnapshot, MemoryDocuments, MessageDraft, ModelDefaultPlan, NamedValue,
+    NamedValueSource, OutputChunk, RewindGroupPage, ServiceStatus, SessionSummary, Snapshot,
+    Subscription, Target,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,6 +41,8 @@ pub enum Error {
         code: String,
         /// Diagnostic from the service.
         error_message: String,
+        /// Named, code-specific arguments. Never infer these from the diagnostic.
+        parameters: std::collections::BTreeMap<String, String>,
     },
     /// The endpoint returned an HTTP failure without a valid service error envelope.
     #[error("service returned HTTP {0} without a protocol error")]
@@ -101,6 +105,8 @@ pub struct Client {
     endpoint: Url,
     authorization: HeaderValue,
     http: wreq::Client,
+    pub(crate) channel: Option<std::sync::Arc<str>>,
+    pub(crate) pending: Option<std::sync::Arc<PendingStore>>,
 }
 
 impl Client {
@@ -138,6 +144,8 @@ impl Client {
             endpoint,
             authorization,
             http,
+            channel: None,
+            pending: None,
         })
     }
 
@@ -217,9 +225,23 @@ impl Client {
         Ok(response.workspace)
     }
 
+    // The TUI can archive the input itself after a successful HTTP exchange.
+    // Even a direct submission must verify any pending intent before sending.
+    async fn submission<'a>(&self, command: &'a Command) -> Result<Submission<&'a Command>, Error> {
+        if let Some(store) = &self.pending
+            && let Some(saved) = store.load(command).await?
+        {
+            return Ok(saved);
+        }
+        Ok(Submission::new(command, self.channel.as_deref()))
+    }
+
     /// Submit an immutable command and return its committed receipt.
+    /// A workspace connection checks its pending record first and preserves the
+    /// recorded channel. A different intent under the same ID fails locally.
     pub async fn submit(&self, command: &Command) -> Result<Acknowledgement, Error> {
-        self.submit_inner(command, false).await
+        let submission = self.submission(command).await?;
+        self.submit_inner(&submission, false).await
     }
 
     /// Look up a receipt without issuing or replaying a command.
@@ -239,7 +261,17 @@ impl Client {
     }
 
     /// Verify an existing receipt against the exact pending command, without initiating work.
+    /// A local pending conflict fails before contacting the service.
     pub async fn recover(&self, command: &Command) -> Result<Option<Acknowledgement>, Error> {
+        let submission = self.submission(command).await?;
+        self.recover_inner(&submission).await
+    }
+
+    pub(crate) async fn recover_inner(
+        &self,
+        submission: &Submission<&Command>,
+    ) -> Result<Option<Acknowledgement>, Error> {
+        let command = submission.command;
         if self
             .receipt(&command.target, &command.command_id)
             .await?
@@ -247,7 +279,10 @@ impl Client {
         {
             return Ok(None);
         }
-        optional(self.submit_inner(command, true).await, "receipt_not_found")
+        optional(
+            self.submit_inner(submission, true).await,
+            "receipt_not_found",
+        )
     }
 
     /// Get the selected Agent and its Session state at a common durable cursor.
@@ -278,6 +313,15 @@ impl Client {
         .await
     }
 
+    /// Read the selected Agent's current editable notes independently of its frozen snapshot.
+    pub async fn memory_documents(&self, target: &Target) -> Result<MemoryDocuments, Error> {
+        self.get(
+            ["sessions", &target.session_id, "memory"],
+            &TargetQuery::new(target),
+        )
+        .await
+    }
+
     /// List Agent states in an existing Session.
     pub async fn agents(
         &self,
@@ -297,19 +341,29 @@ impl Client {
         Ok(response.agents)
     }
 
-    /// List background Jobs owned by the selected Agent.
-    pub async fn jobs(&self, target: &Target) -> Result<Vec<JobSnapshot>, Error> {
-        #[derive(Deserialize)]
-        struct Jobs {
-            jobs: Vec<JobSnapshot>,
+    /// Browse Session Jobs as a host, optionally restricted to one owner.
+    pub async fn jobs(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        agent: Option<&str>,
+        before: Option<u64>,
+    ) -> Result<JobPage, Error> {
+        #[derive(Serialize)]
+        struct Query<'a> {
+            workspace: &'a Path,
+            agent: Option<&'a str>,
+            before: Option<u64>,
         }
-        let response: Jobs = self
-            .get(
-                ["sessions", &target.session_id, "jobs"],
-                &TargetQuery::new(target),
-            )
-            .await?;
-        Ok(response.jobs)
+        self.get(
+            ["sessions", session_id, "jobs"],
+            &Query {
+                workspace,
+                agent,
+                before,
+            },
+        )
+        .await
     }
 
     /// List unresolved approvals for every Agent in a Session.
@@ -340,12 +394,27 @@ impl Client {
     }
 
     /// Cancel one background Job and return the state observed after cleanup.
-    pub async fn cancel_job(&self, target: &Target, job_id: &str) -> Result<JobSnapshot, Error> {
+    pub async fn cancel_job(
+        &self,
+        target: &Target,
+        job_id: &str,
+        requester: crate::StopRequester,
+    ) -> Result<JobSnapshot, Error> {
         let request = self.request(
             Method::DELETE,
             ["sessions", &target.session_id, "jobs", job_id],
         );
-        self.json(request.query(&TargetQuery::new(target))).await
+        #[derive(Serialize)]
+        struct CancelQuery<'a> {
+            #[serde(flatten)]
+            target: TargetQuery<'a>,
+            requester: crate::StopRequester,
+        }
+        self.json(request.query(&CancelQuery {
+            target: TargetQuery::new(target),
+            requester,
+        }))
+        .await
     }
 
     /// List available Sessions, optionally filtered by workspace or text.
@@ -457,12 +526,14 @@ impl Client {
         &self,
         workspace: &Path,
         session_id: &str,
+        agent: Option<&str>,
         before: Option<u64>,
         limit: usize,
     ) -> Result<EventPage, Error> {
         #[derive(Serialize)]
         struct Query<'a> {
             workspace: &'a Path,
+            agent: Option<&'a str>,
             reverse: bool,
             before: Option<u64>,
             limit: usize,
@@ -471,6 +542,7 @@ impl Client {
             ["sessions", session_id, "events"],
             &Query {
                 workspace,
+                agent,
                 reverse: true,
                 before,
                 limit,
@@ -680,26 +752,12 @@ impl Client {
         offset: u64,
         max_bytes: usize,
     ) -> Result<OutputChunk, Error> {
-        self.search_output(target, output_id, offset, max_bytes, None)
-            .await
-    }
-
-    /// Scan a bounded byte range and optionally filter retained output by literal text.
-    pub async fn search_output(
-        &self,
-        target: &Target,
-        output_id: &str,
-        offset: u64,
-        max_bytes: usize,
-        search: Option<&str>,
-    ) -> Result<OutputChunk, Error> {
         #[derive(Serialize)]
         struct Query<'a> {
             workspace: &'a Path,
             agent: &'a str,
             offset: u64,
             max_bytes: usize,
-            search: Option<&'a str>,
         }
         #[derive(Deserialize)]
         struct Output {
@@ -713,7 +771,6 @@ impl Client {
                     agent: &target.agent,
                     offset,
                     max_bytes,
-                    search,
                 },
             )
             .await?;
@@ -841,16 +898,19 @@ impl Client {
             .header(wreq::header::AUTHORIZATION, self.authorization.clone())
     }
 
-    async fn submit_inner(
+    pub(crate) async fn submit_inner(
         &self,
-        command: &Command,
+        submission: &Submission<&Command>,
         replay_only: bool,
     ) -> Result<Acknowledgement, Error> {
+        let command = submission.command;
         #[derive(Serialize)]
         struct Envelope<'a> {
             #[serde(flatten)]
             target: TargetQuery<'a>,
             command_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            channel: Option<&'a str>,
             #[serde(flatten)]
             action: &'a crate::Action,
         }
@@ -887,6 +947,7 @@ impl Client {
             .json(request.json(&Envelope {
                 target: TargetQuery::new(&command.target),
                 command_id: &command.command_id,
+                channel: submission.channel.as_deref(),
                 action: &action,
             }))
             .await?;
@@ -960,6 +1021,7 @@ fn service_error(status: u16, error: ApiError) -> Error {
         status,
         code: error.code,
         error_message: error.message,
+        parameters: error.parameters,
     }
 }
 

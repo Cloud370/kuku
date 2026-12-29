@@ -626,9 +626,7 @@ fn tool_result(session: &Session, receipt: &Receipt, id: &str) -> Result<Measure
                     model_content,
                     structured,
                     ..
-                } if tool_call_id == id
-                    && conversation.as_deref() == Some(receipt.agent.as_str()) =>
-                {
+                } if tool_call_id == id && conversation == receipt.agent => {
                     if status != "ok" {
                         let detail: String = model_content.chars().take(240).collect();
                         return Err(format!(
@@ -702,7 +700,6 @@ fn count_output(
     let mut request = OutputRead {
         offset: 0,
         limit: OUTPUT_READ_BYTES,
-        search: None,
     };
     let mut analysis = Analysis {
         bytes: 0,
@@ -781,12 +778,17 @@ fn analysis_script(command: &Value) -> String {
         r#"
         const command = await tools.run_command({command});
         if (command.exit_code !== 0 || !command.capture_complete) throw new Error('Check replay was incomplete or failed');
-        let bytes = 0, failures = 0;
-        for await (const chunk of tools.output_chunks({{id: command.output_ref.id, limit: {OUTPUT_READ_BYTES}}})) {{
+        let bytes = 0, failures = 0, offset = 0;
+        while (true) {{
+            const chunk = await tools.read_output({{id: command.output_ref.id, offset, limit: {OUTPUT_READ_BYTES}}});
+            if (!chunk.complete || chunk.capture_truncated || chunk.cleanup_incomplete) throw new Error('Incomplete capture');
             for (const part of chunk.segments) {{
                 bytes += part.bytes;
                 failures += (part.text.match(/!/g) ?? []).length;
             }}
+            if (!chunk.has_more) break;
+            if (chunk.next_offset <= offset) throw new Error('Output read did not advance');
+            offset = chunk.next_offset;
         }}
         return {{bytes, failures}};
     "#

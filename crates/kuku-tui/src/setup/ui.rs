@@ -1,14 +1,15 @@
+use crate::i18n::ui;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 
 use crate::editor::Editor;
 use crate::terminal::AuthorizationLink;
 use crate::text::{shorten_middle, single_line};
-use crate::theme::{ACCENT, MUTED, SUCCESS, WARNING, compact_padding, emphasis, focused_row};
+use crate::theme::{ACCENT, MUTED, SUCCESS, WARNING, emphasis, focused_row};
 
 use super::config::Settings;
 use super::dashboard::TestOverview;
@@ -62,38 +63,90 @@ pub(super) fn handle_small_terminal_event(state: &mut SetupState, event: &Event)
     }
 }
 
+fn dialog(screen: Rect, step: SetupStep) -> (Rect, Rect) {
+    let (width, height) = match step {
+        SetupStep::Consent => (66, 13),
+        SetupStep::Connection => (74, 19),
+        SetupStep::Address
+        | SetupStep::Credential
+        | SetupStep::CredentialSource
+        | SetupStep::Network
+        | SetupStep::AddressKind
+        | SetupStep::ProxyAddress => (84, 18),
+        SetupStep::ManualConfig => (80, 15),
+        SetupStep::SubscriptionSignIn => (96, 34),
+        _ => (92, 28),
+    };
+    let available = |cells: u16, minimum: u16, preferred: u16| {
+        cells
+            .saturating_sub(4)
+            .max(minimum)
+            .min(cells)
+            .min(preferred)
+    };
+    let w = available(screen.width, MIN_WIDTH, width);
+    let h = available(screen.height, MIN_HEIGHT, height);
+    let outer = Rect::new(
+        screen.x + (screen.width - w) / 2,
+        screen.y + (screen.height - h) / 2,
+        w,
+        h,
+    );
+    let x = u16::from(w >= 60) + u16::from(w >= 64);
+    let pad = Padding::new(
+        x,
+        x,
+        u16::from(h >= 22 || h == 13),
+        u16::from(h >= 22 || h == 13),
+    );
+    let inner = Block::new().borders(Borders::ALL).padding(pad).inner(outer);
+    (outer, inner)
+}
+
 pub(super) fn render(
     frame: &mut Frame<'_>,
     settings: &Settings,
     state: &mut SetupState,
     mode: SetupMode,
 ) {
-    let area = frame.area();
-    if usable(area.width, area.height)
-        && state
-            .enrollment
-            .as_mut()
-            .is_some_and(|flow| flow.render_authorization(frame, state.problem.as_deref()))
+    let t = ui();
+    let screen = frame.area();
+    // A long authorization URL needs contiguous, copyable rows without a border.
+    if usable(screen.width, screen.height)
+        && state.step == SetupStep::SubscriptionSignIn
+        && let Some(flow) = &mut state.enrollment
+        && flow.render_authorization(frame, screen, state.problem.as_deref())
     {
         return;
     }
-    let block = Block::default()
+    let (area, inner) = dialog(screen, state.step);
+    let title = if mode == SetupMode::FirstRun {
+        t.models_title()
+    } else {
+        t.models_configure()
+    };
+    frame.render_widget(Clear, area);
+    let block = Block::new()
         .borders(Borders::ALL)
-        .title(" kuku · model setup ")
-        .border_style(Style::default().fg(ACCENT));
-    let inner = block.inner(area);
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(
+            format!("  kuku   /   {title}  "),
+            emphasis(ACCENT),
+        ))
+        .style(crate::theme::panel())
+        .border_style(Style::new().fg(crate::theme::TURN_RULE));
     frame.render_widget(block, area);
-    if !usable(area.width, area.height) {
+    if !usable(screen.width, screen.height) {
         let guidance = if mode == SetupMode::FirstRun {
-            "F1 Configuration guide · Esc Exit"
+            format!("{} · {}", t.models_guide(), t.models_exit())
         } else {
-            "Esc / Ctrl+C cancels without saving."
+            t.models_small_exit().to_owned()
         };
         frame.render_widget(
             Paragraph::new(vec![
-                Line::styled("Terminal too small.", Style::default().fg(WARNING)),
-                Line::raw("Minimum: 60 columns by 20 rows."),
-                Line::raw("Resize to continue."),
+                Line::styled(t.models_compact(), emphasis(WARNING)),
+                Line::raw(t.models_minimum()),
+                Line::raw(t.models_resize()),
                 Line::raw(guidance),
             ]),
             inner,
@@ -106,27 +159,33 @@ pub(super) fn render(
         .split(inner);
     render_step(frame, chunks[0], settings, state, mode);
     let (escape, keys) = match state.step {
-        SetupStep::Consent => ("Esc exit", " · ↑/↓ move · Enter choose"),
+        SetupStep::Consent => (t.models_exit(), t.models_navigate().to_owned()),
+        SetupStep::ManualConfig => (t.models_back(), t.models_close().to_owned()),
+        SetupStep::Address
+        | SetupStep::ProxyAddress
+        | SetupStep::Model
+        | SetupStep::Credential
+        | SetupStep::Override => (t.models_back(), t.models_type().into()),
         SetupStep::SubscriptionSignIn
             if state
                 .enrollment
                 .as_ref()
                 .is_some_and(|flow| flow.verifying()) =>
         {
-            ("", "")
+            return;
         }
-        SetupStep::SubscriptionSignIn => ("Esc previous step", " · Ctrl+C exit"),
-        SetupStep::TrialResults => ("Esc previous step", " · ↑/↓ scroll · Enter returns"),
+        SetupStep::SubscriptionSignIn => (t.models_back(), t.models_stop().into()),
+        SetupStep::TrialResults => (t.models_back(), t.models_results().into()),
         _ => (
-            "Esc previous step",
-            " · ↑/↓ move · Enter choose · Ctrl+C exit",
+            t.models_back(),
+            format!("{} · {}", t.models_navigate(), t.models_stop()),
         ),
     };
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
+        Line::from(vec![
             Span::styled(escape, emphasis(ACCENT)),
-            Span::styled(keys, Style::default().fg(MUTED)),
-        ])),
+            Span::styled(format!(" · {keys}"), Style::new().fg(MUTED)),
+        ]),
         chunks[1],
     );
 }
@@ -138,33 +197,32 @@ fn render_step(
     state: &mut SetupState,
     mode: SetupMode,
 ) {
-    let mut area = if matches!(
-        state.step,
-        SetupStep::Review | SetupStep::ReviewSettings | SetupStep::TrialResults
-    ) {
-        Block::default()
-            .padding(compact_padding(2, true))
-            .inner(area)
-    } else {
-        area
-    };
+    let mut area = area;
     area.width = area.width.min(MAX_CONTENT_WIDTH);
     let mut row = 0;
     match state.step {
         SetupStep::Consent => {
-            line(frame, area, &mut row, "Set up a model", ACCENT);
-            for (index, name) in ["Find and test models", "Edit config file"]
+            line(frame, area, &mut row, ui().models_consent(), ACCENT);
+            row += 1;
+            for (index, name) in [ui().models_discover(), ui().models_manual()]
                 .iter()
                 .enumerate()
             {
                 option(frame, area, &mut row, name, index == state.models.cursor);
             }
+            row += 1;
+            let help = if state.models.cursor == 0 {
+                ui().models_probe_cost()
+            } else {
+                ui().models_probe_none()
+            };
+            line(frame, area, &mut row, help, MUTED);
             if mode == SetupMode::FirstRun {
-                line(frame, area, &mut row, "F1  Configuration guide", MUTED);
+                line(frame, area, &mut row, ui().models_guide(), MUTED);
             }
         }
         SetupStep::ManualConfig => {
-            line(frame, area, &mut row, "Manual configuration", ACCENT);
+            line(frame, area, &mut row, ui().setup_manual(), ACCENT);
             line(
                 frame,
                 area,
@@ -172,43 +230,27 @@ fn render_step(
                 &settings.config_path.display().to_string(),
                 MUTED,
             );
-            line(
-                frame,
-                area,
-                &mut row,
-                "Set a default connection and model ID in config.toml.",
-                MUTED,
-            );
-            line(
-                frame,
-                area,
-                &mut row,
-                "Run kuku config validate to check them. Enter exits.",
-                MUTED,
-            );
+            line(frame, area, &mut row, ui().setup_set_default(), MUTED);
+            line(frame, area, &mut row, ui().setup_validate(), MUTED);
             if mode == SetupMode::FirstRun {
-                line(frame, area, &mut row, "F1  Configuration guide", MUTED);
+                line(frame, area, &mut row, ui().models_guide(), MUTED);
             }
         }
         SetupStep::Connection => {
-            line(frame, area, &mut row, "Choose a provider", ACCENT);
-            let available = area.height.saturating_sub(row + 3) as usize;
-            let first = state.selected.saturating_sub(available / 2);
-            let last = (first + available).min(state.choices.len());
-            for index in first..last {
-                let selected = index == state.selected;
-                let label = settings.choice_label(&state.choices[index]);
-                let marker = if selected { "› " } else { "  " };
-                let style = if selected {
-                    Style::default().add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-                render_line(
+            line(frame, area, &mut row, ui().setup_provider(), ACCENT);
+            row += 1;
+            let available = area.height.saturating_sub(row + 1) as usize;
+            let first = state
+                .selected
+                .saturating_sub(available / 2)
+                .min(state.choices.len().saturating_sub(available));
+            for (index, choice) in state.choices.iter().enumerate().skip(first).take(available) {
+                option(
                     frame,
                     area,
                     &mut row,
-                    Line::styled(format!("{marker}{label}"), style),
+                    &settings.choice_label(choice),
+                    index == state.selected,
                 );
             }
         }
@@ -224,9 +266,11 @@ fn render_step(
                 area,
                 &mut row,
                 &match &state.intent {
-                    SetupIntent::Default => "Choose the default model ID".into(),
-                    SetupIntent::Add => "Add a model to this connection".into(),
-                    SetupIntent::Edit(id) => format!("Editing {} · {}", id.model, id.connection),
+                    SetupIntent::Default => ui().setup_default_id().into(),
+                    SetupIntent::Add => ui().setup_add_model().into(),
+                    SetupIntent::Edit(id) => {
+                        ui().setup_editing(id.model.as_str(), id.connection.as_str())
+                    }
                 },
                 MUTED,
             );
@@ -235,30 +279,24 @@ fn render_step(
                 frame,
                 area,
                 &mut row,
-                &format!("Connection: {}", state.connection_label(settings)),
+                &ui().setup_conn(state.connection_label(settings)),
                 MUTED,
             );
             trial_usage(frame, area, &mut row, state);
         }
         SetupStep::CredentialSource => {
-            line(frame, area, &mut row, "API key source", ACCENT);
+            line(frame, area, &mut row, ui().setup_key_source(), ACCENT);
             let environment_status = if state.environment_set() {
-                "detected"
+                ui().setup_detected()
             } else {
-                "not detected"
+                ui().setup_undetected()
             };
             for (source, label) in [
                 (
                     CredentialSource::Environment,
-                    format!(
-                        "Environment · {environment_status} · {}",
-                        state.environment.text().trim()
-                    ),
+                    ui().setup_env_label(environment_status, state.environment.text().trim()),
                 ),
-                (
-                    CredentialSource::StoredKey,
-                    "Paste API key (save locally)".into(),
-                ),
+                (CredentialSource::StoredKey, ui().setup_store().into()),
             ] {
                 let selected = source == state.credential_source;
                 let marker = if selected { "› " } else { "  " };
@@ -274,27 +312,21 @@ fn render_step(
                     Line::styled(format!("{marker}{label}"), style),
                 );
             }
-            line(
-                frame,
-                area,
-                &mut row,
-                "Keys are tested after you choose a model.",
-                MUTED,
-            );
+            line(frame, area, &mut row, ui().setup_verify_after(), MUTED);
             if !settings.can_store_key() {
                 line(frame, area, &mut row, settings.storage_problem(), WARNING);
             }
         }
         SetupStep::Credential => {
-            line(frame, area, &mut row, "API key", ACCENT);
+            line(frame, area, &mut row, ui().setup_api_key(), ACCENT);
             match state.credential_source {
                 CredentialSource::Environment => {
-                    line(frame, area, &mut row, "API key variable name", MUTED);
+                    line(frame, area, &mut row, ui().setup_key_variable(), MUTED);
                     field(frame, area, &mut row, &mut state.environment);
                     let status = if state.environment_set() {
-                        "Key found."
+                        ui().setup_found()
                     } else {
-                        "Key missing. You can set it after saving."
+                        ui().setup_missing_key()
                     };
                     line(
                         frame,
@@ -309,15 +341,9 @@ fn render_step(
                     );
                 }
                 CredentialSource::StoredKey => {
-                    line(frame, area, &mut row, "Paste your API key", MUTED);
+                    line(frame, area, &mut row, ui().setup_paste_key(), MUTED);
                     key_preview_field(frame, area, &mut row, &state.stored_key);
-                    line(
-                        frame,
-                        area,
-                        &mut row,
-                        "Saved on this device without encryption.",
-                        WARNING,
-                    );
+                    line(frame, area, &mut row, ui().setup_plaintext(), WARNING);
                     if let Some(hint) = state.saved_key_hint(settings) {
                         line(frame, area, &mut row, hint, SUCCESS);
                     }
@@ -359,7 +385,7 @@ fn render_step(
 
 fn trial_usage(frame: &mut Frame<'_>, area: Rect, row: &mut u16, state: &SetupState) {
     if state.authorized && state.subscription.is_none() {
-        line(frame, area, row, "Model tests may use API balance.", MUTED);
+        line(frame, area, row, ui().setup_cost_warning(), MUTED);
     }
 }
 
@@ -372,20 +398,20 @@ fn render_stop_confirmation(
 ) {
     let testing = state.trials.pending();
     let (title, confirm) = match (action, testing) {
-        (StopTests::Save, true) => ("Save before tests finish?", "Stop tests and save"),
-        (StopTests::Save, false) => ("Tests finished", "Save setup"),
-        (_, true) => ("Go back before tests finish?", "Stop tests and go back"),
-        (_, false) => ("Tests finished", "Go back"),
+        (StopTests::Save, true) => (ui().setup_save_early(), ui().setup_stop_save()),
+        (StopTests::Save, false) => (ui().setup_tested(), ui().setup_review()),
+        (_, true) => (ui().setup_back_early(), ui().setup_stop_back()),
+        (_, false) => (ui().setup_tested(), ui().setup_return()),
     };
     line(frame, area, row, title, ACCENT);
     if testing {
-        line(frame, area, row, "Pending tests will stop.", WARNING);
+        line(frame, area, row, ui().setup_stop_tests(), WARNING);
     }
     *row += 1;
     let stay = if testing {
-        "Keep testing"
+        ui().setup_keep_testing()
     } else {
-        "Return to results"
+        ui().setup_results()
     };
     option(frame, area, row, stay, state.models.cursor == 0);
     option(frame, area, row, confirm, state.models.cursor == 1);
@@ -403,24 +429,24 @@ fn render_review(
     let model = state.primary_model().unwrap_or_default();
     let models = state.model_ids().unwrap_or_default();
     let title = match (testing, models.len()) {
-        (true, count) if count > 1 => format!("Testing models · {count} selected"),
-        (false, count) if count > 1 => format!("Save setup · {count} models"),
-        (true, _) => "Testing models".into(),
-        (false, _) => "Save setup".into(),
+        (true, count) if count > 1 => ui().setup_testing_count(count),
+        (false, count) if count > 1 => ui().setup_save_count(count),
+        (true, _) => ui().setup_testing().into(),
+        (false, _) => ui().setup_review().into(),
     };
     render_line(frame, area, row, Line::styled(title, emphasis(ACCENT)));
     if area.height > MIN_HEIGHT - 2 {
         *row += 1;
     }
     if models.len() > 1 && state.intent == SetupIntent::Default {
-        summary_row(frame, area, row, "Default", &model, None);
+        summary_row(frame, area, row, ui().setup_default(), &model, None);
     }
     if state.subscription.is_some() {
         summary_row(
             frame,
             area,
             row,
-            "Account",
+            ui().setup_account(),
             &state.connection_label(settings),
             None,
         );
@@ -429,7 +455,7 @@ fn render_review(
             frame,
             area,
             row,
-            "API URL",
+            ui().setup_url(),
             &super::probes::display_url(&url),
             None,
         );
@@ -439,7 +465,14 @@ fn render_review(
         overview.render_progress(frame, area, row);
         let progress = super::probes::review_status(&state.trials);
         let color = testing.then_some(ACCENT);
-        summary_row(frame, area, row, "Requests", &progress, color);
+        summary_row(
+            frame,
+            area,
+            row,
+            ui().setup_request_count(),
+            &progress,
+            color,
+        );
     }
     render_review_warnings(frame, area, row, settings, state, mode);
     let menu_rows = u16::try_from(state.review_choices(mode).len()).unwrap_or(area.height);
@@ -452,11 +485,11 @@ fn render_review(
     let primary_failed = state.primary_failed();
     review_menu(frame, area, row, state, mode, |action| match action {
         ReviewAction::Save | ReviewAction::SaveAndExit if primary_failed => {
-            Some("Keep unverified settings")
+            Some(ui().setup_retain())
         }
         ReviewAction::TrialResults => super::probes::review_detail_hint(&state.trials),
-        ReviewAction::FixModels => Some("Retry, skip or repair"),
-        ReviewAction::UseAnotherDefault => Some("Choose a model that replied"),
+        ReviewAction::FixModels => Some(ui().setup_retry_repair()),
+        ReviewAction::UseAnotherDefault => Some(ui().setup_choose_ready()),
         _ => None,
     });
 }
@@ -470,13 +503,7 @@ fn render_review_warnings(
     mode: SetupMode,
 ) {
     if state.text_only_route(settings) {
-        line(
-            frame,
-            area,
-            row,
-            "Text only · For tools, choose Settings → API type → Responses",
-            WARNING,
-        );
+        line(frame, area, row, ui().setup_tools(), WARNING);
     }
     if let super::ConnectionChoice::Existing(name) = state.choice() {
         if state.connection(settings).is_ok_and(|connection| {
@@ -500,7 +527,7 @@ fn render_review_warnings(
                     frame,
                     area,
                     row,
-                    &format!("Also affects · {}", shared.join(", ")),
+                    &ui().setup_also(shared.join(", ")),
                     WARNING,
                 );
             }
@@ -508,9 +535,9 @@ fn render_review_warnings(
     }
     if mode == SetupMode::FirstRun && !state.credential_ready() {
         let guidance = if settings.can_store_key() {
-            "Paste an API key to continue."
+            ui().setup_need_key()
         } else {
-            "Set the API key variable before starting."
+            ui().setup_set_key()
         };
         line(frame, area, row, guidance, WARNING);
     }
@@ -524,24 +551,29 @@ fn render_review_settings(
     state: &SetupState,
     mode: SetupMode,
 ) {
-    render_line(frame, area, row, Line::styled("Settings", emphasis(ACCENT)));
+    render_line(
+        frame,
+        area,
+        row,
+        Line::styled(ui().setup_settings(), emphasis(ACCENT)),
+    );
     *row += 1;
     let effort = state.displayed_reasoning(settings);
     let effort = effort
         .as_deref()
         .filter(|effort| *effort != "provider-default");
     let output = match state.output {
-        kuku::config::RequestedOutput::Text => "Text",
-        kuku::config::RequestedOutput::Image => "Image requested",
+        kuku::config::RequestedOutput::Text => ui().setup_text(),
+        kuku::config::RequestedOutput::Image => ui().setup_image_requested(),
     };
     let service = crate::text::service_tier_label(state.displayed_service(settings));
     review_menu(frame, area, row, state, mode, |action| match action {
-        ReviewAction::Thinking => Some(effort.unwrap_or("Provider default")),
+        ReviewAction::Thinking => Some(effort.unwrap_or(ui().setup_provider_default())),
         ReviewAction::Service => Some(service.as_str()),
         ReviewAction::Output => Some(output),
         ReviewAction::Pricing => Some(state.pricing_label()),
         ReviewAction::TestModel | ReviewAction::TestTools if state.subscription.is_some() => {
-            Some("Uses your ChatGPT plan")
+            Some(ui().setup_subscription())
         }
         _ => None,
     });
@@ -566,7 +598,15 @@ fn summary_row(
         area,
         row,
         Line::from(vec![
-            Span::styled(format!("{label:<LABEL_WIDTH$}"), Style::default().fg(MUTED)),
+            Span::styled(
+                format!(
+                    "{label}{}",
+                    " ".repeat(
+                        LABEL_WIDTH.saturating_sub(unicode_width::UnicodeWidthStr::width(label))
+                    )
+                ),
+                Style::new().fg(MUTED),
+            ),
             Span::styled(value, style),
         ]),
     );
@@ -611,16 +651,17 @@ fn review_menu<'a>(
 fn option(frame: &mut Frame<'_>, area: Rect, row: &mut u16, label: &str, selected: bool) {
     let marker = if selected { "› " } else { "  " };
     let style = if selected {
-        Style::default().add_modifier(Modifier::BOLD)
+        crate::theme::focused_row().add_modifier(Modifier::BOLD)
     } else {
         Style::default()
     };
-    render_line(
-        frame,
-        area,
-        row,
-        Line::styled(format!("{marker}{label}"), style),
-    );
+    if *row < area.height {
+        frame.render_widget(
+            Paragraph::new(format!("{marker}{label}")).style(style),
+            Rect::new(area.x, area.y + *row, area.width, 1),
+        );
+        *row += 1;
+    }
 }
 
 pub(super) fn line(

@@ -6,6 +6,7 @@ Use this section for maintainer-facing design: crate boundaries, host structure,
 
 - [Core Direction — Read First](core-direction.md) — concise target decisions, retained strengths, non-goals, and next usable result
 - [Core Evolution](evolution.md) — delivery stages, implementation rationale, and acceptance conditions; progress belongs to the development workflow
+- [Agent loop architecture](agent-loop-refactor.md) — how a Harness selects actions and a Session runs tools, waits and settles a Turn
 - [Overview](overview.md)
 - [Host Apps](host-apps.md)
 - [Interactive clients — server, Rust TUI and WebUI](interactive-clients.md) — proposed client contract, delivery order and terminal testing

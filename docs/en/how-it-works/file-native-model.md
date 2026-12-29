@@ -4,12 +4,12 @@ Every Session is backed by an `events.jsonl` journal and a directory of retained
 
 ## What an Agent remembers
 
-When an Agent starts a fresh context, kuku assembles the selected Prompt assets, Agent instructions, project instructions (`AGENTS.md` / `CLAUDE.md`), and Memory, and records exactly what the model received. Subsequent Steps reuse that committed prefix and append only newly admitted inputs and tool results. Editing `AGENTS.md` or `memory.md` later does not break reconstruction of earlier turns. Two Agents working in the same directory still keep completely separate contexts. [Prompt assembly](../architecture/prompt-assembly.md)
+Each Agent keeps its own record of what the model saw. The first request includes Prompt templates, the Agent’s instructions, workspace rules and Memory. Later requests keep earlier messages intact and append new inputs, tool results and [changes to project rules](../reference/config.md#prompt-files-and-project-instructions). Reopening the Session restores the original text even if the files have changed. [Prompt assembly](../architecture/prompt-assembly.md)
 
 ## Reading, ownership, and recovery
 
 Clients read committed events by cursor or fetch an Agent's latest settled snapshot; live stream deltas only show in-flight progress. If a client disconnects, everything committed stays in the Session.
 
-Reopening repairs any partial tail line in `events.jsonl` and restores pending questions or permission requests. If execution was interrupted *after* an external side effect was dispatched, that action's outcome is marked unknown so you or the Agent can check before retrying.
+Reopening repairs a partial tail line in `events.jsonl` and reconstructs [pending work](sessions.md). A dispatch record alone leaves the effect unknown. See [recovery and side effects](permissions.md#recovery-and-side-effects) for how to handle approvals, interrupted scripts and missing results.
 
 The HTTP service (including the managed local service used by `kuku` and `kuku run`) owns Session execution for its clients, so closing a terminal leaves active tasks running. Direct Rust SDK embedders own the `Session` in-process instead. [Sessions](sessions.md) · [Run the server](../guides/run-the-server.md)

@@ -1,6 +1,8 @@
+use crate::i18n::ui;
 use std::ops::Range;
 
-use kuku_client::{JobSnapshot, NamedValue, Target};
+use kuku::util::search::{Query, Rank};
+use kuku_client::{NamedValue, Target};
 use ratatui::layout::{Position, Rect};
 
 use crate::editor::Editor;
@@ -23,17 +25,21 @@ pub(crate) enum ChoiceKind {
     },
     Agent {
         target: Target,
+        title: Option<String>,
     },
     CreateAgent,
+    RenameAgent,
     AgentSetup(crate::app::agent_setup::AgentSetupAction),
     ModelRoute {
         model: Box<kuku_client::ModelSummary>,
         current: bool,
     },
-    EditModel(crate::setup::SetupIntent),
+    Remove(crate::setup::removal::Scope),
+    ConfirmRemoval,
+    CancelRemoval,
     Close,
     Reconnect,
-    SetCurrentModelAsDefault,
+    CopyLink(String),
     ConfirmModelDefault,
     CancelModelDefault,
     Thinking(Option<String>),
@@ -66,10 +72,6 @@ pub(crate) enum ChoiceKind {
         message: Option<SelectedMessage>,
     },
     Tool(ToolView),
-    BackgroundJob(Box<JobSnapshot>),
-    CancelBackground(String),
-    ReviewJobCleanup(String),
-    AcceptJobCleanup(String),
     Value(NamedValue),
     AttachValue(NamedValue),
     ReadValue(NamedValue),
@@ -93,11 +95,15 @@ impl ChoiceKind {
                     | CommandMenu::Rewind
                     | CommandMenu::Tree
                     | CommandMenu::Agents
+                    | CommandMenu::Previous
+                    | CommandMenu::Rename
+                    | CommandMenu::Sidebar
                     | CommandMenu::Jobs
                     | CommandMenu::Model
                     | CommandMenu::Thinking
                     | CommandMenu::Speed
                     | CommandMenu::StatusLine
+                    | CommandMenu::Memory
                     | CommandMenu::Save
                     | CommandMenu::Values
                     | CommandMenu::Server
@@ -106,13 +112,15 @@ impl ChoiceKind {
             ) | Self::Session { .. }
                 | Self::Agent { .. }
                 | Self::CreateAgent
+                | Self::RenameAgent
+                | Self::CopyLink(_)
                 | Self::AgentSetup(_)
                 | Self::ModelRoute { .. }
                 | Self::Speed(_)
-                | Self::EditModel(_)
+                | Self::Remove(_)
+                | Self::CancelRemoval
                 | Self::Close
                 | Self::ConfirmRestart(_)
-                | Self::SetCurrentModelAsDefault
                 | Self::ConfirmModelDefault
                 | Self::CancelModelDefault
                 | Self::OpenHistoryBranches
@@ -124,7 +132,6 @@ impl ChoiceKind {
                 | Self::PendingOpen { .. }
                 | Self::Detail { .. }
                 | Self::Tool(_)
-                | Self::BackgroundJob(_)
                 | Self::Value(_)
                 | Self::AttachValue(_)
                 | Self::ReadValue(_)
@@ -146,13 +153,13 @@ pub(crate) enum MessageAction {
 impl MessageAction {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Edit => "Edit message",
-            Self::Rewind => "Rewind before message",
-            Self::Copy => "Copy",
-            Self::Source => "Source",
-            Self::Thinking => "Thinking",
-            Self::Expand => "Expand",
-            Self::FullOutput => "Full output",
+            Self::Edit => ui().action_edit(),
+            Self::Rewind => ui().action_rewind(),
+            Self::Copy => ui().action_copy(),
+            Self::Source => ui().action_source(),
+            Self::Thinking => ui().activity_thinking(),
+            Self::Expand => ui().action_expand(),
+            Self::FullOutput => ui().action_full_output(),
         }
     }
 }
@@ -173,7 +180,14 @@ impl Choice {
     ) -> Self {
         let label = label.into();
         let detail = detail.into();
-        let search = format!("{label} {detail}").to_lowercase();
+        let search = match &kind {
+            ChoiceKind::Agent { target, title } => {
+                let name = title.as_deref().unwrap_or_default();
+                format!("{name} @{} {label} {detail}", target.agent)
+            }
+            _ => format!("{label} {detail}"),
+        }
+        .to_lowercase();
         Self {
             label,
             detail,
@@ -185,14 +199,14 @@ impl Choice {
     pub(crate) fn input(draft: std::sync::Arc<kuku_client::MessageDraft>) -> Self {
         let preview = crate::text::shorten(&crate::text::single_line(&draft.text), 92);
         let label = if preview.is_empty() {
-            "Image input".into()
+            ui().action_image().into()
         } else {
             preview
         };
         let detail = if draft.images.is_empty() {
             String::new()
         } else {
-            format!("Images attached · {}", draft.images.len())
+            ui().shell_images_count(draft.images.len())
         };
         let search = draft.text.to_lowercase();
         let mut choice = Self::new(label, detail, ChoiceKind::InputDraft(draft));
@@ -213,10 +227,26 @@ impl Choice {
             .collect()
     }
 
-    fn matches(&self, query: &str) -> bool {
-        query
-            .split_whitespace()
-            .all(|part| self.search.contains(part))
+    fn rank(&self, query: &Query) -> Option<Rank> {
+        if query.is_empty() {
+            return Some(Rank::Exact);
+        }
+        let name = match &self.kind {
+            ChoiceKind::Agent { title, .. } => title.as_deref().and_then(|name| query.rank(name)),
+            ChoiceKind::ModelRoute { model, .. } => query.rank(&model.model),
+            ChoiceKind::Session { id, title, exists } => {
+                let rank = query.rank(title).into_iter().chain(query.rank(id)).min();
+                if *exists {
+                    // Session status and timestamps are display-only on the server.
+                    return rank;
+                }
+                rank
+            }
+            _ => query.rank(&self.label),
+        };
+        name.into_iter()
+            .chain(query.rank_lowercase(&self.search))
+            .min()
     }
 }
 
@@ -229,6 +259,8 @@ pub(crate) enum PickerKind {
     AgentSetup(crate::app::agent_setup::AgentSetupStep),
     Models,
     ModelDefault,
+    RemovalScope,
+    RemovalReview,
     ModelActions,
     Restart,
     Thinking,
@@ -238,12 +270,11 @@ pub(crate) enum PickerKind {
     PendingItem,
     ResumeBlocked,
     Tools,
-    Jobs,
-    JobActions,
     Values,
     ValueActions,
     Images,
     Server,
+    Link { failed: bool },
     HistoryJump,
     InputHistory,
     Messages,
@@ -253,32 +284,34 @@ pub(crate) enum PickerKind {
 impl PickerKind {
     pub(crate) fn title(&self) -> &'static str {
         match self {
-            Self::Commands => "Actions and Skills",
-            Self::Paths(_) => "Workspace paths",
-            Self::Sessions => "Resume session",
-            Self::Agents => "Switch Agent",
+            Self::Commands => ui().menu_actions(),
+            Self::Paths(_) => ui().menu_paths(),
+            Self::Sessions => ui().menu_resume(),
+            Self::Agents => ui().menu_agent(),
             Self::AgentSetup(step) => step.title(),
-            Self::Models => "Model route",
-            Self::ModelDefault => "Set current model as default",
-            Self::ModelActions => "Model settings",
-            Self::Restart => "Restart kuku service",
-            Self::Thinking => "Thinking",
-            Self::Speed => "Service tier",
-            Self::CustomSpeed => "Custom service tier",
-            Self::Pending => "Unconfirmed commands",
-            Self::PendingItem => "Recover command",
-            Self::ResumeBlocked => "Unconfirmed tool",
-            Self::Tools => "Saved outputs",
-            Self::Jobs => "Background jobs",
-            Self::JobActions => "Background job",
-            Self::Values => "Saved values",
-            Self::Images => "Image quality",
-            Self::ValueActions => "Saved value",
-            Self::Server => "Service status",
-            Self::HistoryJump => "Conversation history",
-            Self::InputHistory => "Input history",
-            Self::Messages => "Operate on message",
-            Self::MessageActions => "Message actions",
+            Self::Models => ui().menu_model(),
+            Self::RemovalScope => ui().models_scope(),
+            Self::RemovalReview => ui().models_review(),
+            Self::ModelDefault => ui().menu_default(),
+            Self::ModelActions => ui().menu_model_settings(),
+            Self::Restart => ui().menu_restart(),
+            Self::Thinking => ui().activity_thinking(),
+            Self::Speed => ui().menu_tier(),
+            Self::CustomSpeed => ui().menu_custom_tier(),
+            Self::Pending => ui().menu_unconfirmed(),
+            Self::PendingItem => ui().menu_recover(),
+            Self::ResumeBlocked => ui().menu_tool(),
+            Self::Tools => ui().menu_outputs(),
+            Self::Values => ui().menu_values(),
+            Self::Images => ui().menu_image_quality(),
+            Self::ValueActions => ui().menu_value(),
+            Self::Server => ui().menu_service(),
+            Self::Link { failed: true } => ui().service_browser(),
+            Self::Link { failed: false } => ui().service_link(),
+            Self::HistoryJump => ui().menu_history(),
+            Self::InputHistory => ui().menu_input_history(),
+            Self::Messages => ui().menu_message(),
+            Self::MessageActions => ui().menu_message_actions(),
         }
     }
 
@@ -294,7 +327,6 @@ impl PickerKind {
                 | Self::Models
                 | Self::Speed
                 | Self::Tools
-                | Self::Jobs
                 | Self::Values
         )
     }
@@ -304,10 +336,13 @@ impl PickerKind {
     }
 
     pub(crate) fn scrollable_header(&self) -> bool {
-        matches!(self, Self::Server | Self::ModelDefault | Self::JobActions)
+        matches!(
+            self,
+            Self::Server | Self::Link { .. } | Self::ModelDefault | Self::RemovalReview
+        )
     }
 
-    pub(crate) fn composer_anchored(&self) -> bool {
+    pub(crate) fn compact_list(&self) -> bool {
         matches!(
             self,
             Self::Commands
@@ -360,11 +395,14 @@ pub(crate) struct Picker {
     pub(crate) ticket: Ticket,
     pub(crate) rewind_history: Option<RewindHistory>,
     pub(crate) previous: Option<Box<Picker>>,
+    pub(crate) removal: Option<(crate::jobs::Selection, Box<crate::setup::removal::Plan>)>,
     pub(crate) thinking: Option<Box<crate::app::ThinkingPicker>>,
     pub(crate) speed: Option<Box<crate::app::speed::SpeedTarget>>,
     pub(crate) agent_setup: Option<Box<crate::app::agent_setup::AgentSetup>>,
     local: Vec<Choice>,
     remote: Vec<Choice>,
+    navigated: bool,
+    pub(crate) shortcuts: Vec<(Rect, crate::keys::Shortcut)>,
     rows: Option<PickerRows>,
     row_revision: u64,
     top: usize,
@@ -384,35 +422,47 @@ impl Picker {
             ticket: Ticket { id, revision: 0 },
             rewind_history: None,
             previous: None,
+            removal: None,
             thinking: None,
             speed: None,
             agent_setup: None,
             local,
             remote: Vec::new(),
+            navigated: false,
+            shortcuts: Vec::new(),
             rows: None,
             row_revision: 0,
             top: 0,
         }
     }
 
-    pub(crate) fn begin_search(&mut self) -> Ticket {
+    pub(crate) fn reset_search(&mut self) {
         self.invalidate_rows();
-        self.loading = true;
+        self.loading = false;
         self.problem = None;
-        if !matches!(self.kind, PickerKind::Jobs | PickerKind::JobActions) {
-            self.remote.clear();
-            self.selected = 0;
-        }
+        self.remote.clear();
+        self.selected = 0;
+        self.navigated = false;
         self.ticket.revision = self.ticket.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn begin_search(&mut self) -> Ticket {
+        self.reset_search();
+        self.loading = true;
         self.ticket
     }
 
     pub(crate) fn set_results(&mut self, items: Vec<Choice>, header: String) {
-        let selected_job = if self.kind == PickerKind::Jobs {
-            match self.selected_choice() {
-                Some(ChoiceKind::BackgroundJob(job)) => Some(job.id),
-                _ => None,
-            }
+        // A stronger result may take the default selection. Keep a row the user
+        // explicitly chose while the request was in flight, even at index zero.
+        let keep = if self.navigated {
+            self.visible_choices()
+                .get(self.selected)
+                .and_then(|selected| {
+                    self.local
+                        .iter()
+                        .position(|row| std::ptr::eq(row, *selected))
+                })
         } else {
             None
         };
@@ -420,16 +470,10 @@ impl Picker {
         self.loading = false;
         self.problem = None;
         self.clamp_selection();
-        if let Some(id) = selected_job {
-            if let Some(index) = self.visible_choices().iter().position(
-                |choice| matches!(&choice.kind, ChoiceKind::BackgroundJob(job) if job.id == id),
-            ) {
-                self.selected = index;
-            }
-        }
-        if self.kind == PickerKind::Models && self.query.text().is_empty() {
-            if let Some(index) = self.visible_choices().iter().position(|choice| {
-                matches!(choice.kind, ChoiceKind::ModelRoute { current: true, .. })
+        if keep.is_some() || self.kind == PickerKind::Models && self.query.text().is_empty() {
+            if let Some(index) = self.visible_choices().iter().position(|choice| match keep {
+                Some(index) => std::ptr::eq(*choice, &self.local[index]),
+                None => matches!(choice.kind, ChoiceKind::ModelRoute { current: true, .. }),
             }) {
                 self.selected = index;
             }
@@ -470,6 +514,7 @@ impl Picker {
                 candidate = candidate.saturating_add(direction);
             }
         }
+        self.navigated |= self.selected != selected as usize;
         self.selected = selected as usize;
         self.invalidate_rows();
     }
@@ -490,6 +535,7 @@ impl Picker {
             .unwrap_or(0) as isize;
         let count = selectable.len() as isize;
         let next = (position + amount.rem_euclid(count)).rem_euclid(count) as usize;
+        self.navigated |= self.selected != selectable[next];
         self.selected = selectable[next];
         self.invalidate_rows();
     }
@@ -523,49 +569,98 @@ impl Picker {
     }
 
     pub(crate) fn visible_choices(&self) -> Vec<&Choice> {
-        let query = self.query.text().trim().to_lowercase();
-        let command_query =
-            (self.kind == PickerKind::Commands).then(|| CommandInput::query(&query));
-        let query = command_query.map_or(query.as_str(), |input| input.text());
-        let exact_command = command_query.and_then(CommandInput::command);
-        let local = self
-            .local
-            .iter()
-            .filter(|choice| match (&choice.kind, command_query) {
-                (ChoiceKind::Command(command), Some(_)) if !command.listed() => {
-                    exact_command == Some(*command)
-                }
-                (ChoiceKind::Command(command), Some(input)) => exact_command.map_or_else(
-                    || command.starts_with(input.name) || choice.matches(query),
-                    |exact| exact == *command,
-                ),
-                _ => choice.matches(query),
-            });
-        let remote = self.remote.iter().filter(|choice| {
-            !matches!(
-                self.kind,
-                PickerKind::Models | PickerKind::Values | PickerKind::Jobs
-            ) || choice.matches(query)
-        });
-        let mut choices: Vec<_> = if self.kind == PickerKind::Models {
-            remote.chain(local).collect()
-        } else {
-            local.chain(remote).collect()
-        };
-        if matches!(self.kind, PickerKind::Commands | PickerKind::Agents) && !query.is_empty() {
-            choices.sort_by_key(|choice| match choice.kind {
-                ChoiceKind::Command(command) if Some(command) == exact_command => 0,
-                ChoiceKind::Command(command)
-                    if command_query.is_some_and(|input| command.starts_with(input.name)) =>
-                {
-                    1
-                }
-                ChoiceKind::Agent { ref target } if target.agent == query => 0,
-                ChoiceKind::Agent { ref target } if target.agent.starts_with(query) => 1,
-                _ => 2,
+        let text = self.query.text().trim();
+        // Paths and Sessions without local drafts already have the server's order.
+        // SpeedTarget also includes a custom tier action after the ranked options.
+        if text.is_empty()
+            || self.kind == PickerKind::Commands && text == "/"
+            || matches!(self.kind, PickerKind::Speed | PickerKind::Paths(_))
+            || self.kind == PickerKind::Sessions && self.local.is_empty()
+        {
+            return self.local.iter().chain(&self.remote)
+                .filter(|choice| !matches!(choice.kind, ChoiceKind::Command(action) if !action.listed()))
+                .collect();
+        }
+        if self.kind == PickerKind::Commands {
+            return self.command_choices(text);
+        }
+        if self.kind == PickerKind::Agents
+            && let Some(rest) = text.strip_prefix('@')
+        {
+            let (agent, terms) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let address = Query::new(agent);
+            let details = Query::new(terms);
+            return self.ranked_choices(|choice| {
+                let ChoiceKind::Agent { target, .. } = &choice.kind else {
+                    return None;
+                };
+                let rank = address.rank(&target.agent)?;
+                details.rank_lowercase(&choice.search)?;
+                Some((rank, false))
             });
         }
-        choices
+        let query = Query::new(text);
+        self.ranked_choices(|choice| {
+            if let ChoiceKind::Agent { target, .. } = &choice.kind {
+                return query
+                    .rank(&target.agent)
+                    .map(|rank| (rank, false))
+                    .into_iter()
+                    .chain(choice.rank(&query).map(|rank| (rank, true)))
+                    .min();
+            }
+            Some((choice.rank(&query)?, false))
+        })
+    }
+
+    fn command_choices(&self, text: &str) -> Vec<&Choice> {
+        let text = text.to_lowercase();
+        let input = CommandInput::query(&text);
+        let exact = input.command();
+        let name = Query::new(input.name);
+        let skill = Query::new(input.skill_query());
+        self.ranked_choices(|choice| {
+            if let ChoiceKind::Skill(id) = &choice.kind {
+                // Keep description-only hits in server order behind names.
+                return Some(
+                    skill
+                        .rank(id)
+                        .map_or((Rank::Partial, true), |rank| (rank, false)),
+                );
+            }
+            let ChoiceKind::Command(action) = choice.kind else {
+                return None;
+            };
+            if let Some(exact) = exact {
+                return (action == exact).then_some((Rank::Exact, false));
+            }
+            if !action.listed() {
+                return None;
+            }
+            if let Some(rank) = action.rank(&name) {
+                return Some((rank, false));
+            }
+            // Only names and aliases can be abbreviated. Description searches
+            // retain literal terms, and cannot trigger an exit.
+            (action != CommandMenu::Quit
+                && input
+                    .text()
+                    .split_whitespace()
+                    .all(|part| choice.search.contains(part)))
+            .then_some((Rank::Partial, true))
+        })
+    }
+
+    // A secondary field loses ties to a name or address. Otherwise keep list order.
+    fn ranked_choices(&self, rank: impl Fn(&Choice) -> Option<(Rank, bool)>) -> Vec<&Choice> {
+        let mut matches = self
+            .local
+            .iter()
+            .chain(&self.remote)
+            .filter_map(|choice| Some((rank(choice)?, choice)))
+            .collect::<Vec<_>>();
+        matches.sort_by_key(|(rank, _)| *rank);
+        matches.into_iter().map(|(_, choice)| choice).collect()
     }
 
     pub(crate) fn selected_choice(&self) -> Option<ChoiceKind> {
@@ -573,6 +668,19 @@ impl Picker {
             .get(self.selected)
             .filter(|choice| Self::selectable(choice))
             .map(|choice| choice.kind.clone())
+    }
+
+    // A default row can change as Skills arrive. Never infer intent to quit
+    // from its rank, even after an empty or failed response.
+    pub(crate) fn quit_selected(&self, weakest: Rank) -> bool {
+        if self.navigated {
+            return true;
+        }
+        let name = CommandInput::query(self.query.text()).name;
+        !name.is_empty()
+            && CommandMenu::Quit
+                .rank(&Query::new(name))
+                .is_some_and(|rank| rank <= weakest)
     }
 
     fn selectable(choice: &Choice) -> bool {
@@ -620,10 +728,12 @@ impl Picker {
         }
         let opened = choice.opens_on_click().then(|| choice.clone());
         self.selected = hit.index;
+        self.navigated = true;
         opened
     }
 
     fn invalidate_rows(&mut self) {
+        self.shortcuts.clear();
         self.rows = None;
         self.row_revision = self.row_revision.wrapping_add(1);
     }
@@ -649,9 +759,14 @@ pub(crate) enum RewindLoad {
 #[derive(Debug)]
 pub(crate) enum PromptKind {
     Agent,
+    AgentTitle {
+        selection: Selection,
+        setup: Option<Box<crate::app::agent_setup::AgentSetup>>,
+    },
     Question {
-        request_id: String,
+        request: Box<kuku_client::QuestionRequest>,
         target: Target,
+        choice: Option<usize>,
     },
     QueuedInput {
         input_command_id: String,
@@ -689,7 +804,7 @@ pub(crate) struct Prompt {
 
 #[cfg(test)]
 mod tests {
-    use super::{Choice, CommandInput, Picker, PickerKind};
+    use super::{Choice, ChoiceKind, CommandInput, Picker, PickerKind};
 
     #[test]
     fn action_picker_omits_contextual_and_inline_controls() {
@@ -718,8 +833,12 @@ mod tests {
             "/resume",
             "/messages",
             "/input-history",
+            "/agents",
+            "/previous",
+            "/rename",
+            "/sidebar",
             "/compact",
-            "/speed",
+            "/service-tier",
             "/fast",
             "/ultrafast",
             "/notifications",
@@ -731,6 +850,136 @@ mod tests {
             assert!(labels.contains(&retained));
         }
         assert!(!labels.contains(&"/rewind") && !labels.contains(&"/tree"));
+    }
+
+    #[test]
+    fn command_abbreviations_rank_after_prefixes_and_only_complete_in_the_picker() {
+        let mut picker = Picker::new(PickerKind::Commands, 1, Choice::commands());
+        for (query, expected) in [
+            ("/UF", "/ultrafast"),
+            ("/svt", "/service-tier"),
+            ("/ih", "/input-history"),
+            ("/mdl", "/model"),
+            ("/ntf", "/notifications"),
+            ("/jb  cancel JOB-8", "/jobs  cancel JOB-8"),
+        ] {
+            picker.query.set_text(query.to_owned());
+            let input = CommandInput::draft(query).unwrap();
+            assert!(input.command().is_none(), "{query}");
+            let Some(super::ChoiceKind::Command(command)) = picker.selected_choice() else {
+                panic!("no match for {query}")
+            };
+            assert_eq!(input.complete(command), expected);
+        }
+        picker.query.set_text("/mo".into());
+        let results = picker.visible_choices();
+        assert_eq!(results[0].label, "/model");
+        assert!(results.iter().any(|choice| choice.label == "/memory"));
+        picker.query.set_text("/rw".into());
+        assert!(
+            !picker
+                .visible_choices()
+                .iter()
+                .any(|choice| choice.label == "/rewind")
+        );
+    }
+
+    #[test]
+    fn picker_search_merges_sessions_by_title_and_full_id_without_moving_a_chosen_draft() {
+        let session = |id: &str, title: &str, exists| {
+            Choice::new(
+                if exists {
+                    title.to_owned()
+                } else {
+                    format!("Draft · {title}")
+                },
+                "",
+                ChoiceKind::Session {
+                    id: id.into(),
+                    title: title.into(),
+                    exists,
+                },
+            )
+        };
+        let mut picker = Picker::new(
+            PickerKind::Sessions,
+            1,
+            vec![
+                session("first", "prepare review", false),
+                session("second", "review plan", false),
+            ],
+        );
+        picker.query.set_text("review".into());
+        picker.begin_search();
+        let results = || {
+            vec![
+                session("remote", "review", true),
+                session("review-123", "another title", true),
+            ]
+        };
+        picker.set_results(results(), String::new());
+        let ids = picker
+            .visible_choices()
+            .into_iter()
+            .map(|choice| {
+                let ChoiceKind::Session { id, .. } = &choice.kind else {
+                    unreachable!()
+                };
+                id.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["remote", "second", "review-123", "first"]);
+        assert_eq!(picker.selected, 0);
+
+        picker.begin_search();
+        picker.cycle_by(1);
+        picker.set_results(results(), String::new());
+        assert!(
+            matches!(picker.selected_choice(), Some(ChoiceKind::Session { id, .. }) if id == "first")
+        );
+    }
+
+    #[test]
+    fn picker_search_prioritizes_agent_addresses_and_filters_their_details() {
+        let agent = |address: &str, title: &str, task: &str| {
+            Choice::new(
+                "Ready",
+                task,
+                ChoiceKind::Agent {
+                    target: kuku_client::Target {
+                        workspace: "workspace".into(),
+                        session_id: "session".into(),
+                        agent: address.into(),
+                    },
+                    title: Some(title.into()),
+                },
+            )
+        };
+        let mut picker = Picker::new(
+            PickerKind::Agents,
+            1,
+            vec![
+                agent("notes", "Review", "Inspect receipts"),
+                agent("reviewer", "Audit", "Inspect receipts"),
+                agent("review", "Check", "Read docs"),
+            ],
+        );
+        for (query, expected) in [
+            ("review", "review"),
+            ("revi", "reviewer"),
+            ("@reviewer receipts", "reviewer"),
+            ("@rvw rcpts", "reviewer"),
+            ("@rvw docs", "review"),
+        ] {
+            picker.query.set_text(query.into());
+            assert!(
+                matches!(picker.selected_choice(), Some(ChoiceKind::Agent { target, .. })
+                if target.agent == expected),
+                "{query}"
+            );
+        }
+        picker.query.set_text("@notes docs".into());
+        assert!(picker.visible_choices().is_empty());
     }
 
     #[test]
@@ -757,6 +1006,9 @@ mod tests {
             ("save-value", "/save"),
             ("value", "/values"),
             ("saved-values", "/values"),
+            ("speed", "/service-tier"),
+            ("tier", "/service-tier"),
+            ("ultrfast", "/ultrafast"),
             ("service", "/server"),
             ("restart-service", "/restart"),
             ("hotkeys", "/help"),

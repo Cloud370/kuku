@@ -10,39 +10,36 @@ use crate::execution::ModelImage;
 
 use super::chunk::ProviderChunk;
 use super::media::{ImageTargets, ToolImageTarget};
-use super::replay::{MAX_REPLAY_ITEMS, ReplayBudget, native_replay, validate_replay_size};
+use super::replay::{
+    AssistantReplay, MAX_REPLAY_ITEMS, ReplayBudget, assistant_replay, chat_reasoning,
+    validate_replay_size,
+};
 use super::report::ReportAccumulator;
 use super::sse::{parse_sse_frame, stream_sse_events};
-use super::transport::send_prepared;
+use super::transport::TransportResponse;
 use super::types::{PreparedProviderRequest, ProviderFailure, ProviderRequest, ResolvedProvider};
 
 const TRUNCATED_STREAM_MESSAGE: &str = "provider stream ended before [DONE]";
 
 #[cfg(test)]
-pub(crate) fn render_body(request: &ProviderRequest<'_>) -> crate::error::Result<Value> {
+pub(crate) fn render_body(request: &ProviderRequest<'_>) -> Value {
     render_body_with_images(request, None)
 }
 
 pub(super) fn render_body_with_images(
     request: &ProviderRequest<'_>,
     mut images: Option<&mut ImageTargets>,
-) -> crate::error::Result<Value> {
-    let has_tools = !request.assembly.tools.is_empty();
+) -> Value {
+    let has_tools = !request.tools.is_empty();
     let mut messages = vec![json!({
         "role": "system",
-        "content": request.assembly.system_prompt,
+        "content": request.system_prompt,
     })];
-    for message in &request.assembly.prelude_messages {
+    for message in request.prelude_messages {
         let offset = messages.len();
         messages.extend(convert_user_message(message, offset, images.as_deref_mut()));
     }
-    if let Some(content) = request.render_handoff()? {
-        messages.push(json!({
-            "role": "user",
-            "content": content,
-        }));
-    }
-    for (index, message) in request.assembly.history.iter().enumerate() {
+    for (index, message) in request.history.iter().enumerate() {
         let offset = messages.len();
         if let Some(images) = images.as_deref_mut()
             && images.current_user_index == Some(index)
@@ -60,43 +57,14 @@ pub(super) fn render_body_with_images(
     let mut body = json!({
         "model": request.model,
         "messages": messages,
-        "stream": false,
     });
 
     if let Some(max_tokens) = request.max_output_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
-    if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
-    }
-    if request.think_level != crate::config::ThinkLevel::Off {
-        let effort = match request.think_level.as_str() {
-            "low" => request
-                .thinking
-                .low
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .unwrap_or("low"),
-            "medium" => request
-                .thinking
-                .medium
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .unwrap_or("medium"),
-            "high" => request
-                .thinking
-                .high
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .unwrap_or("xhigh"),
-            _ => "medium",
-        };
-        body["reasoning_effort"] = json!(effort);
-    }
     if has_tools {
         body["tools"] = json!(
             request
-                .assembly
                 .tools
                 .iter()
                 .map(|schema| {
@@ -113,7 +81,7 @@ pub(super) fn render_body_with_images(
         );
     }
 
-    Ok(body)
+    body
 }
 
 fn convert_user_message(
@@ -206,14 +174,11 @@ fn convert_assistant_message(message: &CanonicalMessage, has_tools: bool) -> Val
         .collect::<Vec<_>>();
 
     let mut msg = json!({"role": "assistant"});
-    if let Some(replay) = native_replay(message, ProviderFormat::OpenAiChat) {
-        if let Some(details) = replay.get("reasoning_details") {
-            msg["reasoning_details"] = details.clone();
-        } else if has_tools {
-            if let Some(content) = replay.get("reasoning_content") {
-                msg["reasoning_content"] = content.clone();
-            }
-        }
+    if let Some(AssistantReplay::Chat(replay)) =
+        assistant_replay(message, Some(ProviderFormat::OpenAiChat))
+        && let Some((field, value)) = chat_reasoning(replay, has_tools)
+    {
+        msg[field] = value.clone();
     }
     if tool_calls.is_empty() {
         msg["content"] = json!(text);
@@ -226,23 +191,28 @@ fn convert_assistant_message(message: &CanonicalMessage, has_tools: bool) -> Val
     msg
 }
 
-pub(crate) async fn stream_prepared(
+pub(super) fn stream_response(
     config: &ResolvedProvider,
     prepared: &PreparedProviderRequest,
-    trace_metadata: Option<super::trace::ProviderTraceMetadata>,
-) -> Result<super::ProviderChunkStream, ProviderFailure> {
-    let transport = send_prepared(config, prepared, trace_metadata).await?;
+    transport: TransportResponse,
+) -> super::ProviderChunkStream {
     let parser = Arc::new(Mutex::new(OpenAiCompatSseParser::new(
         config.capabilities.profile,
         &prepared.model,
     )));
     let frame_parser = Arc::clone(&parser);
     let eof_parser = Arc::clone(&parser);
-    Ok(stream_sse_events(
+    stream_sse_events(
         transport,
         move |frame| frame_parser.lock().unwrap().feed(frame),
         move || eof_parser.lock().unwrap().finish(),
-    ))
+    )
+}
+
+struct ChatToolCall {
+    id: String,
+    name: String,
+    has_arguments: bool,
 }
 
 struct OpenAiCompatSseParser {
@@ -250,7 +220,7 @@ struct OpenAiCompatSseParser {
     publish_reasoning_content: bool,
     chunks: Vec<ProviderChunk>,
     started: bool,
-    tool_calls: BTreeMap<u64, (String, String)>,
+    tool_calls: BTreeMap<u64, ChatToolCall>,
     invalid_tool_stream: bool,
     saw_done: bool,
     stop_reason: Option<ModelStopReason>,
@@ -366,15 +336,26 @@ impl OpenAiCompatSseParser {
                 });
             }
         }
-        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for tc in tool_calls {
-                self.tool_delta(tc)?;
+        match delta.get("tool_calls") {
+            Some(Value::Array(tool_calls)) => {
+                for tc in tool_calls {
+                    self.tool_delta(tc)?;
+                }
             }
+            None | Some(Value::Null) => {}
+            Some(_) => self.invalidate_tool_stream(),
         }
 
         if let Some(reason) = reason.filter(|_| !repeated_finish) {
             if self.stop_reason.replace(reason.clone()).is_none() {
                 self.finish_reasoning()?;
+                // A header may omit arguments or carry an empty first fragment.
+                // A completed no-argument call must still supply a JSON object.
+                if reason == ModelStopReason::ToolUse
+                    && self.tool_calls.values().any(|call| !call.has_arguments)
+                {
+                    self.invalidate_tool_stream();
+                }
                 for &index in self.tool_calls.keys() {
                     self.chunks.push(ProviderChunk::ToolCallStop { index });
                 }
@@ -397,12 +378,27 @@ impl OpenAiCompatSseParser {
             return Ok(());
         };
         self.replay_budget.add(delta)?;
+        if delta
+            .get("function")
+            .is_some_and(|function| !function.is_object())
+        {
+            self.invalidate_tool_stream();
+            return Ok(());
+        }
+        let fragment = match delta.pointer("/function/arguments") {
+            None => None,
+            Some(Value::String(value)) => (!value.is_empty()).then_some(value),
+            Some(_) => {
+                self.invalidate_tool_stream();
+                return Ok(());
+            }
+        };
         let id = delta.get("id").and_then(nonempty_string);
         let name = delta.pointer("/function/name").and_then(nonempty_string);
-        match self.tool_calls.get(&index) {
-            Some((previous_id, previous_name)) => {
-                if id.is_some_and(|id| id != previous_id)
-                    || name.is_some_and(|name| name != previous_name)
+        match self.tool_calls.get_mut(&index) {
+            Some(call) => {
+                call.has_arguments |= fragment.is_some();
+                if id.is_some_and(|id| id != call.id) || name.is_some_and(|name| name != call.name)
                 {
                     self.invalidate_tool_stream();
                 }
@@ -413,13 +409,19 @@ impl OpenAiCompatSseParser {
                         "too many native tool calls",
                     ));
                 }
-                if let Some((id, name)) = id.zip(name).filter(|(id, name)| {
+                if let Some((id, name)) = id.zip(name).filter(|&(id, name)| {
                     !id.trim().is_empty()
                         && !name.trim().is_empty()
-                        && !self.tool_calls.values().any(|(existing, _)| existing == id)
+                        && !self.tool_calls.values().any(|call| call.id == id)
                 }) {
-                    self.tool_calls
-                        .insert(index, (id.to_string(), name.to_string()));
+                    self.tool_calls.insert(
+                        index,
+                        ChatToolCall {
+                            id: id.to_string(),
+                            name: name.to_string(),
+                            has_arguments: fragment.is_some(),
+                        },
+                    );
                     self.chunks.push(ProviderChunk::ToolCallStart {
                         index,
                         id: id.to_string(),
@@ -430,13 +432,10 @@ impl OpenAiCompatSseParser {
                 }
             }
         }
-        if let Some(fragment) = delta
-            .pointer("/function/arguments")
-            .and_then(nonempty_string)
-        {
+        if let Some(fragment) = fragment {
             self.chunks.push(ProviderChunk::ToolCallArgDelta {
                 index,
-                fragment: fragment.to_string(),
+                fragment: fragment.clone(),
             });
         }
         Ok(())
@@ -1013,6 +1012,58 @@ mod tests {
                 .iter()
                 .any(|chunk| matches!(chunk, ProviderChunk::ToolCallStop { index: 0 }))
         );
+    }
+
+    #[test]
+    fn tool_arguments_require_a_nonempty_string_across_fragments() {
+        for (header, fragments, expected) in [
+            (
+                json!({"name":"find_files"}),
+                vec![],
+                ModelStopReason::InvalidResponse,
+            ),
+            (
+                json!({"name":"find_files","arguments":""}),
+                vec![],
+                ModelStopReason::InvalidResponse,
+            ),
+            (
+                json!({"name":"find_files","arguments":"{}"}),
+                vec![json!(null)],
+                ModelStopReason::InvalidResponse,
+            ),
+            (
+                json!({"name":"find_files","arguments":[]}),
+                vec![json!("{}")],
+                ModelStopReason::InvalidResponse,
+            ),
+            (
+                json!({"name":"find_files"}),
+                vec![json!(""), json!("{"), json!("}")],
+                ModelStopReason::ToolUse,
+            ),
+        ] {
+            let mut parser = OpenAiCompatSseParser::new(ProviderProfile::Compatible, "fixture");
+            let start = json!({"index":0,"id":"call","function":header});
+            let calls = std::iter::once(start).chain(
+                fragments
+                    .into_iter()
+                    .map(|fragment| json!({"index":0,"function":{"arguments":fragment}})),
+            );
+            for call in calls {
+                let data = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+                parser.feed(&format!("data: {data}")).unwrap();
+            }
+            let chunks = parser
+                .feed(r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#)
+                .unwrap();
+            assert!(
+                chunks.iter().any(|chunk| matches!(
+                    chunk, ProviderChunk::StopReason { reason } if reason == &expected
+                )),
+                "header {header}"
+            );
+        }
     }
 
     #[test]

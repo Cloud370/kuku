@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use wreq::header::HeaderValue;
 
 use crate::config::{
     ModelCapabilityDeclaration, ProtocolCapabilityDeclaration, ProviderAuth, ProviderConfig,
-    ProviderFormat, SubscriptionChannel, resolve_models_url, resolve_request_url,
+    ProviderFormat, SubscriptionChannel, journal_url, resolve_models_url, resolve_request_url,
 };
 use crate::{Error, Result};
 
@@ -28,10 +29,19 @@ pub(super) struct CachedCatalog {
 }
 
 /// One exact model-list destination and the connection to use with its results.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ModelListTarget {
     pub url: String,
     pub connection: ProviderConfig,
+}
+
+impl fmt::Debug for ModelListTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelListTarget")
+            .field("url", &journal_url(&self.url, true))
+            .field("connection", &self.connection)
+            .finish()
+    }
 }
 
 /// Plan same-origin model-list requests for a connection.

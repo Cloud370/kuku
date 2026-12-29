@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -40,9 +41,21 @@ impl Tool {
         )
     }
 
+    // The memory banner reflects committed edits and suggestions. A call
+    // alone proves neither. Keep rejected or failed calls in the transcript.
+    pub(in crate::transcript) fn show_in_timeline(&self) -> bool {
+        self.name() != "update_memory"
+            || self
+                .state
+                .outcome()
+                .is_some_and(|result| result.status != "ok")
+    }
+
     pub(in crate::transcript) fn workspace_activity(&self) -> bool {
-        !matches!(self.name(), "list_agents" | "query_session" | "ask_user")
-            && self.agent_card().is_none()
+        !matches!(
+            self.name(),
+            "list_agents" | "query_session" | "ask_user" | "update_memory"
+        ) && self.agent_card().is_none()
     }
 
     pub(in crate::transcript) fn activity_changes(&self) -> usize {
@@ -81,7 +94,7 @@ impl Tool {
         ))
     }
 
-    pub(super) fn activity_diagnostic(&self) -> &str {
+    pub(in crate::transcript) fn activity_diagnostic(&self) -> &str {
         if let Some(command) = self
             .state
             .outcome()
@@ -120,18 +133,18 @@ impl Tool {
         }
         let (mut status, mut color) = self.status_line();
         if self.activity_result_missing() {
-            status = Line::from(Span::styled("result not loaded", Style::new().fg(MUTED)));
+            status = Line::from(Span::styled(ui().details_pending(), Style::new().fg(MUTED)));
             color = MUTED;
         }
         let operation = match self.name() {
-            "read_file" => "Read",
-            "write_file" => "Write",
-            "edit_file" => "Edit",
-            "remove_file" => "Remove",
-            "run_command" => "Run",
-            "find_files" => "Find",
-            "search_text" => "Search",
-            _ => "Tool",
+            "read_file" => ui().history_read(),
+            "write_file" => ui().tool_write(),
+            "edit_file" => ui().models_edit(),
+            "remove_file" => ui().models_delete(),
+            "run_command" => ui().tool_run(),
+            "find_files" => ui().tool_find(),
+            "search_text" => ui().jobs_search(),
+            _ => ui().actions_tool(),
         };
         let diagnostic = if inspected_title.is_none() && matches!(color, ERROR | WARNING) {
             self.activity_diagnostic()
@@ -175,7 +188,7 @@ impl Tool {
             format!("{title} · {diagnostic}")
         };
         if count > 1 {
-            status.extend(Row::metric(" ×", count.to_string(), "", TranscriptTone::Value).spans);
+            status.extend(Row::metric(" ×", count.to_string(), "", TranscriptTone::Label).spans);
         }
         let mut rows = vec![Row::activity_columns(
             operation,

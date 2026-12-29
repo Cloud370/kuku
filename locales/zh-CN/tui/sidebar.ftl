@@ -1,0 +1,15 @@
+side-queue = 排队 { $count } 条
+side-pending = 待处理 { $count } 项
+side-last = 上次记录的状态
+side-new = 等待第一条消息
+sidebar-usage-ttft = 平均 TTFT
+sidebar-ttft-pending = 待测
+sidebar-ttft-unrecorded = 未记录
+sidebar-usage-cost = 已报告费用
+changes-loaded = 本会话已加载记录
+changes-empty = 暂无已确认的写入
+side-team = 成员
+side-changes = 变更
+side-previous = 上一个
+side-all = 全部
+side-menu = 工作台

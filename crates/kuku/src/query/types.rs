@@ -4,71 +4,31 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::Config;
-use crate::context::HostResponseContract;
 use crate::conversation::address::ConversationAddress;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::log::LogRecord;
 use crate::provider::chunk::ProviderChunk;
-use crate::provider::types::{ProviderFailure, ProviderToolCall, ResolvedProvider};
+use crate::provider::types::ResolvedProvider;
 use crate::tool::ToolDefinition;
 
-/// Builder for configuring and executing a model query.
-#[derive(Debug, Clone)]
-pub struct Query {
-    pub(super) prompt: String,
-    pub(super) session_id: Option<String>,
-    pub(super) conversation: ConversationAddress,
-    pub(super) provider: Option<crate::provider::Provider>,
-    pub(super) model: Option<String>,
-    pub(super) config_path: Option<PathBuf>,
-    pub(super) config_obj: Option<Config>,
-    pub(super) base_url: Option<String>,
-    pub(super) api_key: Option<String>,
-    pub(super) max_output_tokens: Option<u32>,
-    pub(super) temperature: Option<f32>,
-    pub(super) workspace_path: Option<PathBuf>,
-    pub(crate) captured_kuku_home: Option<PathBuf>,
-    pub(super) prompts_dir: Option<PathBuf>,
-    pub(super) disable_agents: bool,
-    pub(super) disable_skills: bool,
-    pub(super) bootstrap_skill: Option<BootstrapSkill>,
-    pub(crate) response_contract: Option<HostResponseContract>,
-    pub(crate) agent_instructions: Option<String>,
-    pub(crate) tool_registry_override: Option<Vec<crate::tool::ToolDefinition>>,
-    pub(crate) connection: Option<String>,
-    pub(crate) reasoning_effort: Option<String>,
-    pub(crate) output: Option<crate::config::RequestedOutput>,
-    pub(crate) service_tier: Option<String>,
-    pub(super) permission_mode: crate::permission::PermissionMode,
-    pub(crate) authorizer: Option<Arc<dyn crate::permission::ToolAuthorizer>>,
-    pub(crate) model_adapter: Option<Arc<dyn crate::ModelAdapter>>,
-    pub(crate) provider_trace: crate::ProviderTraceMode,
-    pub(crate) tool_adapters:
-        Arc<std::collections::BTreeMap<String, crate::adapter::RegisteredTool>>,
-    pub(crate) input_source: crate::session::InputSource,
+/// The Session selects one route and tool registry for the admitted work.
+pub(crate) struct TurnSetup {
+    pub(crate) session: crate::Session,
+    pub(crate) conversation: ConversationAddress,
+    pub(crate) workspace: PathBuf,
+    pub(crate) config: Arc<Config>,
+    pub(crate) selection: crate::AgentConfig,
+    pub(crate) resolved: ResolvedRuntime,
+    pub(crate) input_sources: Arc<[crate::InputSource]>,
     pub(crate) input_skills: Vec<String>,
-    pub(crate) runtime_limits: crate::session::RuntimeLimits,
-    pub(crate) model_capacity: Option<Arc<tokio::sync::Semaphore>>,
-    pub(crate) runtime: Option<std::sync::Weak<crate::session::runtime::SessionInner>>,
-    pub(crate) runtime_execution: Option<u64>,
-    pub(crate) turn_override: Option<u64>,
-    pub(crate) events_path_override: Option<PathBuf>,
-    pub(crate) skip_user_message: bool,
-    pub(crate) input_delivery: Option<crate::event::types::MessageDelivery>,
-    pub(crate) input_images: Vec<crate::execution::InputImage>,
+    pub(crate) feedback_before_wait: bool,
+    pub(crate) resume_turn: bool,
     pub(crate) resume_input_turn: Option<u64>,
-    pub(crate) model_request_budget: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
+/// Final output from a completed Turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BootstrapSkill {
-    pub(crate) name: Option<String>,
-    pub(crate) body: String,
-}
-
-/// Final output from a completed query run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunOutput {
+pub struct TurnOutput {
     pub session_id: String,
     pub conversation: ConversationAddress,
     pub text: String,
@@ -77,9 +37,6 @@ pub struct RunOutput {
     pub model_request_count: u64,
     pub thinking_duration_ms: u64,
     pub tool_summary: ToolSummary,
-    pub(super) plugin_registry: Option<Arc<crate::plugin::PluginRegistry>>,
-    pub(super) session_dir: std::path::PathBuf,
-    pub(super) workspace: std::path::PathBuf,
 }
 
 /// A pending permission request for a tool call.
@@ -90,6 +47,9 @@ pub struct PermissionRequest {
     pub turn: u64,
     pub tool_call_id: String,
     pub tool: String,
+    /// Destination of a remote action requiring approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<crate::McpBinding>,
     pub risk: String,
     pub summary: String,
     pub candidate: String,
@@ -102,11 +62,10 @@ pub struct PermissionRequest {
     pub arguments: Option<serde_json::Value>,
 }
 
-/// The host's response to a permission request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionChoice {
-    Once,
-    Deny,
+impl PermissionRequest {
+    pub(super) fn tool_request_id(address: &str, turn: u64, tool_call_id: &str) -> String {
+        format!("permission:{address}:{turn}:{tool_call_id}")
+    }
 }
 
 /// Identifies the kind of tool execution.
@@ -125,18 +84,6 @@ pub enum ToolKind {
 pub enum ToolEvent {
     Stdout { text: String },
     Stderr { text: String },
-}
-
-/// Identifies an automatic bounded retry for a model request.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ModelRecoveryInfo {
-    pub conversation: ConversationAddress,
-    pub turn: u64,
-    pub from_request_id: String,
-    pub to_request_id: String,
-    pub reason: crate::event::ModelStopReason,
-    pub attempt: u8,
-    pub max_attempts: u8,
 }
 
 /// Activity observed in the current model response stream.
@@ -210,10 +157,6 @@ pub enum UiEvent {
     PermissionRequested {
         request: PermissionRequest,
     },
-    Error {
-        code: String,
-        message: String,
-    },
     ModelRequest {
         model: String,
         provider: String,
@@ -222,9 +165,6 @@ pub enum UiEvent {
         request_id: String,
         request_ordinal: u64,
     },
-    ModelRecovery {
-        info: ModelRecoveryInfo,
-    },
     Log {
         record: LogRecord,
     },
@@ -232,28 +172,19 @@ pub enum UiEvent {
         turn: u64,
     },
     Done {
-        output: RunOutput,
-        usage: Option<crate::provider::types::ProviderUsage>,
-        turn: u64,
+        output: TurnOutput,
     },
     Cancelled {
         turn: u64,
     },
 }
 
-/// An active query execution that yields UI events via `next()`.
+/// Owned by one Session worker, independent of observers.
 #[derive(Debug)]
-pub struct Run {
-    pub(crate) agent: ConversationAddress,
-    pub(crate) cleanup_context: Option<(PathBuf, u64)>,
-    pub(super) session_id: String,
-    pub(super) state: RunState,
-    pub(crate) slots: std::collections::HashMap<String, ExecSlot>,
-    pub(crate) slot_event_tx: tokio::sync::mpsc::Sender<(String, SlotEvent)>,
-    pub(crate) slot_event_rx: tokio::sync::mpsc::Receiver<(String, SlotEvent)>,
-    pub(crate) cancel_token: Arc<tokio::sync::Notify>,
-    pub(crate) lock_path: PathBuf,
-    pub(crate) deferred_runtime_logs: VecDeque<LogRecord>,
+pub(crate) struct TurnWorker {
+    pub(super) work: Box<TurnState>,
+    pub(super) phase: WorkerPhase,
+    pub(super) batch: super::batch::ToolBatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -273,12 +204,24 @@ impl WorkspaceAccess {
 
 pub(crate) struct ExecSlot {
     pub(crate) tool_call_id: String,
-    pub(crate) conversation: Option<ConversationAddress>,
+    pub(crate) conversation: ConversationAddress,
     pub(crate) kind: ToolKind,
     pub(crate) workspace_access: WorkspaceAccess,
     pub(crate) label: String,
     pub(crate) cancel: Arc<tokio::sync::Notify>,
+    pub(super) stop_source: Option<crate::StopSource>,
     pub(super) job: Option<Box<super::job_slots::ForegroundJob>>,
+}
+
+impl ExecSlot {
+    pub(super) fn request_stop(&mut self, source: crate::StopSource) {
+        if let Some(job) = &self.job {
+            let _ = job.stop_handle().set(source);
+        } else {
+            self.stop_source.get_or_insert(source);
+        }
+        self.cancel.notify_one();
+    }
 }
 
 impl std::fmt::Debug for ExecSlot {
@@ -300,50 +243,13 @@ pub(crate) enum SlotEvent {
 }
 
 #[derive(Debug)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the boxed variants dominate active runs and the final result is moved out"
-)]
-pub(super) enum RunState {
-    Pending(Box<PendingRun>),
-    Streaming(Box<StreamingChunkState>),
-    WaitingForPermission(Box<PendingPermission>),
-    Cancelled {
-        events_path: std::path::PathBuf,
-        turn: u64,
-    },
-    Done(
-        Option<(
-            RunOutput,
-            Option<crate::provider::types::ProviderUsage>,
-            u64,
-        )>,
-    ),
+pub(super) enum WorkerPhase {
+    Ready,
+    Streaming(Box<ModelStreamState>),
+    Finished,
 }
 
-impl RunState {
-    pub(super) fn record_tool_completion(&mut self, status: &str) {
-        if status != "error" {
-            return;
-        }
-        match self {
-            Self::Pending(pending) => pending.record_tool_completion_error(),
-            Self::Streaming(streaming) => streaming.pending.record_tool_completion_error(),
-            Self::WaitingForPermission(waiting) => {
-                waiting.pending.record_tool_completion_error();
-            }
-            Self::Cancelled { .. } | Self::Done(_) => {}
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-pub(super) struct CumulativeUsage {
-    pub(super) input_tokens: Option<u64>,
-    pub(super) output_tokens: Option<u64>,
-    pub(super) cache_read_input_tokens: Option<u64>,
-    pub(super) cache_creation_input_tokens: Option<u64>,
-}
+pub(super) type CumulativeUsage = crate::provider::types::ProviderUsage;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ToolSummary {
@@ -355,55 +261,85 @@ pub struct ToolSummary {
 }
 
 #[derive(Debug)]
-pub(super) struct PendingRun {
+pub(super) struct TurnState {
     pub(super) session_id: String,
     pub(super) conversation: ConversationAddress,
-    pub(super) query: Query,
+    pub(super) session: crate::Session,
+    pub(super) execution: u64,
+    pub(super) selection: crate::AgentConfig,
+    pub(super) input_sources: Arc<[crate::InputSource]>,
+    pub(super) source_fingerprint: std::sync::OnceLock<String>,
+    pub(super) input_skills: Vec<String>,
+    pub(super) resume_input_turn: Option<u64>,
     pub(super) events_path: PathBuf,
     pub(super) kuku_home: PathBuf,
     pub(super) workspace: PathBuf,
     pub(super) turn: u64,
     pub(super) request_num: u64,
     pub(super) cumulative: CumulativeUsage,
-    pub(super) resolved: Option<ResolvedRuntime>,
+    // The worker outlives the futures dropped when Stop wins a select.
+    pub(super) unsettled_usage: Option<AttemptUsage>,
+    pub(super) resolved: ResolvedRuntime,
     pub(super) admitted_tool_call_ids: HashSet<String>,
-    pub(super) queued_tool_calls: VecDeque<QueuedToolCall>,
-    pub(super) resumed_permission_requests: VecDeque<PermissionRequest>,
     pub(super) config: Arc<Config>,
-    pub(super) prompts_dir: Option<PathBuf>,
     pub(super) skill_registry: Option<crate::skill::registry::SkillRegistry>,
     pub(super) skill_catalog_id: Option<String>,
     pub(super) bundled_skill_verified: bool,
-    pub(super) previous_skill_registry: Option<crate::skill::registry::SkillRegistry>,
-    pub(super) bootstrap_skill: Option<BootstrapSkill>,
-    pub(super) frozen_turn_prefix: TurnPrefixFreeze,
-    pub(super) tool_registry_override: Option<Vec<crate::tool::ToolDefinition>>,
-    pub(super) catalog: crate::prompt::PromptCatalog,
-    pub(super) pending_events: std::collections::VecDeque<UiEvent>,
-    pub(super) pending_error: Option<Error>,
-    pub(super) waiting_for_job_input: Option<String>,
-    /// Offer a status snapshot on the first silent wait after user or host steering.
+    /// Offer snapshots for the first silent batch of waits after user or host steering.
     pub(super) feedback_before_wait: bool,
-    pub(super) waiting_for_delegation: bool,
-    pub(super) cancel_token: Arc<tokio::sync::Notify>,
-    pub(super) handoff_triggered: bool,
-    pub(super) handoff_keep_turns: usize,
-    pub(super) plugin_registry: Option<Arc<crate::plugin::PluginRegistry>>,
-    pub(super) hook_context: Vec<String>,
-    pub(super) force_continue_count: u64,
+    pub(super) stop: tokio::sync::watch::Receiver<Option<crate::StopSource>>,
     pub(super) model_request_count: u64,
-    pub(super) tool_rounds: u64,
-    pub(super) tool_calls: u64,
-    pub(super) tool_names: Vec<String>,
-    pub(super) tool_denied: u64,
-    pub(super) tool_errors: u64,
+    pub(super) tools: ToolSummary,
     pub(super) thinking_duration_ms: u64,
     pub(super) runtime_log_writer: crate::log::BufferedLogWriter,
-    pub(super) request_base: Option<super::request::OwnedRequestBase>,
-    pub(super) recovery_count: u8,
     pub(super) tool_argument_retries: u8,
     pub(super) context_cursor: Option<Box<crate::context::runtime::ContextCursor>>,
     pub(super) failed_compaction: Option<FailedCompaction>,
+}
+
+#[derive(Debug)]
+pub(super) struct AttemptUsage {
+    pub(super) request_id: String,
+    pub(super) attempt: u8,
+    pub(super) usage: Option<crate::provider::ProviderUsage>,
+    pub(super) cost_usd: Option<f64>,
+    pub(super) buffered_metadata: usize,
+}
+
+impl AttemptUsage {
+    pub(super) fn new(request_id: &str, attempt: u8) -> Self {
+        Self {
+            request_id: request_id.into(),
+            attempt,
+            usage: None,
+            cost_usd: None,
+            buffered_metadata: 0,
+        }
+    }
+
+    // Keep only cumulative counters and explicit charges, never raw reports or text.
+    pub(super) fn observe(&mut self, chunk: &ProviderChunk) {
+        match chunk {
+            ProviderChunk::Report { report } => {
+                self.cost_usd = report.cost_usd.or(self.cost_usd);
+            }
+            ProviderChunk::StreamUsage {
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            } => self
+                .usage
+                .get_or_insert_default()
+                .update(crate::provider::ProviderUsage {
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                    cache_read_input_tokens: *cache_read_input_tokens,
+                    cache_creation_input_tokens: *cache_creation_input_tokens,
+                }),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -413,34 +349,39 @@ pub(super) struct FailedCompaction {
     pub(super) material_tokens: u32,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) enum TurnPrefixFreeze {
-    #[default]
-    Unfrozen,
-    Frozen(Option<String>),
-}
-
-impl TurnPrefixFreeze {
-    pub(super) fn freeze_or_reuse(&mut self, dynamic: Option<String>) -> Option<String> {
-        match self {
-            Self::Unfrozen => {
-                *self = Self::Frozen(dynamic.clone());
-                dynamic
-            }
-            Self::Frozen(prefix) => prefix.clone(),
+impl TurnState {
+    pub(super) fn observe_attempt(&mut self, chunk: &ProviderChunk) {
+        let Some(attempt) = &mut self.unsettled_usage else {
+            return;
+        };
+        attempt.observe(chunk);
+        if matches!(chunk, ProviderChunk::StreamUsage { .. })
+            && let Some(report) = &attempt.usage
+        {
+            self.session.preview_attempt_usage(
+                self.conversation.as_str(),
+                self.execution,
+                &attempt.request_id,
+                attempt.attempt,
+                report,
+            );
         }
     }
 
-    pub(super) fn replace(&mut self, dynamic: Option<String>) -> Option<String> {
-        *self = Self::Frozen(dynamic.clone());
-        dynamic
+    pub(super) fn admitted(&mut self, input: crate::session::runtime::Admission) {
+        self.feedback_before_wait |= input.has_feedback;
+        self.input_sources = input.sources;
+        self.source_fingerprint.take();
+        for name in input.skills {
+            if !self.input_skills.contains(&name) {
+                self.input_skills.push(name);
+            }
+        }
     }
-}
 
-impl PendingRun {
     pub(super) async fn verify_bundled_skill(&mut self) -> Result<()> {
         if !self.bundled_skill_verified
-            && let Some(registry) = self.skill_registry.as_ref()
+            && let Some(registry) = self.skill_registry.as_mut()
             && registry.docs_bundle().is_some()
         {
             registry.verify_docs_references(&self.kuku_home).await?;
@@ -454,91 +395,76 @@ impl PendingRun {
     }
 
     pub(super) fn record_tool_call(&mut self, name: &str) {
-        self.tool_calls += 1;
-        if !self.tool_names.iter().any(|n| n == name) {
-            self.tool_names.push(name.to_owned());
+        self.tools.total_calls += 1;
+        if !self.tools.names.iter().any(|n| n == name) {
+            self.tools.names.push(name.to_owned());
         }
     }
 
     pub(super) fn record_tool_denied(&mut self) {
-        self.tool_denied += 1;
+        self.tools.denied += 1;
     }
 
-    pub(super) fn record_tool_error(&mut self, name: &str) {
+    pub(super) fn record_inline_tool(&mut self, name: &str, status: &str) {
         self.record_tool_call(name);
-        self.tool_errors += 1;
-    }
-
-    pub(super) fn take_resumed_permission_request(
-        &mut self,
-        tool_call_id: &str,
-    ) -> Option<PermissionRequest> {
-        self.resumed_permission_requests
-            .iter()
-            .position(|request| request.tool_call_id == tool_call_id)
-            .and_then(|index| self.resumed_permission_requests.remove(index))
-    }
-
-    fn record_tool_completion_error(&mut self) {
-        self.tool_errors += 1;
+        self.tools.errors += u64::from(status == "error");
     }
 }
 
 #[derive(Debug)]
-pub(super) struct ResolvedRuntime {
-    pub(super) config: ResolvedProvider,
-    pub(super) registry: Vec<ToolDefinition>,
+pub(crate) struct ResolvedRuntime {
+    pub(crate) config: ResolvedProvider,
+    pub(crate) registry: Arc<[ToolDefinition]>,
+    pub(crate) directory: Option<crate::context::CanonicalMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ToolCall {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) args: serde_json::Value,
+    pub(super) index: u64,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct QueuedToolCall {
-    pub(super) tool_call: ProviderToolCall,
+    pub(super) wrapped: bool,
+    pub(super) origin: super::batch::Origin,
+    pub(super) tool_call: ToolCall,
     pub(super) display_summary: String,
+    pub(super) reviewed_definition: Option<String>,
     pub(super) preparation: Option<ToolPreparation>,
+    pub(super) approval: Option<Box<PermissionRequest>>,
 }
 
 impl QueuedToolCall {
-    pub(super) fn new(tool_call: ProviderToolCall, display_summary: String) -> Self {
+    pub(super) fn new(tool_call: ToolCall, display_summary: String) -> Self {
         Self {
+            wrapped: false,
+            origin: super::batch::Origin::Model,
             tool_call,
             display_summary,
+            reviewed_definition: None,
             preparation: None,
+            approval: None,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct ToolPreparation {
+    pub(super) source_fingerprint: String,
+    pub(super) workspace: PathBuf,
     pub(super) args: serde_json::Value,
-    pub(super) definition: serde_json::Value,
 }
 
-#[derive(Debug)]
-pub(super) struct PendingPermission {
-    pub(super) pending: PendingRun,
-    pub(super) request: PermissionRequest,
-}
-
-pub(super) enum PendingStep {
-    /// One tool call processed. May carry a spawned slot and/or a UI event.
-    /// When both are None, advance_pending has no more queued calls to process.
-    Pending {
-        pending: Box<PendingRun>,
-        slot: Option<ExecSlot>,
-        event: Option<UiEvent>,
-    },
-    NeedPermission(Box<PendingPermission>),
-    Streaming(Box<StreamingChunkState>),
-    #[allow(
-        clippy::type_complexity,
-        reason = "the terminal event carries accounting and diagnostics separately from the user result"
-    )]
-    Done(
-        RunOutput,
-        Option<crate::provider::types::ProviderUsage>,
-        u64,
-    ),
-    Failed(Error),
+pub(super) enum StepOutcome {
+    Batch(VecDeque<QueuedToolCall>),
+    Ready,
+    Paused,
+    Cancelled,
+    Streaming(Box<ModelStreamState>),
+    Done(TurnOutput),
 }
 
 #[derive(Default)]
@@ -556,21 +482,19 @@ impl RequestAccounting {
     }
 }
 
-pub(super) struct StreamingChunkState {
+pub(super) struct ModelStreamState {
     pub(super) model_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    pub(super) pending: PendingRun,
-    pub(super) conversation: ConversationAddress,
+    pub(super) retry_step: Option<super::provider::PreparedStep>,
     pub(super) request_id: String,
     pub(super) stream: crate::provider::ProviderChunkStream,
     pub(super) provider_attempt: u8,
-    pub(super) stream_failure: Option<ProviderFailure>,
     pub(super) accounting: RequestAccounting,
     pub(super) accumulated_text: String,
     pub(super) accumulated_thinking: String,
     pub(super) model_phase: Option<(ModelPhase, bool)>,
     pub(super) provider_replay: Vec<crate::event::EventPayload>,
     pub(super) stop_reason: Option<crate::event::ModelStopReason>,
-    pub(super) tool_calls: Vec<ProviderToolCall>,
+    pub(super) tool_calls: Vec<ToolCall>,
     pub(super) tool_arg_buffers: Vec<(u64, String)>,
     pub(super) tool_call_completions: Vec<u64>,
     pub(super) tool_stream_invalid: bool,
@@ -579,48 +503,57 @@ pub(super) struct StreamingChunkState {
     pub(super) provider_request_id: Option<String>,
     pub(super) usage: Option<crate::provider::types::ProviderUsage>,
     pub(super) request_timing: Option<RequestTiming>,
-    pub(super) lead_events: Vec<UiEvent>,
-    pub(super) handoff_detector: Option<HandoffDetector>,
     pub(super) thinking_start: Option<std::time::Instant>,
     pub(super) thinking_duration_ms: u64,
 }
 
 pub(super) struct RequestTiming {
-    pub(super) started: Instant,
+    started: Instant,
+    pub(super) ttft_us: Option<u64>,
     pub(super) elapsed_us: Option<u64>,
-    pub(super) generation: StreamGeneration,
 }
 
-#[derive(Default)]
-pub(super) struct StreamGeneration {
-    first: Option<Instant>,
-    last: Option<Instant>,
-}
-
-impl StreamGeneration {
-    pub(super) fn observe(&mut self, chunk: &ProviderChunk, received_at: Instant) {
-        let output = match chunk {
-            ProviderChunk::TextDelta { text } | ProviderChunk::ThinkingDelta { text } => {
-                !text.is_empty()
-            }
-            ProviderChunk::ToolCallStart { name, .. } => !name.is_empty(),
-            ProviderChunk::ToolCallArgDelta { fragment, .. } => !fragment.is_empty(),
-            ProviderChunk::Reasoning => true,
-            _ => false,
-        };
-        if output {
-            self.first.get_or_insert(received_at);
-            self.last = Some(received_at);
+impl RequestTiming {
+    pub(super) fn new(started: Instant) -> Self {
+        Self {
+            started,
+            ttft_us: None,
+            elapsed_us: None,
         }
     }
 
-    pub(super) fn elapsed_us(&self) -> Option<u64> {
-        let elapsed = self.last?.checked_duration_since(self.first?)?;
-        u64::try_from(elapsed.as_micros()).ok().filter(|us| *us > 0)
+    pub(super) fn observe(&mut self, chunk: &ProviderChunk, received_at: Instant) {
+        // Use arrival time even if the consumer is delayed. Multiple SSE events
+        // can arrive in one read, including the first output and terminal marker.
+        let since_dispatch = || {
+            u64::try_from(
+                received_at
+                    .checked_duration_since(self.started)?
+                    .as_micros(),
+            )
+            .ok()
+        };
+        if matches!(chunk, ProviderChunk::StreamEnd) {
+            self.elapsed_us = since_dispatch();
+            return;
+        }
+        if self.ttft_us.is_some() {
+            return;
+        }
+        // Reasoning alone can be an empty item announcement, before any token.
+        let output = match chunk {
+            ProviderChunk::TextDelta { text } | ProviderChunk::ThinkingDelta { text } => text,
+            ProviderChunk::ToolCallStart { name, .. } => name,
+            ProviderChunk::ToolCallArgDelta { fragment, .. } => fragment,
+            _ => return,
+        };
+        if !output.is_empty() {
+            self.ttft_us = since_dispatch();
+        }
     }
 }
 
-impl StreamingChunkState {
+impl ModelStreamState {
     pub(super) fn model_progress(
         &mut self,
         phase: ModelPhase,
@@ -647,10 +580,8 @@ impl StreamingChunkState {
     }
 }
 
-use super::handoff::HandoffDetector;
-
 #[cfg(test)]
-impl RunOutput {
+impl TurnOutput {
     pub(crate) fn new(
         session_id: String,
         text: String,
@@ -666,16 +597,13 @@ impl RunOutput {
             model_request_count: 0,
             thinking_duration_ms: 0,
             tool_summary: ToolSummary::default(),
-            plugin_registry: None,
-            session_dir: std::path::PathBuf::new(),
-            workspace: std::path::PathBuf::new(),
         }
     }
 }
 
-impl std::fmt::Debug for StreamingChunkState {
+impl std::fmt::Debug for ModelStreamState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StreamingChunkState")
+        f.debug_struct("ModelStreamState")
             .field("request_id", &self.request_id)
             .field("provider_attempt", &self.provider_attempt)
             .field("accumulated_text", &self.accumulated_text)
@@ -685,257 +613,77 @@ impl std::fmt::Debug for StreamingChunkState {
     }
 }
 
-// ---------- Query builder ----------
-
-impl Query {
-    /// Select the provider diagnostics policy for this query.
-    pub fn provider_trace(mut self, mode: crate::ProviderTraceMode) -> Self {
-        self.provider_trace = mode;
-        self
-    }
-
-    /// Create a new query builder for the given prompt.
-    pub fn new(prompt: impl Into<String>) -> Self {
-        Self {
-            prompt: prompt.into(),
-            session_id: None,
-            conversation: ConversationAddress::MAIN,
-            provider: None,
-            model: None,
-            config_path: None,
-            config_obj: None,
-            base_url: None,
-            api_key: None,
-            max_output_tokens: None,
-            temperature: None,
-            workspace_path: None,
-            captured_kuku_home: None,
-            prompts_dir: None,
-            disable_agents: false,
-            disable_skills: false,
-            bootstrap_skill: None,
-            response_contract: None,
-            agent_instructions: None,
-            tool_registry_override: None,
-            connection: None,
-            reasoning_effort: None,
-            output: None,
-            service_tier: None,
-            permission_mode: crate::permission::PermissionMode::default(),
-            authorizer: None,
-            model_adapter: None,
-            provider_trace: crate::ProviderTraceMode::Auto,
-            tool_adapters: Arc::new(std::collections::BTreeMap::new()),
-            input_source: crate::session::InputSource::User,
-            input_skills: Vec::new(),
-            runtime_limits: crate::session::RuntimeLimits::default(),
-            model_capacity: None,
-            runtime: None,
-            runtime_execution: None,
-            turn_override: None,
-            events_path_override: None,
-            skip_user_message: false,
-            input_delivery: None,
-            input_images: Vec::new(),
-            resume_input_turn: None,
-            model_request_budget: None,
-        }
-    }
-
-    /// Disable Session Agent collaboration tools.
-    pub(crate) fn no_agents(mut self) -> Self {
-        self.disable_agents = true;
-        self
-    }
-
-    /// Disable the use_skill tool.
-    pub fn no_skills(mut self) -> Self {
-        self.disable_skills = true;
-        self
-    }
-
-    /// Attach a skill body to be injected as a separate block before user input.
-    pub fn skill_body(mut self, body: String) -> Self {
-        self.bootstrap_skill = Some(BootstrapSkill { name: None, body });
-        self
-    }
-
-    /// Attach a named bootstrap skill body to be injected before user input.
-    pub fn bootstrap_skill(mut self, name: impl Into<String>, body: String) -> Self {
-        self.bootstrap_skill = Some(BootstrapSkill {
-            name: Some(name.into()),
-            body,
-        });
-        self
-    }
-
-    /// Set or resume a session by ID.
-    pub fn session(mut self, session_id: impl Into<String>) -> Self {
-        self.session_id = Some(session_id.into());
-        self
-    }
-
-    /// Select the target conversation within the session.
-    pub(crate) fn conversation(mut self, conversation: impl AsRef<str>) -> Self {
-        self.conversation = ConversationAddress::parse(conversation.as_ref())
-            .expect("conversation address must be valid");
-        self
-    }
-
-    /// Specify the wire protocol when supplying the model, endpoint, and credential directly.
-    pub fn provider(mut self, provider: crate::provider::Provider) -> Self {
-        self.provider = Some(provider);
-        self
-    }
-
-    /// Set the exact model ID. Specify its named connection when using a configuration.
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
-    /// Attach a host response contract (surface, locale, preferences) for prompt assembly.
-    pub fn response_contract(mut self, contract: crate::context::HostResponseContract) -> Self {
-        self.response_contract = Some(contract);
-        self
-    }
-
-    /// Override the provider base URL.
-    pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = Some(base_url.into());
-        self
-    }
-
-    /// Supply the API key directly for this query.
-    pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
-        self.api_key = Some(api_key.into());
-        self
-    }
-
-    /// Set the maximum output token budget.
-    pub fn max_output_tokens(mut self, max_output_tokens: u32) -> Self {
-        self.max_output_tokens = Some(max_output_tokens);
-        self
-    }
-
-    /// Set the sampling temperature.
-    pub fn temperature(mut self, temperature: f32) -> Self {
-        self.temperature = Some(temperature);
-        self
-    }
-
-    /// Select a configured connection together with [`Self::model`].
-    pub fn connection(mut self, connection: impl Into<String>) -> Self {
-        self.connection = Some(connection.into());
-        self
-    }
-
-    /// Load config from the given path.
-    pub fn config_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.config_path = Some(path.into());
-        self
-    }
-
-    /// Use an in-memory config (bypasses file loading).
-    pub fn config(mut self, cfg: Config) -> Self {
-        self.config_obj = Some(cfg);
-        self
-    }
-
-    /// Set the authorization mode for a standalone query.
-    pub fn permission_mode(mut self, mode: crate::permission::PermissionMode) -> Self {
-        self.permission_mode = mode;
-        self
-    }
-
-    /// Set the host authority for a standalone query's prepared tool calls.
-    pub fn tool_authorizer(
-        mut self,
-        authorizer: Arc<dyn crate::permission::ToolAuthorizer>,
-    ) -> Self {
-        self.authorizer = Some(authorizer);
-        self
-    }
-
-    /// Set the workspace directory (defaults to cwd).
-    pub fn workspace(mut self, path: impl Into<PathBuf>) -> Self {
-        self.workspace_path = Some(path.into());
-        self
-    }
-
-    /// Override the kuku home directory used for session and config side effects.
-    pub fn kuku_home(mut self, path: impl Into<PathBuf>) -> Self {
-        self.captured_kuku_home = Some(path.into());
-        self
-    }
-
-    /// Directory containing prompt files to override embedded defaults.
-    pub fn prompts_dir(mut self, path: impl Into<PathBuf>) -> Self {
-        self.prompts_dir = Some(path.into());
-        self
-    }
-
-    pub(super) fn validate(&self) -> Result<()> {
-        if self.max_output_tokens == Some(0) {
-            return Err(Error::InvalidArgument(
-                ".max_output_tokens() must be a positive integer".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// The prompt text.
-    pub fn prompt(&self) -> &str {
-        &self.prompt
-    }
-
-    /// The session ID, if set.
-    pub fn session_id(&self) -> Option<&str> {
-        self.session_id.as_deref()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
     #[test]
-    fn generation_timing_uses_output_arrivals_and_ignores_metadata() {
+    fn first_output_ignores_empty_content_and_progress_signals() {
         let started = Instant::now();
-        let first = started + Duration::from_secs(2);
-        let mut generation = StreamGeneration::default();
-        generation.observe(
-            &ProviderChunk::StreamStart {
+        let mut timing = RequestTiming::new(started);
+        for chunk in [
+            ProviderChunk::StreamStart {
                 request_id: "id".into(),
             },
-            started,
+            ProviderChunk::Reasoning,
+            ProviderChunk::ThinkingDelta {
+                text: String::new(),
+            },
+            ProviderChunk::TextDelta {
+                text: String::new(),
+            },
+            ProviderChunk::ToolCallStart {
+                id: "a".into(),
+                index: 0,
+                name: String::new(),
+            },
+            ProviderChunk::ToolCallArgDelta {
+                index: 0,
+                fragment: String::new(),
+            },
+        ] {
+            timing.observe(&chunk, started + Duration::from_millis(17));
+        }
+        timing.observe(
+            &ProviderChunk::StreamEnd,
+            started + Duration::from_millis(80),
         );
-        generation.observe(&ProviderChunk::Reasoning, first);
-        generation.observe(
-            &ProviderChunk::ThinkingDelta {
+        assert_eq!(timing.ttft_us, None);
+        assert_eq!(timing.elapsed_us, Some(80_000));
+    }
+
+    #[test]
+    fn one_response_burst_counts_the_wait_and_keeps_the_first_output() {
+        let started = Instant::now();
+        for chunk in [
+            ProviderChunk::ThinkingDelta {
                 text: "reasoning".into(),
             },
-            first,
-        );
-        assert_eq!(None, generation.elapsed_us());
-
-        generation.observe(
-            &ProviderChunk::ToolCallArgDelta {
+            ProviderChunk::TextDelta {
+                text: "answer".into(),
+            },
+            ProviderChunk::ToolCallStart {
+                id: "a".into(),
+                index: 0,
+                name: "read_file".into(),
+            },
+            ProviderChunk::ToolCallArgDelta {
                 index: 0,
                 fragment: "{}".into(),
             },
-            first + Duration::from_millis(500),
-        );
-        assert_eq!(Some(500_000), generation.elapsed_us());
-        generation.observe(
-            &ProviderChunk::TextDelta {
-                text: "answer".into(),
-            },
-            first + Duration::from_secs(1),
-        );
-        generation.observe(&ProviderChunk::StreamEnd, first + Duration::from_secs(10));
-        assert_eq!(Some(1_000_000), generation.elapsed_us());
+        ] {
+            let mut timing = RequestTiming::new(started);
+            let first = started + Duration::from_micros(9_964_576);
+            timing.observe(&chunk, first);
+            timing.observe(&chunk, first + Duration::from_micros(2_330));
+            timing.observe(
+                &ProviderChunk::StreamEnd,
+                first + Duration::from_micros(2_330),
+            );
+            assert_eq!(timing.ttft_us, Some(9_964_576));
+            assert_eq!(timing.elapsed_us, Some(9_966_906));
+        }
     }
 
     #[test]
@@ -948,18 +696,6 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&cmd).unwrap(),
             r#"{"command":{"pid":null}}"#
-        );
-    }
-
-    #[test]
-    fn query_rejects_zero_max_output_tokens() {
-        let error = Query::new("test")
-            .max_output_tokens(0)
-            .validate()
-            .unwrap_err();
-
-        assert!(
-            matches!(error, Error::InvalidArgument(message) if message.contains("max_output_tokens"))
         );
     }
 
@@ -986,8 +722,8 @@ mod tests {
     }
 
     #[test]
-    fn run_output_new_has_zero_counters() {
-        let output = RunOutput::new("sid".into(), "text".into(), None, 1);
+    fn turn_output_new_has_zero_counters() {
+        let output = TurnOutput::new("sid".into(), "text".into(), None, 1);
         assert_eq!(output.model_request_count, 0);
         assert_eq!(output.thinking_duration_ms, 0);
         assert_eq!(output.tool_summary, ToolSummary::default());

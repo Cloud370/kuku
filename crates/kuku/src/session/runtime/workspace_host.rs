@@ -14,6 +14,7 @@ struct Capacity {
     workers: Arc<Semaphore>,
     admission: Arc<Semaphore>,
     operations: Arc<Semaphore>,
+    image_decode: Arc<Semaphore>,
     output_reads: Arc<Semaphore>,
     workspace_io: Arc<Semaphore>,
     active: AtomicUsize,
@@ -45,6 +46,8 @@ impl WorkspaceExecutionHost {
             workers: Arc::new(Semaphore::new(max_workers)),
             admission: Arc::new(Semaphore::new(max_workers * 8)),
             operations: Arc::new(Semaphore::new(max_host_operations)),
+            // One full-resolution RGBA16 decode can already occupy 256 MiB.
+            image_decode: Arc::new(Semaphore::new(1)),
             output_reads: Arc::new(Semaphore::new(max_host_operations)),
             workspace_io: Arc::new(Semaphore::new(max_host_operations)),
             active: AtomicUsize::new(0),
@@ -64,6 +67,15 @@ impl WorkspaceExecutionHost {
 
     pub(crate) fn operations(&self) -> Arc<Semaphore> {
         self.0.operations.clone()
+    }
+
+    pub(crate) async fn acquire_image(
+        &self,
+    ) -> std::result::Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), tokio::sync::AcquireError>
+    {
+        // Waiting images leave general operation slots free for other work.
+        let decode = self.0.image_decode.clone().acquire_owned().await?;
+        Ok((decode, self.operations().acquire_owned().await?))
     }
 
     pub(crate) fn output_reads(&self) -> Arc<Semaphore> {

@@ -52,22 +52,10 @@ pub(crate) struct WorkspaceFiles<'a> {
 impl<'a> WorkspaceFiles<'a> {
     pub(crate) fn new(path: &'a Path) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
-        let directory = {
-            use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
-            use rustix::io::Errno;
-
-            match openat2(
-                CWD,
-                path,
-                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::NO_SYMLINKS,
-            ) {
-                Ok(directory) => Some(File::from(directory)),
-                Err(Errno::NOSYS | Errno::INVAL | Errno::PERM | Errno::OPNOTSUPP) => None,
-                Err(error) => return Err(error.into()),
-            }
-        };
+        let directory = open_without_links(
+            path,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY,
+        )?;
         Ok(Self {
             path,
             #[cfg(target_os = "linux")]
@@ -200,6 +188,10 @@ impl<'a> StableFile<'a> {
 
     pub(crate) fn size_bytes(&self) -> u64 {
         self.opened.len()
+    }
+
+    pub(crate) fn opened_metadata(&self) -> &Metadata {
+        &self.opened
     }
 
     pub(crate) fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
@@ -385,21 +377,9 @@ pub(crate) fn read_file_as_utf8_bounded(
     path: &Path,
     max_bytes: usize,
     cancelled: &FileCancellation<'_>,
-) -> Result<String, ToolResultEnvelope> {
-    read_text_file(path, max_bytes, cancelled).map_err(|error| file_read_error(path, error))
-}
-
-pub(crate) fn read_context_file(path: &Path, max_bytes: usize) -> io::Result<String> {
-    read_text_file(&path.canonicalize()?, max_bytes, &|| false)
-}
-
-fn read_text_file(
-    path: &Path,
-    max_bytes: usize,
-    cancelled: &FileCancellation<'_>,
 ) -> io::Result<String> {
-    let limit = IoLimit("text exceeds the file input budget");
     let mut file = StableFile::open(path, cancelled)?;
+    let limit = IoLimit("text exceeds the file input budget");
     file.check_size(max_bytes as u64, limit)?;
     let read_size = (file.opened.len() as usize)
         .saturating_add(1)
@@ -741,15 +721,59 @@ pub(crate) fn is_cancellation(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|cause| cause.is::<Cancelled>())
 }
 
+#[cfg(target_os = "linux")]
+fn open_without_links(path: &Path, flags: rustix::fs::OFlags) -> io::Result<Option<File>> {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+    use rustix::io::Errno;
+
+    match openat2(
+        CWD,
+        path,
+        flags | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(file) => Ok(Some(File::from(file))),
+        Err(Errno::NOSYS | Errno::INVAL | Errno::PERM | Errno::OPNOTSUPP) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Open the authorized canonical path without following replacement links
+/// in either the parent directories or the final component.
 fn open_regular_file(path: &Path) -> io::Result<File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
+    #[cfg(target_os = "linux")]
+    if let Some(file) = open_without_links(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+    )? {
+        return Ok(file);
+    }
+    let directory = BoundDirectory::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        native_mutation::open_regular(
+            &directory,
+            path.file_name().ok_or(io::ErrorKind::InvalidInput)?,
+        )
     }
-    options.open(path)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        drop(directory);
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(changed_during_read());
+        }
+        Ok(file)
+    }
 }
 
 fn stage_file(
@@ -770,10 +794,7 @@ fn stage_file(
     Ok(staged)
 }
 
-pub(crate) fn path_lock(
-    path: &Path,
-    cancelled: &FileCancellation<'_>,
-) -> io::Result<MutexGuard<'static, ()>> {
+fn path_lock(path: &Path, cancelled: &FileCancellation<'_>) -> io::Result<MutexGuard<'static, ()>> {
     let mut hash = DefaultHasher::new();
     path.hash(&mut hash);
     let lock = &MUTATIONS[(hash.finish() % MUTATION_LOCKS as u64) as usize];

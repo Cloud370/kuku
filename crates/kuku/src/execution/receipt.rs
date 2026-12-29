@@ -56,12 +56,20 @@ pub enum WorkspaceActionState {
 /// Small receipt fields retained independently of the JS heap and output body.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceActionDetails {
+    /// The service, remote tool and account scope bound to an MCP action.
+    pub binding: Option<crate::McpBinding>,
     /// Digest of the exact prepared arguments at dispatch.
     pub args_sha256: Option<String>,
+    /// Program or selected interpreter label, capped at 128 UTF-8 bytes without arguments.
+    pub program: Option<String>,
+    /// Whether the execution host observed the process start.
+    pub started: Option<bool>,
     /// Terminal category for an observed native invocation.
     pub termination: Option<CommandTermination>,
     /// Observed native exit code, when supplied by the OS.
     pub exit_code: Option<i32>,
+    /// Signal that terminated the process, where reported by the OS.
+    pub signal: Option<i32>,
     /// Retained extent produced by a command or finalized derived output.
     pub output_ref: Option<OutputReference>,
     /// Whether all observed process output was captured.
@@ -82,4 +90,8 @@ pub struct WorkspaceActionDetails {
     pub bytes_removed: Option<u64>,
     /// Whether owned process resources failed to settle within the cleanup bound.
     pub cleanup_incomplete: Option<bool>,
+    /// Whether the adapter ended without reporting the outcome of its action.
+    pub outcome_unknown: Option<bool>,
+    /// Whether the action's output could not be persisted.
+    pub output_persistence_failed: Option<bool>,
 }

@@ -17,6 +17,7 @@ const SCAN_CREDIT_BYTES: u64 = 1024 * 1024;
 
 pub(super) struct WorkspaceScan<'a, 'w> {
     pub source: &'a WorkspaceFiles<'w>,
+    pub single_file: bool,
     pub deadline: ScanDeadline,
     pub cancelled: &'a FileCancellation<'a>,
 }
@@ -227,12 +228,19 @@ impl WorkspaceScan<'_, '_> {
                     if bytes.exhausted() {
                         break;
                     }
-                } else if error.kind() != io::ErrorKind::InvalidData {
+                } else if error.kind() == io::ErrorKind::InvalidData {
+                    // A directory scan can skip binary data, but a named file is the whole request.
+                    if self.single_file {
+                        stats.unverified += 1;
+                        stats.record_unchecked(&file.relative, "not valid UTF-8");
+                    }
+                } else {
                     stats.unverified += 1;
                     stats.record_unchecked(&file.relative, "could not be read or verified");
                 }
                 continue;
             }
+            page.finish_file(&file.relative, previous_progress.total);
             stats.searched += 1;
             if let (Some(context), ScanBytes::Local(bytes_left)) = (&mut context, &mut bytes) {
                 let mut allowance = context.bytes_left.min(*bytes_left);
@@ -416,6 +424,7 @@ mod tests {
         let deadline = ScanDeadline::default();
         let scan = WorkspaceScan {
             source: &source,
+            single_file: false,
             deadline,
             cancelled: &|| false,
         };
@@ -458,6 +467,12 @@ mod tests {
             );
             assert_eq!((expected.unverified, actual.unverified), (1, 1));
             assert_eq!(serial.progress.total, parallel.progress.total);
+            assert_eq!(serial.progress.files, 10);
+            assert_eq!(serial.progress.files, parallel.progress.files);
+            assert_eq!(
+                serde_json::to_value(serial.counts).unwrap(),
+                serde_json::to_value(parallel.counts).unwrap()
+            );
             assert_eq!(serial.progress.full, parallel.progress.full);
             assert_eq!(
                 serde_json::to_value(serial.matches).unwrap(),

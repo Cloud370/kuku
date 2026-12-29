@@ -18,6 +18,9 @@
 
 <!-- State checks actually selected and run, their result, and evidence references. Distinguish failed, skipped, and unverified coverage. Reuse passing evidence unless the change invalidates it. -->
 
+<!-- For affected paths only, include the before/after evidence from docs/en/contributing/testing.md#performance-and-cache-checks.
+     Explain any loss of request prefix, cold-miss cost, resource regression or added dependency. -->
+
 <!-- Rust integration: python3 scripts/acceptance/run.py integration
      Focused checks: run.py contract | protocol
      Documentation-only: links, bilingual consistency, git diff --check.

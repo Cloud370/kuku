@@ -59,14 +59,102 @@ impl ToolAuthorizer for Gate {
 
 #[tokio::test]
 async fn authorized_image_replays_from_retained_bytes_after_reopen() {
+    let png = STANDARD.decode(PNG).unwrap();
+    let (facts, bodies) = replay_authorized_image("/workspace-media", &png).await;
+    assert_eq!(facts["preview"], false);
+    let wire_image = format!("data:image/png;base64,{PNG}");
+    for (index, body) in bodies.iter().enumerate() {
+        let output = authorized_output(body);
+        if index < 2 {
+            assert_eq!(
+                output[1],
+                json!({"type":"input_image", "image_url":wire_image})
+            );
+            assert_eq!(1, body.to_string().matches("data:image/").count());
+        } else {
+            assert!(output.is_string());
+        }
+    }
+}
+
+#[tokio::test]
+async fn large_workspace_image_replays_the_same_transparent_preview_after_reopen() {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ExtendedColorType, GenericImageView, ImageEncoder};
+
+    // An uncompressed, translucent PNG crosses 1 MiB without expensive random pixels.
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(
+        &mut png,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    )
+    .write_image(
+        &vec![128; 640 * 420 * 4],
+        640,
+        420,
+        ExtendedColorType::Rgba8,
+    )
+    .unwrap();
+    assert!(png.len() > 1024 * 1024);
+    let (facts, bodies) = replay_authorized_image("/large-workspace-media", &png).await;
+    assert_eq!(facts["kind"], "image_view");
+    assert_eq!(facts["preview"], true);
+    assert_eq!(
+        facts["source"],
+        json!({"width":640, "height":420, "bytes":png.len(), "mime":"image/png"})
+    );
+    let part = &authorized_output(&bodies[0])[1];
+    assert_eq!(part["type"], "input_image");
+    assert_eq!(part, &authorized_output(&bodies[1])[1]);
+    let url = part["image_url"].as_str().unwrap();
+    let bytes = STANDARD
+        .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+        .unwrap();
+    assert!(bytes.len() <= 1024 * 1024);
+    let view = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap();
+    assert_eq!(view.get_pixel(0, 0)[3], 128);
+    assert_eq!(
+        facts["view"],
+        json!({
+            "width": view.width(), "height": view.height(),
+            "bytes": bytes.len(), "mime": "image/png"
+        })
+    );
+    assert_eq!(facts["image"]["output"]["bytes"], bytes.len());
+}
+
+fn is_authorized_result(item: &Value) -> bool {
+    item["type"] == "function_call_output" && item["call_id"] == "allowed"
+}
+
+fn authorized_output(body: &Value) -> &Value {
+    let item = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| is_authorized_result(item))
+        .unwrap();
+    &item["output"]
+}
+
+async fn replay_authorized_image(base: &str, png: &[u8]) -> (Value, Vec<Value>) {
     let server = MockServer::start_async().await;
+    let endpoint = format!("{base}/responses");
     let work = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let png = STANDARD.decode(PNG).unwrap();
     std::fs::create_dir(work.path().join("pics")).unwrap();
-    std::fs::write(work.path().join("pics/screenshot.png"), &png).unwrap();
-    std::fs::write(work.path().join("pics/hidden.png"), &png).unwrap();
-    std::fs::write(work.path().join("over.png"), vec![0; 1024 * 1024 + 1]).unwrap();
+    let screenshot = work.path().join("pics/screenshot.png");
+    std::fs::write(&screenshot, png).unwrap();
+    std::fs::write(
+        work.path().join("pics/hidden.png"),
+        STANDARD.decode(PNG).unwrap(),
+    )
+    .unwrap();
+    std::fs::File::create(work.path().join("over.png"))
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
     std::fs::write(work.path().join("text.png"), b"not an image").unwrap();
 
     let tools = tool_response(&[
@@ -78,7 +166,7 @@ async fn authorized_image_replays_from_retained_bytes_after_reopen() {
     let initial = server
         .mock_async(|when, then| {
             when.method(POST)
-                .path(ENDPOINT)
+                .path(endpoint.as_str())
                 .matches(initial_image_request);
             then.status(200)
                 .header("content-type", "text/event-stream")
@@ -86,14 +174,14 @@ async fn authorized_image_replays_from_retained_bytes_after_reopen() {
         })
         .await;
     let finish = server.mock_async(|when, then| {
-        when.method(POST).path(ENDPOINT).matches(continuation);
+        when.method(POST).path(endpoint.as_str()).matches(continuation);
         then.status(200).header("content-type", "text/event-stream").body(concat!(
             "event: response.output_text.delta\ndata: {\"delta\":\"image check complete\"}\n\n",
             "event: response.completed\ndata: {\"response\":{\"id\":\"media-final\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"
         ));
     }).await;
 
-    let config = media_config(&server, "/workspace-media");
+    let config = media_config(&server, base);
     let mut options = SessionOptions::new(work.path(), data.path(), config);
     options.authorizer = Arc::new(Gate);
     options.limits.output_retention_secs = 0;
@@ -146,8 +234,14 @@ async fn authorized_image_replays_from_retained_bytes_after_reopen() {
             ("text", "error"),
         ])
     );
+    assert_eq!(
+        super::result_for(&session, "over").1["reason_code"],
+        "resource_limit"
+    );
+    let (_, facts) = super::result_for(&session, "allowed");
     session.close().await.unwrap();
-    std::fs::remove_file(work.path().join("pics/screenshot.png")).unwrap();
+    assert!(std::fs::read(&screenshot).unwrap() == png);
+    std::fs::remove_file(screenshot).unwrap();
 
     options.session_id = Some(id);
     let reopened = Session::open(options).await.unwrap();
@@ -160,26 +254,35 @@ async fn authorized_image_replays_from_retained_bytes_after_reopen() {
     initial.assert_hits_async(1).await;
     finish.assert_hits_async(3).await;
 
-    let bodies = common::take_http_requests(ENDPOINT);
-    let wire_image = format!("data:image/png;base64,{PNG}");
+    let bodies = common::take_http_requests(&endpoint);
     assert_eq!(3, bodies.len());
-    for (index, body) in bodies.iter().enumerate() {
-        let output = body["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["type"] == "function_call_output" && item["call_id"] == "allowed")
-            .unwrap();
-        if index < 2 {
-            assert_eq!(
-                output["output"][1],
-                json!({"type":"input_image", "image_url":wire_image})
-            );
-            assert_eq!(1, body.to_string().matches("data:image/").count());
-        } else {
-            assert!(output["output"].is_string());
+    for turn in [2, 3] {
+        let before = &bodies[turn - 2];
+        let after = &bodies[turn - 1];
+        assert_eq!(before["model"], after["model"]);
+        assert!(
+            serde_json::to_vec(&before["tools"]).unwrap()
+                == serde_json::to_vec(&after["tools"]).unwrap()
+        );
+        let mut expected = before["input"].as_array().unwrap().clone();
+        if turn == 3 {
+            // On the third Turn only the tool image leaves the replay window.
+            let item = expected
+                .iter_mut()
+                .find(|item| is_authorized_result(item))
+                .unwrap();
+            item["output"] = item["output"][0]["text"].clone();
+            assert!(item["output"].is_string());
         }
+        let actual = after["input"].as_array().unwrap();
+        assert!(actual.len() > expected.len());
+        assert!(
+            serde_json::to_vec(&expected).unwrap()
+                == serde_json::to_vec(&actual[..expected.len()]).unwrap(),
+            "unexpected change to the Responses input prefix on Turn {turn}"
+        );
     }
+    (facts, bodies)
 }
 
 #[tokio::test]
@@ -276,9 +379,13 @@ async fn switching_to_text_only_reports_modalities_and_omits_a_recent_image() {
 }
 
 fn media_config(server: &MockServer, path: &str) -> kuku::config::Config {
+    responses_config(server.url(path))
+}
+
+fn responses_config(base_url: String) -> kuku::config::Config {
     let mut config = common::test_config();
     let provider = config.providers.get_mut("openai").unwrap();
-    provider.base_url = server.url(path);
+    provider.base_url = base_url;
     provider.format = ProviderFormat::OpenAiResponses;
     provider.options.profile = ProviderProfile::DeepSeek;
     for (model, input) in [
@@ -378,6 +485,79 @@ fn tool_response(calls: &[(&str, &str)]) -> String {
         }})
     ));
     stream
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_enabling_images_cannot_strip_an_attachment_on_a_frozen_text_route() {
+    let server = MockServer::start_async().await;
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let first = server.mock_async(|when, then| {
+        when.method(POST).path(CHAT_ENDPOINT).matches(|req| {
+            !body(req)["messages"].as_array().unwrap().iter().any(|m| m["role"]=="tool")
+        });
+        then.status(200).body(common::openai_sse_response(json!({"choices":[{
+            "message":{"tool_calls":[{"id":"before","type":"function","function":{"name":"list_models","arguments":"{}"}}]},
+            "finish_reason":"tool_calls"
+        }]})));
+    }).await;
+    let later = server
+        .mock_async(|when, then| {
+            when.method(POST).path(CHAT_ENDPOINT);
+            then.status(200).body(chat_done());
+        })
+        .await;
+    let vision = chat_fixture(&server);
+    let mut text = vision.clone();
+    let caps = &mut text
+        .providers
+        .get_mut("openai")
+        .unwrap()
+        .options
+        .model_capabilities;
+    caps.insert("vision-fixture".into(), caps["text-fixture"].clone());
+    let routes = Arc::new(arc_swap::ArcSwap::from_pointee(text.clone()));
+    let mut options = SessionOptions::new(work.path(), data.path(), text);
+    options.model_config_updates = Some(routes.clone());
+    options.limits.retry_transient_provider_errors = false;
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    let image = session
+        .save_input_image("main", &STANDARD.decode(PNG).unwrap())
+        .await
+        .unwrap();
+    let pause = kuku::test_support::RuntimeBoundaryPause::install(session.events_path());
+    session
+        .send(Input::new("start", "main", "Check the model list"))
+        .unwrap();
+    pause.wait_until_reached();
+    routes.store(Arc::new(vision));
+    let sent = session.send(Input {
+        images: vec![image],
+        timing: kuku::InputTiming::NextStep,
+        ..Input::new("next", "main", "Describe this attachment")
+    });
+    pause.release();
+    sent.unwrap();
+    let snapshot = session.wait_for_agent("main").await.unwrap();
+    first.assert_hits_async(1).await;
+    assert_eq!(
+        snapshot.status,
+        AgentStatus::Interrupted,
+        "{:?}",
+        snapshot.last_error
+    );
+    assert!(
+        snapshot
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("cannot receive images")
+    );
+    later.assert_hits_async(0).await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -621,6 +801,52 @@ async fn image_only_chat_route_does_not_offer_view_image_but_sends_input_images(
     assert_eq!(state.last_output.as_deref(), Some("image check complete"));
     session.close().await.unwrap();
     request.assert_hits_async(1).await;
+}
+
+#[tokio::test]
+async fn chatgpt_catalog_exposes_view_image_only_to_vision_models() {
+    use kuku::config::{ApiKey, SubscriptionAccount, SubscriptionChannel};
+
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut config = responses_config("https://api.openai.com/v1".into());
+    for model in config.models.values_mut() {
+        model.max_output_tokens = None;
+    }
+    let provider = config.providers.get_mut("openai").unwrap();
+    provider.options.profile = ProviderProfile::Auto;
+    provider.options.subscription = Some(
+        SubscriptionAccount::new(data.path(), SubscriptionChannel::ChatGpt, "fixture").unwrap(),
+    );
+    provider.api_key = ApiKey::Plaintext(String::new());
+    for entry in provider.options.model_capabilities.values_mut() {
+        entry.discovered = entry.manual.take();
+    }
+
+    // Inspect the actual Agent tool catalog without sending a live request.
+    let options = SessionOptions::new(work.path(), data.path(), config);
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    for (model, expected) in [("vision-fixture", true), ("text-fixture", false)] {
+        let selected = session
+            .selection_for_config(
+                "main",
+                AgentConfig {
+                    connection: Some("openai".into()),
+                    model: Some(model.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            expected,
+            selected.tools.iter().any(|tool| tool.name == "view_image"),
+            "{model}"
+        );
+    }
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -876,7 +1102,7 @@ async fn image_error_after_stream_end_does_not_override_terminal_validation() {
         session.events(0, 100).unwrap().iter().any(|event| matches!(
             &event.payload,
             EventPayload::ModelResponse {
-                stop_reason: Some(kuku::event::ModelStopReason::InvalidResponse),
+                stop_reason: kuku::event::ModelStopReason::InvalidResponse,
                 ..
             }
         )),
@@ -1060,10 +1286,17 @@ async fn user_image_reopens_and_reaches_only_an_image_capable_route() {
     session.close().await.unwrap();
 
     let saved =
-        Session::read_saved_input_images(session.events_path(), "main", &input.images).unwrap();
-    assert_eq!(saved, vec![STANDARD.decode(PNG).unwrap()]);
+        Session::read_saved_input_images(session.events_path(), work.path(), "main", &input.images)
+            .unwrap();
+    assert_eq!(saved, vec![(STANDARD.decode(PNG).unwrap(), None)]);
     assert!(
-        Session::read_saved_input_images(session.events_path(), "other", &input.images).is_err()
+        Session::read_saved_input_images(
+            session.events_path(),
+            work.path(),
+            "other",
+            &input.images
+        )
+        .is_err()
     );
     let reopened = Session::open(options).await.unwrap();
     assert_eq!(reopened.send(input).unwrap().command_id, "pasted");
@@ -1192,16 +1425,19 @@ async fn queued_images_follow_the_edit_and_stay_in_separate_messages() {
                 .unwrap();
         } else if id == "kept" {
             session
-                .replace_queued_with_images(
+                .replace_queued_input(
                     "edit-kept",
                     "main",
                     id,
-                    "Revised caption [Image #1]",
-                    &input.source,
-                    &[kuku::execution::ImageMarker {
-                        offset: "Revised caption ".len(),
-                        label: "[Image #1]".into(),
-                    }],
+                    kuku::session::QueuedEdit {
+                        text: "Revised caption [Image #1]",
+                        source: &input.source,
+                        channel: None,
+                        image_markers: &[kuku::execution::ImageMarker {
+                            offset: "Revised caption ".len(),
+                            label: "[Image #1]".into(),
+                        }],
+                    },
                 )
                 .unwrap();
         }
@@ -1220,6 +1456,77 @@ async fn queued_images_follow_the_edit_and_stay_in_separate_messages() {
     assert!(session.pending_inputs("main").unwrap().is_empty());
     mock.assert_hits_async(3).await;
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_auth_failure_keeps_an_unsent_image_required_on_retry() {
+    const PATH: &str = "/image-auth-retry/responses";
+    let server = MockServer::start_async().await;
+    let _mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(PATH)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(IMAGE_DONE);
+        })
+        .await;
+    for reopen in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut config = media_config(&server, "/image-auth-retry");
+        let key = data.path().join("fixture-key");
+        config.providers.get_mut("openai").unwrap().api_key =
+            kuku::config::ApiKey::File(key.clone());
+        config.handoff.enabled = false;
+        let mut options = SessionOptions::new(work.path(), data.path(), config);
+        options.limits.max_requests_per_open = Some(2);
+        options.limits.retry_transient_provider_errors = false;
+        // Each input fits separately. Adding the second one to the first
+        // request would silently evict the image if it counted as history.
+        options.limits.max_request_bytes = Some(92_000);
+        let mut session = Session::open(options.clone()).await.unwrap();
+        session
+            .create_agent("create", "main", tool_free_agent())
+            .unwrap();
+        let mut first = Input::new("one", "main", "What is this fixture?");
+        let png = png_with_comment(48_000, b'K');
+        first
+            .images
+            .push(session.save_input_image("main", &png).await.unwrap());
+        session.send(first).unwrap();
+        let failed = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(failed.status, AgentStatus::Interrupted);
+        assert_eq!(failed.usage.model_requests, 0);
+        assert!(failed.last_error.unwrap().contains("credentials"));
+        assert!(common::take_http_requests(PATH).is_empty());
+        assert!(!session.events(0, 100).unwrap().iter().any(|event|
+            matches!(&event.payload, EventPayload::Unknown(v) if v["kind"] == "runtime.model_dispatched")
+        ));
+        if reopen {
+            options.session_id = Some(session.id().into());
+            session.close().await.unwrap();
+            session = Session::open(options).await.unwrap();
+        }
+        common::write_fixture_key(&key);
+        let follow = "x".repeat(40_000);
+        session.send(Input::new("follow", "main", &follow)).unwrap();
+        let done = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(done.status, AgentStatus::Idle, "{:?}", done.last_error);
+        let requests = common::take_http_requests(PATH);
+        let retry = requests.first().expect("retry request").to_string();
+        assert!(retry.contains("What is this fixture?"));
+        assert!(retry.contains(&STANDARD.encode(&png)));
+        assert!(!retry.contains(&follow));
+        assert!(
+            requests
+                .iter()
+                .skip(1)
+                .any(|body| body.to_string().contains(&follow))
+        );
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1505,6 +1812,7 @@ async fn image_staging_validates_content_and_protects_each_attachment_until_enqu
 #[tokio::test]
 async fn current_images_can_trigger_compaction_before_inference() {
     const PATH: &str = "/image-compaction/responses";
+    const LIMIT: usize = 114_000;
     const REPLY: &str = concat!(
         "event: response.output_text.delta\ndata: {\"delta\":\"image check complete\"}\n\n",
         "event: response.completed\ndata: {\"response\":{\"id\":\"fixture\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":13000,\"output_tokens\":10}}}\n\n"
@@ -1514,7 +1822,9 @@ async fn current_images_can_trigger_compaction_before_inference() {
     let data = tempfile::tempdir().unwrap();
     let mock = server
         .mock_async(|when, then| {
-            when.method(POST).path(PATH);
+            when.method(POST)
+                .path(PATH)
+                .matches(common::capture_http_request);
             then.status(200)
                 .header("content-type", "text/event-stream")
                 .body(REPLY);
@@ -1528,7 +1838,7 @@ async fn current_images_can_trigger_compaction_before_inference() {
     config.handoff.enabled = true;
     config.handoff.threshold = 0.45;
     let mut options = SessionOptions::new(work.path(), data.path(), config);
-    options.limits.max_request_bytes = Some(99_000);
+    options.limits.max_request_bytes = Some(LIMIT);
     let session = Session::open(options).await.unwrap();
     session
         .create_agent("create", "main", AgentConfig::default())
@@ -1545,12 +1855,10 @@ async fn current_images_can_trigger_compaction_before_inference() {
         None
     );
     let mut input = Input::new("image", "main", "[Image #1]");
-    input.images.push(
-        session
-            .save_input_image("main", &png_with_comment(45_000, b'V'))
-            .await
-            .unwrap(),
-    );
+    let image = png_with_comment(45_000, b'V');
+    input
+        .images
+        .push(session.save_input_image("main", &image).await.unwrap());
     session.send(input).unwrap();
     let snapshot = session.wait_for_agent("main").await.unwrap();
     assert_eq!(snapshot.last_error, None);
@@ -1564,5 +1872,213 @@ async fn current_images_can_trigger_compaction_before_inference() {
             && value["trigger"] == "request_byte_budget"))
     );
     mock.assert_hits_async(3).await;
+    let [before, _, after]: [Value; 3] = common::take_http_requests(PATH).try_into().unwrap();
+    let encoded = STANDARD.encode(image);
+    assert!(before.to_string().len() + encoded.len() > LIMIT);
+    let compacted = after.to_string();
+    assert!(compacted.len() <= LIMIT);
+    assert!(compacted.contains(&encoded));
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn user_image_source_rules_precede_the_first_image_and_replay_with_the_prefix() {
+    const PATH: &str = "/user-image-rules/responses";
+    let server = MockServer::start_async().await;
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(PATH)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(IMAGE_DONE);
+        })
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let album = work.path().join("pics/album");
+    std::fs::create_dir_all(&album).unwrap();
+    std::fs::write(work.path().join("pics/AGENTS.md"), "PICTURE_PARENT_RULE").unwrap();
+    std::fs::write(album.join("AGENTS.md"), "PICTURE_ALBUM_RULE").unwrap();
+    let file = album.join("private-photo-name.png");
+    std::fs::write(&file, STANDARD.decode(PNG).unwrap()).unwrap();
+    let mut options = SessionOptions::new(
+        work.path(),
+        data.path(),
+        media_config(&server, "/user-image-rules"),
+    );
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", tool_free_agent())
+        .unwrap();
+    run(&session, "start", "Ready for a picture?").await;
+    let image = session
+        .save_input_image("main", &std::fs::read(&file).unwrap())
+        .await
+        .unwrap()
+        .with_source_dir("pics/album")
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
+    let mut input = Input::new("image", "main", "Describe [Image #1]");
+    input.images.push(image);
+    session.send(input).unwrap();
+    assert_eq!(
+        session.wait_for_agent("main").await.unwrap().last_error,
+        None
+    );
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    let reopened = Session::open(options).await.unwrap();
+    run(&reopened, "continue", "Check the same picture again.").await;
+    reopened.close().await.unwrap();
+    mock.assert_hits_async(3).await;
+
+    let requests = common::take_http_requests(PATH);
+    assert_eq!(requests.len(), 3);
+    for pair in requests.windows(2) {
+        let prior = pair[0]["input"].as_array().unwrap();
+        assert!(pair[1]["input"].as_array().unwrap().starts_with(prior));
+    }
+    assert!(!requests[0]["input"].to_string().contains("PICTURE_"));
+    for body in &requests[1..] {
+        let items = body["input"].to_string();
+        assert_eq!(items.matches("PICTURE_PARENT_RULE").count(), 1);
+        assert_eq!(items.matches("PICTURE_ALBUM_RULE").count(), 1);
+        let parent = items.find("PICTURE_PARENT_RULE").unwrap();
+        let nested = items.find("PICTURE_ALBUM_RULE").unwrap();
+        assert!(parent < nested && nested < items.find(PNG).unwrap());
+        assert!(!items.contains("private-photo-name.png"));
+        assert!(!items.contains("source_dir"));
+    }
+    let journal = std::fs::read_to_string(reopened.events_path()).unwrap();
+    assert!(journal.contains(r#""source_dir":"pics/album""#));
+    assert!(!journal.contains("private-photo-name.png"));
+}
+
+#[tokio::test]
+async fn image_rules_follow_the_submission_workspace_across_queue_edits_and_reopen() {
+    const PATH: &str = "/image-workspace-binding/responses";
+    let server = MockServer::start_async().await;
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(PATH)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(IMAGE_DONE);
+        })
+        .await;
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let a = first.path().canonicalize().unwrap();
+    let b = second.path().canonicalize().unwrap();
+    for (root, rule) in [(&a, "PHOTO_RULE_A"), (&b, "PHOTO_RULE_B")] {
+        std::fs::create_dir(root.join("pics")).unwrap();
+        std::fs::write(root.join("pics/AGENTS.md"), rule).unwrap();
+    }
+    let mut options = SessionOptions::new(
+        &a,
+        data.path(),
+        media_config(&server, "/image-workspace-binding"),
+    );
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", tool_free_agent())
+        .unwrap();
+    let marker = kuku::execution::ImageMarker {
+        offset: 0,
+        label: "[photo]".into(),
+    };
+    let image = session
+        .save_input_image("main", &STANDARD.decode(PNG).unwrap())
+        .await
+        .unwrap()
+        .with_marker(marker.clone())
+        .with_source_dir("pics")
+        .unwrap();
+    let mut queued = Input::new("queued", "main", "[photo]");
+    queued.activation = kuku::Activation::Enqueue;
+    queued.images.push(image);
+    let receipt = session.send(queued.clone()).unwrap();
+    let saved = session.pending_inputs("main").unwrap().remove(0).input;
+    assert_eq!(saved.images[0].source_dir_in(&a), Some("pics"));
+    assert_eq!(saved.images[0].source_dir_in(&b), None);
+    assert_eq!(
+        session.input_receipt(&saved).unwrap(),
+        Some(receipt.clone())
+    );
+
+    let in_b = AgentConfig {
+        workspace: Some(b.clone()),
+        ..tool_free_agent()
+    };
+    session
+        .configure_agent("switch", "main", in_b.clone())
+        .unwrap();
+    session
+        .replace_queued_input(
+            "edit",
+            "main",
+            "queued",
+            kuku::session::QueuedEdit {
+                text: "[photo] edited",
+                source: &queued.source,
+                channel: None,
+                image_markers: &[marker],
+            },
+        )
+        .unwrap();
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    let reopened = Session::open(options).await.unwrap();
+    assert_eq!(reopened.send(queued).unwrap(), receipt);
+    let edited = reopened.pending_inputs("main").unwrap().remove(0).input;
+    assert_eq!(edited.images[0].source_dir_in(&a), Some("pics"));
+    assert_eq!(
+        reopened
+            .agent("main")
+            .unwrap()
+            .draft_image_source(&a, &edited.images[0]),
+        None
+    );
+    reopened.advance("main").unwrap();
+    assert_eq!(
+        reopened.wait_for_agent("main").await.unwrap().last_error,
+        None
+    );
+
+    reopened
+        .configure_agent("back", "main", tool_free_agent())
+        .unwrap();
+    run(&reopened, "prior", "Ready?").await;
+    // Even a valid binding copied from the previous workspace must be
+    // overwritten for a new delivery. Here B is configured atomically.
+    let mut fresh = Input::new("new", "main", "[photo] again");
+    fresh.correlation = Some("configure-b".into());
+    fresh.images = saved.images;
+    reopened.send_configured(fresh, in_b).unwrap();
+    assert_eq!(
+        reopened.wait_for_agent("main").await.unwrap().last_error,
+        None
+    );
+    reopened.close().await.unwrap();
+    mock.assert_hits_async(3).await;
+    let requests = common::take_http_requests(PATH);
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        let wire = request.to_string();
+        assert!(!wire.contains("source_workspace_hash"));
+        assert!(!wire.contains("source_dir"));
+        assert!(!wire.contains("PHOTO_RULE_A"));
+    }
+    let stale = requests[0]["input"].to_string();
+    assert!(stale.contains(PNG) && stale.contains("[photo] edited"));
+    assert!(!stale.contains("PHOTO_RULE_B"));
+    let fresh = requests[2]["input"].to_string();
+    assert_eq!(fresh.matches("PHOTO_RULE_B").count(), 1);
+    assert!(fresh.find("PHOTO_RULE_B").unwrap() < fresh.find("[photo] again").unwrap());
+    assert!(fresh.contains(PNG));
 }

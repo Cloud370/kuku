@@ -1,0 +1,16 @@
+jobs-scope = Scope
+jobs-switch = Jobs
+jobs-browse = Browse
+jobs-owner = Go to { $agent }
+jobs-expand = Expand
+jobs-restore = Restore
+jobs-back = Back to chat
+jobs-search = Search
+jobs-tail = Latest
+jobs-filter = Filter
+jobs-refresh = Refresh
+jobs-scroll = Scroll
+jobs-loading = Loading…
+jobs-info = Details
+jobs-none = No matches on this page
+jobs-resize = Enlarge the terminal to review. Esc goes back.

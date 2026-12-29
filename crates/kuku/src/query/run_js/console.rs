@@ -117,7 +117,7 @@ impl ScriptConsole {
         Ok(())
     }
 
-    pub(super) async fn finish(&self, outcome: &mut ToolResultEnvelope) {
+    pub(super) async fn finish(&self, outcome: &mut ToolResultEnvelope, can_read: bool) {
         let failed = self.failed.load(Ordering::Acquire);
         if failed {
             outcome.status = "error".into();
@@ -127,11 +127,28 @@ impl ScriptConsole {
         let Some((writer, reservation)) = self.capture.lock().await.take() else {
             return;
         };
+        // A first write can time out between frames or fail to publish. The
+        // reservation will reclaim that file, even if some bytes made it to disk.
+        if self.id.get().map(String::as_str) != Some(reservation.id()) {
+            writer.close().await;
+            return;
+        }
         match writer
             .finish(failed || outcome.faults.cleanup_incomplete)
             .await
         {
             Ok(metadata) => {
+                if outcome.status != "ok" && metadata.stored_bytes > 0 {
+                    let id = reservation.id();
+                    let reference = if can_read {
+                        format!("read_output({{id:\"{id}\"}})")
+                    } else {
+                        id.to_string()
+                    };
+                    outcome
+                        .model_content
+                        .push_str(&format!("\nConsole output: {reference}"));
+                }
                 if let Some(facts) = &mut outcome.structured {
                     facts["console_output_ref"] = serde_json::json!({"id":reservation.id(), "offset":0, "bytes":metadata.stored_bytes});
                     facts["console_capture_truncated"] =
@@ -147,4 +164,72 @@ impl ScriptConsole {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_console_capture_only_reports_published_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let session = crate::Session::open(crate::SessionOptions::new(
+        root.path(),
+        root.path().join("data"),
+        crate::config::test_config(),
+    ))
+    .await
+    .unwrap();
+    session
+        .create_agent("create", "main", Default::default())
+        .unwrap();
+    let dir = session.events_path().parent().unwrap().join("outputs");
+    for published in [false, true] {
+        let console = ScriptConsole::new(Default::default(), Default::default(), 65_536);
+        let mut reservation = session
+            .reserve_bounded_output("main", 1, "script", console.capacity)
+            .unwrap();
+        let id = reservation.id().to_owned();
+        let mut writer = OutputWriter::create(
+            &dir,
+            &id,
+            OutputLimits {
+                max_output_bytes: reservation.max_bytes(),
+                max_preview_bytes: 0,
+            },
+        )
+        .await
+        .unwrap();
+        // Stop after one frame, either during the first log or a later append.
+        writer
+            .write(OutputStream::Stdout, b"partial")
+            .await
+            .unwrap();
+        if published {
+            session
+                .publish_script_output("main", 1, "script", &console.id, &id)
+                .unwrap();
+            reservation.keep();
+        }
+        *console.capture.lock().await = Some((writer, reservation));
+        console.failed.store(true, Ordering::Release);
+        let mut outcome = ToolResultEnvelope::error("run_js failed", "write timed out");
+        console.finish(&mut outcome, true).await;
+
+        assert!(outcome.faults.output_persistence_failed);
+        let output = session.read_output(&id, &Default::default());
+        let facts = outcome.structured.unwrap();
+        if published {
+            assert_eq!(output.unwrap().segments[0].text, "partial");
+            assert_eq!(facts["console_output_ref"]["id"], id);
+            assert_eq!(facts["console_output_ref"]["bytes"], 7);
+            assert!(
+                outcome
+                    .model_content
+                    .contains(&format!("read_output({{id:\"{id}\"}})"))
+            );
+        } else {
+            assert!(output.is_err());
+            assert!(facts.get("console_output_ref").is_none());
+            assert_eq!(outcome.model_content, "write timed out");
+        }
+    }
+    session.close().await.unwrap();
 }

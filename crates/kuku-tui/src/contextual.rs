@@ -1,8 +1,6 @@
 use kuku_client::Target;
 use ratatui::layout::Rect;
 
-use crate::app::Address;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingCommandIdentity {
     pub(crate) target: Target,
@@ -41,16 +39,12 @@ pub(crate) enum ContextControl {
     PendingRecovery {
         commands: Vec<PendingCommandIdentity>,
     },
-    PreviousAgent {
-        target: Address,
-    },
     Reconnect {
         endpoint: Option<String>,
     },
     CacheWarning {
         since_turn: u64,
     },
-    Messages,
 }
 
 impl ContextControl {

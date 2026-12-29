@@ -2,9 +2,11 @@
 
 ## Delegate to a second Agent
 
-In the terminal, start `kuku` and ask the main Agent to divide the work. For example, “Delegate a review of the tests to a new Agent named reviewer. While it works, check the build instructions. Summarize both findings.”
+In the terminal, start `kuku` and ask the main Agent to divide the work. For example, “Delegate a review of the tests to a new Agent with address `reviewer` and title ‘Test coverage’. While it works, check the build instructions. Summarize both findings.”
 
-Open the reviewer's card to follow its work. The reviewer can answer normally. Its result returns to the Agent that delegated the review. For a follow-up, ask the main Agent to delegate to the existing `reviewer` so it can reuse its context.
+Select **Test coverage** in the sidebar or run `/agents` and choose `reviewer`. Use `/rename` to change its title and `/previous` to return to the conversation you just left.
+
+The reviewer's reply returns to the Agent that delegated the review. For a follow-up, ask the main Agent to delegate to the existing `reviewer` so it can reuse its context.
 
 ## Address an Agent directly
 

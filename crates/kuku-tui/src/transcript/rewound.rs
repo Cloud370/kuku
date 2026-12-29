@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{HistoryEntry, HistoryKind, RewindGroup, RewindGroupPage};
 use ratatui::style::Style;
 use ratatui::text::Span;
@@ -11,7 +12,6 @@ use super::{Anchor, AnchorLine, Key, REWIND_GROUP_PAGE, Reading, Row, Transcript
 const MAX_GROUP_ROWS: usize = 768;
 const MAX_GROUP_PAGES: usize = 4;
 const MAX_GROUP_ENTRIES: usize = REWIND_GROUP_PAGE * MAX_GROUP_PAGES;
-const GROUP_LABEL: &str = "Rewound content · read-only · excluded from model context";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RewindGroupRequest {
@@ -101,9 +101,9 @@ impl RewindGroupState {
         self.row_entries.clear();
         self.row_actions.clear();
         self.truncated = false;
-        let mut title = GROUP_LABEL.to_owned();
+        let mut title = ui().history_rewound().to_owned();
         if let Some(turn) = self.summary.turn_number {
-            title.push_str(&format!(" · Turn {turn}"));
+            title.push_str(&format!(" · {}", ui().shell_turn(turn)));
         }
         self.push_text(
             &title,
@@ -117,7 +117,7 @@ impl RewindGroupState {
         }
         if self.newer_entries_discarded {
             self.push_text(
-                "Newer entries are not retained in this bounded view · collapse and reopen to restart",
+                ui().history_newer(),
                 width,
                 Style::default().fg(MUTED),
                 None,
@@ -127,7 +127,7 @@ impl RewindGroupState {
         match self.state.clone() {
             PageState::Loading(_) => {
                 self.push_text(
-                    "Loading rewound content…",
+                    ui().history_loading_rewound(),
                     width,
                     Style::default().fg(MUTED),
                     None,
@@ -136,10 +136,7 @@ impl RewindGroupState {
             }
             PageState::Failed(_, error) => {
                 self.push_text(
-                    &format!(
-                        "Could not load rewound content · {} · click or use Details to retry",
-                        shorten(&error, 120)
-                    ),
+                    &ui().history_rewind_error(shorten(&error, 120)),
                     width,
                     Style::default().fg(ERROR),
                     Some(RewindGroupAction::Retry),
@@ -159,7 +156,7 @@ impl RewindGroupState {
             && self.error().is_none()
         {
             self.push_text(
-                "No displayable entries.",
+                ui().history_empty(),
                 width,
                 Style::default().fg(MUTED),
                 None,
@@ -168,7 +165,7 @@ impl RewindGroupState {
         }
         if self.next_before.is_some() {
             self.push_text(
-                "Load older rewound content · click or use Details to load earlier",
+                ui().history_load_older(),
                 width,
                 Style::default().fg(ACCENT),
                 Some(RewindGroupAction::More),
@@ -179,7 +176,7 @@ impl RewindGroupState {
             if let Some(row) = self.rows.last_mut() {
                 let inset = 2.min(width) as u16;
                 let mut line = wrap_bounded(
-                    render_literal("… Display limit reached", Style::default().fg(MUTED)),
+                    render_literal(ui().history_display_limit(), Style::default().fg(MUTED)),
                     width.saturating_sub(usize::from(inset)),
                     1,
                 )
@@ -209,8 +206,7 @@ impl RewindGroupState {
 
     pub(super) fn cancel_pending(&mut self) {
         if let PageState::Loading(before) = self.state.clone() {
-            self.state =
-                PageState::Failed(before, "History refreshed before this page loaded".into());
+            self.state = PageState::Failed(before, ui().history_refreshed().into());
             self.rows.clear();
         }
     }
@@ -229,12 +225,12 @@ impl RewindGroupState {
         let turn = self
             .summary
             .turn_number
-            .map_or_else(String::new, |turn| format!("Turn {turn} · "));
+            .map_or_else(String::new, |turn| format!("{} · ", ui().shell_turn(turn)));
         let status = match &self.state {
-            PageState::Loading(_) => " · loading".to_owned(),
-            PageState::Failed(_, _) => " · retry available".to_owned(),
+            PageState::Loading(_) => format!(" · {}", ui().history_loading_more()),
+            PageState::Failed(_, _) => format!(" · {}", ui().history_retry_available()),
             PageState::Idle if self.next_before.is_some() => {
-                " · older entries available".to_owned()
+                format!(" · {}", ui().history_older())
             }
             PageState::Idle => String::new(),
         };
@@ -242,13 +238,13 @@ impl RewindGroupState {
             rewind_event_id: self.summary.rewind_event_id,
             target_event_id: self.summary.target_event_id,
             agent: self.summary.agent.clone(),
-            label: GROUP_LABEL.to_owned(),
+            label: ui().history_rewound().to_owned(),
             summary: format!(
                 "{turn}{}{status}",
                 if self.expanded {
-                    "Expanded"
+                    ui().history_expanded()
                 } else {
-                    "Collapsed"
+                    ui().history_collapsed()
                 }
             ),
             expanded: self.expanded,
@@ -433,42 +429,40 @@ fn entry_text(entry: &HistoryEntry) -> Option<String> {
     Some(match entry.kind {
         HistoryKind::User => format!(
             "{} · {text}",
-            crate::text::input_label(entry.source.as_ref()?, "User")
+            crate::text::input_label(entry.source.as_ref()?, ui().history_user())
         ),
-        HistoryKind::Assistant => format!("Assistant · {text}"),
-        HistoryKind::ToolCall => format!(
-            "Tool call · {}",
+        HistoryKind::Assistant => ui().history_assistant_line(text.to_string()),
+        HistoryKind::ToolCall => ui().history_invocation(
             entry
                 .details
                 .get("tool")
                 .and_then(|value| value.as_str())
-                .unwrap_or("Tool")
+                .unwrap_or(ui().actions_tool()),
         ),
-        HistoryKind::ToolResult => format!(
-            "Tool result · {}",
+        HistoryKind::ToolResult => ui().history_result(
             entry
                 .details
                 .get("summary")
                 .and_then(|value| value.as_str())
-                .unwrap_or(text)
+                .unwrap_or(text),
         ),
-        HistoryKind::JobFinished => format!(
-            "Status · Background job · {}",
+        HistoryKind::JobFinished => ui().history_job_status(
             entry
                 .details
                 .get("summary")
                 .and_then(|value| value.as_str())
-                .unwrap_or(text)
+                .unwrap_or(text),
         ),
-        HistoryKind::Question => format!("Status · Question · {text}"),
-        HistoryKind::Permission => format!("Status · Permission · {text}"),
-        HistoryKind::QuestionReply => format!("Status · Answer · {text}"),
-        HistoryKind::PermissionReply => format!("Status · Decision · {text}"),
-        HistoryKind::TurnSummary => "Status · Turn summary".to_owned(),
-        HistoryKind::Status => format!("Status · {text}"),
-        HistoryKind::Error => format!("Status · Error · {text}"),
-        HistoryKind::Retry => format!("Status · Retry · {text}"),
-        HistoryKind::Compaction => format!("Context compaction · {text}"),
+        HistoryKind::Question => ui().history_question_status(text.to_string()),
+        HistoryKind::Permission => ui().history_permission_status(text.to_string()),
+        HistoryKind::QuestionReply => ui().history_answer_status(text.to_string()),
+        HistoryKind::PermissionReply => ui().history_decision_status(text.to_string()),
+        HistoryKind::TurnSummary => ui().history_summary_title().to_owned(),
+        HistoryKind::Status => ui().history_status(text.to_string()),
+        HistoryKind::Error => ui().history_error_status(text.to_string()),
+        HistoryKind::Retry => ui().history_retry_status(text.to_string()),
+        HistoryKind::Compaction => ui().history_compact_status(text.to_string()),
+        HistoryKind::CatalogChanged => ui().history_catalog_changed().into(),
         HistoryKind::Other => return None,
     })
 }

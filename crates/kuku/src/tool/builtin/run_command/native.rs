@@ -2,7 +2,7 @@ use std::env;
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
 use std::num::NonZeroU64;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -139,10 +139,21 @@ fn program_paths(program: &Path, search_path: Option<&OsStr>) -> Vec<PathBuf> {
     }
     let search_path = search_path
         .map(OsStr::to_os_string)
-        .unwrap_or_else(super::shell::default_path);
+        .unwrap_or_else(default_path);
     env::split_paths(&search_path)
         .map(|directory| directory.join(program))
         .collect()
+}
+
+fn default_path() -> OsString {
+    let mut path = [0u8; 256];
+    // SAFETY: confstr writes at most the supplied byte capacity and includes the terminating NUL in its length.
+    let length = unsafe { libc::confstr(libc::_CS_PATH, path.as_mut_ptr().cast(), path.len()) };
+    if length > 0 && length <= path.len() {
+        OsString::from_vec(path[..length - 1].to_vec())
+    } else {
+        OsString::from("/usr/bin:/bin")
+    }
 }
 
 fn c_string(value: &OsStr) -> io::Result<CString> {
@@ -169,10 +180,17 @@ mod tests {
     use crate::execution::{CommandExecutionFacts, CommandTermination};
 
     use super::super::run_command;
+    use super::super::tests::install_binary;
     use super::configure;
+    use crate::test_process::isolate_test;
 
     const FIXTURE: &str = "tool::builtin::run_command::native::tests::native_bytes_fixture";
-    const LITERALS: [&str; 3] = ["", "literal ; > interpreted.txt", "中文 🌱"];
+    const LITERALS: [&str; 4] = [
+        "",
+        "literal ; > interpreted.txt",
+        "中文 🌱",
+        "$KUKU_NATIVE_EXEC_BYTES",
+    ];
 
     #[tokio::test]
     async fn native_path_search_preserves_cwd_arguments_environment_and_start_errors() {
@@ -186,35 +204,20 @@ mod tests {
             OsString::from("tail"),
         ])
         .unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .env("PATH", search_path)
-            .env("KUKU_NATIVE_EXEC_WORKSPACE", dir.path())
-            .env(
-                "KUKU_NATIVE_EXEC_BYTES",
-                OsString::from_vec(b"inherited-\xff".to_vec()),
-            )
-            .current_dir(dir.path())
-            .args([
-                "--ignored",
-                "--exact",
-                "tool::builtin::run_command::native::tests::native_path_fixture",
-                "--nocapture",
-            ])
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"));
-    }
-
-    #[tokio::test]
-    #[ignore = "subprocess fixture for native execution with a controlled PATH and environment"]
-    async fn native_path_fixture() {
+        const TEST: &str =
+            "native_path_search_preserves_cwd_arguments_environment_and_start_errors";
+        if !isolate_test(module_path!(), TEST, |command| {
+            command
+                .env("PATH", search_path)
+                .env("KUKU_NATIVE_EXEC_WORKSPACE", dir.path())
+                .env(
+                    "KUKU_NATIVE_EXEC_BYTES",
+                    OsString::from_vec(b"inherited-\xff".to_vec()),
+                )
+                .current_dir(dir.path());
+        }) {
+            return;
+        }
         let workspace = PathBuf::from(std::env::var_os("KUKU_NATIVE_EXEC_WORKSPACE").unwrap());
         let working = workspace.join("working directory");
         let bin = working.join("bin-目录");
@@ -373,24 +376,12 @@ mod tests {
 
     #[tokio::test]
     async fn native_program_without_path_finds_a_system_program() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .env_remove("PATH")
-            .args([
-                "--ignored",
-                "--exact",
-                "tool::builtin::run_command::native::tests::native_default_path_fixture",
-                "--nocapture",
-            ])
-            .output()
-            .await
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"));
-    }
-
-    #[tokio::test]
-    #[ignore = "subprocess fixture for native execution without PATH"]
-    async fn native_default_path_fixture() {
+        const TEST: &str = "native_program_without_path_finds_a_system_program";
+        if !isolate_test(module_path!(), TEST, |command| {
+            command.env_remove("PATH");
+        }) {
+            return;
+        }
         assert!(std::env::var_os("PATH").is_none());
         let dir = tempfile::tempdir().unwrap();
         let result = run_command(
@@ -399,13 +390,6 @@ mod tests {
         ).await;
         assert_eq!("ok", result.status, "{result:?}");
         assert!(result.model_content.contains("default-path"));
-    }
-
-    fn install_binary(path: &Path) {
-        let source = std::env::current_exe().unwrap();
-        if fs::hard_link(&source, path).is_err() {
-            fs::copy(source, path).unwrap();
-        }
     }
 
     fn write_program(path: &Path, contents: &[u8], mode: u32) {

@@ -12,7 +12,7 @@ from interactive_fixture import (
 
 def stage(call, actions, note=None):
     blocks = [{"type": "text", "text": note}] if note else []
-    blocks.extend({"type": "tool_use", "id": key, "name": tool, "input": values}
+    blocks.extend({"type": "toolCall", "id": key, "name": tool, "arguments": values}
                   for key, tool, values in actions)
     call.reply(blocks)
 
@@ -100,27 +100,42 @@ def replay_release_review(client, *, markers=(), settlements=()):
         with client.terminal(workspace, color=True) as terminal:
             terminal.request("resize", rows=50, cols=width)
             terminal.resume(LOCATE)
-            terminal.expect("Finished")
+            terminal.expect("Finished", state="Finished")
             frames = []
             seen = set()
             expected = set(markers) | {later for later, _ in settlements}
             newer_cards = set()
             newer_statistics = set()
 
+            def body(screen):
+                # Ignore the title, sidebar, dock and composer. An update to
+                # any of them can race PageUp without moving the transcript.
+                return [row[:width // 3] for row in screen.splitlines()[2:-8]]
+
+            def visible(marker, screen):
+                if marker == "Assistant":
+                    # Plain replies identify the role on the first line of the message.
+                    return any(row.partition("│")[0].strip().startswith("✦ ") for row in body(screen))
+                return marker in screen
+
             def observe(previous=None):
                 frame = terminal.request("screen", styled=True)
-                return frame if frame["screen"] != previous else None
+                if previous is not None:
+                    if "Reading history" not in frame["screen"] or body(frame["screen"]) == body(previous):
+                        return None
+                return frame
 
             frame = observe()
             for _ in range(18):
                 screen = frame["screen"]
                 lines = screen.splitlines()
                 frames.append({key: frame[key] for key in ("screen", "styled")})
-                seen.update(marker for marker in markers if marker in screen)
+                seen.update(marker for marker in markers if visible(marker, screen))
                 for later, metrics in settlements:
                     card = next((i for i, row in enumerate(lines) if later in row), None)
+                    starts = (metrics, "│ " + metrics)
                     stats = next((i for i, row in enumerate(lines)
-                                  if metrics in row and "Reading history" not in row), None)
+                                  if row.lstrip().startswith(starts) and "Reading history" not in row), None)
                     if card is not None and stats is not None:
                         assert card < stats, f"{metrics} must end its Turn"
                         seen.add(later)
@@ -152,6 +167,18 @@ def write_renderings(path, frames):
 
 def release_review(client):
     workspace = review_workspace(client)
+    list_exports = """
+const dailyExports = [];
+const query = {path:'exports', pattern:'*.csv'};
+while (true) {
+  const page = await tools.find_files(query);
+  if (!page.scan_complete) throw new Error('导出目录扫描不完整');
+  dailyExports.push(...page.paths);
+  if (!page.has_more) break;
+  query.after = page.next_after;
+}
+if (dailyExports.length !== 24) throw new Error('应有 24 份逐日导出');
+"""
     config = client.home / "config.toml"
     config.write_text(config.read_text(encoding="utf-8").replace(
         "[handoff]\nenabled = false", "[handoff]\nenabled = true"), encoding="utf-8")
@@ -167,7 +194,7 @@ def release_review(client):
         ], "我先核对导出样本和计算函数，再跑现有测试确认预期。")
         call = client.provider.next("read-sample").expect_tool_output("read-sample", "refunded")
         stage(call, [
-            (f"read-day-{day:02}", "read_file", {"path": f"exports/2026-11-{day:02}.csv", "offset": 1, "limit": 4})
+            (f"read-day-{day:02}", "read_file", {"path": f"exports/2026-11-{day:02}.csv", "start_line": 1, "limit": 4})
             for day in range(2, 17)
         ])
         call = client.provider.next("read-day-16").expect_tool_output("read-day-16", "pending")
@@ -212,10 +239,9 @@ def release_review(client):
         call.tool("run_js", "inspect-workspace", title="核对计算函数、发布说明与导出目录", code="""
 const implementation = await tools.read_file({path:'billing/settlement.py'});
 const notes = await tools.read_file({path:'docs/release-notes.md'});
-const exports = await tools.find_files({path:'exports', pattern:'*.csv'});
-return {implementation: implementation.result.raw_text, notes: notes.result.raw_text,
-        dailyExports: exports.result.entries.map(entry => entry.path)};
-""".strip())
+""" + list_exports + """
+return {implementation: implementation.raw_text, notes: notes.raw_text, dailyExports};
+""")
         call = client.provider.next("inspect-workspace").expect_tool_output("inspect-workspace", "dailyExports")
         call.tool("run_command", "good-test", title="执行退款回归测试", **cli_test)
         client.provider.next("good-test").expect("Ran 3 tests").text(
@@ -253,16 +279,17 @@ return {implementation: implementation.result.raw_text, notes: notes.result.raw_
         call = client.provider.next("audit-command").expect_tool_output("audit-command", "net= 700")
         call.tool("run_js", "check-references", title="检查发布说明与审批材料", code="""
 const notes = await tools.read_file({path:'docs/release-notes.md'});
-const approval = await tools.read_file({path:'docs/finance-approval.md'});
-if (approval.status !== 'ok') throw new Error('审批材料缺失，发布说明已经核对');
-return {notes: notes.result.raw_text, approval: approval.result.raw_text};
+const approval = await tools.read_file({path:'docs/finance-approval.md'}).catch(error => {
+  if (error.tool !== 'read_file' || error.status !== 'error') throw error;
+  throw new Error('审批材料缺失，发布说明已经核对。' + error.message);
+});
+return {notes: notes.raw_text, approval: approval.raw_text};
 """.strip())
         call = client.provider.next("check-references").expect("审批材料缺失")
-        call.tool("run_js", "retained-json", title="保存完整验收矩阵", code="""
-const files = await tools.find_files({path:'exports', pattern:'*.csv'});
-const checks = files.result.entries.flatMap(file =>
+        call.tool("run_js", "retained-json", title="保存完整验收矩阵", code=list_exports + """
+const checks = dailyExports.flatMap(file =>
   ['web','app','partner','batch','refund','manual','billing','partner-api'].map(channel =>
-    ({file:file.path, channel, currency:'CNY', expectation:'退款冲减净额，未入账记录排除', sampleNet:700})));
+    ({file, channel, currency:'CNY', expectation:'退款冲减净额，未入账记录排除', sampleNet:700})));
 return {checked: checks.length, checks};
 """.strip())
         call = client.provider.next("retained-json")
@@ -282,9 +309,9 @@ return {checked: checks.length, checks};
 
         call = run(client, terminal, APPROVAL)
         question = "是否只提交代码修复，审批单由财务随后补齐？"
-        call.tool("ask_user", "approval-scope", question=question)
+        client.provider.ask(call, "approval-scope", question, ["只提交修复", "等审批后再提交"], response="等待确认发布范围。")
         terminal.expect(question)
-        waiting = eventually("question committed", lambda: client.snapshot(workspace, session)["question"])
+        waiting, = eventually("question committed", lambda: client.snapshot(workspace, session)["questions"])
         answer = "是，只提交代码与测试；在发布说明标记等待财务审批。"
         with client.command(workspace, "reply", session, waiting["id"], "--answer", answer) as process:
             client.provider.next(answer).text("收到。代码和测试可合并，财务审批作为发布前置条件。")
@@ -304,42 +331,43 @@ return {checked: checks.length, checks};
 
         call = run(client, terminal, CLOSE)
         fence = chr(96) * 3
+        closing_line = "发布前请核对财务审批。"
         with call.streaming_text(
             "## 结算导出修复\n\n部分退款现在会冲减净额，待结算记录继续排除。\n\n",
             "| 检查 | 结果 |\n| --- | --- |\n| 回归测试 | 3/3 通过 |\n| 逐日样本 | 24 天通过 |\n| 独立复核 | 通过 |\n| 财务审批 | 等待补齐 |\n\n",
-            f'计算单位保持为分。\n\n{fence}text\npaid  +1000\nrefund -300\nnet     700\n{fence}\n\n发布前请核对财务审批。',
+            f'计算单位保持为分。\n\n{fence}text\npaid  +1000\nrefund -300\nnet     700\n{fence}\n\n{closing_line}',
             chunk_size=20,
         ) as pauses:
             for pause in pauses:
                 assert pause.arrived.wait(timeout=4)
                 time.sleep(.14)
                 pause.release.set()
-        terminal.expect("发布前请核对财务审批")
+        terminal.expect(closing_line)
         terminal.exit_cleanly()
     checks = verify_workspace(workspace)
     assert all(checks.values()), checks
     frames = replay_release_review(
         client,
-        markers=("Assistant", "Edited", "Agent reviewer", "Compaction failed", "messages summarized"),
-        settlements=(("Answer", "Turn 5   "), ("Context compacted", "Turn 6   ")),
+        markers=("Assistant", closing_line, "Edited", "Agent reviewer", "Compaction failed", "messages summarized"),
+        settlements=(("Answered · Turn 5", "Turn 5   "), ("Context compacted", "Turn 5   ")),
     )
     client.provider.assert_idle()
     write_renderings(client.directory / "renderings.json", frames)
     print(f"Settlement review Session {session} in {client.directory}")
 
 
-def dense_transcript(client, reference=False):
+def dense_transcript(client):
     workspace = client.workspace("dense-transcript")
     scenario = DenseTranscript(client, workspace)
     screens = []
-    tool_state = "Running tools" if reference else "Running command"
-    reply_state = "Streaming reply" if reference else "Reply"
+    tool_state = "Running command"
+    reply_state = "Reply"
     tool_heading = re.compile(
         r"(?:Read-only activity · \d+ calls|Read (?:file|\d+ files)|Find files|Search text|"
         r"Write file|Edit file|Run command|Tool [a-z_]+)"
         r"(?: ×\d+)? · (?:ok|error|running)\b"
-        r"|^\s*(?:(?:│|╭─)\s*)?(?:\d+ file reads|Wrote\s+|Edited\s+)"
-        rf"|^\s*╭─ {re.escape(TOOL_PROGRAM)}\b.* · running\b"
+        r"|^\s*(?:(?:│|▸)\s*)?(?:\d+ file reads|Wrote\s+|Edited\s+)"
+        rf"|^\s*▸ {re.escape(TOOL_PROGRAM)}\b.* · running\b"
     )
 
     def row_of(screen, text):
@@ -369,7 +397,7 @@ def dense_transcript(client, reference=False):
                             "the full tool transcript in a tall terminal")
         # Following now opens the newest activity by default. This scenario
         # measures and inspects the deliberately compact presentation.
-        if not reference and scenario.read_target in screen:
+        if scenario.read_target in screen:
             terminal.click_text(screen, scenario.activity_group)
             screen = read_while(terminal, lambda value: running_view(value, height)
                                 and scenario.activity_group in value and scenario.read_target not in value,
@@ -377,12 +405,9 @@ def dense_transcript(client, reference=False):
         lines = screen.splitlines()
         headings = [index for index, line in enumerate(lines) if tool_heading.search(line)]
         last = next(index for index, line in enumerate(lines) if TOOL_PROGRAM in line)
-        if reference:
-            assert len(headings) == 21, screen
-        else:
-            first = next(index for index, line in enumerate(lines) if scenario.activity_group in line)
-            assert lines[first].lstrip().startswith(f"╭─ {scenario.activity_group}"), screen
-            assert all(not row.lstrip().startswith("╭─") for row in lines[first + 1:last + 1]), screen
+        first = next(index for index, line in enumerate(lines) if scenario.activity_group in line)
+        assert lines[first].lstrip().startswith(f"▸ {scenario.activity_group}"), screen
+        assert all(not row.lstrip().startswith("▸ ") for row in lines[first + 1:last + 1]), screen
         assert last >= headings[-1], screen
         return {"summary_rows": len(headings), "tool_rows": last - headings[0] + 1}
 
@@ -447,20 +472,18 @@ def dense_transcript(client, reference=False):
             terminal.expect(tool_state)
             terminal.type(scenario.draft)
             measurements = measure_tools(terminal)
-            overview_height = 36 if reference else 48
+            overview_height = 48
             terminal.request("resize", rows=overview_height, cols=140)
             wide = read_while(terminal, lambda value: running_view(value, overview_height)
                               and scenario.missing in value and scenario.draft in value,
                               "the wide tool turn")
             screens.append(("Dense tool turn with a running command and local draft", wide))
-            if not reference:
-                assert all(text in wide for text in (scenario.activity_group, *scenario.file_cards)), wide
-                inspect_tools(terminal, wide)
+            assert all(text in wide for text in (scenario.activity_group, *scenario.file_cards)), wide
+            inspect_tools(terminal, wide)
             terminal.request("resize", rows=26, cols=74)
-            running_card = "Run command · running" if reference else TOOL_PROGRAM
             narrow = read_while(terminal, lambda value: running_view(value, 26) and scenario.missing in value
                                 and scenario.draft in value
-                                and any(running_card in line and "running" in line for line in value.splitlines()),
+                                and any(TOOL_PROGRAM in line and "running" in line for line in value.splitlines()),
                                 "the narrow tool turn")
             screens.append(("Narrow tool turn with the same draft", narrow))
             terminal.request("resize", rows=32, cols=140)
@@ -472,10 +495,9 @@ def dense_transcript(client, reference=False):
             narrow = terminal.expect(scenario.source, state=reply_state, also=(scenario.draft,), rows=26)["screen"]
             assert scenario.draft in narrow and scenario.end not in narrow, narrow
             screens.append(("Narrow Chinese report while the Rust fence is open", narrow))
-        if not reference:
-            terminal.request("resize", rows=32, cols=74)
+        terminal.request("resize", rows=32, cols=74)
         complete = terminal.expect(scenario.end, state="Finished", also=(scenario.draft,),
-                                   rows=26 if reference else 32)["screen"]
+                                   rows=32)["screen"]
         assert all(text in complete for text in (scenario.draft, "验证项目", "十二项通过", "dense-literal verification saved")), complete
         screens.append(("Complete report and unchanged draft", complete))
         verification = scenario.verify()

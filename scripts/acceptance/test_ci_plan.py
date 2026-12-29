@@ -1,10 +1,19 @@
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-from ci_plan import changed_paths, plan, rust_scope
+from ci_plan import CASE_RULES, NATIVE_SDK, NATIVE_TERMINAL, changed_paths, plan, rust_scope
 
 
 class CiPlanTests(TestCase):
+    def test_installed_and_native_rules_reference_existing_files(self):
+        root = Path(__file__).resolve().parents[2]
+        groups = [patterns for patterns, _ in CASE_RULES]
+        for patterns in (*groups, *NATIVE_SDK.values(), *NATIVE_TERMINAL.values()):
+            for path in patterns:
+                if "*" not in path:
+                    self.assertTrue((root / path).is_file(), path)
+
     def test_normal_sdk_pr_needs_neither_installed_program_nor_web_build(self):
         jobs, tooling, verify_web = plan("pull_request", paths=("crates/kuku/src/tool/run_js/recovery.rs",))
         self.assertEqual([], tooling)
@@ -44,7 +53,9 @@ class CiPlanTests(TestCase):
             ("crates/kuku/src/session/runtime/script_permissions.rs", ("permissions",)),
             ("crates/kuku/src/session/runtime/controls.rs", ("permissions", "interrupt", "send-status")),
             ("crates/kuku-cli/src/commands/config.rs", ("remote-and-script",)),
-            ("scripts/acceptance/interactive_rendering.py", ("rendering",)),
+            ("crates/kuku-tui/src/recording.rs", ("ui-lab",)),
+            ("locales/en/tui/lab.ftl", ("ui-lab",)),
+            ("scripts/acceptance/interactive_rendering.py", ("rendering", "ui-lab")),
         ):
             with self.subTest(path=path):
                 jobs, _, web = plan("pull_request", paths=(path,))
@@ -80,11 +91,16 @@ class CiPlanTests(TestCase):
                 self.assertFalse(web)
                 self.assertEqual([("ubuntu-latest", "startup-info")], [(job["os"], job["cases"]) for job in jobs])
 
+    def test_gateway_changes_exercise_streaming_and_batch_tools(self):
+        for name in ("fixtures/aimock.mjs", "package.json", "package-lock.json"):
+            jobs, _, _ = plan("pull_request", paths=(f"scripts/acceptance/{name}",))
+            self.assertEqual(["statusline,reading-activities"], [job["cases"] for job in jobs])
+
     def test_native_checks_cover_only_affected_platforms_and_boundaries(self):
         for path, expected in (
             ("crates/kuku/src/util/fs_sync.rs", ["windows-latest"]),
             ("crates/kuku/src/util/bound_directory.rs", ["macos-latest"]),
-            ("crates/kuku/src/tool/builtin/run_command/process.rs", ["macos-latest", "windows-latest"]),
+            ("crates/kuku/src/util/process_tree.rs", ["macos-latest", "windows-latest"]),
             ("Cargo.lock", ["macos-latest", "windows-latest"]),
         ):
             with self.subTest(path=path):

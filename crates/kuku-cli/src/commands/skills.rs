@@ -8,9 +8,12 @@ fn build_registry_for(
     kuku_home: &std::path::Path,
     config_path: &std::path::Path,
 ) -> Result<SkillRegistry, Box<dyn std::error::Error>> {
-    let config = kuku::config::load_config(config_path)?.resolve()?;
+    let config = kuku::config::load_config(config_path)?;
     Ok(kuku::skill::build_registry_snapshot_for_host(
-        kuku_home, workspace, &config,
+        kuku_home,
+        workspace,
+        &config.discovery.unwrap_or_default(),
+        &config.plugin.unwrap_or_default(),
     )?)
 }
 
@@ -50,17 +53,8 @@ pub fn run(args: SkillsArgs, target: &ConnectionArgs) -> Result<(), Box<dyn std:
             if let Some(ref compat) = def.compatibility {
                 println!("compatibility:   {compat}");
             }
-            if let Some(ref tools) = def.allowed_tools {
-                println!("allowed-tools:   {}", tools.join(", "));
-            }
-            if let Some(ref tools) = def.disallowed_tools {
-                println!("disallowed-tools: {}", tools.join(", "));
-            }
-            if let Some(mt) = def.max_turns {
-                println!("max-turns:       {mt}");
-            }
-            if let Some(ref model) = def.model {
-                println!("model:           {model}");
+            if !def.metadata.is_null() {
+                println!("metadata:        {}", def.metadata);
             }
             println!();
             println!("instructions:");
@@ -73,19 +67,6 @@ pub fn run(args: SkillsArgs, target: &ConnectionArgs) -> Result<(), Box<dyn std:
 #[cfg(test)]
 mod tests {
     use super::build_registry_for;
-
-    fn fixture_config() -> String {
-        format!(
-            r#"default_model = {{ connection = "fixture", model = "fixture-model" }}
-[provider.fixture]
-format = "openai-responses"
-base_url = "https://fixture.example/v1"
-api_key = "fixture-key"
-
-{}"#,
-            kuku::config::generate_default(),
-        )
-    }
 
     fn temp_dir(prefix: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -105,7 +86,7 @@ api_key = "fixture-key"
         let workspace = temp_dir("kuku-skills-workspace");
         let home = temp_dir("kuku-skills-home");
 
-        std::fs::write(home.join("config.toml"), fixture_config()).unwrap();
+        std::fs::write(home.join("config.toml"), kuku::config::generate_default()).unwrap();
 
         let pkg_dir = workspace
             .join(".kuku")
@@ -139,7 +120,7 @@ api_key = "fixture-key"
         let workspace = temp_dir("kuku-skills-disabled-workspace");
         let home = temp_dir("kuku-skills-disabled-home");
 
-        let config = fixture_config()
+        let config = kuku::config::generate_default()
             .replace("\r\n", "\n")
             .replace("[plugin]\nenabled = true", "[plugin]\nenabled = false")
             .replace("auto_discover = true", "auto_discover = false");

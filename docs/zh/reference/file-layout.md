@@ -9,6 +9,9 @@ $KUKU_HOME/
 ├── config.toml
 ├── credentials/
 ├── memory.md
+├── memory.json
+├── memory.lock
+├── memory.mode
 ├── packages/
 ├── agents/
 ├── skills/
@@ -28,11 +31,21 @@ kuku 按工作区解析后的规范路径定位 Session、项目 Memory 和权�
 ```text
 $KUKU_HOME/p/code/my-app/
 ├── memory.md
+├── memory.json
+├── memory.lock
+├── memory.mode
+├── memory.mode.lock
 ├── permission-mode.json
 └── sessions/
 ```
 
+`memory.md` 是可直接编辑的笔记。kuku 用 `memory.json` 保存依据和撤销信息，通过 `memory.lock` 协调写入。可选的 `memory.mode` 填写 `auto`、`suggest` 或 `off`，项目设置优先于用户目录设置。项目下的 `memory.mode.lock` 协调策略变更和 Agent 写入。设置异常时关闭 Agent 写入。删除笔记后，元数据和 Session 日志仍可能保留摘录，请按私密数据保管。[管理 Memory](../guides/manage-memory.md)
+
+目录名 `sessions` 留给会话数据。保存工作区路径时，如果某一段去掉开头的 `~` 后等于 `sessions`（忽略 ASCII 大小写），kuku 会在这一段前再加一个 `~`。例如，`/code/sessions` 对应 `p/code/~sessions`，`/code/~sessions` 对应 `p/code/~~sessions`。工作区本身的名字不变。
+
 ## Session Layout
+
+kuku 自动生成的 Session ID 以本地日期和时间（`YYYYMMDD-HHmm`）开头，接一个连字符和一串不带分隔符的随机 UUID。恢复会话时请使用完整 ID。
 
 ```text
 <data-dir>/p/<workspace>/sessions/<session-id>/
@@ -41,8 +54,11 @@ $KUKU_HOME/p/code/my-app/
 └── outputs/<output-id>.output
 ```
 
-- `events.jsonl` 是唯一权威账本；`events.jsonl.lock` 用于单写者操作系统锁（关闭后锁文件可留在磁盘）。
-- `outputs/` 存放有界帧格式的命令输出、派生输出与命名值字节，命名和分享元数据记在日志里。
+恢复会话时，将已提交的 `events.jsonl` 复制到空的 Session 目录即可。日志包含 Agent 身份、输入、已接纳的上下文、[Skill 快照](skill-format.md#运行时快照)、动作、待决请求、回执和 Turn 结算结果。恢复这些记录无需额外的目录快照、缓存或索引。
+
+- `events.jsonl.lock` 用于单写者操作系统锁，关闭后锁文件可留在磁盘。
+- `outputs/` 以有界帧格式保存命令输出、下载内容、派生输出和命名值。如需原始字节，请将此目录与日志一起复制。只复制日志仍可恢复名称、共享元数据和模型见过的结果，缺失的输出字节则无法读取。
+- 工作区文件和凭据保存在 Session 目录之外。
 - Agent 在日志内使用扁平地址，没有按 Agent 拆分的子目录或隐藏别名。
 - 日志默认以纯 JSONL 写入。[满足条件的正常关闭](../how-it-works/sessions.md#日志何时压缩)会把较早历史封存为带内嵌检查点的独立 gzip 帧，新事件继续以 JSONL 追加到同一文件尾部。`kuku events --file <path> --all --json` 对两种布局透明读取。[Session 事件](events.md) · [Session 机制](../how-it-works/sessions.md) · [SDK](sdk.md)
 
@@ -56,7 +72,7 @@ SDK 资源可能正在打开时不要手动删除 `.intent` 文件——后续�
 
 约定目录：
 
-- 用户级：`~/.kuku/agents/`、`~/.kuku/skills/`、`~/.kuku/packages/`
+- 用户级：`<data-dir>/agents/`、`<data-dir>/skills/`、`<data-dir>/packages/`
 - 项目级：`<workspace>/.kuku/agents/`、`<workspace>/.kuku/skills/`、`<workspace>/.kuku/packages/`
 
-开启 `auto_discover = true` 后，kuku 还会扫描其他用户级和项目级点目录下的 `skills/`、`agents/` 和 `agent/`（如 `.claude/skills`、`.claude/agents`、`.opencode/agent`）。
+数据目录默认为 `~/.kuku/`。可以通过 `KUKU_HOME` 或 `--data-dir` 更改。其他工具的目录和同名优先级见[自动发现](config.md#discovery)。

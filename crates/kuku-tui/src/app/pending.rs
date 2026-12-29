@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{Acknowledgement, Action, Command, Error, InputStatus, Target, Timing, new_id};
 
 use crate::jobs::Job;
@@ -8,6 +9,43 @@ use super::{Address, App, SubmissionStatus};
 const MAX_CHECKING: usize = 4;
 
 impl App {
+    // A failed transport clears pane.sending before we know whether the
+    // command created main. Reserve its target through receipt recovery.
+    pub(super) fn has_pending_send(&self) -> bool {
+        let target = self.target(&self.active);
+        self.pending.values().any(|item| {
+            item.command.target == target
+                && matches!(item.command.action, Action::Send { .. })
+                && !matches!(item.stage, PendingStage::Rejected(_))
+        })
+    }
+
+    // Sending and naming a value can both create main. Never let an
+    // unresolved preference become an implicit request for another route.
+    pub(super) fn session_creation_config(
+        &mut self,
+    ) -> Result<Option<kuku_client::AgentConfig>, ()> {
+        let pane = self.pane();
+        if pane.exists {
+            return Ok(None);
+        }
+        if pane.model_problem.is_some() {
+            self.preview_model();
+            self.problem(ui().app_model_pending());
+            return Err(());
+        }
+        if self.awaiting_draft_settings() {
+            self.problem(ui().app_model_pending());
+            return Err(());
+        }
+        let mut config = pane.initial_config.clone();
+        if let Some(model) = &pane.initial_model {
+            config.connection = Some(model.connection.clone());
+            config.model = Some(model.model.clone());
+        }
+        Ok(Some(config))
+    }
+
     pub(crate) fn send(&mut self, timing: Timing) {
         self.send_with_route(timing, None);
     }
@@ -31,32 +69,30 @@ impl App {
             return;
         }
         if self.pane().value_saving {
-            self.problem("Wait for the current save");
+            self.problem(ui().app_wait_save());
             return;
         }
         if self.pane().sending {
-            self.problem("Wait for the current submission's receipt before retrying it");
+            self.problem(ui().app_wait_receipt());
             return;
         }
-        let target = self.target(&self.active);
-        if self.pending.values().any(|item| {
-            item.command.target == target
-                && matches!(item.command.action, Action::Send { .. })
-                && !matches!(item.stage, PendingStage::Rejected(_))
-        }) {
-            self.problem("Check the previous send with delivery recovery · draft kept");
+        if self.has_pending_send() {
+            self.problem(ui().app_check_send());
             return;
         }
         if self.send_route_is_updating() {
-            self.problem("Wait for model settings · draft kept");
+            self.problem(ui().app_model_pending());
             return;
         }
+        let Ok(create) = self.session_creation_config() else {
+            return;
+        };
         let change = self.send_route_change();
         if change.as_ref() != confirmed {
             if let Some(change) = change {
                 self.review_send_route(timing, change);
             } else {
-                self.problem("The model selection changed · draft kept");
+                self.problem(ui().app_model_changed());
             }
             return;
         }
@@ -74,7 +110,6 @@ impl App {
             .and_then(|skill| skill.split(char::is_whitespace).next())
             .filter(|skill| !skill.is_empty())
             .map(str::to_owned);
-        let create = (!pane.exists).then(|| Box::new(pane.initial_config.clone()));
         let values = pane.take_values();
         let images = std::mem::take(&mut pane.encoded_images);
         pane.clear_draft_images();
@@ -87,7 +122,7 @@ impl App {
                 timing,
                 values,
                 images,
-                create,
+                create: create.map(Box::new),
                 original_message,
                 create_agent_if_missing: false,
                 config_patch: None,
@@ -105,7 +140,7 @@ impl App {
             &action
             && self.request_reply_pending(&address, request_id)
         {
-            self.problem("A reply to this request is already pending");
+            self.problem(ui().app_answer_pending());
             return;
         }
         let command = Command {
@@ -157,6 +192,570 @@ pub(crate) struct PendingItem {
     pub(crate) command: Command,
     pub(crate) stage: PendingStage,
     pub(super) origin: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) enum PendingStage {
+    Saving,
+    Sending,
+    Checking,
+    Unknown(String),
+    Missing,
+    Rejected(String),
+    Discarding,
+}
+
+impl PendingStage {
+    pub(crate) fn needs_recovery(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Unknown(_) | Self::Missing | Self::Rejected(_)
+        )
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Self::Saving => ui().receipt_saving(),
+            Self::Sending => ui().delivery_sending(),
+            Self::Checking => ui().delivery_checking(),
+            Self::Unknown(_) => ui().delivery_unconfirmed(),
+            Self::Missing => ui().receipt_no_receipt(),
+            Self::Rejected(_) => ui().memory_rejected(),
+            Self::Discarding => ui().receipt_discarding(),
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn pending_check(&mut self, id: &str) {
+        if self.require_service() {
+            if let Some(item) = self
+                .pending
+                .get_mut(id)
+                .filter(|item| matches!(item.stage, PendingStage::Unknown(_)))
+            {
+                item.stage = PendingStage::Checking;
+                self.checking.push_back(id.to_owned());
+                self.update_pending_delivery(id);
+                self.check_pending();
+            }
+        }
+    }
+
+    pub(crate) fn pending_retry(&mut self, id: &str) {
+        if self.require_service() {
+            if let Some(item) = self
+                .pending
+                .get_mut(id)
+                .filter(|item| matches!(item.stage, PendingStage::Missing))
+            {
+                item.stage = PendingStage::Sending;
+                self.effects.push(Job::Send(item.command.clone()));
+                self.update_pending_delivery(id);
+            }
+        }
+    }
+
+    pub(crate) fn pending_discard(&mut self, id: &str) {
+        if self.pending.get(id).is_some_and(|item| {
+            matches!(item.stage, PendingStage::Rejected(_))
+                && !matches!(item.command.action, Action::ReplaceQueued { .. })
+        }) {
+            if let Some(item) = self.pending.remove(id) {
+                if let Some(pane) = self
+                    .panes
+                    .get_mut(&Address::from_target(&item.command.target))
+                {
+                    pane.deliveries.remove(id);
+                    if let Action::Withdraw {
+                        input_command_id, ..
+                    } = &item.command.action
+                    {
+                        pane.deliveries.withdrawal(input_command_id, None);
+                    }
+                }
+            }
+            self.message(ui().receipt_dismissed());
+        } else if self.require_service() {
+            if let Some(item) = self.pending.get_mut(id).filter(|item| {
+                matches!(item.stage, PendingStage::Missing)
+                    || matches!(item.stage, PendingStage::Rejected(_))
+                        && matches!(item.command.action, Action::ReplaceQueued { .. })
+            }) {
+                item.stage = PendingStage::Discarding;
+                self.effects.push(Job::Discard(item.command.clone()));
+                self.update_pending_delivery(id);
+            }
+        }
+    }
+
+    pub(crate) fn pending_open(&mut self, target: Target, exists: bool) {
+        let address = Address::from_target(&target);
+        self.select(address, exists, String::new());
+    }
+
+    pub(crate) fn restore_rejected(&mut self, id: &str) {
+        if let Some(item) = self.pending.get(id) {
+            if let Action::ReplaceQueued {
+                text, draft_images, ..
+            } = &item.command.action
+            {
+                let address = Address::from_target(&item.command.target);
+                let text = text.clone();
+                let images = draft_images.clone();
+                self.select(address, true, String::new());
+                self.pane_mut().restore_draft_images(&text, images);
+                self.message(ui().receipt_copied());
+                return;
+            }
+        }
+        let Some(item) = self.pending.remove(id) else {
+            return;
+        };
+        let target = item.command.target;
+        if let Action::Send {
+            text,
+            create,
+            values,
+            images,
+            original_message,
+            ..
+        } = item.command.action
+        {
+            let address = Address::from_target(&target);
+            if let Some(config) = &create {
+                // A recovered command owns its route even after a restart
+                // with different TUI preferences.
+                let pane = self.panes.entry(address.clone()).or_default();
+                if !pane.exists {
+                    pane.initial_config = (**config).clone();
+                    pane.model_preview = super::model_default::Preview::Current;
+                }
+            }
+            self.select(address, create.is_none(), String::new());
+            let pane = self.pane_mut();
+            pane.deliveries.remove(id);
+            if create.is_some() {
+                pane.creation_rejected = true;
+            }
+            if let Some(event_id) = original_message {
+                pane.start_edited_draft(event_id, &text, images);
+            } else {
+                pane.restore_draft_images(&text, images);
+            }
+            pane.restore_values(values);
+            self.message(ui().receipt_restored());
+        }
+    }
+
+    pub(super) fn saved(&mut self, command: Command, result: Result<(), Error>) {
+        let id = command.command_id.clone();
+        match result {
+            Ok(()) => {
+                if let Some(item) = self.pending.get_mut(&id) {
+                    item.stage = if self.connecting || self.connection_problem.is_some() {
+                        PendingStage::Unknown(ui().receipt_saved().into())
+                    } else {
+                        PendingStage::Sending
+                    };
+                }
+                self.update_pending_delivery(&id);
+                if self.available() {
+                    self.effects.push(Job::Send(command));
+                }
+                if self.quit_after_save {
+                    self.exit();
+                }
+            }
+            Err(error) => {
+                self.quit_after_save = false;
+                self.command_failed(&id, error, true);
+            }
+        }
+    }
+
+    pub(super) fn discarded(&mut self, id: &str, result: Result<(), Error>) {
+        match result {
+            Ok(()) => {
+                if let Some(item) = self.pending.remove(id) {
+                    if let Some(pane) = self
+                        .panes
+                        .get_mut(&Address::from_target(&item.command.target))
+                    {
+                        pane.deliveries.remove(id);
+                        if let Action::Withdraw {
+                            input_command_id, ..
+                        } = &item.command.action
+                        {
+                            pane.deliveries.withdrawal(input_command_id, None);
+                        }
+                        if matches!(item.command.action, Action::Send { .. }) {
+                            pane.sending = false;
+                        }
+                        if let Action::Cancel { execution_id, .. }
+                        | Action::Interrupt { execution_id, .. } = item.command.action
+                        {
+                            pane.finish_interrupt(execution_id);
+                        }
+                    }
+                }
+                self.message(ui().receipt_discarded());
+            }
+            Err(error) => self.command_failed(id, error, false),
+        }
+    }
+
+    pub(super) fn recover_pending(&mut self, commands: Vec<Command>) {
+        for command in commands {
+            let id = command.command_id.clone();
+            if !self.pending.contains_key(&id) {
+                self.pending.insert(
+                    id.clone(),
+                    PendingItem {
+                        command,
+                        stage: PendingStage::Checking,
+                        origin: None,
+                    },
+                );
+                self.checking.push_back(id);
+            }
+        }
+        let ids: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, item)| matches!(item.stage, PendingStage::Unknown(_)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(item) = self.pending.get_mut(&id) {
+                item.stage = PendingStage::Checking;
+                self.checking.push_back(id.clone());
+                self.update_pending_delivery(&id);
+            }
+        }
+        self.check_pending();
+    }
+
+    fn check_pending(&mut self) {
+        if !self.available() {
+            return;
+        }
+        while self.outstanding_checks < MAX_CHECKING {
+            let Some(id) = self.checking.pop_front() else {
+                break;
+            };
+            if let Some(item) = self.pending.get(&id) {
+                self.outstanding_checks += 1;
+                self.effects.push(Job::Check(item.command.clone()));
+            }
+        }
+    }
+
+    pub(super) fn checked(&mut self, id: &str, result: Result<Option<Acknowledgement>, Error>) {
+        self.outstanding_checks = self.outstanding_checks.saturating_sub(1);
+        match result {
+            Ok(Some(ack)) => self.acknowledged(id, ack),
+            Ok(None) => {
+                if let Some(item) = self.pending.get_mut(id) {
+                    item.stage = PendingStage::Missing;
+                    self.message(ui().receipt_missing());
+                }
+            }
+            Err(error) => {
+                if let Some(item) = self.pending.get_mut(id) {
+                    item.stage = PendingStage::Unknown(crate::feedback::message(&error));
+                }
+                self.problem(ui().receipt_lookup(crate::feedback::message(&error)));
+            }
+        }
+        self.update_pending_delivery(id);
+        self.check_pending();
+    }
+
+    pub(super) fn command_failed(&mut self, id: &str, error: Error, save_failure: bool) {
+        let Some(item) = self.pending.get_mut(id) else {
+            return;
+        };
+        let address = Address::from_target(&item.command.target);
+        let rejected = error.definitively_rejected();
+        let clear = rejected || save_failure;
+        let problem = crate::feedback::message(&error);
+        if !save_failure
+            && address == self.active
+            && matches!(error, Error::Transport(_))
+            && self.panes.get(&address).is_some_and(|pane| !pane.exists)
+        {
+            self.connection_problem = Some(ui().receipt_offline(problem.to_string()));
+        }
+        let mut restored = false;
+        if let Some(pane) = self.panes.get_mut(&address) {
+            if let Action::Cancel { execution_id, .. } | Action::Interrupt { execution_id, .. } =
+                item.command.action
+            {
+                pane.finish_interrupt(execution_id);
+            }
+            if let Action::Send {
+                text,
+                create,
+                values,
+                images,
+                original_message,
+                ..
+            } = &item.command.action
+            {
+                pane.sending = false;
+                pane.creation_rejected |= rejected && create.is_some();
+                if clear
+                    && pane.draft.text().is_empty()
+                    && pane.original_message().is_none()
+                    && (original_message.is_none() || pane.value_attachments.is_empty())
+                {
+                    if let Some(event_id) = original_message {
+                        pane.start_edited_draft(*event_id, text, images.clone());
+                    } else {
+                        pane.restore_draft_images(text, images.clone());
+                    }
+                    pane.restore_values(values.clone());
+                    restored = true;
+                }
+            }
+        }
+        item.stage = if clear {
+            PendingStage::Rejected(problem.clone())
+        } else {
+            PendingStage::Unknown(problem.clone())
+        };
+        if restored {
+            self.pending.remove(id);
+            if let Some(pane) = self.panes.get_mut(&address) {
+                pane.deliveries.remove(id);
+            }
+        } else {
+            self.update_pending_delivery(id);
+        }
+        let recovery = if restored {
+            ui().receipt_draft()
+        } else {
+            ui().receipt_recovery()
+        };
+        self.problem(format!(
+            "{recovery} · {} · {problem}",
+            if save_failure {
+                ui().receipt_storage()
+            } else {
+                ui().tool_command_label()
+            }
+        ));
+        if address == self.active {
+            self.refresh();
+        }
+    }
+
+    pub(super) fn acknowledged(&mut self, id: &str, ack: Acknowledgement) {
+        let Some(item) = self.pending.remove(id) else {
+            return;
+        };
+        let target = item.command.target.clone();
+        let address = Address::from_target(&target);
+        let active = address == self.active;
+        match item.command.action {
+            Action::Send {
+                text,
+                timing,
+                images,
+                original_message,
+                ..
+            } => {
+                let pane = self.panes.entry(address).or_default();
+                let initial = !pane.exists;
+                pane.exists = true;
+                pane.sending = false;
+                pane.record_submission(
+                    ack.receipt.event_id,
+                    SubmissionStatus::from_receipt(ack.status),
+                );
+                pane.deliveries.receipt(&ack, &text, timing, false);
+                pane.cancel_image_recall();
+                if images.is_empty() {
+                    pane.draft.remember(&text);
+                }
+                if pane.title.is_empty() {
+                    pane.title = crate::text::shorten(&crate::text::single_line(&text), 68);
+                }
+                if active && initial {
+                    self.begin_observing();
+                }
+                if active && original_message.is_some() {
+                    self.confirmation(ui().receipt_branch());
+                }
+                self.record_input_history(
+                    id.to_owned(),
+                    kuku_client::MessageDraft { text, images },
+                );
+            }
+            Action::CreateAgent { .. } => {
+                self.message(ui().receipt_created(address.agent.as_str()));
+                if item.origin == Some(self.generation)
+                    && address.session == self.active.session
+                    && self.modal.is_none()
+                {
+                    let title = self.pane().title.clone();
+                    self.select(address, true, title);
+                }
+            }
+            Action::RenameAgent { .. } => {
+                if active {
+                    self.confirmation(ui().app_agent_renamed(address.agent));
+                }
+                if address.session == self.active.session {
+                    self.request_refresh(super::SnapshotRefresh::AfterCommit(ack.receipt.event_id));
+                }
+                return;
+            }
+            Action::SetContextLimit { .. } => self.message(ui().receipt_limit()),
+            Action::Configure { config } => {
+                let route_changed = self
+                    .panes
+                    .get(&address)
+                    .is_some_and(|pane| pane.model_route_changed(&config));
+                if let Some(pane) = self.panes.get_mut(&address) {
+                    if pane
+                        .snapshot
+                        .as_ref()
+                        .is_none_or(|snapshot| snapshot.cursor < ack.receipt.event_id)
+                    {
+                        pane.config_receipt = Some((ack.receipt.event_id, config));
+                    }
+                }
+                if active && route_changed {
+                    self.message(ui().receipt_settings());
+                }
+            }
+            Action::ReplyPermission { request_id, .. } => {
+                if !request_id.starts_with("script:")
+                    && let Some(pane) = self.panes.get_mut(&address)
+                {
+                    pane.note_permission_change(ack.receipt.event_id, Some("permission_replied"));
+                }
+                self.invalidate_replied_approval(&address, &request_id);
+                self.confirmation(ui().receipt_reply());
+            }
+            Action::ReplyQuestion { request_id, .. } => {
+                self.questions.drafts.remove(&(target, request_id.clone()));
+                self.close_questions(&address, Some(&request_id), ack.receipt.event_id);
+                self.confirmation(ui().receipt_replied(address.agent));
+                if !active && self.active.session == address.session {
+                    self.refresh();
+                }
+            }
+            Action::Withdraw {
+                input_command_id,
+                draft,
+            } => {
+                if ack.status == Some(InputStatus::Withdrawn)
+                    && let Some(draft) = draft
+                    && let Some(pane) = self.panes.get_mut(&address)
+                {
+                    if pane.draft.text().is_empty() && pane.value_attachments.is_empty() {
+                        pane.restore_draft_images(&draft.text, draft.images);
+                    } else {
+                        pane.draft.remember_draft(draft);
+                    }
+                }
+                if ack.status.is_some() {
+                    if let Some(pane) = self.panes.get_mut(&address) {
+                        pane.record_submission(
+                            ack.receipt.event_id,
+                            SubmissionStatus::from_receipt(ack.status),
+                        );
+                    }
+                }
+                if let Some(pane) = self.panes.get_mut(&address) {
+                    pane.deliveries
+                        .acknowledge_withdrawal(&input_command_id, ack.status);
+                }
+                let message = match ack.status {
+                    Some(InputStatus::Accepted) => ui().receipt_accepted(),
+                    Some(InputStatus::Queued) => ui().receipt_queued(),
+                    Some(InputStatus::Withdrawn) => ui().delivery_removed(),
+                    None => ui().receipt_confirmed(),
+                };
+                self.message(message);
+            }
+            Action::ReplaceQueued {
+                input_command_id,
+                text,
+                ..
+            } => {
+                let pane = self.panes.entry(address).or_default();
+                let timing = pane
+                    .deliveries
+                    .rows()
+                    .iter()
+                    .find(|row| row.id == ack.receipt.command_id || row.id == input_command_id)
+                    .map_or(kuku_client::Timing::Steer, |row| row.timing);
+                pane.deliveries.replace(
+                    &input_command_id,
+                    &ack.receipt.command_id,
+                    ack.receipt.event_id,
+                );
+                pane.deliveries.receipt(&ack, &text, timing, true);
+                self.confirmation(match ack.status {
+                    Some(InputStatus::Accepted) => ui().receipt_replacement(),
+                    Some(InputStatus::Withdrawn) => ui().receipt_replacement_gone(),
+                    Some(InputStatus::Queued) | None => ui().receipt_replaced(),
+                });
+            }
+            Action::RewindMessage { .. } | Action::HistoryJump { .. } => {
+                if active {
+                    self.refresh_rewind_history(ack.receipt.event_id);
+                    if ack.warnings.is_empty() {
+                        self.confirmation(ui().receipt_branch_switched());
+                    } else {
+                        self.problem(ack.warnings.join(" · "));
+                    }
+                }
+            }
+            Action::Memory { action } => {
+                if active {
+                    if !ack.warnings.is_empty() {
+                        self.problem(ack.warnings.join(" · "));
+                    } else if let kuku_client::MemoryAction::SetMode { mode, .. } = action {
+                        self.confirmation(
+                            ui().receipt_memory(crate::interaction::memory::mode_label(mode)),
+                        );
+                    }
+                }
+            }
+            Action::Compact | Action::RestoreContext => {}
+            Action::ReviewJobCleanup { job_id } => {
+                if active {
+                    self.confirmation(ui().receipt_reviewed(job_id.to_string()));
+                }
+            }
+            Action::Advance => {
+                if active && !self.notice.as_ref().is_some_and(|notice| notice.error) {
+                    self.confirmation(ui().receipt_continue());
+                }
+            }
+            Action::Cancel { execution_id, .. } | Action::Interrupt { execution_id, .. } => {
+                if let Some(pane) = self.panes.get_mut(&address) {
+                    pane.finish_interrupt(execution_id);
+                    if active
+                        && pane.latest_execution_started == Some(execution_id)
+                        && pane
+                            .execution()
+                            .is_none_or(|current| current == execution_id)
+                    {
+                        self.stopped_execution_notice(address.clone(), execution_id);
+                    }
+                }
+            }
+        }
+        if active {
+            self.refresh();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -289,7 +888,7 @@ mod tests {
                 panic!("interrupt must save the selected execution identity");
             };
             assert!(
-                matches!(command.action, Action::Cancel { execution_id: id } if id == execution_id)
+                matches!(command.action, Action::Cancel { execution_id: id, .. } if id == execution_id)
             );
             assert_eq!(Activity::Stopping, app.pane().activity());
             command
@@ -322,7 +921,13 @@ mod tests {
         let mut app = connected();
         execution_started(&mut app, 5);
         let cancel = saved_interrupt(&mut app);
-        assert!(matches!(&cancel.action, Action::Cancel { execution_id: 5 }));
+        assert!(matches!(
+            &cancel.action,
+            Action::Cancel {
+                execution_id: 5,
+                ..
+            }
+        ));
         acknowledge_interrupt(&mut app, cancel, 7);
         assert_eq!(
             Some("Execution stopped · draft kept"),
@@ -486,6 +1091,7 @@ mod tests {
             marker: marker.clone(),
             data: "saved image bytes".into(),
             transparent: false,
+            source_dir: None,
         };
         app.issue(
             app.active.clone(),
@@ -503,6 +1109,7 @@ mod tests {
         app.update(Update::Sent(
             command.command_id.clone(),
             Err(Error::Service {
+                parameters: Default::default(),
                 status: 409,
                 code: "input_not_queued".into(),
                 error_message: "Input has already been accepted".into(),
@@ -576,6 +1183,7 @@ mod tests {
         app.update(Update::Sent(
             first.command_id.clone(),
             Err(Error::Service {
+                parameters: Default::default(),
                 status: 400,
                 code: "model_configuration".into(),
                 error_message: "Unknown model".into(),
@@ -598,550 +1206,5 @@ mod tests {
             matches!(&corrected.action, Action::Send { text, create: Some(config), .. }
             if text == "Keep the first draft" && config.model.as_deref() == Some("available-model"))
         );
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum PendingStage {
-    Saving,
-    Sending,
-    Checking,
-    Unknown(String),
-    Missing,
-    Rejected(String),
-    Discarding,
-}
-
-impl PendingStage {
-    pub(crate) fn needs_recovery(&self) -> bool {
-        matches!(
-            self,
-            Self::Checking | Self::Unknown(_) | Self::Missing | Self::Rejected(_)
-        )
-    }
-
-    pub(crate) fn label(&self) -> &str {
-        match self {
-            Self::Saving => "Saving send",
-            Self::Sending => "Sending",
-            Self::Checking => "Checking receipt",
-            Self::Unknown(_) => "Receipt unconfirmed",
-            Self::Missing => "No server receipt",
-            Self::Rejected(_) => "Rejected",
-            Self::Discarding => "Discarding",
-        }
-    }
-}
-
-impl App {
-    pub(crate) fn pending_check(&mut self, id: &str) {
-        if self.require_service() {
-            if let Some(item) = self
-                .pending
-                .get_mut(id)
-                .filter(|item| matches!(item.stage, PendingStage::Unknown(_)))
-            {
-                item.stage = PendingStage::Checking;
-                self.checking.push_back(id.to_owned());
-                self.update_pending_delivery(id);
-                self.check_pending();
-            }
-        }
-    }
-
-    pub(crate) fn pending_retry(&mut self, id: &str) {
-        if self.require_service() {
-            if let Some(item) = self
-                .pending
-                .get_mut(id)
-                .filter(|item| matches!(item.stage, PendingStage::Missing))
-            {
-                item.stage = PendingStage::Sending;
-                self.effects.push(Job::Send(item.command.clone()));
-                self.update_pending_delivery(id);
-            }
-        }
-    }
-
-    pub(crate) fn pending_discard(&mut self, id: &str) {
-        if self.pending.get(id).is_some_and(|item| {
-            matches!(item.stage, PendingStage::Rejected(_))
-                && !matches!(item.command.action, Action::ReplaceQueued { .. })
-        }) {
-            if let Some(item) = self.pending.remove(id) {
-                if let Some(pane) = self
-                    .panes
-                    .get_mut(&Address::from_target(&item.command.target))
-                {
-                    pane.deliveries.remove(id);
-                    if let Action::Withdraw {
-                        input_command_id, ..
-                    } = &item.command.action
-                    {
-                        pane.deliveries.withdrawal(input_command_id, None);
-                    }
-                }
-            }
-            self.message("Dismissed rejected command");
-        } else if self.require_service() {
-            if let Some(item) = self.pending.get_mut(id).filter(|item| {
-                matches!(item.stage, PendingStage::Missing)
-                    || matches!(item.stage, PendingStage::Rejected(_))
-                        && matches!(item.command.action, Action::ReplaceQueued { .. })
-            }) {
-                item.stage = PendingStage::Discarding;
-                self.effects.push(Job::Discard(item.command.clone()));
-                self.update_pending_delivery(id);
-            }
-        }
-    }
-
-    pub(crate) fn pending_open(&mut self, target: Target, exists: bool) {
-        let address = Address::from_target(&target);
-        self.select(address, exists, String::new());
-    }
-
-    pub(crate) fn restore_rejected(&mut self, id: &str) {
-        if let Some(item) = self.pending.get(id) {
-            if let Action::ReplaceQueued {
-                text, draft_images, ..
-            } = &item.command.action
-            {
-                let address = Address::from_target(&item.command.target);
-                let text = text.clone();
-                let images = draft_images.clone();
-                self.select(address, true, String::new());
-                self.pane_mut().restore_draft_images(&text, images);
-                self.message(
-                    "Copied replacement to draft · delivery recovery keeps the saved edit",
-                );
-                return;
-            }
-        }
-        let Some(item) = self.pending.remove(id) else {
-            return;
-        };
-        let target = item.command.target;
-        if let Action::Send {
-            text,
-            create,
-            values,
-            images,
-            original_message,
-            ..
-        } = item.command.action
-        {
-            let address = Address::from_target(&target);
-            self.select(address, create.is_none(), String::new());
-            let pane = self.pane_mut();
-            pane.deliveries.remove(id);
-            if create.is_some() {
-                pane.creation_rejected = true;
-            }
-            if let Some(event_id) = original_message {
-                pane.start_edited_draft(event_id, &text, images);
-            } else {
-                pane.restore_draft_images(&text, images);
-            }
-            pane.restore_values(values);
-            self.message("Restored rejected text to draft");
-        }
-    }
-
-    pub(super) fn saved(&mut self, command: Command, result: Result<(), Error>) {
-        let id = command.command_id.clone();
-        match result {
-            Ok(()) => {
-                if let Some(item) = self.pending.get_mut(&id) {
-                    item.stage = if self.connecting || self.connection_problem.is_some() {
-                        PendingStage::Unknown("Saved while reconnecting".into())
-                    } else {
-                        PendingStage::Sending
-                    };
-                }
-                self.update_pending_delivery(&id);
-                if self.available() {
-                    self.effects.push(Job::Send(command));
-                }
-                if self.quit_after_save {
-                    self.exit();
-                }
-            }
-            Err(error) => {
-                self.quit_after_save = false;
-                self.command_failed(&id, error, true);
-            }
-        }
-    }
-
-    pub(super) fn discarded(&mut self, id: &str, result: Result<(), Error>) {
-        match result {
-            Ok(()) => {
-                if let Some(item) = self.pending.remove(id) {
-                    if let Some(pane) = self
-                        .panes
-                        .get_mut(&Address::from_target(&item.command.target))
-                    {
-                        pane.deliveries.remove(id);
-                        if let Action::Withdraw {
-                            input_command_id, ..
-                        } = &item.command.action
-                        {
-                            pane.deliveries.withdrawal(input_command_id, None);
-                        }
-                        if matches!(item.command.action, Action::Send { .. }) {
-                            pane.sending = false;
-                        }
-                        if let Action::Cancel { execution_id }
-                        | Action::Interrupt { execution_id } = item.command.action
-                        {
-                            pane.finish_interrupt(execution_id);
-                        }
-                    }
-                }
-                self.message("Discarded saved command");
-            }
-            Err(error) => self.command_failed(id, error, false),
-        }
-    }
-
-    pub(super) fn recover_pending(&mut self, commands: Vec<Command>) {
-        for command in commands {
-            let id = command.command_id.clone();
-            if !self.pending.contains_key(&id) {
-                self.pending.insert(
-                    id.clone(),
-                    PendingItem {
-                        command,
-                        stage: PendingStage::Checking,
-                        origin: None,
-                    },
-                );
-                self.checking.push_back(id);
-            }
-        }
-        let ids: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, item)| matches!(item.stage, PendingStage::Unknown(_)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            if let Some(item) = self.pending.get_mut(&id) {
-                item.stage = PendingStage::Checking;
-                self.checking.push_back(id.clone());
-                self.update_pending_delivery(&id);
-            }
-        }
-        self.check_pending();
-    }
-
-    fn check_pending(&mut self) {
-        if !self.available() {
-            return;
-        }
-        while self.outstanding_checks < MAX_CHECKING {
-            let Some(id) = self.checking.pop_front() else {
-                break;
-            };
-            if let Some(item) = self.pending.get(&id) {
-                self.outstanding_checks += 1;
-                self.effects.push(Job::Check(item.command.clone()));
-            }
-        }
-    }
-
-    pub(super) fn checked(&mut self, id: &str, result: Result<Option<Acknowledgement>, Error>) {
-        self.outstanding_checks = self.outstanding_checks.saturating_sub(1);
-        match result {
-            Ok(Some(ack)) => self.acknowledged(id, ack),
-            Ok(None) => {
-                if let Some(item) = self.pending.get_mut(id) {
-                    item.stage = PendingStage::Missing;
-                    self.message("No receipt found · use delivery recovery to retry or discard");
-                }
-            }
-            Err(error) => {
-                if let Some(item) = self.pending.get_mut(id) {
-                    item.stage = PendingStage::Unknown(error.to_string());
-                }
-                self.problem(format!("Check receipt · {error} · delivery recovery"));
-            }
-        }
-        self.update_pending_delivery(id);
-        self.check_pending();
-    }
-
-    pub(super) fn command_failed(&mut self, id: &str, error: Error, save_failure: bool) {
-        let Some(item) = self.pending.get_mut(id) else {
-            return;
-        };
-        let address = Address::from_target(&item.command.target);
-        let rejected = error.definitively_rejected();
-        let clear = rejected || save_failure;
-        let problem = error.to_string();
-        if !save_failure
-            && address == self.active
-            && matches!(error, Error::Transport(_))
-            && self.panes.get(&address).is_some_and(|pane| !pane.exists)
-        {
-            self.connection_problem = Some(format!(
-                "Service connection · {problem} · Ctrl+R to reconnect"
-            ));
-        }
-        let mut restored = false;
-        if let Some(pane) = self.panes.get_mut(&address) {
-            if let Action::Cancel { execution_id } | Action::Interrupt { execution_id } =
-                item.command.action
-            {
-                pane.finish_interrupt(execution_id);
-            }
-            if let Action::Send {
-                text,
-                create,
-                values,
-                images,
-                original_message,
-                ..
-            } = &item.command.action
-            {
-                pane.sending = false;
-                pane.creation_rejected |= rejected && create.is_some();
-                if clear
-                    && pane.draft.text().is_empty()
-                    && pane.original_message().is_none()
-                    && (original_message.is_none() || pane.value_attachments.is_empty())
-                {
-                    if let Some(event_id) = original_message {
-                        pane.start_edited_draft(*event_id, text, images.clone());
-                    } else {
-                        pane.restore_draft_images(text, images.clone());
-                    }
-                    pane.restore_values(values.clone());
-                    restored = true;
-                }
-            }
-        }
-        item.stage = if clear {
-            PendingStage::Rejected(problem.clone())
-        } else {
-            PendingStage::Unknown(problem.clone())
-        };
-        if restored {
-            self.pending.remove(id);
-            if let Some(pane) = self.panes.get_mut(&address) {
-                pane.deliveries.remove(id);
-            }
-        } else {
-            self.update_pending_delivery(id);
-        }
-        let recovery = if restored {
-            "Draft restored"
-        } else {
-            "Use delivery recovery"
-        };
-        self.problem(format!(
-            "{recovery} · {} · {problem}",
-            if save_failure {
-                "Client storage"
-            } else {
-                "Command"
-            }
-        ));
-        if address == self.active {
-            self.refresh();
-        }
-    }
-
-    pub(super) fn acknowledged(&mut self, id: &str, ack: Acknowledgement) {
-        let Some(item) = self.pending.remove(id) else {
-            return;
-        };
-        let target = item.command.target.clone();
-        let address = Address::from_target(&target);
-        let active = address == self.active;
-        match item.command.action {
-            Action::Send {
-                text,
-                timing,
-                images,
-                original_message,
-                ..
-            } => {
-                let pane = self.panes.entry(address).or_default();
-                let initial = !pane.exists;
-                pane.exists = true;
-                pane.sending = false;
-                pane.record_submission(
-                    ack.receipt.event_id,
-                    SubmissionStatus::from_receipt(ack.status),
-                );
-                pane.deliveries.receipt(&ack, &text, timing, false);
-                pane.cancel_image_recall();
-                if images.is_empty() {
-                    pane.draft.remember(&text);
-                }
-                if pane.title.is_empty() {
-                    pane.title = crate::text::shorten(&crate::text::single_line(&text), 68);
-                }
-                if active && initial {
-                    self.begin_observing();
-                }
-                if active && original_message.is_some() {
-                    self.confirmation("Original branch saved · Open Messages");
-                }
-                self.record_input_history(
-                    id.to_owned(),
-                    kuku_client::MessageDraft { text, images },
-                );
-            }
-            Action::CreateAgent { .. } => {
-                self.message(format!("Agent {} created", address.agent));
-                if item.origin == Some(self.generation)
-                    && address.session == self.active.session
-                    && self.modal.is_none()
-                {
-                    let title = self.pane().title.clone();
-                    self.select(address, true, title);
-                }
-            }
-            Action::SetContextLimit { .. } => self.message("Context input limit updated"),
-            Action::Configure { config } => {
-                let route_changed = self
-                    .panes
-                    .get(&address)
-                    .is_some_and(|pane| pane.model_route_changed(&config));
-                if let Some(pane) = self.panes.get_mut(&address) {
-                    if pane
-                        .snapshot
-                        .as_ref()
-                        .is_none_or(|snapshot| snapshot.cursor < ack.receipt.event_id)
-                    {
-                        pane.config_receipt = Some((ack.receipt.event_id, config));
-                    }
-                }
-                if active && route_changed {
-                    self.message("Settings saved for the next safe model boundary");
-                }
-            }
-            Action::ReplyPermission { request_id, .. } => {
-                if !request_id.starts_with("script:")
-                    && let Some(pane) = self.panes.get_mut(&address)
-                {
-                    pane.note_request_state_change(
-                        ack.receipt.event_id,
-                        Some("permission_replied"),
-                        None,
-                    );
-                }
-                self.invalidate_replied_approval(&address, &request_id);
-                self.confirmation("Reply received");
-            }
-            Action::ReplyQuestion { .. } => {
-                if let Some(pane) = self.panes.get_mut(&address) {
-                    pane.note_request_state_change(
-                        ack.receipt.event_id,
-                        Some("question_replied"),
-                        None,
-                    );
-                }
-                self.confirmation("Reply received");
-            }
-            Action::Withdraw {
-                input_command_id,
-                draft,
-            } => {
-                if ack.status == Some(InputStatus::Withdrawn)
-                    && let Some(draft) = draft
-                    && let Some(pane) = self.panes.get_mut(&address)
-                {
-                    if pane.draft.text().is_empty() && pane.value_attachments.is_empty() {
-                        pane.restore_draft_images(&draft.text, draft.images);
-                    } else {
-                        pane.draft.remember_draft(draft);
-                    }
-                }
-                if ack.status.is_some() {
-                    if let Some(pane) = self.panes.get_mut(&address) {
-                        pane.record_submission(
-                            ack.receipt.event_id,
-                            SubmissionStatus::from_receipt(ack.status),
-                        );
-                    }
-                }
-                if let Some(pane) = self.panes.get_mut(&address) {
-                    pane.deliveries
-                        .acknowledge_withdrawal(&input_command_id, ack.status);
-                }
-                let message = match ack.status {
-                    Some(InputStatus::Accepted) => "Input has already been accepted",
-                    Some(InputStatus::Queued) => "Input is still queued",
-                    Some(InputStatus::Withdrawn) => "Removed from queue",
-                    None => "Queue removal confirmed",
-                };
-                self.message(message);
-            }
-            Action::ReplaceQueued {
-                input_command_id,
-                text,
-                ..
-            } => {
-                let pane = self.panes.entry(address).or_default();
-                let timing = pane
-                    .deliveries
-                    .rows()
-                    .iter()
-                    .find(|row| row.id == ack.receipt.command_id || row.id == input_command_id)
-                    .map_or(kuku_client::Timing::Steer, |row| row.timing);
-                pane.deliveries.replace(
-                    &input_command_id,
-                    &ack.receipt.command_id,
-                    ack.receipt.event_id,
-                );
-                pane.deliveries.receipt(&ack, &text, timing, true);
-                self.confirmation(match ack.status {
-                    Some(InputStatus::Accepted) => "Replacement accepted",
-                    Some(InputStatus::Withdrawn) => "Replacement removed from queue",
-                    Some(InputStatus::Queued) | None => "Queued input replaced",
-                });
-            }
-            Action::RewindMessage { .. } | Action::HistoryJump { .. } => {
-                if active {
-                    self.refresh_rewind_history(ack.receipt.event_id);
-                    if ack.warnings.is_empty() {
-                        self.confirmation("Conversation switched · Open Messages for branches");
-                    } else {
-                        self.problem(ack.warnings.join(" · "));
-                    }
-                }
-            }
-            Action::Compact | Action::RestoreContext => {}
-            Action::ReviewJobCleanup { job_id } => {
-                if active {
-                    self.confirmation(format!("{job_id} cleanup reviewed"));
-                }
-            }
-            Action::Advance => {
-                if active && !self.notice.as_ref().is_some_and(|notice| notice.error) {
-                    self.confirmation("Continue request received");
-                }
-            }
-            Action::Cancel { execution_id } | Action::Interrupt { execution_id } => {
-                if let Some(pane) = self.panes.get_mut(&address) {
-                    pane.finish_interrupt(execution_id);
-                    if active
-                        && pane.latest_execution_started == Some(execution_id)
-                        && pane
-                            .execution()
-                            .is_none_or(|current| current == execution_id)
-                    {
-                        self.stopped_execution_notice(address.clone(), execution_id);
-                    }
-                }
-            }
-        }
-        if active {
-            self.refresh();
-        }
     }
 }

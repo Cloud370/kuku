@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use serde::Serialize;
+use tokio::sync::futures::OwnedNotified;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, broadcast};
 use tokio::task::JoinHandle;
 
@@ -11,7 +12,7 @@ use crate::Result;
 use crate::event::{EventStore, StoredEvent};
 use crate::query::{ModelPhase, ToolIoPhase, UiEvent};
 
-use super::receipts::validate_key;
+use super::receipts::validate_receipt_key;
 use super::record::State;
 use super::{
     AgentSnapshot, AgentStatus, AgentView, InputStatus, PendingInput, Receipt, Session,
@@ -68,6 +69,43 @@ impl ReplyPreview {
     fn append(&mut self, text: &str) {
         self.output_bytes = self.output_bytes.saturating_add(text.len() as u64);
         append_prefix(&mut self.text, &mut self.truncated, text);
+    }
+
+    fn observe(current: &mut Option<Self>, execution: u64, turn: u64, event: &UiEvent) {
+        let phase = match event {
+            UiEvent::TextDelta { text } if !text.is_empty() => ModelPhase::Streaming,
+            UiEvent::ThinkingDelta { text } if !text.is_empty() => ModelPhase::Thinking,
+            UiEvent::ModelProgress { phase, .. } => *phase,
+            UiEvent::ModelOutputUsage { output_tokens } => {
+                if let Some(preview) = current {
+                    preview.output_tokens = Some(*output_tokens);
+                }
+                return;
+            }
+            UiEvent::ModelRequest { .. } => {
+                *current = None;
+                return;
+            }
+            _ => return,
+        };
+        let preview = current.get_or_insert_with(|| Self::new(execution, turn, phase));
+        preview.phase = phase;
+        preview.preparing_file_contents = matches!(
+            event,
+            UiEvent::ModelProgress {
+                preparing_file_contents: true,
+                ..
+            }
+        );
+        match event {
+            UiEvent::TextDelta { text } => preview.append(text),
+            UiEvent::ThinkingDelta { text } => append_prefix(
+                &mut preview.reasoning_preview,
+                &mut preview.reasoning_preview_truncated,
+                text,
+            ),
+            _ => {}
+        }
     }
 
     fn excerpt(&self) -> Self {
@@ -134,7 +172,10 @@ impl ToolIoObserver {
 
     fn publish(&self, phase: ToolIoPhase) {
         if let Some(inner) = self.runtime.upgrade() {
-            let session = Session { inner };
+            let session = Session {
+                tool_adapters: Arc::clone(&inner.host_tools),
+                inner,
+            };
             let mut state = session.inner.state.lock().unwrap();
             if !self.finished.load(Ordering::Acquire)
                 && let Some(agent) = state.agents.get_mut(&self.address)
@@ -354,7 +395,7 @@ impl Session {
         } else {
             self.current_cursor()?
         };
-        state.view(address, cursor)
+        state.view(address, cursor, Some(&self.inner.options))
     }
 
     /// Return an Agent's durable view and active replies at the same observer boundary.
@@ -365,7 +406,7 @@ impl Session {
         } else {
             self.current_cursor()?
         };
-        let view = state.view(address, cursor)?;
+        let view = state.view(address, cursor, Some(&self.inner.options))?;
         let previews = ReplyPreviews {
             selected: reply_preview(&state, address).cloned(),
             peers: state
@@ -409,16 +450,22 @@ impl Session {
 
     /// Read a closed session's selected snapshot and pending inputs without opening runtime resources.
     pub fn read_view(events_path: &Path, address: &str) -> Result<AgentView> {
-        let (mut state, cursor) = load_state(events_path)?;
-        let recovering_scripts = std::mem::take(&mut state.recoverable_scripts);
-        super::controls::refresh_cancelled_turn_blocker(
-            events_path,
-            address,
-            state.agent_mut(address)?,
-            cursor,
-            Some(&recovering_scripts),
-        )?;
-        state.view(address, cursor)
+        let (mut state, cursor, replay) =
+            super::recovery::read_state(events_path, State::default())?;
+        if let Some(agent) = state.agents.get_mut(address) {
+            super::controls::refresh_cancelled_turn_blocker(
+                events_path,
+                address,
+                agent,
+                cursor,
+                Some(super::controls::ReopenPreview {
+                    scripts: &state.recoverable_scripts,
+                    jobs: &state.jobs,
+                    replay: &replay,
+                }),
+            )?;
+        }
+        state.view(address, cursor, None)
     }
 
     /// Read an original command receipt and current input state from a closed session.
@@ -426,7 +473,7 @@ impl Session {
         events_path: &Path,
         command_id: &str,
     ) -> Result<Option<(Receipt, Option<InputStatus>)>> {
-        validate_key(command_id)?;
+        validate_receipt_key(command_id)?;
         let (state, _) = load_state(events_path)?;
         Ok(state
             .commands
@@ -449,7 +496,8 @@ impl Session {
             .map(|entry| entry.input.source.clone()))
     }
 
-    /// List retractable deliveries awaiting acceptance in receipt order.
+    /// List queued deliveries in receipt order. Question replies and other
+    /// runtime outcomes appear here but cannot be withdrawn.
     pub fn pending_inputs(&self, address: &str) -> Result<Vec<PendingInput>> {
         self.inner.state.lock().unwrap().pending_inputs(address)
     }
@@ -478,7 +526,7 @@ impl Session {
             .collect()
     }
 
-    pub(super) fn publish(&self, address: &str, execution_id: u64, turn: u64, event: UiEvent) {
+    pub(crate) fn publish(&self, address: &str, execution_id: u64, turn: u64, event: UiEvent) {
         let mut state = self.inner.state.lock().unwrap();
         self.publish_locked(&mut state, address, execution_id, turn, event);
     }
@@ -491,62 +539,25 @@ impl Session {
         turn: u64,
         event: UiEvent,
     ) {
-        if matches!(
-            event,
-            UiEvent::TextDelta { .. }
-                | UiEvent::ThinkingDelta { .. }
-                | UiEvent::ModelProgress { .. }
-                | UiEvent::ModelOutputUsage { .. }
-                | UiEvent::ModelRequest { .. }
-                | UiEvent::ModelRecovery { .. }
-        ) {
+        // Completion is emitted by the driver under the settlement lock, after
+        // the Agent has released the execution. All progress needs a live owner.
+        if !matches!(event, UiEvent::Done { .. }) {
             let Some(agent) = state.agents.get_mut(address).filter(|agent| {
-                agent.snapshot.status == AgentStatus::Running
+                agent.active_epoch.is_some()
                     && agent.snapshot.execution_id == Some(execution_id)
                     && agent.snapshot.turn == Some(turn)
             }) else {
                 return;
             };
-            let phase = match &event {
-                UiEvent::TextDelta { text } if !text.is_empty() => Some(ModelPhase::Streaming),
-                UiEvent::ThinkingDelta { text } if !text.is_empty() => Some(ModelPhase::Thinking),
-                UiEvent::ModelProgress { phase, .. } => Some(*phase),
-                UiEvent::ModelOutputUsage { output_tokens } => {
-                    if let Some(preview) = &mut agent.reply_preview {
-                        preview.output_tokens = Some(*output_tokens);
-                    }
-                    None
-                }
-                UiEvent::ModelRequest { .. } | UiEvent::ModelRecovery { .. } => {
-                    agent.reply_preview = None;
-                    None
-                }
-                _ => None,
-            };
-            if let Some(phase) = phase {
-                let preview = agent
-                    .reply_preview
-                    .get_or_insert_with(|| ReplyPreview::new(execution_id, turn, phase));
-                preview.phase = phase;
-                preview.preparing_file_contents = matches!(
-                    &event,
-                    UiEvent::ModelProgress {
-                        preparing_file_contents: true,
-                        ..
-                    }
-                );
-                if let UiEvent::TextDelta { text } = &event {
-                    preview.append(text);
-                } else if let UiEvent::ThinkingDelta { text } = &event {
-                    append_prefix(
-                        &mut preview.reasoning_preview,
-                        &mut preview.reasoning_preview_truncated,
-                        text,
-                    );
-                }
+            if agent.snapshot.status == AgentStatus::Running {
+                ReplyPreview::observe(&mut agent.reply_preview, execution_id, turn, &event);
+            } else if !matches!(event, UiEvent::ToolEnd { .. } | UiEvent::Log { .. }) {
+                return;
             }
         }
-        if let Ok(after) = self.current_cursor() {
+        if self.inner.live.receiver_count() != 0
+            && let Ok(after) = self.current_cursor()
+        {
             let _ = self.inner.live.send(LiveObservation {
                 agent: address.into(),
                 execution_id,
@@ -581,17 +592,46 @@ impl SessionObserver {
         self.cursor
     }
 
-    /// Return one already available observation without waiting or advancing execution.
-    pub fn try_next(&mut self) -> Result<Option<Observation>> {
-        if self.page.is_empty() {
-            self.page = self.session.events(self.cursor, 32)?.into();
+    fn refill(&mut self, wait: bool) -> Result<Option<OwnedNotified>> {
+        const PAGE_SIZE: usize = 32;
+        if !self.page.is_empty() {
+            return Ok(None);
         }
+        {
+            let writer = self.session.inner.writer.lock().unwrap();
+            if let Some(writer) = writer.as_ref() {
+                // Close detaches the writer under this same lock. notify_waiters
+                // covers a future created before the read, even before its first poll.
+                let notified = wait.then(|| writer.changed().notified_owned());
+                self.page = writer.read_after(self.cursor, PAGE_SIZE)?.into();
+                return Ok(notified);
+            }
+        }
+
+        // A reopened Session may already be appending to this journal. The
+        // physical close cursor bounds replay, even if a page has no visible events.
+        let end = self.session.inner.state.lock().unwrap().closed_cursor;
+        if self.cursor < end {
+            let mut page = self.session.events(self.cursor, PAGE_SIZE)?;
+            page.truncate(page.partition_point(|event| event.id <= end));
+            self.page = page.into();
+        }
+        Ok(None)
+    }
+
+    fn buffered(&mut self) -> Option<Observation> {
         if let Some(event) = self.page.pop_front() {
             self.cursor = event.id;
-            return Ok(Some(Observation::Committed(Box::new(event))));
+            return Some(Observation::Committed(Box::new(event)));
         }
-        if let Some(preview) = self.previews.pop_front() {
-            return Ok(Some(preview));
+        self.previews.pop_front()
+    }
+
+    /// Return one already available observation without waiting or advancing execution.
+    pub fn try_next(&mut self) -> Result<Option<Observation>> {
+        let _ = self.refill(false)?;
+        if let Some(observation) = self.buffered() {
+            return Ok(Some(observation));
         }
         match self.live.try_recv() {
             Ok(live) => Ok(Some(live.into())),
@@ -608,35 +648,15 @@ impl SessionObserver {
     /// Wait for committed facts or transient progress without driving execution.
     pub async fn next(&mut self) -> Result<Option<Observation>> {
         loop {
-            if let Some(event) = self.page.pop_front() {
-                self.cursor = event.id;
-                return Ok(Some(Observation::Committed(Box::new(event))));
+            let notified = self.refill(true)?;
+            if let Some(observation) = self.buffered() {
+                return Ok(Some(observation));
             }
-            let changed = self
-                .session
-                .inner
-                .writer
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|writer| writer.changed());
-            let changed =
-                changed.unwrap_or_else(|| std::sync::Arc::new(tokio::sync::Notify::new()));
-            let notified = changed.notified_owned();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            self.page = self.session.events(self.cursor, 32)?.into();
-            if !self.page.is_empty() {
-                continue;
-            }
-            if let Some(preview) = self.previews.pop_front() {
-                return Ok(Some(preview));
-            }
-            if self.session.inner.state.lock().unwrap().closed {
+            let Some(notified) = notified else {
                 return Ok(None);
-            }
+            };
             tokio::select! {
-                _ = &mut notified => {}
+                () = notified => {}
                 result = self.live.recv() => match result {
                     Ok(live) => return Ok(Some(live.into())),
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -732,12 +752,86 @@ impl SessionObserver {
 
 #[cfg(test)]
 mod tests {
-    use crate::query::ModelPhase;
+    use std::sync::Arc;
+    use std::task::Poll;
+
     use serde_json::json;
 
     use super::super::{TurnIndex, record::Record};
-    use super::{EventStore, REPLY_PREVIEW_BYTES, ReplyPreview};
+    use super::{EventStore, Observation, REPLY_PREVIEW_BYTES, ReplyPreview};
     use crate::event::EventPayload;
+    use crate::query::ModelPhase;
+    use crate::{Action, AgentConfig, Harness, Input, Session, SessionOptions, Turn};
+
+    #[tokio::test]
+    async fn close_after_an_empty_read_preserves_the_final_turn_and_stops_at_this_open() {
+        #[derive(Debug)]
+        struct Answer;
+
+        impl Harness for Answer {
+            fn next(&self, _: &Turn<'_>) -> crate::Result<Action> {
+                Ok(Action::Deliver("done".into()))
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut options =
+            SessionOptions::new(root.path(), root.path(), crate::config::test_config())
+                .with_harness("main", Arc::new(Answer));
+        let session = Session::open(options.clone()).await.unwrap();
+        options.session_id = Some(session.id().into());
+        session
+            .create_agent("create", "main", AgentConfig::default())
+            .unwrap();
+        let (_, after) = session.agents_with_cursor().unwrap();
+        let mut observer = session.observe_agent(after, "main");
+
+        // Stop between the empty read and the first poll of the notification.
+        let changed = observer.refill(true).unwrap().unwrap();
+        assert!(observer.buffered().is_none());
+        session.send(Input::new("work", "main", "answer")).unwrap();
+        let turn = session.wait_for_agent("main").await.unwrap().turn.unwrap();
+        session.close().await.unwrap();
+        assert!(tokio_test::task::spawn(changed).poll().is_ready());
+
+        let (_, end) = session.agents_with_cursor().unwrap();
+        let expected = EventStore::replay(session.events_path()).unwrap();
+        assert!(
+            expected
+                .iter()
+                .any(|event| event.payload.completed_turn() == Some(("main", turn)))
+        );
+        let reopened = Session::open(options).await.unwrap();
+        let later = reopened
+            .create_agent("other", "peer", AgentConfig::default())
+            .unwrap();
+        assert!(later.event_id > end);
+
+        for event in expected.into_iter().filter(|event| event.id > after) {
+            let Some(Observation::Committed(seen)) = observer.next().await.unwrap() else {
+                panic!("missing committed event {}", event.id);
+            };
+            assert_eq!(event, *seen);
+            assert_eq!(event.id, observer.cursor());
+        }
+        assert_eq!(end, observer.cursor());
+        assert!(observer.next().await.unwrap().is_none());
+        assert!(session.observe(end).try_next().unwrap().is_none());
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_wakes_a_waiter_even_when_its_cursor_is_past_the_last_event() {
+        let root = tempfile::tempdir().unwrap();
+        let options = SessionOptions::new(root.path(), root.path(), crate::config::test_config());
+        let session = Session::open(options).await.unwrap();
+        let mut observer = session.observe(u64::MAX);
+        let mut waiting = tokio_test::task::spawn(observer.next());
+        assert!(waiting.poll().is_pending());
+        session.close().await.unwrap();
+        assert!(waiting.is_woken());
+        assert!(matches!(waiting.poll(), Poll::Ready(Ok(None))));
+    }
 
     #[test]
     fn live_reply_retains_a_utf8_prefix_and_stops_at_the_first_missing_byte() {
@@ -765,8 +859,9 @@ mod tests {
             let event = if let Some((address, turn)) = input {
                 Record::InputsAccepted {
                     address: address.to_owned(),
-                    input_ids: vec![format!("send-{id}")],
-                    message_input_ids: Vec::new(),
+                    receipt_ids: vec![id - 1],
+                    message_indices: Vec::new(),
+                    result_request_ids: Vec::new(),
                     turn,
                 }
                 .payload()

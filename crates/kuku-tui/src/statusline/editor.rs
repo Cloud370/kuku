@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -13,8 +14,6 @@ use crate::text::{shorten, single_line};
 use crate::theme::{ERROR, MUTED, focused_row};
 
 use super::{Field, StatusLine};
-
-const HELP: &str = "Enter Save · Esc Cancel · ↑↓ Select · Space Toggle · ←→ Reorder · R Defaults";
 
 #[derive(Debug)]
 pub(crate) struct StatusLineEditor {
@@ -38,7 +37,13 @@ impl StatusLineEditor {
         }
         let width = usize::from(area.width);
         let height = usize::from(area.height);
-        let help = wrap(vec![Line::styled(HELP, Style::default().fg(MUTED))], width);
+        let help = wrap(
+            vec![Line::styled(
+                ui().shell_status_keys(),
+                Style::default().fg(MUTED),
+            )],
+            width,
+        );
         let help_rows = help.len().min(height.saturating_sub(1)).min(3);
         let description = self.description(width);
         let notes = description.len().min(height.saturating_sub(help_rows + 1));
@@ -85,11 +90,11 @@ impl StatusLineEditor {
             );
         }
         let message = if self.overridden {
-            "Editing tui.toml. KUKU_TUI_STATUSLINE stays active after saving."
+            ui().shell_status_override()
         } else if self.layout.fields().is_empty() {
-            "Preview hidden. Select fields to show the status line."
+            ui().shell_no_fields()
         } else {
-            "Changes preview in the status line."
+            ui().shell_status_live()
         };
         wrap(
             vec![Line::styled(message, Style::default().fg(MUTED))],
@@ -160,7 +165,11 @@ impl StatusLineEditor {
 
 impl App {
     pub(crate) fn open_statusline(&mut self) {
-        let (layout, problem) = match self.statusline_settings.read() {
+        self.edit_statusline(self.statusline_settings.read());
+    }
+
+    pub(crate) fn edit_statusline(&mut self, saved: Result<StatusLine, String>) {
+        let (layout, problem) = match saved {
             Ok(layout) => (layout, None),
             Err(problem) => (StatusLine::default(), Some(problem)),
         };
@@ -193,9 +202,9 @@ impl App {
         }
         self.modal = None;
         let message = if self.statusline_settings.overridden() {
-            "Status line saved · environment override active"
+            ui().shell_override_saved()
         } else {
-            "Status line saved"
+            ui().shell_status_saved()
         };
         self.confirmation(message);
     }
@@ -204,19 +213,19 @@ impl App {
 impl Field {
     fn label(self) -> &'static str {
         match self {
-            Self::Model => "Model",
-            Self::Connection => "Connection",
-            Self::PermissionMode => "Permission mode",
-            Self::Execution => "Execution",
+            Self::Model => ui().welcome_model(),
+            Self::Connection => ui().setup_connection(),
+            Self::PermissionMode => ui().shell_permissions(),
+            Self::Execution => ui().shell_execution(),
             Self::Agent => "Agent",
-            Self::Workspace => "Workspace",
-            Self::Context => "Context usage",
-            Self::Throughput => "Tokens per second",
-            Self::InputTokens => "Input tokens",
-            Self::OutputTokens => "Output tokens",
-            Self::Cache => "Cache hit rate",
-            Self::Cost => "Request cost",
-            Self::Input => "Input feedback",
+            Self::Workspace => ui().welcome_workspace(),
+            Self::Context => ui().shell_context_use(),
+            Self::Throughput => ui().shell_rate(),
+            Self::InputTokens => ui().shell_tokens_in(),
+            Self::OutputTokens => ui().shell_tokens_out(),
+            Self::Cache => ui().shell_cache_rate(),
+            Self::Cost => ui().shell_cost(),
+            Self::Input => ui().shell_input_feedback(),
         }
     }
 }

@@ -13,6 +13,7 @@ const MIN_FRAME_WIDTH: usize = 4;
 pub(crate) struct CardFrame {
     width: usize,
     bordered: bool,
+    enclosed: bool,
     padding: Padding,
     surface: Style,
     border_color: Color,
@@ -23,7 +24,8 @@ impl CardFrame {
         Self {
             width,
             surface: code_surface(),
-            border_color: MUTED,
+            border_color: TURN_RULE,
+            enclosed: true,
             bordered: width >= MIN_FRAME_WIDTH,
             padding: card_padding(width),
         }
@@ -34,6 +36,7 @@ impl CardFrame {
             width,
             surface: TranscriptTone::Text.style().patch(transcript_background()),
             border_color: TURN_RULE,
+            enclosed: false,
             bordered: width >= 18,
             padding: Padding::horizontal(u16::from(width >= 12)),
         }
@@ -88,8 +91,8 @@ impl CardFrame {
     pub(crate) fn agent_action(width: usize) -> Option<(&'static str, Range<usize>)> {
         let action = match width {
             0..=17 => return None,
-            18..=47 => "Open →",
-            _ => "Open agent →",
+            18..=47 => crate::i18n::ui().history_open_agent_short(),
+            _ => crate::i18n::ui().history_open_agent(),
         };
         let end = width - 2;
         Some((action, end - action.width()..end))
@@ -110,19 +113,15 @@ impl CardFrame {
                 Span::styled(action, Style::new().fg(color).underlined()),
             ]));
         }
-        let label = shorten(label, columns.start.saturating_sub(5));
-        let fill = columns.start - 5 - label.width();
+        let label = shorten(label, columns.start.saturating_sub(4));
+        let fill = columns.start - 2 - label.width();
         Line::from(vec![
-            Span::styled("╭─ ", self.edge()),
+            Span::styled("▸ ", self.surface.fg(color)),
             Span::styled(label, self.surface.patch(emphasis(color))),
-            Span::styled(format!(" {} ", "─".repeat(fill)), self.edge()),
+            Span::styled(" ".repeat(fill), self.edge()),
             Span::styled(action, self.surface.fg(color).underlined()),
-            Span::styled(" ╮", self.edge()),
+            Span::styled("  ", self.edge()),
         ])
-    }
-
-    pub(crate) fn foot(&self, label: &str) -> Line<'static> {
-        self.caption(label, '╰', '╯', self.surface.fg(MUTED))
     }
 
     pub(crate) fn foot_line(&self, label: Line<'static>) -> Line<'static> {
@@ -149,6 +148,17 @@ impl CardFrame {
         if !self.bordered {
             return self.line(label);
         }
+        if !self.enclosed {
+            let mark = match left {
+                '╭' => "▸ ",
+                '├' => "· ",
+                _ => "  ",
+            };
+            label
+                .spans
+                .insert(0, Span::styled(mark, self.surface.fg(MUTED)));
+            return label;
+        }
         let (prefix, tail) = if self.padding.left > 0 {
             (
                 format!("{left}─ "),
@@ -164,12 +174,15 @@ impl CardFrame {
     }
 
     pub(crate) fn line(&self, line: Line<'static>) -> Line<'static> {
-        let room = self.content_width().saturating_sub(line.width());
+        let line_width = line.width();
+        let room = self.content_width().saturating_sub(line_width);
         let mut spans = Vec::with_capacity(line.spans.len() + 4);
-        if self.bordered {
+        if !self.enclosed && self.bordered {
+            spans.push(Span::styled("  ", self.surface));
+        } else if self.bordered {
             spans.push(Span::styled("│", self.edge()));
         }
-        if self.padding.left != 0 {
+        if self.padding.left != 0 && (self.enclosed || !self.bordered) {
             spans.push(Span::styled(
                 " ".repeat(usize::from(self.padding.left)),
                 self.surface,
@@ -180,6 +193,9 @@ impl CardFrame {
             span.style = base.patch(span.style);
             span
         }));
+        if !self.enclosed {
+            return Line::from(spans);
+        }
         if room + usize::from(self.padding.right) != 0 {
             spans.push(Span::styled(
                 " ".repeat(room + usize::from(self.padding.right)),

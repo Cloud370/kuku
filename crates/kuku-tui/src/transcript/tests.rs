@@ -28,14 +28,7 @@ fn page(first: u64, before: u64) -> HistoryPage {
 
 pub(super) fn card_text(row: &str) -> &str {
     let row = row.trim();
-    if let Some(title) = row
-        .strip_prefix("╭─ ")
-        .and_then(|row| row.strip_suffix('╮'))
-    {
-        return title.trim_end_matches('─').trim_end();
-    }
-    row.strip_prefix('│')
-        .map_or(row, |body| body.strip_suffix('│').unwrap_or(body).trim())
+    row.strip_prefix(['▎', '✦', '▸', '│']).unwrap_or(row).trim()
 }
 
 fn rows(transcript: &mut Transcript) -> Vec<String> {
@@ -51,6 +44,25 @@ fn compact(text: &str) -> String {
     text.split_whitespace()
         .filter(|word| *word != "│")
         .collect()
+}
+
+#[test]
+fn catalog_notices_are_visible_once_and_cannot_impersonate_a_message() {
+    let mut transcript = Transcript::default();
+    let entry: HistoryEntry = serde_json::from_value(json!({
+        "id": 7, "agent": "main", "turn": 1, "type": "catalog_changed",
+        "catalog_changes": ["tools", "skills"], "text": "not a user request"
+    }))
+    .unwrap();
+    transcript.apply(entry.clone(), None);
+    transcript.apply(entry, None);
+    let visible = rows(&mut transcript).join("\n");
+    assert_eq!(visible.matches("Catalog updated").count(), 1, "{visible}");
+    assert!(
+        visible.contains("Tools") && visible.contains("Skills"),
+        "{visible}"
+    );
+    assert!(!visible.contains("not a user request"));
 }
 
 #[test]
@@ -180,6 +192,27 @@ fn background_job_start_and_terminal_event_are_separate_transcript_entries() {
         .unwrap();
     assert_eq!(info.outputs[0].output_id.as_deref(), Some("out-1"));
     assert!(info.outputs[0].evidence.contains("161877ms"));
+}
+
+#[test]
+fn job_stop_origin_signal_and_cleanup_remain_distinct_across_languages() {
+    let entry = serde_json::from_value(json!({
+        "id": 6, "agent":"main", "turn":1, "type":"job_finished",
+        "job_id":"job-7", "status":"interrupted", "stop_source":"user",
+        "command":{"termination":"cancelled","signal":9}, "cleanup_incomplete":true
+    }))
+    .unwrap();
+    let notice = super::job::JobNotice::from_entry(&entry);
+    for (locale, expected) in [
+        (
+            crate::i18n::Locale::En,
+            ["User requested stop", "9", "Cleanup unconfirmed"],
+        ),
+        (crate::i18n::Locale::Zh, ["用户请求停止", "9", "清理未确认"]),
+    ] {
+        let text = locale.using(|| notice.text());
+        assert!(expected.iter().all(|part| text.contains(part)), "{text}");
+    }
 }
 
 #[test]
@@ -388,6 +421,18 @@ fn unknown_error_text_is_not_reclassified_by_message_content() {
 }
 
 #[test]
+fn model_text_does_not_signal_client_truncation() {
+    let mut transcript = Transcript::default();
+    let literal = "An example\n… Display limit reached";
+    transcript.apply(response(2, literal.into()), None);
+    let reply = transcript
+        .message_info(&MessageId::Event(2), "main")
+        .unwrap();
+    assert!(!reply.fetch_source);
+    assert_eq!(literal, reply.copy_text);
+}
+
+#[test]
 fn interrupted_reply_replaces_preview_and_preserves_previous_copy_target() {
     let previous = response(2, "Last complete reply".into());
     let interruption: HistoryEntry = serde_json::from_value(json!({
@@ -432,6 +477,17 @@ fn interrupted_reply_replaces_preview_and_preserves_previous_copy_target() {
         compact(&rendered).contains(&compact("Display limit reached")),
         "{rendered}"
     );
+    crate::i18n::Locale::Zh.using(|| {
+        let zh = rows(&mut transcript).join("\n");
+        assert!(
+            zh.contains("已达显示上限") && !zh.contains("Display limit reached"),
+            "{zh}"
+        );
+        let reply = transcript
+            .message_info(&MessageId::Event(9), "main")
+            .unwrap();
+        assert_eq!(reply.copy_text, "Interrupted **body**.");
+    });
     transcript.replace_recent(HistoryPage {
         entries: vec![previous, interruption],
         rewind_groups: Vec::new(),
@@ -445,7 +501,7 @@ fn interrupted_reply_replaces_preview_and_preserves_previous_copy_target() {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(narrow.contains("Interrupted") && narrow.contains("╭─"));
+    assert!(narrow.contains("Interrupted") && narrow.contains("▸ Interrupted"));
     assert!(compact(&narrow).contains(&compact("Interrupted body.")));
 }
 
@@ -582,11 +638,15 @@ fn interrupted_reply_does_not_claim_a_background_job_was_cancelled() {
 #[test]
 fn question_request_and_tool_result_render_readably_without_repeating_text() {
     let text = "Which target?\nPlease confirm the integration route.";
-    let request = json!({"id":"q-1","agent":"reviewer","turn":1,"tool_call_id":"ask","text":text});
+    let request = json!({
+        "id":"q-1","agent":"reviewer","turn":1,"tool_call_id":"ask",
+        "text":text,"options":["Rust tests"],"required":true
+    });
+    let receipt = json!({"id":"q-1","status":"pending","required":true});
     let entries = [
-        json!({"id":1,"agent":"reviewer","turn":1,"type":"tool_call","tool":"ask_user","tool_call_id":"ask","args":{"question":text}}),
+        json!({"id":1,"agent":"reviewer","turn":1,"type":"tool_call","tool":"ask_user","tool_call_id":"ask","args":{"question":text,"options":["Rust tests"],"required":true}}),
         json!({"id":2,"agent":"reviewer","turn":1,"type":"question","request":request,"text":text}),
-        json!({"id":3,"agent":"reviewer","turn":1,"type":"tool_result","tool":"ask_user","tool_call_id":"ask","status":"ok","summary":"session operation committed","structured":request,"model_content":request.to_string()}),
+        json!({"id":3,"agent":"reviewer","turn":1,"type":"tool_result","tool":"ask_user","tool_call_id":"ask","status":"ok","summary":"question submitted","structured":request,"model_content":receipt.to_string()}),
     ].into_iter().map(|event| serde_json::from_value::<HistoryEntry>(event).unwrap()).collect::<Vec<_>>();
     let answer = serde_json::from_value::<HistoryEntry>(json!({
         "id":4,"agent":"reviewer","type":"question_reply","request_id":"q-1","text":"Use Rust tests."
@@ -660,15 +720,15 @@ fn paged_ask_user_result_recovers_long_question_from_structured_facts_without_to
     let text = format!("{}\nFinal verification?", "x".repeat(13 * 1024));
     let request = json!({
         "id":"question:reviewer:5:ask","agent":"reviewer","turn":5,
-        "tool_call_id":"ask","text":text
+        "tool_call_id":"ask","text":text,"options":["Yes"],"required":false
     });
-    // Actual history wire shape when the ToolCall is on an older page.
-    // The rendered text must come from structured facts, before the generic
-    // tool detail cap truncates the JSON string in model_content.
+    // The compact receipt does not repeat the question. Recover it from the
+    // structured result even when the call and request are on an older page.
+    let receipt = json!({"id":request["id"],"status":"pending","required":false});
     let entry: HistoryEntry = serde_json::from_value(json!({
         "id":8,"agent":"reviewer","turn":5,"type":"tool_result",
-        "tool_call_id":"ask","status":"ok","summary":"session operation committed",
-        "structured":request,"model_content":request.to_string()
+        "tool_call_id":"ask","status":"ok","summary":"question submitted",
+        "structured":request,"model_content":receipt.to_string()
     }))
     .unwrap();
     transcript.replace_recent(HistoryPage {
@@ -726,26 +786,20 @@ fn roles_and_file_details_are_readable_without_styles_at_narrow_widths() {
     for width in [17, 72] {
         let view = transcript.project(width, 32);
         let plain: Vec<_> = view.lines.iter().map(ToString::to_string).collect();
-        let heading = if width == 17 {
-            "You · Turn 1"
-        } else {
-            "You  ·  Turn 1"
-        };
-        assert_eq!(heading, card_text(&plain[0]));
-        assert_eq!("看一下 e\u{301} 👩‍💻", card_text(&plain[1]));
-        assert_eq!(if width < 18 { 1 } else { 2 }, view.row_insets[1].left);
+        let gap = 1;
+        assert!(plain[0].starts_with('▎'));
+        assert_eq!("看一下 e\u{301} 👩‍💻", card_text(&plain[0]));
+        assert_eq!(if width < 18 { 1 } else { 2 }, view.row_insets[0].left);
         assert!(
             view.lines[0]
                 .spans
                 .iter()
                 .all(|span| span.style.bg == Some(crate::theme::SURFACE))
         );
-        let gap = if width < 18 { 2 } else { 3 };
         assert!(plain[gap].is_empty());
         assert!(view.lines[gap].style.bg.is_none());
-        assert!(plain.windows(2).any(|pair| {
-            card_text(&pair[0]) == "Assistant" && card_text(&pair[1]) == "我来检查"
-        }));
+        assert!(plain[gap + 1].starts_with('✦'));
+        assert_eq!(card_text(&plain[gap + 1]), "我来检查");
         assert!(
             plain
                 .iter()
@@ -757,9 +811,10 @@ fn roles_and_file_details_are_readable_without_styles_at_narrow_widths() {
         assert!(view.lines.iter().all(|line| line.width() <= width));
     }
 
-    assert_eq!(
-        "You · Turn 1",
-        transcript.project(14, 40).lines[0].to_string().trim()
+    assert!(
+        transcript.project(14, 40).lines[0]
+            .to_string()
+            .starts_with('▎')
     );
 
     let compact: Vec<_> = transcript
@@ -807,6 +862,7 @@ fn toggling_tool_previews_preserves_the_reading_anchor_through_settlement() {
     );
     transcript.scroll(-50, 60, 5);
     let anchor = transcript.reading.as_ref().unwrap().anchor.clone();
+    assert!(transcript.toggle_details());
     assert!(!transcript.toggle_details());
     transcript.live(
         9,
@@ -857,7 +913,7 @@ fn toggling_tool_previews_preserves_the_reading_anchor_through_settlement() {
     let plain: Vec<_> = settled.lines.iter().map(ToString::to_string).collect();
     assert_eq!(&anchor, &transcript.reading.as_ref().unwrap().anchor);
     assert!(plain[0].starts_with("Turn 1  ─"));
-    assert_eq!("Assistant", card_text(&plain[1]));
+    assert_eq!("✦ Earlier reply", plain[1]);
     assert_eq!(
         1,
         plain
@@ -913,7 +969,7 @@ fn history_page_join_only_marks_genuine_turn_boundaries_and_preserves_the_anchor
     });
     let request = transcript.scroll(-100, 44, 10).expect("older history");
     let anchored = rows(&mut transcript);
-    assert_eq!("Assistant", anchored[0]);
+    assert_eq!("First visible model step", anchored[0]);
     assert_eq!(
         1,
         anchored
@@ -951,19 +1007,15 @@ fn history_page_join_only_marks_genuine_turn_boundaries_and_preserves_the_anchor
         .map(ToString::to_string)
         .collect();
     assert_eq!(
-        vec!["1", "2"],
+        vec!["2"],
         all.iter()
-            .filter_map(
-                |row| card_text(row).strip_prefix("You  ·  Turn ").or_else(|| row
-                    .strip_prefix("Turn ")
-                    .and_then(|tail| tail.split_once("  ─"))
-                    .map(|(number, _)| number))
-            )
+            .filter_map(|row| row
+                .strip_prefix("Turn ")?
+                .split_once("  ─")
+                .map(|(number, _)| number))
             .collect::<Vec<_>>()
     );
-    assert!(all.windows(2).any(|pair| {
-        card_text(&pair[0]) == "You  ·  Turn 1" && card_text(&pair[1]) == "Inspect the file"
-    }));
+    assert_eq!("▎ Inspect the file", all[0]);
 }
 
 #[test]
@@ -1025,13 +1077,15 @@ fn a_thinking_only_commit_retires_the_preview_without_emitting_an_empty_assistan
         Some(1),
         &json!({"type":"text","content":"  \n "}),
     );
-    assert_eq!(
-        1,
-        rows(&mut transcript)
+    let replies = |transcript: &mut Transcript| {
+        transcript
+            .project(44, 16)
+            .lines
             .iter()
-            .filter(|row| row.as_str() == "Assistant")
+            .filter(|line| line.to_string().starts_with('✦'))
             .count()
-    );
+    };
+    assert_eq!(replies(&mut transcript), 1);
     transcript.live(
         7,
         Some(1),
@@ -1047,12 +1101,7 @@ fn a_thinking_only_commit_retires_the_preview_without_emitting_an_empty_assistan
         "id": 2, "agent": "main", "turn": 1, "type": "assistant", "text": "", "thinking": "Consult the tool"
     })).unwrap(), Some(7));
     let view = rows(&mut transcript);
-    assert_eq!(
-        1,
-        view.iter()
-            .filter(|row| row.as_str() == "Assistant")
-            .count()
-    );
+    assert_eq!(replies(&mut transcript), 1);
     assert!(!view.iter().any(|row| row.contains("temporary answer")));
 }
 
@@ -1086,7 +1135,7 @@ fn assistant_markdown_keeps_the_model_sections_as_prose_and_raw_copy() {
     );
     assert!(rendered_lines.contains(&"1. Inspect the log."));
     assert!(rendered_lines.contains(&"Should I proceed?"));
-    assert!(!rendered.contains("Permission") && !rendered.contains("F2"));
+    assert!(!rendered.contains("Permission") && !rendered.contains("Tab Reply"));
 }
 
 #[test]
@@ -1215,6 +1264,11 @@ fn streaming_tables_code_and_unicode_use_the_committed_markdown_layout() {
             .any(|row| row.contains("e\u{301}"))
     );
     assert!(live.iter().any(|row| row.contains("👩‍💻")));
+    assert!(
+        live.last().is_some_and(String::is_empty)
+            && live.iter().filter(|line| line.starts_with("✦ ")).count() == 1,
+        "{live:?}"
+    );
     let source = chunks.concat();
     transcript.apply(response(8, source.clone()), Some(4));
     let committed: Vec<_> = transcript
@@ -1238,7 +1292,6 @@ fn message_entries_exclude_records_evicted_from_the_active_window() {
     assert!(
         transcript
             .message_entries("main")
-            .iter()
             .all(|entry| entry.id != MessageId::Event(9))
     );
 }
@@ -1268,4 +1321,83 @@ fn a_completed_compaction_without_token_estimates_stops_the_clock() {
     let open = rows(&mut transcript).join("\n");
     assert!(open.contains("28 messages summarized"));
     assert!(open.contains("Keep editing the documentation."));
+}
+
+#[test]
+fn question_reply_and_an_identical_user_message_survive_reopen() {
+    let entries = [
+        json!({"id":1,"agent":"main","turn":3,"turn_number":1,"type":"question","request":{"id":"q-a","tool_call_id":"ask"},"text":"Use which build?"}),
+        json!({"id":2,"agent":"main","turn":3,"turn_number":1,"type":"question_reply","request_id":"q-a","text":"beta"}),
+        json!({"id":3,"agent":"main","turn":7,"turn_number":2,"type":"user","source":{"kind":"user"},"text":"beta"}),
+    ].into_iter().map(|entry| serde_json::from_value(entry).unwrap()).collect();
+    let mut transcript = Transcript::default();
+    transcript.replace_recent(HistoryPage {
+        entries,
+        rewind_groups: vec![],
+        next_before: None,
+    });
+    let view = transcript
+        .project(80, 50)
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        view.contains("Answered question") && view.contains("Answered · Turn 1"),
+        "{view}"
+    );
+    assert_eq!(view.matches("beta").count(), 2, "{view}");
+}
+
+#[test]
+fn old_question_reply_explains_its_origin_across_turns_without_copying_adjacent_questions() {
+    let entries = [
+        json!({"id":1,"agent":"reviewer","turn":3,"turn_number":1,"type":"question","request":{"id":"q1","tool_call_id":"ask"},"text":"Future language?"}),
+        json!({"id":2,"agent":"reviewer","turn":8,"turn_number":2,"type":"question","request":{"id":"q2","tool_call_id":"ask-next"},"text":"Format?"}),
+        json!({"id":3,"agent":"reviewer","turn":8,"turn_number":2,"type":"question_reply","request_id":"q2","text":"CSV","question_text":"Format?"}),
+        json!({"id":4,"agent":"reviewer","turn":3,"turn_number":1,"type":"question_reply","request_id":"q1","text":"English","question_text":"Future language?"}),
+    ].into_iter().map(|entry| serde_json::from_value(entry).unwrap()).collect();
+    let mut transcript = Transcript::default();
+    transcript.replace_recent(HistoryPage {
+        entries,
+        rewind_groups: vec![],
+        next_before: None,
+    });
+    let view = transcript
+        .project(80, 50)
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(view.matches("Format?").count(), 1, "{view}");
+    let late = view.split_once("Answered · Turn 1 · reviewer").unwrap().1;
+    assert!(
+        late.contains("Future language?") && late.contains("English"),
+        "{view}"
+    );
+}
+
+#[test]
+fn memory_permission_denial_and_tool_errors_remain_visible() {
+    for (status, reason) in [
+        ("blocked", "permission denied"),
+        ("error", "source changed"),
+    ] {
+        let mut transcript = Transcript::default();
+        for entry in [
+            json!({"id":1, "agent":"main", "turn":1, "type":"tool_call",
+                   "tool_call_id":"edit", "tool":"update_memory", "args":{"text":"Include p50"}}),
+            json!({"id":2, "agent":"main", "turn":1, "type":"tool_result",
+                   "tool_call_id":"edit", "status":status, "summary":reason}),
+        ] {
+            transcript.apply(serde_json::from_value(entry).unwrap(), None);
+        }
+        let view = rows(&mut transcript).join("\n");
+        assert!(
+            view.contains("Update memory") && view.contains(reason) && view.contains(status),
+            "{view}"
+        );
+    }
 }

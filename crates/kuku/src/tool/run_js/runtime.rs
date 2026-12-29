@@ -15,13 +15,12 @@ use crate::tool::builtin::common::ExecutorObservation;
 use crate::tool::{ToolDefinition, ToolFaults, ToolResultEnvelope};
 use crate::{OutputReference, WorkspaceExecutionHost};
 
-use super::host::{bound_action_facts, bounded_json, cap_str};
+use super::host::{ActionCounts, bound_action_facts, bounded_json, cap_str};
 use super::recovery::command_program;
 use super::vm::{self, BufferedResponse, Reply, Request};
 use super::{
     ScriptExecution, ScriptHost, ScriptOperation, WorkspaceScriptActionStatus,
-    WorkspaceScriptFacts, WorkspaceScriptLimits, WorkspaceScriptResultKind,
-    append_recovery_evidence,
+    WorkspaceScriptFacts, WorkspaceScriptResultKind, append_recovery_evidence,
 };
 
 const HOST_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,10 +30,11 @@ const MAX_HOST_MESSAGE_BYTES: usize = 2048;
 pub(crate) async fn execute(
     code: String,
     host: Arc<dyn ScriptHost>,
-    limits: WorkspaceScriptLimits,
+    execution: Arc<ScriptExecution>,
     host_capacity: WorkspaceExecutionHost,
     cancellation: Arc<Notify>,
 ) -> ToolResultEnvelope {
+    let limits = &execution.limits;
     if let Err(error) = limits.validate() {
         return ToolResultEnvelope::error("invalid run_js limits", error);
     }
@@ -46,7 +46,6 @@ pub(crate) async fn execute(
     }
     let cancelling = cancellation.notified();
     tokio::pin!(cancelling);
-    let execution = Arc::new(ScriptExecution::new(limits, host_capacity.clone()));
     host.waiting_for_capacity();
     let admission = tokio::select! {
         biased;
@@ -80,9 +79,13 @@ pub(crate) async fn execute(
     let finish = worker
         .drive(host.clone(), execution.clone(), cancelling.as_mut())
         .await;
-    let finish = if let Finish::OversizedReturn(json) = finish {
+    let finish = if let Finish::RetainReturn(json) = finish {
         let max_bytes = execution.limits.result_bytes;
-        let error = format!("script result exceeds {max_bytes} bytes");
+        let error = if json.len() > max_bytes {
+            format!("script result exceeds {max_bytes} bytes")
+        } else {
+            "script result cannot be represented as inline JSON".into()
+        };
         let retained = tokio::select! {
             biased;
             _ = &mut cancelling => return result(Finish::Cancelled, &execution, can_read_output),
@@ -208,7 +211,7 @@ struct HostReply<'a> {
 
 enum Finish {
     Returned(Value),
-    OversizedReturn(String),
+    RetainReturn(String),
     RetainedReturn(OutputReference),
     Failed(String),
     Blocked(String),
@@ -225,6 +228,19 @@ impl Drop for StopOnDrop {
     }
 }
 
+// A rounded identifier can point to a different record, even when it
+// passes the remote schema. Check the serialized payload before authorization.
+fn contains_unsafe_integer(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n
+            .as_f64()
+            .is_some_and(|n| n.abs() > super::MAX_SAFE_INTEGER as f64),
+        Value::Array(values) => values.iter().any(contains_unsafe_integer),
+        Value::Object(fields) => fields.values().any(contains_unsafe_integer),
+        _ => false,
+    }
+}
+
 async fn dispatch(
     request: Request,
     host: Arc<dyn ScriptHost>,
@@ -234,9 +250,26 @@ async fn dispatch(
     let args = serde_json::from_slice::<Value>(&request.json);
     drop(request.json);
     let response = match args {
+        Ok(ref args)
+            if matches!(request.op, ScriptOperation::External(_))
+                && contains_unsafe_integer(args) =>
+        {
+            Err(
+                "Number outside JavaScript's safe integer range. Pass the original digits as a string if the tool accepts one, or call the tool directly.",
+            )
+        }
+        Ok(ref args)
+            if request.expected_version.as_deref().is_some_and(|version| {
+                args.get("expected_version").and_then(Value::as_str) != Some(version)
+            }) =>
+        {
+            Err(
+                "expected_version changed during JSON serialization. Pass a plain object with expected_version set to the file's content_hash.",
+            )
+        }
         Ok(args) if args.is_object() => {
             let result = execution
-                .call(host.as_ref(), request.ordinal, request.op, args)
+                .call(host.as_ref(), request.ordinal, request.op.clone(), args)
                 .await;
             let observation = execution.take_observation(request.ordinal);
             buffer_response(
@@ -297,6 +330,20 @@ async fn buffer_response(
                 facts.insert("program".into(), Value::String(program));
             }
         }
+    } else if matches!(op, ScriptOperation::External(_))
+        && let Some(Value::Object(facts)) = &mut envelope.structured
+    {
+        // The receipt already holds the full capture. Select the adapter's
+        // payload range without interpreting any fields inside its data.
+        if let Some(reference) = facts.remove("data_ref") {
+            facts.insert("output_ref".into(), reference);
+        }
+        facts.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "data" | "output_ref" | "capture_complete" | "hint"
+            )
+        });
     }
     let observation = observation.filter(|_| envelope.status == "ok");
     let error = (envelope.status != "ok").then_some({
@@ -315,8 +362,16 @@ async fn buffer_response(
     let limit = execution.limits.host_bytes;
     let json = match bounded_json(&response, limit) {
         Ok(json) => json,
+        Err(_) if op == ScriptOperation::ReadFile && error.is_none() => {
+            return Err(
+                "File exceeds the host reply limit. Use tools.read_file({path, stream:true}) or request fewer lines with start_line and limit.",
+            );
+        }
         Err(_) => {
-            response.error = error.map(|message| cap_str(message, MAX_HOST_MESSAGE_BYTES));
+            // Leave room for the result and reference even if every error
+            // byte needs a six-byte JSON escape.
+            let message_bytes = MAX_HOST_MESSAGE_BYTES.min(limit / 24);
+            response.error = error.map(|message| cap_str(message, message_bytes));
             bounded_json(&response, limit).map_err(
                 |_| "workspace host response exceeds its byte limit; read a smaller range or page",
             )?
@@ -340,10 +395,71 @@ fn vm_finish(result: Result<Result<Value, vm::Failure>, oneshot::error::RecvErro
     match result {
         Ok(Ok(value)) => Finish::Returned(value),
         Ok(Err(vm::Failure::Error(error))) => Finish::Failed(error),
-        Ok(Err(vm::Failure::OversizedReturn(json))) => Finish::OversizedReturn(json),
+        Ok(Err(vm::Failure::RetainReturn(json))) => Finish::RetainReturn(json),
         Ok(Err(vm::Failure::TimedOut)) => Finish::TimedOut,
         Ok(Err(vm::Failure::Stopped)) => Finish::HostStopped,
         Err(_) => Finish::Failed("run_js worker exited before returning a result".into()),
+    }
+}
+
+impl ScriptExecution {
+    fn script_facts(&self) -> (WorkspaceScriptFacts, ActionCounts) {
+        let (actions, counts) = self.facts();
+        let facts = WorkspaceScriptFacts {
+            kind: WorkspaceScriptResultKind::WorkspaceScriptResult,
+            value: Value::Null,
+            output_ref: None,
+            console_output_ref: None,
+            console_capture_truncated: false,
+            actions,
+            timed_out: false,
+            cleanup_incomplete: self.cleanup_incomplete.load(Ordering::Acquire),
+            not_dispatched: self
+                .accepted
+                .load(Ordering::Acquire)
+                .saturating_sub(counts.dispatched),
+        };
+        (facts, counts)
+    }
+
+    fn structured(&self, mut facts: WorkspaceScriptFacts) -> Value {
+        let directories = self.instruction_dirs();
+        bound_action_facts(&mut facts.actions);
+        facts
+            .into_structured(directories)
+            .expect("script facts serialize to JSON")
+    }
+
+    /// The Job supervisor can lose the whole worker result on abort or panic.
+    /// Preserve its failure and attach only actions already observed by the host.
+    pub(crate) fn preserve_interrupted_actions(&self, outcome: &mut ToolResultEnvelope) {
+        if !outcome.faults.cleanup_incomplete {
+            return;
+        }
+        let Some(error) = outcome.structured.as_ref() else {
+            return;
+        };
+        let Some(kind @ ("error" | "tool_worker_lost")) = error["kind"].as_str() else {
+            return;
+        };
+        // Aborting a task does not wait for it to drop its cancellation guard.
+        self.stop();
+        let (mut facts, _) = self.script_facts();
+        if facts.actions.is_empty() {
+            return;
+        }
+        facts.cleanup_incomplete = true;
+        facts.timed_out = error["timed_out"] == true;
+        outcome.faults.output_persistence_failed |= self.failed_persistence.load(Ordering::Acquire);
+        append_recovery_evidence(&mut outcome.model_content, &facts.actions, false);
+        let mut structured = self.structured(facts);
+        if kind == "tool_worker_lost" {
+            structured["reason_code"] = kind.into();
+        }
+        if outcome.faults.output_persistence_failed {
+            structured["output_persistence_failed"] = true.into();
+        }
+        outcome.structured = Some(structured);
     }
 }
 
@@ -352,13 +468,11 @@ fn result(
     execution: &ScriptExecution,
     can_read_output: bool,
 ) -> ToolResultEnvelope {
-    let (mut actions, counts) = execution.facts();
+    let (mut facts, counts) = execution.script_facts();
     let dispatched = counts.dispatched;
-    let not_dispatched = execution
-        .accepted
-        .load(Ordering::Acquire)
-        .saturating_sub(dispatched);
-    let failures = actions
+    let not_dispatched = facts.not_dispatched;
+    let failures = facts
+        .actions
         .iter()
         .filter(|action| {
             action.status != WorkspaceScriptActionStatus::Ok
@@ -369,10 +483,9 @@ fn result(
         .count();
     let faults = ToolFaults {
         output_persistence_failed: execution.failed_persistence.load(Ordering::Acquire),
-        cleanup_incomplete: execution.cleanup_incomplete.load(Ordering::Acquire),
+        cleanup_incomplete: facts.cleanup_incomplete,
     };
-    let timed_out = matches!(finish, Finish::TimedOut);
-    let mut output_ref = None;
+    facts.timed_out = matches!(finish, Finish::TimedOut);
     let outcome = match finish {
         Finish::Returned(value) => {
             let model_content = serde_json::to_string(&value).expect("script result is JSON");
@@ -387,15 +500,15 @@ fn result(
         Finish::RetainedReturn(output) => {
             let hint = if can_read_output {
                 if output.bytes <= super::MAX_OUTPUT_TEXT_BYTES as u64 {
-                    "In run_js, parse await tools.output_text({id}) with JSON.parse and return only the fields you need. For a byte range, use read_output({id, offset, limit})."
+                    "In run_js, use await (await tools.read_output({id})).json() and return only the fields you need. For a byte range, use read_output({id, offset, limit})."
                 } else {
-                    "Use read_output({id, offset, limit}) for a range, or iterate tools.output_chunks({id}) in run_js."
+                    "Use read_output({id, offset, limit}) for a range, or iterate (await tools.read_output({id})).chunks() in run_js."
                 }
             } else {
                 "The complete JSON is available to the Session owner."
             };
             let model_content = serde_json::json!({"output_ref":output,"hint":hint}).to_string();
-            output_ref = Some(output);
+            facts.output_ref = Some(output);
             ToolResultEnvelope::ok(
                 format!(
                     "run_js saved its JSON return after {dispatched} host actions ({failures} unsuccessful)"
@@ -404,8 +517,8 @@ fn result(
                 Value::Null,
             )
         }
-        Finish::OversizedReturn(_) => {
-            unreachable!("oversized returns are settled before the result")
+        Finish::RetainReturn(_) => {
+            unreachable!("retention is settled before the result")
         }
         Finish::Failed(error) => ToolResultEnvelope::error("run_js failed", error),
         Finish::Blocked(error) => ToolResultEnvelope::blocked("run_js capacity unavailable", error),
@@ -417,6 +530,17 @@ fn result(
             );
             result
         }
+        Finish::HostStopped
+            if facts
+                .actions
+                .iter()
+                .any(|action| action.status == WorkspaceScriptActionStatus::Unknown) =>
+        {
+            ToolResultEnvelope::error(
+                "run_js stopped after an unconfirmed host action",
+                "Inspect the action's outcome before retrying. The script stopped without dispatching further work.",
+            )
+        }
         Finish::Cancelled | Finish::HostStopped => ToolResultEnvelope::cancelled("run_js stopped"),
         Finish::TimedOut => ToolResultEnvelope::error(
             "run_js timed out",
@@ -427,11 +551,9 @@ fn result(
         ),
     };
     let mut result = outcome;
-    let value = if result.status == "ok" {
-        result.structured.take().unwrap_or(Value::Null)
-    } else {
-        Value::Null
-    };
+    if result.status == "ok" {
+        facts.value = result.structured.take().unwrap_or(Value::Null);
+    }
     if faults.output_persistence_failed {
         result.status = "error".into();
         result.summary = "run_js output persistence failed".into();
@@ -446,21 +568,9 @@ fn result(
     }
     if result.status != "ok" && dispatched != 0 {
         result.model_content.push_str(&format!("\nHost action results observed: {dispatched} requested actions ({failures} unsuccessful)."));
-        append_recovery_evidence(&mut result.model_content, &actions, can_read_output);
+        append_recovery_evidence(&mut result.model_content, &facts.actions, can_read_output);
     }
-    bound_action_facts(&mut actions);
-    let facts = WorkspaceScriptFacts {
-        kind: WorkspaceScriptResultKind::WorkspaceScriptResult,
-        value,
-        output_ref,
-        console_output_ref: None,
-        console_capture_truncated: false,
-        actions,
-        timed_out,
-        cleanup_incomplete: faults.cleanup_incomplete,
-        not_dispatched,
-    };
     result.faults = faults;
-    result.structured = Some(serde_json::to_value(facts).expect("script facts serialize to JSON"));
+    result.structured = Some(execution.structured(facts));
     result
 }

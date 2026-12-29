@@ -45,11 +45,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         kuku::test_support::run_gated_tool(TOOL_TIMEOUT)?;
         return Ok(());
     }
-    if binary == "--anthropic-response" {
-        let message = serde_json::from_reader(io::stdin().lock())?;
-        print!("{}", kuku::test_support::anthropic_sse_response(message));
-        return Ok(());
-    }
     if binary == "--workspace-log" {
         workspace_log()?;
         std::process::exit(7);

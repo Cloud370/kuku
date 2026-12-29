@@ -1,4 +1,6 @@
+use crate::i18n::ui;
 use crate::keys::Shortcut;
+use kuku::util::search::{Query, Rank};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CommandMenu {
@@ -9,6 +11,9 @@ pub(crate) enum CommandMenu {
     Rewind,
     Tree,
     Agents,
+    Previous,
+    Rename,
+    Sidebar,
     Jobs,
     Compact,
     Model,
@@ -17,8 +22,10 @@ pub(crate) enum CommandMenu {
     Fast,
     Ultrafast,
     StatusLine,
+    Language,
     Notifications,
     Permissions,
+    Memory,
     Save,
     Values,
     Server,
@@ -36,6 +43,9 @@ impl CommandMenu {
         Self::Rewind,
         Self::Tree,
         Self::Agents,
+        Self::Previous,
+        Self::Rename,
+        Self::Sidebar,
         Self::Jobs,
         Self::Compact,
         Self::Model,
@@ -44,8 +54,10 @@ impl CommandMenu {
         Self::Fast,
         Self::Ultrafast,
         Self::StatusLine,
+        Self::Language,
         Self::Notifications,
         Self::Permissions,
+        Self::Memory,
         Self::Save,
         Self::Values,
         Self::Server,
@@ -70,8 +82,10 @@ impl CommandMenu {
         )
     }
 
-    pub(crate) fn starts_with(self, prefix: &str) -> bool {
-        self.names().any(|name| name.starts_with(prefix))
+    pub(super) fn rank(self, query: &Query) -> Option<Rank> {
+        self.names()
+            .filter_map(|name| query.rank_lowercase(name))
+            .min()
     }
 
     fn names(self) -> impl Iterator<Item = &'static str> {
@@ -88,114 +102,74 @@ impl CommandMenu {
         Option<Shortcut>,
     ) {
         match self {
-            Self::New => ("new", &["new-session"], "Open a fresh draft", None),
-            Self::Resume => (
-                "resume",
-                &["sessions"],
-                "Find a Session in this workspace",
-                None,
-            ),
-            Self::InputHistory => ("input-history", &[], "Find previously sent inputs", None),
-            Self::Messages => (
-                "messages",
-                &[],
-                "Edit messages or browse saved branches",
-                None,
-            ),
-            Self::Rewind => ("rewind", &["backtrack"], "Edit a past user message", None),
-            Self::Tree => (
-                "tree",
-                &["jump"],
-                "Return to a completed Turn or saved branch",
-                None,
-            ),
-            Self::Agents => (
-                "agents",
-                &["agent", "subagents"],
-                "Choose or create an Agent",
-                None,
-            ),
-            Self::Jobs => (
-                "jobs",
-                &["job", "ps"],
-                "List jobs · /jobs cancel <id>",
-                None,
-            ),
+            Self::New => ("new", &["new-session"], ui().cmd_new(), None),
+            Self::Resume => ("resume", &["sessions"], ui().cmd_resume(), None),
+            Self::InputHistory => ("input-history", &[], ui().cmd_input_history(), None),
+            Self::Messages => ("messages", &[], ui().cmd_messages(), None),
+            Self::Rewind => ("rewind", &["backtrack"], ui().cmd_rewind(), None),
+            Self::Tree => ("tree", &["jump"], ui().cmd_tree(), None),
+            Self::Agents => ("agents", &["agent", "subagents"], ui().cmd_agents(), None),
+            Self::Previous => ("previous", &[], ui().cmd_previous(), None),
+            Self::Rename => ("rename", &[], ui().cmd_rename(), None),
+            Self::Sidebar => ("sidebar", &[], ui().cmd_sidebar(), None),
+            Self::Jobs => ("jobs", &["job", "ps"], ui().jobs_title(), None),
             Self::Compact => (
                 "compact",
                 &["compress", "summarize"],
-                "Summarize earlier context",
+                ui().cmd_compact(),
                 None,
             ),
             Self::Model => (
                 "model",
                 &["models"],
-                "Choose the selected Agent's model",
+                ui().cmd_model(),
                 Some(Shortcut::MODEL),
             ),
             Self::Thinking => (
                 "thinking",
                 &["think", "effort"],
-                "Select thinking effort",
+                ui().cmd_thinking(),
                 Some(Shortcut::CYCLE_THINKING),
             ),
-            Self::Speed => (
-                "speed",
-                &[],
-                "Choose the selected Agent's service tier",
-                None,
-            ),
-            Self::Fast => ("fast", &[], "Select fast · /speed fast", None),
+            Self::Speed => ("service-tier", &["speed", "tier"], ui().cmd_speed(), None),
+            Self::Fast => ("fast", &[], ui().cmd_fast(), None),
             Self::Ultrafast => (
                 "ultrafast",
-                &["ultra"],
-                "Select ultrafast · /speed ultrafast",
+                &["ultra", "ultrfast"],
+                ui().cmd_ultrafast(),
                 None,
             ),
-            Self::StatusLine => ("statusline", &["status-line"], "Edit the status line", None),
+            Self::StatusLine => ("statusline", &["status-line"], ui().cmd_statusline(), None),
+            Self::Language => (
+                "language",
+                &["语言"],
+                "语言 / Language · 简体中文 · English",
+                None,
+            ),
             Self::Notifications => (
                 "notifications",
                 &["notify", "sound"],
-                "Edit terminal sounds",
+                ui().cmd_notifications(),
                 None,
             ),
             Self::Permissions => (
                 "permissions",
                 &["perm", "permission"],
-                "Choose workspace tool permissions",
-                Some(Shortcut::PERMISSIONS),
-            ),
-            Self::Save => (
-                "save",
-                &["save-value"],
-                "Name pasted text or the draft",
+                ui().cmd_permissions(),
                 None,
             ),
+            Self::Memory => ("memory", &[], ui().cmd_memory(), None),
+            Self::Save => ("save", &["save-value"], ui().cmd_save(), None),
             Self::Values => (
                 "values",
                 &["value", "saved-values"],
-                "Browse saved values",
+                ui().cmd_values(),
                 None,
             ),
-            Self::Server => (
-                "server",
-                &["service"],
-                "Inspect the connected service",
-                None,
-            ),
-            Self::Restart => (
-                "restart",
-                &["restart-service"],
-                "Confirm a local service restart",
-                None,
-            ),
-            Self::Help => (
-                "help",
-                &["hotkeys"],
-                "Find help and keyboard shortcuts",
-                None,
-            ),
-            Self::Quit => ("quit", &["exit", "q"], "Leave the terminal", None),
+            Self::Server => ("server", &["service"], ui().cmd_server(), None),
+            Self::Restart => ("restart", &["restart-service"], ui().cmd_restart(), None),
+            Self::Help => ("help", &["hotkeys"], ui().cmd_help(), None),
+            Self::Quit => ("quit", &["exit", "q"], ui().cmd_quit(), None),
         }
     }
 }
@@ -231,6 +205,14 @@ impl<'a> CommandInput<'a> {
         self.text
     }
 
+    pub(crate) fn skill_query(self) -> &'a str {
+        let text = self.text.trim_start_matches('/');
+        match text.split_once(':') {
+            Some((prefix, name)) if prefix.eq_ignore_ascii_case("skill") => name,
+            _ => text,
+        }
+    }
+
     pub(crate) fn command(self) -> Option<CommandMenu> {
         CommandMenu::ALL
             .iter()
@@ -247,7 +229,7 @@ impl<'a> CommandInput<'a> {
     }
 
     pub(crate) fn arguments_for(self, command: CommandMenu) -> &'a str {
-        if command.starts_with(&self.name.to_ascii_lowercase()) {
+        if command.rank(&Query::new(self.name)).is_some() {
             self.arguments
         } else {
             ""

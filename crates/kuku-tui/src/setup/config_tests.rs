@@ -1303,3 +1303,185 @@ async fn credentials_directory_symlink_is_rejected_without_following_it() {
     assert!(save(&settings, &state).is_err());
     assert_eq!(0, fs::read_dir(outside).unwrap().count());
 }
+
+#[tokio::test]
+async fn removing_a_provider_preserves_shared_keys_and_rejects_stale_or_default_targets() {
+    let directory = tempfile::tempdir().unwrap();
+    let original_path = directory.path().join("settings.toml");
+    let key = private_key(&directory.path().join("keys"), b"fixture-only");
+    let mut document: DocumentMut = INLINE_CONFIG.parse().unwrap();
+    for name in ["anthropic", "openai"] {
+        document["provider"][name]["api_key"] = value(format!("file:{}", key.display()));
+    }
+    document["model"]["openai"] = document["model"]["anthropic"].clone();
+    let before = format!("# Keep this comment\n{document}");
+    fs::write(&original_path, &before).unwrap();
+    let settings = Settings::load(options(directory.path(), Some(original_path.clone())))
+        .await
+        .unwrap();
+    assert!(settings.remove_provider("anthropic").is_err());
+    assert!(settings.remove_provider("missing").is_err());
+    assert_eq!(fs::read_to_string(&original_path).unwrap(), before);
+
+    let changed = format!("{before}\n# Another editor\n");
+    fs::write(&original_path, &changed).unwrap();
+    assert!(settings.remove_provider("openai").is_err());
+    assert_eq!(fs::read_to_string(&original_path).unwrap(), changed);
+
+    let latest = settings.reload().unwrap();
+    latest.remove_provider("openai").unwrap();
+    let saved = latest.reload().unwrap();
+    assert!(!saved.raw.model.contains_key("openai"));
+    assert!(!saved.raw.provider.contains_key("openai"));
+    assert_eq!(
+        saved.raw.model["anthropic"],
+        settings.raw.model["anthropic"]
+    );
+    assert_eq!(
+        saved.raw.provider["anthropic"],
+        settings.raw.provider["anthropic"]
+    );
+    assert_eq!(saved.default_model(), settings.default_model());
+    let text = fs::read_to_string(&original_path).unwrap();
+    assert!(text.contains("# Keep this comment") && text.contains("# Another editor"));
+    assert!(text.contains("unrelated_root = \"keep\""));
+    assert_eq!(fs::read_to_string(key).unwrap(), "fixture-only");
+}
+
+#[tokio::test]
+async fn removing_a_model_cleans_only_its_exact_registration_and_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let original = r#"
+default_model = { connection = "work.host", model = "stable" }
+
+[provider."work.host"]
+format = "openai-responses"
+base_url = "https://example.invalid/v1"
+api_key = "$FAKE_KEY"
+model_pricing = { "vendor/alpha.1" = { mode = "usage-only" }, stable = { mode = "automatic" } }
+
+[provider."work.host".model_capabilities."vendor/alpha.1"]
+image_test_scope = "test"
+
+[provider."work.host".model_price_catalogs."vendor/alpha.1"]
+url = "https://example.invalid/models"
+quotes = []
+
+[model."work.host"."vendor/alpha.1"]
+reasoning_effort = "high"
+
+[model."work.host"."vendor/alpha.10"]
+max_output_tokens = 1024
+
+[provider.other]
+format = "openai-responses"
+base_url = "https://other.invalid/v1"
+api_key = "$FAKE_KEY"
+
+[model.other."vendor/alpha.1"]
+max_output_tokens = 1024
+"#;
+    fs::write(&path, original).unwrap();
+    let settings = Settings::load(options(directory.path(), Some(path.clone())))
+        .await
+        .unwrap();
+    let target = ModelRef::new("work.host", "vendor/alpha.1");
+    assert!(
+        settings
+            .remove_model(settings.default_model().unwrap())
+            .unwrap_err()
+            .contains("Alt+D")
+    );
+    assert!(
+        settings
+            .remove_model(&ModelRef::new("work.host", "absent"))
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let hash = settings.remove_model(&target).unwrap();
+    assert_eq!(hash, kuku::config::config_sha256(&fs::read(&path).unwrap()));
+    let saved = settings.reload().unwrap();
+    assert!(saved.model(&target).is_none());
+    assert_eq!(saved.default_model(), settings.default_model());
+    assert_eq!(saved.raw.model["other"], settings.raw.model["other"]);
+    assert_eq!(saved.raw.model["work.host"].len(), 1);
+    assert_eq!(
+        saved.raw.model["work.host"]["vendor/alpha.10"],
+        settings.raw.model["work.host"]["vendor/alpha.10"]
+    );
+    let options = &saved.provider("work.host").unwrap().options;
+    assert!(options.model_price_catalogs.is_empty() && options.model_capabilities.is_empty());
+    assert_eq!(options.model_pricing.len(), 1);
+    assert!(options.model_pricing.contains_key("stable"));
+    assert!(settings.remove_model(&target).is_err());
+    saved
+        .remove_model(&ModelRef::new("other", "vendor/alpha.1"))
+        .unwrap();
+    let updated = saved.reload().unwrap();
+    assert!(updated.provider("other").is_some());
+    assert!(
+        updated
+            .model(&ModelRef::new("other", "vendor/alpha.1"))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn removing_one_subscription_keeps_the_other_and_both_credentials() {
+    use kuku::config::{SubscriptionAccount, SubscriptionChannel};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = Settings::load(options(directory.path(), None))
+        .await
+        .unwrap();
+    let mut files = Vec::new();
+    for alias in ["first", "other"] {
+        let account =
+            SubscriptionAccount::new(&settings.data_dir, SubscriptionChannel::ChatGpt, alias)
+                .unwrap();
+        settings
+            .save_subscription_connection(&account, &ProviderProxy::Direct)
+            .unwrap();
+        settings = settings.reload().unwrap();
+        files.push(account.credential_file().to_owned());
+    }
+    fs::create_dir_all(files[0].parent().unwrap()).unwrap();
+    for file in &files {
+        fs::write(file, "synthetic-login").unwrap();
+    }
+    settings.remove_provider("chatgpt-first").unwrap();
+    let remaining = settings.reload().unwrap();
+    assert_eq!(remaining.providers().len(), 1);
+    assert!(remaining.provider("chatgpt-other").is_some());
+    remaining.remove_provider("chatgpt-other").unwrap();
+    assert!(remaining.reload().unwrap().providers().is_empty());
+    for file in &files {
+        assert_eq!(fs::read_to_string(file).unwrap(), "synthetic-login");
+    }
+}
+
+#[tokio::test]
+async fn removing_a_model_never_guesses_an_environment_reference_from_the_local_value() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let original =
+        format!("{STANDARD_CONFIG}\n[model.openai.\"$FIRST\"]\n[model.openai.\"$SECOND\"]\n");
+    fs::write(&path, &original).unwrap();
+    let settings = Settings::load_with_lookup(
+        options(directory.path(), Some(path.clone())),
+        &|name| match name {
+            "FIRST" => Ok("alpha".into()),
+            "SECOND" => Ok("beta".into()),
+            _ => Err(std::env::VarError::NotPresent),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(settings.registration_keys("openai"), ["$FIRST", "$SECOND"]);
+    let result = settings.remove_model(&ModelRef::new("openai", "alpha"));
+    assert!(result.unwrap_err().contains("environment variable"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    settings.remove_provider("openai").unwrap();
+    assert!(!settings.reload().unwrap().raw.model.contains_key("openai"));
+}

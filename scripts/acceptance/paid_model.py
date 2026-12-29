@@ -18,7 +18,7 @@ from run import Budget, ROOT
 MILLION = Decimal(1_000_000)
 DEEPSEEK_PRICING = "https://api-docs.deepseek.com/quick_start/pricing/"
 DEEPSEEK = {
-    "deepseek-flash": ("DeepSeek-V4.1-Flash-1017", "0.006", "0.30", "1.20"),
+    "deepseek-flash": ("DeepSeek-V4.1-Flash-1214", "0.006", "0.30", "1.20"),
     "deepseek-v4-pro": ("DeepSeek-V4-Pro-0813", "0.044", "1.32", "3.96"),
 }
 KNOWN_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")

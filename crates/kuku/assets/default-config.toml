@@ -17,23 +17,23 @@
 # max_output_tokens = 8192  # required on native Anthropic Messages
 
 # ── Auto-discovery ────────────────────────────────────────────────────────────
-# Auto-scan for skills/ and agents/ subdirectories in:
+# Keep agents/ and skills/ in the selected data directory and <workspace>/.kuku/.
+# Also look for compatible skills/, agents/ and agent/ directories under:
 #   User-level:  ~/.config/*/ and ~/.* (dot dirs, excluding .cache/.cargo/.ssh etc.)
 #   Project-level: workspace/.* (e.g. .claude/skills, .opencode/agents)
 
 [discovery]
 auto_discover = true
-# extra_user_paths = ["/opt/shared/agents"]    # additional user-level paths
-# extra_project_paths = [".custom/agents"]     # additional project-level paths
+# extra_user_paths = ["/opt/shared"]    # additional user-level parent directories
+# extra_project_paths = ["/opt/project-tools"]  # also checked with auto_discover = false
 
-# ── Context handoff ───────────────────────────────────────────────────────────
-# When context usage exceeds the threshold, inject a summary of earlier turns
-# so the model retains continuity without running out of context window.
+# ── Context compaction ────────────────────────────────────────────────────────
+# Try to compact earlier context when estimated input reaches the threshold.
 
 [handoff]
 enabled = true
 threshold = 0.95         # 0.0–1.0, share of available input token budget
-keep_turns = 2           # number of recent turns preserved after handoff
+keep_turns = 2           # previous turns to retain on model route or workspace changes
 
 # ── Logs ──────────────────────────────────────────────────────────────────────
 # JSONL logs are kept separately from session facts under KUKU_HOME/logs/.
@@ -43,10 +43,8 @@ keep_turns = 2           # number of recent turns preserved after handoff
 max_age_days = 14
 max_total_size_mb = 512
 
-# ── Plugin system ─────────────────────────────────────────────────────────────
-# Enable hook execution from .kuku/packages/ extension packages.
-# Hooks are external processes that run at lifecycle events (session start/end,
-# tool execution, model requests). Packages can also bundle skills.
+# ── Skill packages ────────────────────────────────────────────────────────────
+# Discover Skills in packages under KUKU_HOME/packages/ and <workspace>/.kuku/packages/.
 
 [plugin]
 enabled = true

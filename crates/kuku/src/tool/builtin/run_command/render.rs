@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::execution::{
-    CommandExecutionFacts, CommandInvocation, CommandOutputSummary, CommandResultKind,
-    CommandStdin, CommandTermination, OutputReference, ReportedTests,
+    CommandExecutionFacts, CommandOutputSummary, CommandResultKind, CommandStdin,
+    CommandTermination, OutputReference, ReportedTests,
 };
 use crate::tool::ToolResultEnvelope;
 
@@ -15,7 +15,7 @@ use super::encoding::display_text;
 use super::output::{
     CaptureMetadata, FinishedCapture, OutputChunk, OutputSegment, read_output_tails,
 };
-use super::summary::Summary;
+use super::summary::{Summary, missing_program_hint};
 use super::{
     CommandCapture, CommandOutcome, CommandRequest, CommandView, ModelOutputAccess, OutputRead,
     OutputStream, output_error, read_output,
@@ -35,7 +35,7 @@ const STDERR_TAIL_HEADING: &str = "End of captured stderr:\n";
 enum OutputFormat {
     JsonDocument,
     JsonLines,
-    Delimited(char),
+    Delimited { separator: char, columns: usize },
 }
 
 pub(super) fn render_command_result(
@@ -51,21 +51,28 @@ pub(super) fn render_command_result(
         summary: rule,
     } = capture;
     let duration_ms = duration.as_millis().min(u64::MAX as u128) as u64;
-    let summary = format!(
-        "{}, stdout {} lines, stderr {} lines",
-        outcome_summary(request, &outcome, duration_ms),
-        metadata.stdout_lines,
-        metadata.stderr_lines
+    let mut observed = outcome_summary(request, &outcome, duration_ms);
+    if outcome.cancelled || outcome.timed_out {
+        if let Some(signal) = exit_signal(outcome.exit_status) {
+            observed.push_str(&format!(", signal {signal}"));
+        } else if let Some(code) = outcome.exit_status.and_then(|s| s.code()) {
+            observed.push_str(&format!(", exit code {code}"));
+        }
+    }
+    let mut summary = format!(
+        "{observed}, stdout {} lines, stderr {} lines",
+        metadata.stdout_lines, metadata.stderr_lines
     );
-    let termination = if outcome.cancelled {
-        CommandTermination::Cancelled
-    } else if outcome.timed_out {
-        CommandTermination::TimedOut
-    } else if let Some((termination, _)) = &outcome.start_error {
-        *termination
-    } else {
-        CommandTermination::Exited
+    let Some(termination) = outcome.termination() else {
+        return outcome.annotate_failure(
+            request,
+            super::cleanup_error(std::io::Error::other("command exit was not observed")),
+        );
     };
+    if termination == CommandTermination::ProgramMissing {
+        summary.push_str(". ");
+        summary.push_str(missing_program_hint(&request.invocation.program));
+    }
     let status = match termination {
         CommandTermination::Exited => "ok",
         CommandTermination::Cancelled => "cancelled",
@@ -125,10 +132,16 @@ fn render_model(
     mut summary: String,
     mut facts: CommandExecutionFacts,
     metadata: &CaptureMetadata,
-    output: CommandCapture<'_>,
+    mut output: CommandCapture<'_>,
     access: ModelOutputAccess,
     rule: Option<Summary>,
 ) -> ToolResultEnvelope {
+    if facts.timed_out || facts.cancelled || facts.cleanup_incomplete {
+        output.limits.max_preview_bytes = output
+            .limits
+            .max_preview_bytes
+            .saturating_sub(ToolResultEnvelope::STOP_NOTE_BYTES);
+    }
     let output_preview_limit = output
         .limits
         .max_preview_bytes
@@ -183,7 +196,6 @@ fn render_model(
     let request = OutputRead {
         offset: 0,
         limit: read_limit,
-        search: None,
     };
     let chunk = match read_output(output.dir, output.id, request) {
         Ok(chunk) => chunk,
@@ -352,11 +364,17 @@ fn failure_tail_limits(metadata: &CaptureMetadata, budget: usize) -> (usize, usi
 }
 
 fn append_read_guidance(body: &mut String, access: ModelOutputAccess) {
-    if access == ModelOutputAccess::Script {
-        body.push_str("\nFor a literal use one run_js call. Await tools.search_output({id, text}), then tools.read_output({id, offset, limit}) around each result.matches byte offset. Extract fields from result.segments[].text. Continue at next_offset while has_more if needed.");
-    } else {
-        body.push_str("\nRead the relevant range with read_output({id, offset, limit}) using the Output ID below.");
-    }
+    body.push_str(match access {
+        ModelOutputAccess::Script { search: true } => concat!(
+            "\nIn run_js, use `const page = await tools.search_output({id, text})`. ",
+            "Follow page.next_offset while page.has_more, even on empty pages. ",
+            "For byte ranges near page.matches, inspect `(await tools.read_output({id, offset, limit})).segments`.",
+        ),
+        ModelOutputAccess::Script { search: false } | ModelOutputAccess::Read => {
+            "\nRead the relevant range with read_output({id, offset, limit}) using the Output ID below."
+        }
+        ModelOutputAccess::Unavailable => "",
+    });
 }
 
 fn append_report_evidence(
@@ -388,9 +406,13 @@ fn render_rule(
     let mut content = format!(
         "{outcome}, summarized output\n\n{preview}\n\nFor the first selected range, call read_output({{id:{id:?}, offset:{start}, limit:{bytes}}})."
     );
-    if access == ModelOutputAccess::Script {
+    if let ModelOutputAccess::Script { search } = access
+        && let Some(hint) = summary.script_hint.or(search.then_some(
+            "To locate a literal in run_js, use `await tools.search_output({id, text})`.",
+        ))
+    {
         content.push(' ');
-        content.push_str(summary.script_hint.unwrap_or("To locate a literal in the full capture, call tools.search_output({id, text}) in run_js."));
+        content.push_str(hint);
     }
     content.push_str(&render_reference(id, capture, false, false));
     (content.len() <= limit && (content.len() as u64) < capture.stored_bytes)
@@ -416,26 +438,33 @@ fn append_output_shape(
         {
             body.push_str(". ");
             body.push_str(&description);
-            if let (ModelOutputAccess::Script, Some(format)) = (access, format) {
-                let parse = match format {
+            if facts.capture_complete
+                && let (ModelOutputAccess::Script { .. }, Some(format)) = (access, format)
+            {
+                let argument = if stream == OutputStream::Stderr {
+                    r#""stderr""#
+                } else {
+                    ""
+                };
+                let check = match format {
                     OutputFormat::JsonDocument => {
-                        if facts.capture_complete
-                            && bytes <= crate::tool::run_js::MAX_OUTPUT_TEXT_BYTES as u64
-                        {
-                            let selector = json!({"id": facts.output_id, "stream": label});
+                        if bytes <= crate::tool::run_js::MAX_OUTPUT_TEXT_BYTES as u64 {
+                            let selector = json!({"id": facts.output_id});
                             body.push_str(&format!(
-                                "\nFor one JSON document, use `const data = JSON.parse(await tools.output_text({selector}))` in run_js. Compute the result from data without rerunning the command."
+                                "\nInspect the JSON in run_js with `const data = await (await tools.read_output({selector})).json({argument}); return Array.isArray(data) ? data.length : Object.keys(data).slice(0, 10);`"
                             ));
                         }
                         continue;
                     }
-                    OutputFormat::JsonLines => "JSON.parse(line.text)".to_owned(),
-                    OutputFormat::Delimited(separator) => {
-                        format!("line.text.split({})", json!(separator))
-                    }
+                    OutputFormat::JsonLines => "JSON.parse(line);".to_owned(),
+                    OutputFormat::Delimited { separator, columns } => format!(
+                        r#"if (line.includes('"') || line.split({}).length !== {columns}) return {{id, partial:true, rows}};"#,
+                        json!(separator)
+                    ),
                 };
                 body.push_str(&format!(
-                    "\nFor totals in run_js, adapt `const id = {id}; for await (const line of tools.output_lines({{id, stream:{label:?}}})) {{ if (!line.complete || line.capture_truncated || line.truncated || line.lossy_utf8) throw Error('partial'); const row = {parse}; /* aggregate here */ }}`", id = json!(facts.output_id)
+                    "\nCount nonblank rows in run_js with `const id = {id}; let rows = 0; for await (const line of (await tools.read_output({{id}})).lines({argument})) {{ if (!line.trim()) continue; {check} rows++; }} return {{id, rows}};`",
+                    id = json!(facts.output_id)
                 ));
             }
         }
@@ -504,7 +533,10 @@ fn output_shape(prefix: &str, complete: bool) -> (String, Option<OutputFormat>) 
         let unquoted = !first.contains('"') && !second.contains('"');
         return (
             format!("{columns} tab-separated fields in each of the first two lines"),
-            unquoted.then_some(OutputFormat::Delimited('\t')),
+            unquoted.then_some(OutputFormat::Delimited {
+                separator: '\t',
+                columns,
+            }),
         );
     }
     let samples = line_samples([first, second]);
@@ -514,7 +546,7 @@ fn output_shape(prefix: &str, complete: bool) -> (String, Option<OutputFormat>) 
                 format!(
                     "{columns} {label}-separated fields in each of the first three nonblank lines, sample {samples}"
                 ),
-                Some(OutputFormat::Delimited(separator)),
+                Some(OutputFormat::Delimited { separator, columns }),
             );
         }
     }
@@ -613,7 +645,6 @@ fn render_script(
             OutputRead {
                 offset: 0,
                 limit: size as usize,
-                search: None,
             },
         ) {
             Ok(chunk) => Some(chunk.segments),
@@ -660,14 +691,6 @@ fn outcome_summary(request: &CommandRequest, outcome: &CommandOutcome, duration_
         )
     } else if let Some((termination, error)) = &outcome.start_error {
         let kind = if *termination == CommandTermination::ProgramMissing {
-            #[cfg(windows)]
-            if let CommandInvocation::Program { program, .. } = &request.invocation
-                && std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new(program))
-            {
-                return format!(
-                    "command program missing: {error}. Check the service PATH or use an executable path. For a .cmd or .bat entry point use cmd.exe /D /C explicitly."
-                );
-            }
             "program missing"
         } else {
             "program could not start"
@@ -676,12 +699,8 @@ fn outcome_summary(request: &CommandRequest, outcome: &CommandOutcome, duration_
     } else if let Some(signal) = exit_signal(outcome.exit_status) {
         format!("command terminated by signal {signal} in {duration_ms}ms")
     } else {
-        let process = match &request.invocation {
-            CommandInvocation::Program { .. } => "command",
-            CommandInvocation::Shell { .. } => "shell",
-        };
         format!(
-            "{process} exited {} in {duration_ms}ms",
+            "command exited {} in {duration_ms}ms",
             outcome
                 .exit_status
                 .and_then(|status| status.code())
@@ -693,11 +712,11 @@ fn outcome_summary(request: &CommandRequest, outcome: &CommandOutcome, duration_
 fn output_read_error(error: std::io::Error, facts: &CommandExecutionFacts) -> ToolResultEnvelope {
     super::annotate_command_failure(
         output_error("read", error, facts.cleanup_incomplete),
+        &facts.invocation.program,
         facts.started,
+        Some(facts.termination),
         facts.exit_code,
         facts.signal,
-        facts.cancelled,
-        facts.timed_out,
     )
 }
 
@@ -808,7 +827,34 @@ fn truncate_utf8(content: &mut String, limit: usize) {
 #[cfg(test)]
 mod tests {
     use super::super::output::{OutputLimits, OutputWriter};
-    use super::{OutputFormat, OutputRead, OutputStream, output_shape, read_output, stream_shape};
+    use super::{
+        ModelOutputAccess, OutputFormat, OutputRead, OutputStream, append_read_guidance,
+        output_shape, read_output, stream_shape,
+    };
+
+    #[test]
+    fn command_hints_only_use_available_output_readers() {
+        let guidance = |access| {
+            let mut body = String::new();
+            append_read_guidance(&mut body, access);
+            body
+        };
+        assert!(guidance(ModelOutputAccess::Unavailable).is_empty());
+        for access in [
+            ModelOutputAccess::Read,
+            ModelOutputAccess::Script { search: false },
+        ] {
+            let hint = guidance(access);
+            assert!(hint.contains("read_output({id, offset, limit})"));
+            assert!(!hint.contains("search_output"));
+            assert!(!hint.contains("tools."));
+        }
+        let hint = guidance(ModelOutputAccess::Script { search: true });
+        assert!(hint.contains("await tools.search_output({id, text})"));
+        assert!(hint.contains("page.matches"));
+        assert!(hint.contains("page.next_offset while page.has_more"));
+        assert!(hint.contains("(await tools.read_output({id, offset, limit})).segments"));
+    }
 
     #[test]
     fn bounded_json_shape_requires_a_plausible_document_prefix() {
@@ -901,7 +947,13 @@ mod tests {
         ] {
             let (shape, format) = output_shape(text, false);
             assert!(shape.contains(description));
-            assert_eq!(Some(OutputFormat::Delimited(separator)), format);
+            assert_eq!(
+                Some(OutputFormat::Delimited {
+                    separator,
+                    columns: 3,
+                }),
+                format
+            );
         }
         for text in [
             "a,b,c\nd,e,f\ng,h",

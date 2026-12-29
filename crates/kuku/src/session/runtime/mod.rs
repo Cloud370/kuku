@@ -6,10 +6,13 @@ mod controls;
 mod creation;
 mod delegation;
 mod driver;
+mod harness;
 mod history;
 mod jobs;
 mod media;
+mod memory;
 mod observe;
+mod questions;
 mod receipts;
 mod record;
 mod recovery;
@@ -25,20 +28,27 @@ mod workspace_host;
 pub(crate) use workspace_host::WorkspaceWorkerPermit;
 pub use workspace_host::{WorkspaceExecutionHost, WorkspaceExecutionMetrics};
 
+pub(crate) use boundary::{Admission, StepWait};
 pub(crate) use jobs::{JobControl, JobRequest};
+pub(crate) use media::require_image_input;
 pub(crate) use observe::ToolIoObserver;
-pub(crate) use retention::OutputReservation;
+pub(crate) use questions::{AskUser, TextBoundary};
+pub(crate) use receipts::validate_agent_title;
+pub(crate) use record::task_preview;
+pub(crate) use retention::{OutputReservation, ScriptOutputPin, ScriptOutputPins};
+pub use script_permissions::PendingApproval;
 pub(crate) use script_permissions::ScriptOwner;
 pub(crate) use selection::resolve_agent_model;
 pub(crate) use values::OutputSelector;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 
+use crate::context::runtime::ContextCursor;
 use crate::event::store::JournalSummary;
 use crate::event::{EventStore, StoredEvent};
 use crate::execution::OutputReference;
@@ -48,17 +58,23 @@ use crate::{Error, Result};
 pub use crate::tool::builtin::run_command::output::{
     OutputChunk, OutputRead, OutputSegment, OutputStream,
 };
+pub use harness::{
+    Action, BatchDecision, CompletedCall, DefaultHarness, Delegation, DelegationReply, Harness,
+    ProposedCall, Turn,
+};
 pub use history::{
     FileRewindChange, FileRewindPreview, MessageRewind, SessionHistory, UserMessagePreview,
 };
 pub use observe::{Observation, ReplyPreview, ReplyPreviews, SessionObserver};
+pub use receipts::{ForegroundWait, InputOutcome};
+pub use record::InputWithValues;
 pub use turns::{HistoryPoint, TurnIndex};
 pub use types::{
     Activation, AgentAssignment, AgentConfig, AgentSnapshot, AgentStatus, AgentView, CacheWarning,
     ContextUsage, CostTotals, DelegationStatus, Input, InputSource, InputStatus, InputTiming,
-    JobResult, JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample, PendingInput,
-    QuestionRequest, Receipt, RuntimeLimits, SessionCostSummary, SessionOptions, TurnSummary,
-    UsageTotals, Withdrawal, WorkspaceIoLimits,
+    JobPage, JobResult, JobSnapshot, JobStatus, ModelRequestRoute, ModelUsageSample, PendingInput,
+    QuestionRequest, QueuedEdit, Receipt, RuntimeLimits, SessionCostSummary, SessionOptions,
+    StopRequester, StopSource, TurnSummary, UsageTotals, Withdrawal, WorkspaceIoLimits,
 };
 pub use values::{
     MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueKind, NamedValueSource,
@@ -66,6 +82,8 @@ pub use values::{
 
 use receipts::{validate_address, validate_key};
 use record::{Command, Record, State, fingerprint};
+
+pub(crate) const MAX_AGENT_TITLE_CHARS: usize = 120;
 
 type WorkerOutcome = std::result::Result<(), String>;
 type CleanupOutcome = Option<WorkerOutcome>;
@@ -79,14 +97,14 @@ enum CloseFailure {
 
 pub(crate) struct SessionInner {
     id: String,
-    options: SessionOptions,
-    permission_mode: RwLock<PermissionMode>,
+    pub(crate) options: SessionOptions,
     script_permission_replies: Mutex<HashMap<String, script_permissions::ScriptWaiter>>,
     events_path: PathBuf,
     writer: Mutex<Option<EventStore>>,
     state: Mutex<State>,
     startup: Mutex<crate::context::runtime::StartupCache>,
-    last_durable_skill_catalog: Mutex<Option<String>>,
+    recent_context: Mutex<Option<(u64, Box<ContextCursor>)>>,
+    memory: Mutex<()>,
     value_writes: tokio::sync::Mutex<()>,
     workers: Mutex<HashMap<u64, Worker>>,
     worker_outcomes: Mutex<HashMap<String, (u64, WorkerOutcome)>>,
@@ -94,11 +112,38 @@ pub(crate) struct SessionInner {
     foreground_output_failures: Mutex<BTreeMap<String, String>>,
     journal_failure: OnceLock<String>,
     live: broadcast::Sender<observe::LiveObservation>,
-    model_capacity: Arc<Semaphore>,
-    tool_adapters: Arc<std::collections::BTreeMap<String, crate::adapter::RegisteredTool>>,
-    model_request_budget: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub(crate) model_capacity: Arc<Semaphore>,
+    host_tools: crate::adapter::ToolSnapshot,
+    mcp_catalog: Option<Arc<crate::mcp::Catalog>>,
+    pub(crate) model_budget: crate::query::ModelBudget,
     lease: Mutex<Option<SessionLease>>,
     close_result: Mutex<Option<watch::Receiver<CloseOutcome>>>,
+}
+
+impl SessionInner {
+    pub(crate) fn remember_context(&self, turn: u64, cursor: Box<ContextCursor>) {
+        if let Some(cursor) = cursor.into_recent(turn) {
+            let displaced = self.recent_context.lock().unwrap().replace((turn, cursor));
+            drop(displaced);
+        }
+    }
+
+    pub(crate) fn take_recent_context(
+        &self,
+        address: &str,
+        turn: u64,
+    ) -> Option<Box<ContextCursor>> {
+        let (previous, cursor) = self.recent_context.lock().unwrap().take()?;
+        // Delivery hands the cursor back before the driver settles. Only a
+        // successful, immediately preceding Turn of this Agent can supply it.
+        let reusable = {
+            let state = self.state.lock().unwrap();
+            let end = state.turns.end_event_id(address, previous)?;
+            state.turns.previous(address, turn) == Some(previous)
+                && state.turns.can_continue_after(address, end) == Some(previous)
+        };
+        reusable.then_some(cursor)
+    }
 }
 
 struct SessionLease(PathBuf);
@@ -122,6 +167,10 @@ impl Drop for SessionLease {
     }
 }
 
+pub(super) fn is_open(events_path: &Path) -> bool {
+    session_leases().lock().unwrap().contains(events_path)
+}
+
 fn session_leases() -> &'static Mutex<HashSet<PathBuf>> {
     static LEASES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     LEASES.get_or_init(|| Mutex::new(HashSet::new()))
@@ -129,15 +178,29 @@ fn session_leases() -> &'static Mutex<HashSet<PathBuf>> {
 
 struct Worker {
     address: String,
-    cancel: watch::Sender<bool>,
+    cancel: watch::Sender<Option<StopSource>>,
     done: watch::Receiver<CleanupOutcome>,
     join: JoinHandle<Result<()>>,
+}
+
+impl Worker {
+    fn stop(&self, source: StopSource) {
+        self.cancel.send_if_modified(|first| {
+            if first.is_some() {
+                return false;
+            }
+            *first = Some(source);
+            true
+        });
+    }
 }
 
 /// Open runtime resources for one persistent group of independent agents.
 #[derive(Clone)]
 pub struct Session {
     pub(crate) inner: Arc<SessionInner>,
+    // Turn handles pin one selection for discovery, permission checks and execution.
+    pub(crate) tool_adapters: crate::adapter::ToolSnapshot,
 }
 
 impl std::fmt::Debug for Session {
@@ -147,6 +210,35 @@ impl std::fmt::Debug for Session {
             .field("events_path", &self.inner.events_path)
             .finish_non_exhaustive()
     }
+}
+
+fn page_after<V, T>(
+    map: &BTreeMap<String, V>,
+    after: &str,
+    prefix: &str,
+    limit: usize,
+    row: impl Fn(&V) -> T,
+) -> (Vec<T>, Option<String>) {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let start = if after < prefix {
+        Included(prefix)
+    } else {
+        Excluded(after)
+    };
+    let mut entries = map
+        .range::<str, _>((start, Unbounded))
+        .take_while(|(key, _)| key.starts_with(prefix));
+    let mut last = None;
+    let page = entries
+        .by_ref()
+        .take(limit)
+        .map(|(key, value)| {
+            last = Some(key);
+            row(value)
+        })
+        .collect();
+    let next = entries.next().and(last).cloned();
+    (page, next)
 }
 
 impl Session {
@@ -169,7 +261,15 @@ impl Session {
         creation: Option<(Command, AgentConfig, bool)>,
     ) -> Result<Self> {
         options.limits.validate()?;
-        let tool_adapters = Arc::new(selection::register_tools(&options)?);
+        if let Some(hint) = &options.host_guidance
+            && (hint.len() > 4096 || hint.trim().is_empty())
+        {
+            return Err(Error::InvalidArgument(
+                "host_guidance must be nonblank and at most 4096 bytes".into(),
+            ));
+        }
+        let host_tools = Arc::new(selection::register_tools(&options)?);
+        let mcp_catalog = crate::mcp::Catalog::open(&options.mcp_servers, &host_tools)?;
         options.workspace = std::fs::canonicalize(&options.workspace)
             .map_err(|_| Error::InvalidWorkspacePath(options.workspace.display().to_string()))?;
         crate::util::fs_sync::create_dir_all(&options.data_dir)?;
@@ -187,7 +287,7 @@ impl Session {
         }
         let lease = SessionLease::acquire(events_path.clone())?;
         let output_dir = retention::output_dir(&events_path)?;
-        let (mut writer, checkpoint) = recovery::open(
+        let (mut writer, checkpoint, pending) = recovery::open(
             &events_path,
             &output_dir,
             &id,
@@ -207,6 +307,7 @@ impl Session {
             options.prompts_dir.as_deref(),
             &options.config.default_model,
         )?;
+        pending.recover(&events_path, &mut writer, &mut state)?;
         if let Some(default_model) = &state.default_model {
             options.config.default_model.clone_from(default_model);
         }
@@ -215,6 +316,15 @@ impl Session {
         }
         usage::recover_compaction(&mut writer, &mut state)?;
         state.mark_interrupted();
+        if let Some(catalog) = &mcp_catalog {
+            for agent in state.agents.values_mut() {
+                if agent.snapshot.active_config.is_some() && agent.continuing_turn() {
+                    agent.turn_tools = Some(catalog.restore(&agent.turn_mcp));
+                }
+            }
+        }
+        state.read_memory_modes(&options);
+        state.permission_mode = options.permission_mode;
         state.outputs.collect(
             &output_dir,
             options.limits.output_retention_secs,
@@ -222,21 +332,19 @@ impl Session {
         )?;
         let (live, _) = broadcast::channel(options.limits.observation_capacity);
         let model_capacity = Arc::new(Semaphore::new(options.limits.max_model_requests));
-        let model_request_budget = options
-            .limits
-            .max_requests_per_open
-            .map(|limit| Arc::new(std::sync::atomic::AtomicU64::new(limit)));
+        let model_budget = crate::query::ModelBudget::new(options.limits.max_requests_per_open);
         let session = Self {
+            tool_adapters: Arc::clone(&host_tools),
             inner: Arc::new(SessionInner {
                 id,
-                permission_mode: RwLock::new(options.permission_mode),
                 script_permission_replies: Mutex::new(HashMap::new()),
                 options,
                 events_path,
                 writer: Mutex::new(Some(writer)),
                 state: Mutex::new(state),
                 startup: Mutex::new(startup),
-                last_durable_skill_catalog: Mutex::new(None),
+                recent_context: Mutex::new(None),
+                memory: Mutex::new(()),
                 value_writes: tokio::sync::Mutex::new(()),
                 workers: Mutex::new(HashMap::new()),
                 worker_outcomes: Mutex::new(HashMap::new()),
@@ -245,15 +353,19 @@ impl Session {
                 journal_failure: OnceLock::new(),
                 live,
                 model_capacity,
-                tool_adapters,
-                model_request_budget,
+                host_tools,
+                mcp_catalog,
+                model_budget,
                 lease: Mutex::new(Some(lease)),
                 close_result: Mutex::new(None),
             }),
         };
-        session.recover_jobs()?;
+        session.recover_memory_publication()?;
+        session.recover_inline_results()?;
+        let mut scripts = session.read_interrupted_scripts()?;
+        session.recover_jobs(&mut scripts)?;
         jobs.settle_unanswered_controls(&session)?;
-        session.recover_script_permissions()?;
+        session.recover_script_permissions(scripts)?;
         {
             let mut state = session.inner.state.lock().unwrap();
             for (address, agent) in &mut state.agents {
@@ -266,6 +378,7 @@ impl Session {
                 )?;
             }
         }
+        session.recover_terminal_turns()?;
         Ok(session)
     }
 
@@ -277,15 +390,54 @@ impl Session {
             .read(self.events_path(), address)
     }
 
+    pub(crate) fn read_workspace_events(
+        &self,
+        agent: &str,
+        cursor: &ContextCursor,
+        call_id: &str,
+    ) -> Result<Vec<StoredEvent>> {
+        self.inner.startup.lock().unwrap().read_for_workspace(
+            self.events_path(),
+            agent,
+            cursor,
+            call_id,
+        )
+    }
+
     pub(crate) fn persist_skill_catalog(
         &self,
+        address: &str,
+        execution: u64,
+        turn: u64,
+        ts: String,
         registry: &crate::skill::registry::SkillRegistry,
     ) -> Result<String> {
-        crate::skill::session::persist_catalog(
-            &self.inner.options.data_dir,
-            registry,
-            Some(&self.inner.last_durable_skill_catalog),
-        )
+        let data = serde_json::to_string(registry)?;
+        let catalog_id = crate::skill::session::catalog_id(&data);
+        // Serialize the lookup and publication with every Agent's other commits.
+        let mut state = self.inner.state.lock().unwrap();
+        self.executing_agent(&state, address, execution)?;
+        let known = self
+            .inner
+            .writer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|writer| writer.has_skill_catalog(&catalog_id));
+        let mut facts = if known {
+            Vec::new()
+        } else {
+            crate::skill::session::catalog_chunks(&data)
+        };
+        drop(data);
+        facts.push(crate::event::EventPayload::ContextSkills {
+            conversation: address.into(),
+            turn,
+            ts,
+            catalog_id: catalog_id.clone(),
+        });
+        self.append_execution_facts(&mut state, |_| Ok(facts))?;
+        Ok(catalog_id)
     }
 
     pub(crate) fn workspace_execution_host(&self) -> WorkspaceExecutionHost {
@@ -294,12 +446,12 @@ impl Session {
 
     /// Return the permission mode used for the next tool action.
     pub fn permission_mode(&self) -> PermissionMode {
-        *self.inner.permission_mode.read().unwrap()
+        self.inner.state.lock().unwrap().permission_mode
     }
 
     /// Apply a mode to future tool actions in the open Session.
     pub fn set_permission_mode(&self, mode: PermissionMode) {
-        *self.inner.permission_mode.write().unwrap() = mode;
+        self.inner.state.lock().unwrap().permission_mode = mode;
     }
 
     /// Return the stable identity used when reopening this session.
@@ -324,9 +476,21 @@ impl Session {
         address: &str,
         config: AgentConfig,
     ) -> Result<Receipt> {
-        validate_key(command_id)?;
-        validate_address(address)?;
-        let digest = fingerprint(&("create_agent", address, &config))?;
+        self.create_agent_with_title(command_id, address, config, None)
+    }
+
+    /// Create an Agent with an optional conversation title. A title must be a nonblank
+    /// single line of at most 120 Unicode scalar values without control characters.
+    /// Retrying creation verifies the original title even after a rename.
+    pub fn create_agent_with_title(
+        &self,
+        command_id: &str,
+        address: &str,
+        config: AgentConfig,
+        title: Option<String>,
+    ) -> Result<Receipt> {
+        let digest =
+            receipts::create_agent_fingerprint(command_id, address, &config, title.as_deref())?;
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(command_id, &digest)? {
@@ -336,11 +500,41 @@ impl Session {
         self.commit(
             &mut state,
             Record::AgentCreated {
+                external_harness: self.inner.options.harnesses.contains_key(address),
                 task: None,
                 command_id: command_id.into(),
                 fingerprint: digest,
                 address: address.into(),
+                title,
                 config,
+            },
+        )?;
+        Ok(state.commands[command_id].1.clone())
+    }
+
+    /// Change only the conversation title, without activating the Agent or changing its context.
+    /// Titles follow [`Self::create_agent_with_title`]. Retrying returns the original receipt
+    /// and leaves subsequent renames intact.
+    pub fn rename_agent(&self, command_id: &str, address: &str, title: &str) -> Result<Receipt> {
+        validate_key(command_id)?;
+        validate_address(address)?;
+        validate_agent_title(title)?;
+        let digest = fingerprint(&("rename_agent", address, title))?;
+        let mut state = self.inner.state.lock().unwrap();
+        ensure_open(&state)?;
+        if let Some(receipt) = state.retry(command_id, &digest)? {
+            return Ok(receipt);
+        }
+        state.agent(address)?;
+        self.commit(
+            &mut state,
+            Record::AgentRenamed {
+                command: Command {
+                    command_id: command_id.into(),
+                    fingerprint: digest,
+                },
+                address: address.into(),
+                title: title.into(),
             },
         )?;
         Ok(state.commands[command_id].1.clone())
@@ -361,7 +555,25 @@ impl Session {
             return Err(Error::InvalidArgument("session agent limit reached".into()));
         }
         let config = self.resolve_agent_preset(address, config)?;
-        self.validate_config(&config)?;
+        self.validate_config(address, config)
+    }
+
+    fn prepare_config_update(
+        &self,
+        state: &State,
+        address: &str,
+        config: AgentConfig,
+    ) -> Result<AgentConfig> {
+        let agent = state.agent(address)?;
+        // A patch can carry all the resolved fields of the previous preset.
+        // Look up a newly selected name even when no defaults are missing.
+        let config = if config.preset != agent.snapshot.config.preset {
+            self.resolve_agent_preset(address, config)?
+        } else {
+            self.resolve_defaults(address, config)?
+        };
+        let config = self.validate_config(address, config)?;
+        self.validate_queued_image_route(agent, &config)?;
         Ok(config)
     }
 
@@ -379,10 +591,7 @@ impl Session {
         if let Some(receipt) = state.retry(command_id, &digest)? {
             return Ok(receipt);
         }
-        state.agent_mut(address)?;
-        let config = self.resolve_defaults(address, config)?;
-        self.validate_config(&config)?;
-        self.validate_queued_image_route(state.agent(address)?, &config)?;
+        let config = self.prepare_config_update(&state, address, config)?;
         self.commit(
             &mut state,
             Record::AgentConfigured {
@@ -485,14 +694,14 @@ impl Session {
 
     fn send_input(
         &self,
-        input: Input,
+        mut input: Input,
         config: Option<AgentConfig>,
         values: &[OutputReference],
         original_message: Option<u64>,
-        delegation_turn: Option<u64>,
+        delegation: Option<(u64, Option<String>)>,
     ) -> Result<Receipt> {
         if input.source.is_outcome()
-            || matches!(input.source, InputSource::Delegation { .. }) != delegation_turn.is_some()
+            || matches!(input.source, InputSource::Delegation { .. }) != delegation.is_some()
         {
             return Err(Error::InvalidArgument(
                 "this message source is reserved for runtime delivery".into(),
@@ -502,34 +711,45 @@ impl Session {
             Some(event_id) => receipts::edited_input_fingerprint(&input, values, event_id)?,
             None => receipts::input_fingerprint_with_values(&input, values)?,
         };
-        let digest = if delegation_turn.is_some() {
-            fingerprint(&("delegate", &digest, &config))?
+        let digest = if let Some((_, title)) = &delegation {
+            fingerprint(&("delegate", &digest, &config, title))?
         } else {
             digest
         };
-        self.validate_input_size(&input.text, values)?;
+        let size_check = self.validate_input_size(&input.text, values);
         let target = input.target.clone();
-        let wake = input.activation == Activation::Wake;
+        let wake = self.wakes_inline(&input);
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(&input.command_id, &digest)? {
             if wake {
-                self.activate_delivery(&mut state, &target, &receipt, false)?;
+                self.activate_delivery(&mut state, &receipt, false)?;
             }
             return Ok(receipt);
         }
-        if let Some(turn) = delegation_turn {
+        size_check?;
+        if let Some((turn, title)) = delegation {
             self.validate_delegation(&state, &input, turn, config.is_some())?;
             if let Some(config) = config {
                 self.validate_input_values(&state, &input, values)?;
+                // Agent creation resolves the directory again. Never commit a
+                // different target if the path changed since the dispatch check.
+                let approved_workspace = config.workspace.clone();
                 let config = self.prepare_agent(&state, &target, config)?;
+                if config.workspace != approved_workspace {
+                    return Err(Error::InvalidArgument(
+                        "The delegation workspace changed. No Agent was created. Verify the directory and submit a new delegation.".into(),
+                    ));
+                }
                 let command_id = input.command_id.clone();
                 self.commit(
                     &mut state,
                     Record::AgentCreated {
+                        external_harness: self.inner.options.harnesses.contains_key(&target),
                         command_id: command_id.clone(),
                         fingerprint: digest,
                         address: target.clone(),
+                        title,
                         config,
                         task: Some(Box::new(record::InputWithValues {
                             input,
@@ -538,7 +758,7 @@ impl Session {
                     },
                 )?;
                 let receipt = state.commands[&command_id].1.clone();
-                self.activate_delivery(&mut state, &target, &receipt, true)?;
+                self.activate_delivery(&mut state, &receipt, true)?;
                 return Ok(receipt);
             }
         }
@@ -550,12 +770,7 @@ impl Session {
         }
         self.validate_input_values(&state, &input, values)?;
         let config = config
-            .map(|config| {
-                let config = self.resolve_defaults(&target, config)?;
-                self.validate_config(&config)?;
-                self.validate_queued_image_route(state.agent(&target)?, &config)?;
-                Ok::<_, Error>(config)
-            })
+            .map(|config| self.prepare_config_update(&state, &target, config))
             .transpose()?;
         if input.bootstrap_skill.is_some()
             && config
@@ -567,9 +782,9 @@ impl Session {
                 "skills are disabled for agent '{target}'"
             )));
         }
-        self.validate_input_images(
+        self.prepare_input_images(
             &state,
-            &input,
+            &mut input,
             config
                 .as_ref()
                 .unwrap_or(&state.agent(&target)?.snapshot.config),
@@ -577,13 +792,7 @@ impl Session {
         self.validate_steering_skill(state.agent(&target)?, &input)?;
         let key = input.command_id.clone();
         let record = if let Some(target_event_id) = original_message {
-            let store = EventStore::open(self.events_path())?;
-            let (after, controls) = store.rewind_facts(&target, target_event_id)?;
-            let visible = crate::context::revert::RewindVisibility::new(&controls);
-            let target_turn =
-                controls::rewind_target(&store, &target, target_event_id, None, &visible)?;
-            let (removed_input_ids, abandoned_turn) =
-                self.validate_message_rewind(&state, &target, after, target_event_id, &visible)?;
+            let selection = self.validate_message_rewind(&state, &target, target_event_id, None)?;
             Record::MessageRewind {
                 command: record::Command {
                     command_id: key.clone(),
@@ -591,10 +800,11 @@ impl Session {
                 },
                 address: target.clone(),
                 target_event_id,
-                target_turn,
+                target_turn: selection.target_turn,
                 restore_files: false,
-                removed_input_ids: removed_input_ids.into_iter().collect(),
-                abandoned_turn,
+                removed_receipt_ids: selection.removed_receipt_ids,
+                removed_result_request_ids: selection.removed_result_request_ids,
+                abandoned_turn: selection.abandoned_turn,
                 warnings: Vec::new(),
                 replacement: Some(Box::new(record::InputWithValues {
                     input,
@@ -621,7 +831,7 @@ impl Session {
             )?;
         }
         if wake {
-            self.activate_delivery(&mut state, &target, &receipt, true)?;
+            self.activate_delivery(&mut state, &receipt, true)?;
         }
         Ok(receipt)
     }
@@ -629,24 +839,16 @@ impl Session {
     fn activate_delivery(
         &self,
         state: &mut State,
-        address: &str,
         receipt: &Receipt,
         new_input: bool,
     ) -> Result<()> {
+        let address = &receipt.agent;
         if state.input_status(address, &receipt.command_id)? != InputStatus::Queued {
             return Ok(());
         }
-        let agent = state.agent(address)?;
-        if (agent.snapshot.status == AgentStatus::Stopped
-            || new_input && agent.snapshot.status == AgentStatus::Interrupted)
-            && agent.active_epoch.is_none()
-            && !agent.snapshot.resume_blocked
-            && agent.snapshot.job_needing_review().is_none()
-            && agent.stopped_at.is_none_or(|stop| receipt.event_id > stop)
-            && agent.inbox.iter().any(|entry| {
-                entry.receipt.event_id == receipt.event_id
-                    && matches!(entry.input.source, InputSource::User | InputSource::Host(_))
-            })
+        if state
+            .agent(address)?
+            .resumes_on_delivery(receipt, new_input)
         {
             if let Err(error) = self.resume(state, address, None) {
                 if matches!(error, Error::InterruptedOpenTool(_)) {
@@ -659,7 +861,7 @@ impl Session {
                 return Err(error);
             }
         }
-        self.schedule_locked(state, address)
+        self.start_ready(state, address, driver::Trigger::Delivery(receipt))
     }
 
     /// Return an agent's derived state without affecting execution or observations.
@@ -788,6 +990,22 @@ impl Session {
         self.inner.state.lock().unwrap().snapshots()
     }
 
+    // A page of status rows should never clone every Agent's outputs or configuration.
+    pub(crate) fn agent_page<T>(
+        &self,
+        after: &str,
+        limit: usize,
+        row: impl Fn(&AgentSnapshot) -> T,
+    ) -> (Vec<T>, Option<String>) {
+        page_after(
+            &self.inner.state.lock().unwrap().agents,
+            after,
+            "",
+            limit,
+            |agent| row(&agent.snapshot),
+        )
+    }
+
     /// Reconstruct retained agent snapshots without opening model or runtime resources.
     pub fn read_agents(events_path: &Path) -> Result<Vec<AgentSnapshot>> {
         Self::read_agents_with_cursor(events_path).map(|(agents, _)| agents)
@@ -867,6 +1085,8 @@ impl Session {
     }
 
     /// Reply once to the exact pending authorization and resume its bound action.
+    /// A retry only verifies and returns the receipt. After reopening, use
+    /// [`Self::advance`] to continue a decision committed before execution started.
     pub fn reply_permission(
         &self,
         command_id: &str,
@@ -878,14 +1098,6 @@ impl Session {
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(command_id, &digest)? {
-            if state
-                .agent(address)?
-                .permission_reply
-                .as_ref()
-                .is_some_and(|(pending, _)| pending == request_id)
-            {
-                self.schedule_locked(&mut state, address)?;
-            }
             return Ok(receipt);
         }
         let agent = state.agent(address)?;
@@ -918,98 +1130,6 @@ impl Session {
         )?;
         self.schedule_locked(&mut state, address)?;
         Ok(state.commands[command_id].1.clone())
-    }
-
-    /// Deliver a reply only to the matching still-pending question.
-    pub fn reply_question(
-        &self,
-        command_id: &str,
-        address: &str,
-        request_id: &str,
-        text: impl Into<String>,
-    ) -> Result<Receipt> {
-        let text = text.into();
-        if text.len() > self.inner.options.limits.max_input_bytes {
-            return Err(Error::InvalidArgument(
-                "question reply exceeds the configured input byte limit".into(),
-            ));
-        }
-        let digest = receipts::question_fingerprint(command_id, address, request_id, &text)?;
-        let mut state = self.inner.state.lock().unwrap();
-        ensure_open(&state)?;
-        if let Some(receipt) = state.retry(command_id, &digest)? {
-            self.activate_delivery(&mut state, address, &receipt, false)?;
-            return Ok(receipt);
-        }
-        let agent = state.agent(address)?;
-        if !matches!(
-            agent.snapshot.status,
-            AgentStatus::Running | AgentStatus::Waiting
-        ) || agent
-            .snapshot
-            .question
-            .as_ref()
-            .is_none_or(|question| question.id != request_id)
-        {
-            return Err(Error::QuestionRequestNotPending(request_id.into()));
-        }
-        // A single outstanding question reserves its own reply. Queued work
-        // cannot make the answer required to resume this assignment impossible.
-        let mut input = Input::new(command_id, address, text);
-        input.correlation = Some(request_id.into());
-        input.timing = InputTiming::NextTurn;
-        self.commit(
-            &mut state,
-            Record::QuestionReplied {
-                fingerprint: digest,
-                request_id: request_id.into(),
-                input,
-            },
-        )?;
-        self.schedule_locked(&mut state, address)?;
-        Ok(state.commands[command_id].1.clone())
-    }
-
-    pub(crate) fn request_question(
-        &self,
-        address: &str,
-        execution: u64,
-        turn: u64,
-        tool_call_id: &str,
-        text: &str,
-    ) -> Result<QuestionRequest> {
-        let mut state = self.inner.state.lock().unwrap();
-        let agent = self.executing_agent(&state, address, execution)?;
-        if text.is_empty() || text.len() > self.inner.options.limits.max_input_bytes {
-            return Err(Error::InvalidArgument(
-                "question must be nonempty and within the input byte limit".into(),
-            ));
-        }
-        if agent.snapshot.question.is_some() {
-            return Err(Error::InvalidArgument(format!(
-                "agent '{address}' already has a pending question"
-            )));
-        }
-        let request = QuestionRequest {
-            id: format!("question:{address}:{turn}:{tool_call_id}"),
-            agent: address.into(),
-            turn,
-            tool_call_id: tool_call_id.into(),
-            text: text.into(),
-        };
-        self.commit(
-            &mut state,
-            Record::QuestionRequested {
-                address: address.into(),
-                request: request.clone(),
-            },
-        )?;
-        Ok(request)
-    }
-
-    pub(crate) fn question_requested_in_turn(&self, address: &str, turn: u64) -> Result<bool> {
-        let state = self.inner.state.lock().unwrap();
-        Ok(state.agent(address)?.last_question_turn == Some(turn))
     }
 
     /// Await all cleanup and durable writes before releasing the session writer.
@@ -1068,10 +1188,10 @@ impl Session {
     ) -> std::result::Result<(), CloseFailure> {
         let workers = std::mem::take(&mut *self.inner.workers.lock().unwrap());
         for worker in workers.values() {
-            let _ = worker.cancel.send(true);
+            worker.stop(StopSource::SessionClosed);
         }
         for (id, _) in &closing_jobs {
-            jobs[id].cancel();
+            jobs[id].cancel(StopSource::SessionClosed);
         }
         let mut failure = None;
         for (_, worker) in workers {
@@ -1087,6 +1207,16 @@ impl Session {
                     )));
                 }
             }
+        }
+        // A cancelled client may still own a blocking publication. Closing stops
+        // new decisions and must let the outstanding one commit before the writer leaves.
+        let session = self.clone();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || drop(session.inner.memory.lock().unwrap())).await
+        {
+            failure.get_or_insert(Error::InvalidEventStream(format!(
+                "memory decision stopped: {error}"
+            )));
         }
         for (id, job) in jobs {
             match job.join.await {
@@ -1137,6 +1267,7 @@ impl Session {
             reviews.sort_unstable();
             (writer, reviews)
         };
+        self.inner.recent_context.lock().unwrap().take();
         if failure.is_none() {
             let output_failures = self.inner.foreground_output_failures.lock().unwrap();
             if let Some(error) = output_failures.values().next() {
@@ -1205,6 +1336,39 @@ impl Session {
     }
 
     fn commit(&self, state: &mut State, record: Record) -> Result<u64> {
+        let (id, wake) = self.append_record(state, record)?;
+        for recipient in wake {
+            if state.agent(&recipient)?.wake_on_result {
+                self.activate_background_result(state, &recipient, id)?;
+            }
+        }
+        Ok(id)
+    }
+
+    // A settlement may only activate a result it just delivered. A host that
+    // owns execution slots will recheck the queued receipt through wake_input.
+    fn activate_background_result(
+        &self,
+        state: &mut State,
+        address: &str,
+        event: u64,
+    ) -> Result<()> {
+        let options = &self.inner.options;
+        if options.background_activation == Activation::Wake
+            && !state.closing
+            && !state.closed
+            && let Some(receipt) = state
+                .agent(address)?
+                .pending_wake(state, Some(options), Some(event))
+                .cloned()
+        {
+            self.activate_delivery(state, &receipt, true)?;
+        }
+        Ok(())
+    }
+
+    // Opening a journal uses the same reducer without scheduling the recipients.
+    fn append_record(&self, state: &mut State, record: Record) -> Result<(u64, Vec<String>)> {
         self.ensure_journal_healthy()?;
         let mut guard = self.inner.writer.lock().unwrap();
         let writer = guard
@@ -1212,18 +1376,20 @@ impl Session {
             .ok_or_else(|| Error::InvalidArgument("session resources are closed".into()))?;
         let event = writer.append(record.payload()?)?;
         state.turns.observe(&event, Some(&record));
-        let wake = state.reduce_stored(&event, record).map_err(|error| {
-            let failure = self.remember_journal_failure(error);
-            writer.changed().notify_waiters();
-            failure
-        })?;
-        drop(guard);
-        if !state.closing && !state.closed {
-            for recipient in wake {
-                self.schedule_locked(state, &recipient)?;
-            }
-        }
-        Ok(event.id)
+        let wake = state
+            .reduce_stored(&event, record)
+            .and_then(|wake| {
+                if !state.memory_rewinds.is_empty() {
+                    state.restore_memory_views(self.events_path())?;
+                }
+                Ok(wake)
+            })
+            .map_err(|error| {
+                let failure = self.remember_journal_failure(error);
+                writer.changed().notify_waiters();
+                failure
+            })?;
+        Ok((event.id, wake))
     }
 }
 
@@ -1237,27 +1403,22 @@ fn ensure_open(state: &State) -> Result<()> {
 }
 
 fn load_state(events_path: &Path) -> Result<(State, u64)> {
-    replay_state(events_path, State::default())
-}
-
-fn replay_state(events_path: &Path, state: State) -> Result<(State, u64)> {
-    recovery::read_state(events_path, state)
+    recovery::read_state(events_path, State::default()).map(|(state, cursor, _)| (state, cursor))
 }
 
 fn reduce_event(
     state: &mut State,
     job_replay: &mut jobs::JobReplay,
-    event: StoredEvent,
+    event: &StoredEvent,
 ) -> Result<()> {
     if let crate::event::EventPayload::SessionCreated { default_model, .. } = &event.payload {
         state.default_model.clone_from(default_model);
     }
-    let record = Record::from_event(&event)?;
-    state.turns.observe(&event, record.as_ref());
+    let record = Record::from_event(event)?;
+    state.turns.observe(event, record.as_ref());
     if let Some(record) = record {
-        state.reduce_stored(&event, record)?;
+        state.reduce_stored(event, record)?;
     }
-    state.observe_script_dispatch(&event.payload);
-    job_replay.observe(state, &event)?;
-    usage::reduce_model_fact(state, &event.payload)
+    usage::reduce_execution_fact(state, event)?;
+    job_replay.observe(state, event)
 }

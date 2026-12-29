@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -7,12 +8,12 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::markup::render_literal;
 use crate::text::shorten;
-use crate::theme::{ACCENT, CardFrame, MUTED, SUCCESS, emphasis};
+use crate::theme::{CardFrame, MUTED, SURFACE_TEXT, emphasis};
 use crate::transcript::agent::AgentCards;
 use crate::transcript::tool::{Tool, tool_title};
 use crate::transcript::{Key, Record, Row, render_rows};
 
-use super::inspection::{INSPECTIONS, inspection_composition};
+use super::inspection::{inspection_composition, inspections};
 use super::{GROUP_DETAIL_ROWS, activity};
 
 pub(in crate::transcript) fn compact_file_rows(records: &[Record]) -> Vec<bool> {
@@ -188,7 +189,7 @@ impl GroupHeading {
         }
         let columns = frame.title_width();
         let marker = if open { "▾ " } else { "▸ " };
-        let status = " · ok";
+        let status = format!(" · {}", ui().tool_success());
         let mut title = Line::default();
         if columns > marker.width() {
             title.push_span(Span::styled(marker, Style::new().fg(MUTED)));
@@ -200,10 +201,10 @@ impl GroupHeading {
                 &summary.title,
                 room - usize::from(show_status) * status.width(),
             ),
-            emphasis(ACCENT),
+            emphasis(SURFACE_TEXT),
         ));
         if show_status {
-            title.push_span(Span::styled(status, Style::new().fg(SUCCESS)));
+            title.push_span(Span::styled(status, Style::new().fg(MUTED)));
         }
         let mut rows = vec![Row::plain(frame.title_line(title))];
         let composition = match (open, summary.preview.as_deref()) {
@@ -212,9 +213,6 @@ impl GroupHeading {
             (_, None) => &summary.composition,
         };
         let listing = if open { "" } else { &summary.listing };
-        if open || !composition.is_empty() || !listing.is_empty() {
-            rows.extend(Row::frame_padding(&frame));
-        }
         for detail in [composition, listing] {
             if !detail.is_empty() {
                 rows.extend(
@@ -229,7 +227,7 @@ impl GroupHeading {
             }
         }
         if !open {
-            rows.extend(Row::frame_end(&frame));
+            rows.push(Row::plain(Line::default()));
         }
         Self {
             agent_link: None,
@@ -356,7 +354,7 @@ pub(in crate::transcript) fn groups(records: &[Record]) -> Vec<GroupSpan> {
             }
             let script_batch = name == "run_js"
                 && first.tool().is_some_and(|tool| {
-                    INSPECTIONS
+                    inspections()
                         .iter()
                         .map(|(operation, _, _)| tool.inspection_count(operation))
                         .fold(0, u64::saturating_add)
@@ -387,7 +385,7 @@ fn group_summary(first: &str, records: &[Record]) -> GroupSummary {
         .filter_map(group_name)
         .any(|name| name != first || name == "run_js");
     let title = if mixed {
-        format!("Read-only activity · {count} calls")
+        ui().tool_read_only(count.to_string())
     } else {
         group_title(first, records)
     };
@@ -427,9 +425,9 @@ fn group_title(name: &str, records: &[Record]) -> String {
             .filter_map(|record| record.tool()?.read_path())
             .collect();
         if unique.len() == count {
-            format!("Read {count} files")
+            ui().tool_files(count.to_string())
         } else {
-            format!("Read file ×{count}")
+            ui().tool_read_times(count.to_string())
         }
     } else {
         format!("{} ×{count}", tool_title(name))

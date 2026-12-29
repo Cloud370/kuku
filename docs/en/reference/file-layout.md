@@ -9,6 +9,9 @@ $KUKU_HOME/
 ├── config.toml
 ├── credentials/
 ├── memory.md
+├── memory.json
+├── memory.lock
+├── memory.mode
 ├── packages/
 ├── agents/
 ├── skills/
@@ -28,11 +31,21 @@ kuku keys Sessions, project Memory, and policy by the canonical path of the work
 ```text
 $KUKU_HOME/p/code/my-app/
 ├── memory.md
+├── memory.json
+├── memory.lock
+├── memory.mode
+├── memory.mode.lock
 ├── permission-mode.json
 └── sessions/
 ```
 
+`memory.md` contains the editable notes. kuku keeps evidence and undo information in `memory.json` and coordinates writes with `memory.lock`. The optional `memory.mode` contains `auto`, `suggest` or `off`. A project setting takes precedence over the home setting. The project’s `memory.mode.lock` coordinates policy changes with Agent writes. An unreadable setting disables Agent writes. Treat metadata and Session logs as private because they can retain excerpts after a note is removed. [Manage Memory](../guides/manage-memory.md)
+
+The directory name `sessions` is reserved for Session data. In the stored workspace path, kuku adds one leading `~` to each component matching `sessions` without regard to ASCII case, even if it already has leading tildes. For example, `/code/sessions` maps to `p/code/~sessions`, and `/code/~sessions` maps to `p/code/~~sessions`. The workspace itself keeps its original name.
+
 ## Session layout
+
+Generated Session IDs start with the local date and time (`YYYYMMDD-HHmm`), followed by a hyphen and a random UUID without separators. Use the full ID when resuming a Session.
 
 ```text
 <data-dir>/p/<workspace>/sessions/<session-id>/
@@ -41,8 +54,11 @@ $KUKU_HOME/p/code/my-app/
 └── outputs/<output-id>.output
 ```
 
-- `events.jsonl` is the single source of truth; `events.jsonl.lock` holds the single-writer OS lock (the lock file may stay on disk after close).
-- `outputs/` holds bounded framed command captures, derived outputs, and named values. Naming and sharing metadata live in the journal.
+To restore a conversation, copy the committed `events.jsonl` into an empty Session directory. The journal contains Agent identities, inputs, admitted context, [Skill snapshots](skill-format.md#runtime-snapshotting), actions, pending decisions, receipts and Turn outcomes. You can recover these records without a separate catalog, cache or index.
+
+- `events.jsonl.lock` holds the single-writer OS lock. The lock file may remain after close.
+- `outputs/` stores command captures, downloads, derived outputs and named values in bounded frames. Copy this directory with the journal if you need the original bytes. The journal alone preserves names, sharing metadata and the results the model saw. Missing output bytes remain unavailable.
+- Workspace files and credentials remain outside the Session directory.
 - Agents use flat addresses inside the journal with no per-Agent subdirectories or hidden aliases.
 - Journals start as plain JSONL. On [eligible clean closes](../how-it-works/sessions.md#when-the-journal-compacts), kuku can seal older records into independent gzip frames with an inline checkpoint while continuing to append JSONL to the tail. `kuku events --file <path> --all --json` reads both layouts transparently. [Session events](events.md) · [Sessions](../how-it-works/sessions.md) · [SDK](sdk.md)
 
@@ -56,7 +72,7 @@ Do not delete `.intent` files while SDK resources may be opening — subsequent 
 
 Conventional locations:
 
-- User: `~/.kuku/agents/`, `~/.kuku/skills/`, `~/.kuku/packages/`
+- User: `<data-dir>/agents/`, `<data-dir>/skills/`, `<data-dir>/packages/`
 - Project: `<workspace>/.kuku/agents/`, `<workspace>/.kuku/skills/`, `<workspace>/.kuku/packages/`
 
-With `auto_discover = true`, kuku also scans other user and project dot-directories for `skills/`, `agents/`, and `agent/` (such as `.claude/skills`, `.claude/agents`, and `.opencode/agent`).
+The data directory defaults to `~/.kuku/`. Select a different one with `KUKU_HOME` or `--data-dir`. See [discovery](config.md#discovery) for other tools' directories and name conflicts.

@@ -6,19 +6,27 @@ use crate::AgentConfig;
 use crate::config::{Config, ModelInfo};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 
+use super::common::{optional_positive_usize, page_footer};
+
 const MAX_TEXT_BYTES: usize = 24 * 1024;
 const MAX_STRUCTURED_ROWS_BYTES: usize = 128 * 1024;
 const MAX_DEFAULT_BYTES: usize = 4096;
 const MAX_PURPOSE_BYTES: usize = 240;
-const OMISSION_FOOTER_BYTES: usize = 180;
+const OMISSION_FOOTER_BYTES: usize = 256;
 
 pub(crate) fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "list_models".into(),
         description: "List the currently configured model routes and their capabilities. Use this to resolve an uncertain model name or verify a configuration change. Does not contact providers.".into(),
-        input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "offset": { "type": "integer", "minimum": 0, "description": "Routes to skip (default 0). Pass next_offset to continue." },
+                "limit": { "type": "integer", "minimum": 1, "description": "Max routes to return (default: as many as fit)" }
+            },
+            "additionalProperties": false
+        }),
         read_only: true,
-        max_result_chars: MAX_TEXT_BYTES,
         risk: "read".into(),
     }
 }
@@ -29,12 +37,31 @@ pub(crate) fn list_models(
     builtin_adapter: bool,
     max_output_tokens: Option<u32>,
 ) -> ToolResultEnvelope {
-    if args.as_object().is_none_or(|args| !args.is_empty()) {
+    if args.as_object().is_none_or(|args| {
+        args.keys()
+            .any(|key| !matches!(key.as_str(), "offset" | "limit"))
+    }) {
         return ToolResultEnvelope::error(
             "invalid model list arguments",
-            "list_models takes no arguments",
+            "list_models accepts only offset and limit",
         );
     }
+    let offset = match args.get("offset") {
+        None => 0,
+        Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(offset) => offset,
+            None => {
+                return ToolResultEnvelope::error(
+                    "invalid offset",
+                    "offset must be a non-negative integer",
+                );
+            }
+        },
+    };
+    let limit = match optional_positive_usize(args, "limit") {
+        Ok(limit) => limit.unwrap_or(usize::MAX),
+        Err(error) => return error,
+    };
     let default = config.default_model();
     let default_omitted = default.connection.len().saturating_add(default.model.len())
         > MAX_DEFAULT_BYTES
@@ -51,17 +78,19 @@ pub(crate) fn list_models(
     text.push_str("Connection | Model | Thinking | Tier | Declared input → output | Image input on this route | Requested output | Purpose\n");
     let mut rows = Vec::new();
     let mut structured_bytes = 0;
-    let mut omitted = 0;
+    let total = config.models.len();
     let mut shortened = 0;
-    for info in config.model_infos() {
+    for info in config.model_infos_from(offset).take(limit) {
+        if info.connection.len().saturating_add(info.model.len()) > MAX_TEXT_BYTES {
+            break;
+        }
         let (line, row, purpose_truncated) =
             render_route(info, config, builtin_adapter, max_output_tokens);
         let row_bytes = row.to_string().len() + 1;
         if line.len() + text.len() + 1 + OMISSION_FOOTER_BYTES > MAX_TEXT_BYTES
             || row_bytes + structured_bytes > MAX_STRUCTURED_ROWS_BYTES
         {
-            omitted += 1;
-            continue;
+            break;
         }
         structured_bytes += row_bytes;
         text.push_str(&line);
@@ -69,23 +98,40 @@ pub(crate) fn list_models(
         rows.push(row);
         shortened += usize::from(purpose_truncated);
     }
-    if rows.is_empty() && omitted == 0 {
+    let omitted = total.saturating_sub(offset).saturating_sub(rows.len());
+    // Only skip a route once it has failed to fit on an otherwise empty page.
+    let oversized = rows.is_empty() && offset < total;
+    let next = offset + rows.len() + usize::from(oversized);
+    let has_more = next < total;
+    if total == 0 {
         text.push_str("No models are configured.\n");
-    }
-    if omitted > 0 {
-        let _ = writeln!(
-            text,
-            "{omitted} routes omitted to fit this result. See kuku config models for all configured pairs."
-        );
+    } else if offset >= total {
+        text.push_str("No routes at this offset.\n");
+    } else if oversized {
+        text.push_str("One route was too large to display. See kuku config models for all configured pairs.\n");
     }
     if default_omitted || shortened > 0 {
         text.push_str("Some metadata was shortened to fit this result.\n");
     }
-    let summary = format!("{} configured models", rows.len() + omitted);
+    if has_more {
+        page_footer(
+            &mut text,
+            format_args!(
+                "{} routes omitted from this page. Use offset={next} to continue.",
+                total - next
+            ),
+        );
+    } else if offset < total && (offset > 0 || rows.len() == limit) {
+        page_footer(&mut text, "End of model list.");
+    }
+    let summary = format!("{total} configured models");
     let structured = json!({
         "kind": "model_catalog",
         "default_model": (!default_omitted).then_some(default),
         "models": rows,
+        "offset": offset,
+        "has_more": has_more,
+        "next_offset": has_more.then_some(next),
         "omitted_routes": omitted,
         "default_omitted": default_omitted,
     });

@@ -1,9 +1,10 @@
+use crate::i18n::ui;
 use std::ops::Range;
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
-use kuku_client::{Action, AgentConfig, Error, Target, Timing};
+use kuku_client::{Action, AgentConfig, Error, Timing};
 use ratatui::buffer::Buffer;
 
 use crate::app::{Address, App, Modal, PendingItem, PendingStage};
@@ -13,14 +14,17 @@ use crate::keys::{AgentDirection, Shortcut};
 use crate::menu::{Choice, ChoiceKind, Picker, PickerKind, Prompt, PromptKind};
 use crate::text::{TAB, shorten, single_line};
 
+mod background;
 mod commands;
 mod contextual;
 mod inline;
 mod input;
 mod inspect;
+pub(crate) mod memory;
 mod messages;
 mod picker;
 mod pointer;
+mod questions;
 mod rewind;
 mod rewound;
 mod thinking;
@@ -28,21 +32,80 @@ mod thinking;
 const MOUSE_SCROLL_LINES: isize = 3;
 
 impl App {
+    pub(crate) fn guard_agent_enter(&mut self) {
+        self.wait_for_enter_release = true;
+        self.agent_enter_guard = true;
+    }
+
+    pub(crate) fn clear_agent_enter_guard(&mut self) {
+        if std::mem::take(&mut self.agent_enter_guard) {
+            self.wait_for_enter_release = false;
+        }
+    }
+
     pub(crate) fn event(&mut self, event: Event, screen: &Buffer) {
+        self.locale()
+            .using(|| self.handle_event(event, screen, crate::open_browser));
+    }
+    pub(crate) fn handle_event(
+        &mut self,
+        event: Event,
+        screen: &Buffer,
+        open_link: fn(&str) -> std::io::Result<()>,
+    ) {
         if let Event::Key(key) = &event
             && key.kind == KeyEventKind::Release
         {
             if key.code == KeyCode::Enter {
                 self.wait_for_enter_release = false;
+                self.agent_enter_guard = false;
             }
             return;
         }
-        if self.model_editor.is_some() {
-            self.model_editor_input(event);
+        // Plain terminals report held Enter as successive presses. An Agent
+        // selection can expose a request before the composer sees the key.
+        // Only guard physical input here, never a button's synthetic Enter.
+        if self.agent_enter_guard {
+            match &event {
+                Event::Key(key)
+                    if Shortcut::ENTER.matches(*key) || Shortcut::NEXT_TURN.matches(*key) =>
+                {
+                    if self.modal.is_some() || !self.composer_focused() {
+                        return;
+                    }
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if self.modal.is_none() && Shortcut::TAB.matches(*key) && self.guarded_draft() {
+                        // Let the composer consume its advertised Tab before sending.
+                        self.agent_enter_guard = false;
+                    } else {
+                        self.clear_agent_enter_guard();
+                    }
+                }
+                Event::Paste(_) => self.clear_agent_enter_guard(),
+                _ => {}
+            }
+        }
+        if matches!(self.modal, Some(Modal::Language(_))) {
+            self.language_event(event);
+            return;
+        }
+        if self.model_editor.is_some() && !self.showing_link() {
+            self.model_editor_input(event, open_link);
             return;
         }
         if self.credential_repair.is_some() {
             self.credential_repair_input(event);
+            return;
+        }
+        if self.workspace_event(&event) {
+            // A drag or release consumed by the sidebar ends a press in the conversation.
+            self.text_selection.cancel_drag();
+            self.modal_selection.cancel_drag();
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Jobs)) && !matches!(event, Event::Key(_)) {
+            self.jobs_event(&event);
             return;
         }
         if self.modal.is_none()
@@ -77,20 +140,25 @@ impl App {
         match event {
             Event::Key(key) => self.key(key),
             Event::Paste(text) => self.paste_transfer(text),
-            Event::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollUp,
-                ..
-            }) => self.wheel(-MOUSE_SCROLL_LINES),
-            Event::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                ..
-            }) => self.wheel(MOUSE_SCROLL_LINES),
-            Event::Mouse(mouse) => self.pointer(mouse, screen),
-            Event::FocusLost => {
+            Event::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ) =>
+            {
+                self.wheel(mouse)
+            }
+            Event::Mouse(mouse) => self.pointer(mouse, screen, open_link),
+            Event::FocusLost | Event::Resize(_, _) => {
                 self.text_selection.cancel_drag();
                 self.modal_selection.cancel_drag();
+                if matches!(event, Event::Resize(..)) {
+                    // The previous frame's option positions are no longer reliable.
+                    self.request_hit = None;
+                    self.modal_selection.approval_hit = None;
+                }
             }
-            Event::Resize(_, _) | Event::FocusGained => {}
+            Event::FocusGained => {}
         }
         self.clear_model_default_if_closed();
     }
@@ -115,34 +183,32 @@ impl App {
         }
     }
 
-    fn restore_question_composer(&mut self, target: &Target) {
-        let address = Address::new(target.session_id.clone(), target.agent.clone());
-        if let Some(pane) = self.panes.get_mut(&address) {
-            pane.keyboard_focus = crate::app::KeyboardFocus::Composer;
-            pane.focused_request = None;
-        }
-    }
-    fn save_question_draft(&mut self, target: &Target, request_id: &str, editor: Editor) {
-        let address = Address::new(target.session_id.clone(), target.agent.clone());
-        if let Some(pane) = self.panes.get_mut(&address) {
-            pane.question_drafts.insert(request_id.to_owned(), editor);
-            pane.keyboard_focus = crate::app::KeyboardFocus::Composer;
-            pane.focused_request = None;
-        }
-    }
-    fn wheel(&mut self, amount: isize) {
+    fn wheel(&mut self, mouse: MouseEvent) {
+        let amount = if mouse.kind == MouseEventKind::ScrollUp {
+            -MOUSE_SCROLL_LINES
+        } else {
+            MOUSE_SCROLL_LINES
+        };
         if self.modal.is_some() {
             self.modal_selection.cancel_drag();
         } else {
             self.text_selection.cancel_drag();
+            if self.pane().focused_permission_id().is_some()
+                && self.request_area.contains((mouse.column, mouse.row).into())
+            {
+                self.scroll_permission(amount);
+                return;
+            }
         }
         if self.move_rewind_selection(amount) {
             return;
         }
         match &mut self.modal {
+            Some(Modal::Help(guide)) => guide.scroll(amount),
+            Some(Modal::Approvals(editor)) => editor.scroll(amount),
             Some(
-                Modal::Help
-                | Modal::Approvals(_)
+                Modal::Jobs
+                | Modal::Language(_)
                 | Modal::ExitConfirmation
                 | Modal::SendRouteConfirmation(_),
             ) => {}
@@ -166,6 +232,7 @@ impl App {
                 prompt.instructions_top = prompt.instructions_top.saturating_add_signed(amount)
             }
             Some(Modal::StatusLineEditor(editor)) => editor.move_selection(amount),
+            Some(Modal::Memory(panel)) => panel.scroll(amount),
             Some(Modal::Notifications(editor)) => editor.move_selection(amount),
             Some(Modal::Permissions(editor)) => editor.move_selection(amount),
             None => self.scroll(amount),
@@ -173,7 +240,7 @@ impl App {
     }
 
     fn composer_key(&mut self, key: KeyEvent) {
-        if Shortcut::ACTIONS.matches(key) || Shortcut::ACTIONS_ALIAS.matches(key) {
+        if Shortcut::ACTIONS.matches(key) {
             self.show_shortcut_help();
             return;
         }
@@ -215,7 +282,7 @@ impl App {
         let editing = self.composer_focused();
         if editing && self.wait_for_enter_release {
             if Shortcut::ENTER.matches(key) || Shortcut::NEXT_TURN.matches(key) {
-                self.confirmation("Tab then Enter to send");
+                self.confirmation(ui().hint_arm());
                 return;
             }
             if Shortcut::TAB.matches(key) {
@@ -243,7 +310,6 @@ impl App {
                     self.exit();
                 }
             }
-            key if Shortcut::REPLY.matches(key) => self.focus_request(),
             key if editing && Shortcut::NEXT_TURN.matches(key) => {
                 self.submit_composer(Timing::NextTurn)
             }
@@ -265,9 +331,9 @@ impl App {
             key if Shortcut::DETAILS.matches(key) => {
                 let expanded = self.pane_mut().transcript.toggle_details();
                 self.confirmation(if expanded {
-                    "Details expanded"
+                    ui().actions_expanded()
                 } else {
-                    "Details collapsed"
+                    ui().actions_collapsed()
                 });
             }
             key if key.code == KeyCode::Char('@')
@@ -323,6 +389,10 @@ impl App {
             prompt.instructions_top = prompt.instructions_top.saturating_add_signed(amount);
             return;
         }
+        if matches!(prompt.kind, PromptKind::Question { .. }) {
+            self.question_key(key);
+            return;
+        }
         if matches!(prompt.kind, PromptKind::HistoryJump(_)) {
             if Shortcut::ENTER.matches(key)
                 && key.kind == KeyEventKind::Press
@@ -352,6 +422,10 @@ impl App {
             return;
         }
         if Shortcut::ENTER.matches(key) {
+            if matches!(prompt.kind, PromptKind::AgentTitle { .. }) {
+                self.submit_agent_title();
+                return;
+            }
             let empty = if matches!(prompt.kind, PromptKind::SavePaste) {
                 prompt.editor.text().is_empty()
             } else {
@@ -399,35 +473,8 @@ impl App {
             let content = prompt.editor.text();
             match prompt.kind {
                 PromptKind::Agent => self.begin_agent_setup(content.trim().to_owned()),
-                PromptKind::Question { request_id, target } => {
-                    if self.selection().target == target && self.pane().request_state_unconfirmed()
-                    {
-                        self.save_question_draft(&target, &request_id, prompt.editor);
-                        self.problem("Request state is unconfirmed · answer draft kept · Ctrl+R to reconnect");
-                    } else if self.selection().target != target
-                        || !self
-                            .pane()
-                            .question()
-                            .is_some_and(|request| request.id == request_id)
-                    {
-                        self.save_question_draft(&target, &request_id, prompt.editor);
-                        self.problem("This question is no longer waiting for this Agent");
-                    } else if self.request_reply_pending(&self.active, &request_id) {
-                        self.save_question_draft(&target, &request_id, prompt.editor);
-                        self.problem("A reply to this question is already pending · draft kept");
-                    } else if !self.require_service() {
-                        self.save_question_draft(&target, &request_id, prompt.editor);
-                    } else {
-                        self.restore_question_composer(&target);
-                        self.issue(
-                            self.active.clone(),
-                            Action::ReplyQuestion {
-                                request_id,
-                                text: content.to_owned(),
-                            },
-                        );
-                    }
-                }
+                PromptKind::AgentTitle { .. } => unreachable!("agent title handled above"),
+                PromptKind::Question { .. } => unreachable!("questions handled inline"),
                 PromptKind::SavePaste => self.name_paste(content.to_owned()),
                 PromptKind::SaveValue { .. } => unreachable!("saved value handled above"),
                 PromptKind::QueuedInput { .. } => unreachable!("queued input edited above"),
@@ -472,7 +519,7 @@ impl App {
     }
 
     fn show_shortcut_help(&mut self) {
-        self.modal = Some(Modal::Help);
+        self.modal = Some(Modal::Help(Default::default()));
     }
 
     pub(crate) fn search(&mut self, first: bool) {
@@ -487,24 +534,33 @@ impl App {
         let Some(Modal::Picker(picker)) = &mut self.modal else {
             return;
         };
-        let query = picker.query.text().trim().to_owned();
+        let query = picker.query.text().trim();
         let request = match &picker.kind {
-            PickerKind::Commands if available => {
-                Search::Skills(crate::menu::CommandInput::query(&query).text().to_owned())
+            PickerKind::Commands | PickerKind::Paths(_) | PickerKind::Sessions if !available => {
+                // These results belong to one remote query. Retire its ticket
+                // even when the replacement query cannot be sent.
+                if picker.loading {
+                    self.effects.push(Job::ClosePicker);
+                }
+                picker.reset_search();
+                if picker.kind != PickerKind::Commands {
+                    picker.problem = Some(ui().actions_offline().into());
+                }
+                return;
             }
-            PickerKind::Paths(_) if available => Search::Paths(query),
-            PickerKind::Sessions if available => Search::Sessions(query),
+            PickerKind::Commands => Search::Skills(
+                crate::menu::CommandInput::query(query)
+                    .skill_query()
+                    .to_owned(),
+            ),
+            PickerKind::Paths(_) => Search::Paths(query.to_owned()),
+            PickerKind::Sessions => Search::Sessions(query.to_owned()),
             PickerKind::Models if available && first => Search::Models(current),
             PickerKind::Server if first => Search::Server,
             _ => {
                 picker.clamp_selection();
-                if !available
-                    && matches!(
-                        picker.kind,
-                        PickerKind::Sessions | PickerKind::Paths(_) | PickerKind::Models
-                    )
-                {
-                    picker.problem = Some("Service unavailable · Ctrl+R to reconnect".into());
+                if !available && picker.kind == PickerKind::Models {
+                    picker.problem = Some(ui().actions_offline().into());
                 }
                 return;
             }
@@ -551,6 +607,13 @@ impl App {
         }
         if let ChoiceKind::Command(command) = choice {
             self.run_picker_command(command);
+            return;
+        }
+        if matches!(
+            choice,
+            ChoiceKind::Remove(_) | ChoiceKind::CancelRemoval | ChoiceKind::ConfirmRemoval
+        ) {
+            self.choose_removal(choice, ticket);
             return;
         }
         if let ChoiceKind::Thinking(effort) = choice {
@@ -604,20 +667,22 @@ impl App {
             ChoiceKind::Session { id, title, exists } => {
                 self.select(Address::main(id), exists, title)
             }
-            ChoiceKind::Agent { target } => self.select_agent(target),
+            ChoiceKind::Agent { target, .. } => self.select_agent(target),
+            ChoiceKind::RenameAgent => self.rename_agent(),
             ChoiceKind::CreateAgent => self.prompt(
                 PromptKind::Agent,
-                "New agent",
-                "Choose the address used to send to this agent",
+                ui().actions_new(),
+                ui().actions_address(),
             ),
             ChoiceKind::AgentSetup(_) => unreachable!("agent setup retains its picker state"),
             ChoiceKind::ModelRoute { model, .. } => self.use_model_route(&model),
-            ChoiceKind::EditModel(intent) => self.open_model_editor(intent),
+            ChoiceKind::Remove(_) | ChoiceKind::CancelRemoval | ChoiceKind::ConfirmRemoval => {
+                unreachable!()
+            }
             ChoiceKind::Close => {}
-            ChoiceKind::SetCurrentModelAsDefault => self.prepare_model_default(None),
             ChoiceKind::ConfirmModelDefault => self.confirm_model_default(ticket),
             ChoiceKind::CancelModelDefault => self.cancel_model_default(ticket),
-            ChoiceKind::Speed(_) => unreachable!("Service tier choices use the main Agent"),
+            ChoiceKind::Speed(_) => unreachable!("service tiers apply to the main Agent"),
             ChoiceKind::Thinking(_) => unreachable!("thinking uses the checked model route"),
             ChoiceKind::OpenHistoryBranches => unreachable!("branch picker opened above"),
             ChoiceKind::HistoryJumpReview(_) => unreachable!("history destination reviewed above"),
@@ -645,20 +710,9 @@ impl App {
             ChoiceKind::PendingOpen { target, exists } => self.pending_open(target, exists),
             ChoiceKind::RestoreRejected(id) => self.restore_rejected(&id),
             ChoiceKind::Reconnect => self.reconnect(),
+            ChoiceKind::CopyLink(url) => self.copy_text(url),
             ChoiceKind::Detail { key, message } => self.toggle_detail_choice(key, message),
             ChoiceKind::Tool(tool) => self.show_output(tool),
-            ChoiceKind::BackgroundJob(job) => {
-                if job.status == kuku_client::JobStatus::Interrupted
-                    || (job.tool == "run_js" && job.finished_at.is_some() && job.result.is_none())
-                {
-                    self.inspect_background_job(job.id);
-                } else {
-                    self.open_background_job(*job);
-                }
-            }
-            ChoiceKind::CancelBackground(id) => self.cancel_background_job(id),
-            ChoiceKind::ReviewJobCleanup(id) => self.confirm_job_cleanup_review(id),
-            ChoiceKind::AcceptJobCleanup(id) => self.accept_job_cleanup_review(id),
             ChoiceKind::Value(value) => self.open_value(value),
             ChoiceKind::AttachValue(value) => self.attach_value(value),
             ChoiceKind::ReadValue(value) => self.read_value(value),
@@ -684,33 +738,6 @@ impl App {
         let picker = self.picker(PickerKind::Paths(range), Vec::new());
         picker.query.set_text(query);
         self.search(true);
-    }
-
-    fn answer_question(&mut self) {
-        let Some(request) = self.pane().question() else {
-            self.problem("No request is waiting for this Agent");
-            return;
-        };
-        let request_id = request.id.clone();
-        if self.request_reply_pending(&self.active, &request_id) {
-            self.problem("A reply to this question is already pending");
-            return;
-        }
-        let target = self.selection().target;
-        let title = format!("Question · {}", request.agent);
-        let instructions = request.text.clone();
-        let editor = self
-            .pane_mut()
-            .question_drafts
-            .remove(&request_id)
-            .unwrap_or_default();
-        self.modal = Some(Modal::Prompt(Box::new(Prompt {
-            kind: PromptKind::Question { request_id, target },
-            title,
-            instructions,
-            instructions_top: 0,
-            editor,
-        })));
     }
 
     pub(crate) fn route_config(&self) -> AgentConfig {
@@ -748,7 +775,7 @@ impl App {
             Err(error) => {
                 self.pane_mut().pending_reply_copy = None;
                 self.pane_mut().pending_selected_reply_copy = None;
-                self.problem(format!("Copy reply · {error}"));
+                self.problem(ui().actions_copy_failed(error.to_string()));
             }
         }
     }
@@ -761,8 +788,8 @@ impl App {
 
     fn open_server(&mut self) {
         let actions = vec![Choice::new(
-            "Reconnect",
-            "Check the kuku service connection again",
+            ui().shell_reconnect(),
+            ui().actions_recheck(),
             ChoiceKind::Reconnect,
         )];
         let status = self.connection_problem.clone().unwrap_or_default();
@@ -772,10 +799,10 @@ impl App {
 
     fn open_restart(&mut self) {
         if self.remote {
-            self.problem("Restart the kuku service from its host.");
+            self.problem(ui().actions_host());
         } else if !self.restarting && !self.connecting {
             let picker = self.picker(PickerKind::Restart, Vec::new());
-            picker.header = "Checking the managed local kuku service…".into();
+            picker.header = ui().actions_checking().into();
             picker.loading = true;
             let ticket = picker.ticket.id;
             self.effects.push(Job::PrepareRestart(ticket));
@@ -785,7 +812,7 @@ impl App {
     fn confirm_restart(&mut self, identity: kuku_client::local::ServiceIdentity) {
         if !self.restarting && !self.connecting && !self.remote {
             self.restarting = true;
-            self.message("Checking whether the kuku service can restart…");
+            self.message(ui().actions_can_restart());
             self.effects.push(Job::Restart(Box::new(identity)));
         }
     }
@@ -836,25 +863,25 @@ impl App {
             PendingStage::Missing => {
                 if matches!(item.command.action, Action::ReplaceQueued { .. }) {
                     choices.push(Choice::new(
-                        "Copy saved edit to draft",
-                        "Keep your draft and the saved replacement",
+                        ui().actions_copy_edit(),
+                        ui().actions_keep_edit(),
                         ChoiceKind::RestoreRejected(id.clone()),
                     ));
                 }
                 choices.push(Choice::new(
-                    "Retry exact command",
-                    "Reuse its saved intent and command ID",
+                    ui().actions_retry(),
+                    ui().actions_retry_id(),
                     ChoiceKind::PendingRetry(id.clone()),
                 ));
                 choices.push(Choice::new(
-                    "Discard saved command",
-                    "Remove this pending record",
+                    ui().actions_discard(),
+                    ui().actions_remove(),
                     ChoiceKind::PendingDiscard(id),
                 ));
             }
             PendingStage::Unknown(_) => choices.push(Choice::new(
-                "Check server receipt",
-                "Query the server for this command",
+                ui().actions_receipt(),
+                ui().actions_lookup(),
                 ChoiceKind::PendingCheck(id),
             )),
             PendingStage::Rejected(_) => {
@@ -863,14 +890,14 @@ impl App {
                     Action::Send { .. } | Action::ReplaceQueued { .. }
                 ) {
                     choices.push(Choice::new(
-                        "Append rejected input to draft",
-                        "Keep any text already in the draft",
+                        ui().actions_append(),
+                        ui().actions_keep_draft(),
                         ChoiceKind::RestoreRejected(id.clone()),
                     ));
                 }
                 choices.push(Choice::new(
-                    "Dismiss",
-                    "Close this rejected command",
+                    ui().actions_dismiss(),
+                    ui().actions_dismiss_command(),
                     ChoiceKind::PendingDiscard(id),
                 ));
             }
@@ -880,8 +907,8 @@ impl App {
             | PendingStage::Discarding => {}
         }
         choices.push(Choice::new(
-            "Open recipient",
-            "Review this target in the terminal",
+            ui().actions_recipient(),
+            ui().actions_review_recipient(),
             ChoiceKind::PendingOpen {
                 target: item.command.target.clone(),
                 exists,
@@ -903,8 +930,8 @@ impl App {
             .map(|(address, pane)| {
                 let title = shorten(&single_line(pane.draft.text()), 92);
                 Choice::new(
-                    format!("Draft · {title}"),
-                    "Unsent in this window",
+                    ui().actions_draft_title(title.to_string()),
+                    ui().actions_unsent(),
                     ChoiceKind::Session {
                         id: address.session.clone(),
                         title,
@@ -920,32 +947,39 @@ fn pending_label(item: &PendingItem) -> String {
     match &item.command.action {
         Action::Send { text, timing, .. } => {
             let action = if timing == &Timing::NextTurn {
-                "Next Turn"
+                ui().actions_next_turn()
             } else {
-                "Input"
+                ui().setup_input()
             };
             format!("{action} · {}", shorten(&single_line(text), 110))
         }
         Action::ReplaceQueued { text, .. } => {
-            format!("Queued edit · {}", shorten(&single_line(text), 110))
+            ui().actions_edit_title(shorten(&single_line(text), 110))
         }
         Action::RewindMessage { text, .. } => text.as_deref().map_or_else(
-            || "Rewind conversation".to_owned(),
-            |text| format!("Rewind · {}", shorten(&single_line(text), 110)),
+            || ui().actions_rewind().to_owned(),
+            |text| ui().actions_rewind_title(shorten(&single_line(text), 110)),
         ),
-        Action::CreateAgent { .. } => "Create Agent".to_owned(),
-        Action::Configure { .. } => "Change settings".to_owned(),
-        Action::SetContextLimit { .. } => "Change context input limit".to_owned(),
-        Action::ReplyQuestion { .. } => "Answer question".to_owned(),
-        Action::ReplyPermission { .. } => "Respond to authorization".to_owned(),
-        Action::Withdraw { .. } => "Remove input from queue".to_owned(),
-        Action::Compact => "Compact context".to_owned(),
-        Action::RestoreContext => "Restore context".to_owned(),
-        Action::HistoryJump { .. } => "Switch conversation branch".to_owned(),
-        Action::Advance => "Continue Agent".to_owned(),
-        Action::ReviewJobCleanup { job_id } => format!("Review {job_id} cleanup"),
-        Action::Cancel { .. } => "Stop execution".to_owned(),
-        Action::Interrupt { .. } => "Interrupt execution · continue queue".to_owned(),
+        Action::CreateAgent { title, .. } => title.as_deref().map_or_else(
+            || ui().app_create().to_owned(),
+            |title| format!("{} · {}", ui().app_create(), single_line(title)),
+        ),
+        Action::RenameAgent { title } => {
+            format!("{} · {}", ui().app_agent_rename(), single_line(title))
+        }
+        Action::Configure { .. } => ui().actions_settings().to_owned(),
+        Action::SetContextLimit { .. } => ui().actions_limit().to_owned(),
+        Action::ReplyQuestion { .. } => ui().actions_answer().to_owned(),
+        Action::ReplyPermission { .. } => ui().actions_approve().to_owned(),
+        Action::Withdraw { .. } => ui().actions_unqueue().to_owned(),
+        Action::Memory { action } => memory::action_label(action).to_owned(),
+        Action::Compact => ui().actions_compact().to_owned(),
+        Action::RestoreContext => ui().actions_restore().to_owned(),
+        Action::HistoryJump { .. } => ui().actions_switch().to_owned(),
+        Action::Advance => ui().actions_continue().to_owned(),
+        Action::ReviewJobCleanup { job_id } => ui().actions_cleanup(job_id.to_string()),
+        Action::Cancel { .. } => ui().actions_stop().to_owned(),
+        Action::Interrupt { .. } => ui().actions_interrupt().to_owned(),
     }
 }
 
@@ -962,7 +996,7 @@ fn is_text(key: KeyEvent) -> bool {
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
 }
 
-fn edit(editor: &mut Editor, key: KeyEvent, width: usize, multiline: bool) -> bool {
+pub(crate) fn edit(editor: &mut Editor, key: KeyEvent, width: usize, multiline: bool) -> bool {
     if Shortcut::CLEAR.matches(key) {
         return !editor.take_text().is_empty();
     }

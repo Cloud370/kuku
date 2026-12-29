@@ -232,7 +232,7 @@ fn completed_job_opens_retained_output_from_its_message() {
 fn tool_actions_expand_the_selected_call_and_open_saved_or_complete_inline_output() {
     let mut app = connected_app();
     for event in [
-        json!({"id":71,"agent":"main","turn":3,"type":"tool_call","tool":"run_command","tool_call_id":"exact-call","args":{"command":"echo selected","brief":"selected command"}}),
+        json!({"id":71,"agent":"main","turn":3,"type":"tool_call","tool":"run_command","tool_call_id":"exact-call","args":{"program":"echo","args":["selected"],"title":"selected command"}}),
         json!({"id":72,"agent":"main","turn":3,"type":"tool_result","tool":"run_command","tool_call_id":"exact-call","status":"ok","summary":"selected command complete","model_content":"short preview","output_id":"saved-exact-output"}),
         json!({"id":73,"agent":"main","turn":4,"type":"tool_call","tool":"read_file","tool_call_id":"pending-call","args":{"path":"pending.txt"}}),
         json!({"id":74,"agent":"main","turn":5,"type":"tool_call","tool":"read_file","tool_call_id":"inline-result","args":{"path":"inline.txt"}}),
@@ -254,7 +254,7 @@ fn tool_actions_expand_the_selected_call_and_open_saved_or_complete_inline_outpu
             && picker.visible_choices().iter().any(|choice| choice.label == "Full output")
             && !picker.visible_choices().iter().any(|choice| choice.label == "Source")));
     choose_message_action(&mut app, MessageAction::Expand);
-    assert!(transcript_text(&mut app).contains("echo selected"));
+    assert!(transcript_text(&mut app).contains(r#"echo ["selected"]"#));
 
     open_message_actions(&mut app, id);
     choose_message_action(&mut app, MessageAction::FullOutput);
@@ -481,6 +481,7 @@ fn remediation_copy_is_not_offered_for_thinking_only_or_empty_tool_entries() {
     app.effects.clear();
     app.execute_message_action(
         SelectedMessage {
+            kind: crate::transcript::MessageKind::Tool,
             selection: app.selection(),
             id: MessageId::Tool {
                 turn: Some(7),
@@ -501,7 +502,7 @@ fn remediation_copy_is_not_offered_for_thinking_only_or_empty_tool_entries() {
 fn escape_from_expand_action_returns_to_the_selected_message() {
     let mut app = connected_app();
     for event in [
-        json!({"id":71,"agent":"main","turn":3,"type":"tool_call","tool":"run_command","tool_call_id":"exact-call","args":{"command":"echo selected","brief":"selected command"}}),
+        json!({"id":71,"agent":"main","turn":3,"type":"tool_call","tool":"run_command","tool_call_id":"exact-call","args":{"program":"echo","args":["selected"],"title":"selected command"}}),
         json!({"id":72,"agent":"main","turn":3,"type":"tool_result","tool":"run_command","tool_call_id":"exact-call","status":"ok","summary":"selected command complete","model_content":"short preview","output_id":"saved-exact-output"}),
     ] {
         app.pane_mut()
@@ -641,7 +642,11 @@ fn mouse_opens_messages_selects_entry_and_runs_action_without_losing_draft() {
     click_screen(
         &mut app,
         &screen,
-        screen_position(&screen, "mouse-target user entry"),
+        super::tests::screen_position_from(
+            &screen,
+            "mouse-target user entry",
+            screen_position(&screen, "Active messages").1,
+        ),
     );
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
         if matches!(picker.kind, PickerKind::MessageActions)

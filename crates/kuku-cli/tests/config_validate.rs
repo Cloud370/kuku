@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use httpmock::{Method, MockServer};
+use kuku::config::{SubscriptionAccount, SubscriptionChannel};
 use serde_json::{Value, json};
 
 const FIXTURE_CONFIG: &str = r#"
@@ -25,6 +26,89 @@ fn config(home: &Path, arguments: &[&str]) -> Output {
         .args(arguments)
         .output()
         .unwrap()
+}
+
+#[test]
+fn discovery_uses_the_selected_home_and_keeps_compatible_neighbors() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let data = root.path().join("selected");
+    let workspace = root.path().join("workspace");
+    let config = root.path().join("config.toml");
+    let install = |parent: &Path, name: &str| {
+        let agents = parent.join("agents");
+        let skill = parent.join("skills").join(name);
+        fs::create_dir_all(&agents).unwrap();
+        fs::create_dir_all(&skill).unwrap();
+        let text = format!("---\ndescription: {name}\n---\nInstructions for {name}.");
+        fs::write(agents.join(format!("{name}.md")), &text).unwrap();
+        fs::write(skill.join("SKILL.md"), &text).unwrap();
+    };
+    install(&home.join(".kuku"), "old-default");
+    install(&home.join("other"), "unselected");
+    install(&data, "personal");
+    install(&workspace.join(".kuku"), "native");
+    let external = workspace.join(".unknown-editor");
+    install(&external, "neighbor");
+    fs::write(external.join("agents/AGENTS.md"), "Local rules only.").unwrap();
+    fs::write(
+        external.join("agents/foreign-example.md"),
+        "---\ntools: Read, Grep\n---\nRead docs.",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("KUKU_HOME", home.join("other"))
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("--config")
+            .arg(&config)
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for enabled in [true, false] {
+        // The default case has neither a config file nor a model.
+        if !enabled {
+            fs::write(&config, "[discovery]\nauto_discover = false\n").unwrap();
+        }
+        for command in ["agents", "skills"] {
+            let output = run(&[command, "list"]);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let listing = String::from_utf8(output.stdout).unwrap();
+            let names: Vec<_> = listing
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .collect();
+            assert!(
+                names.contains(&"personal") && names.contains(&"native"),
+                "{listing}"
+            );
+            assert_eq!(names.contains(&"neighbor"), enabled, "{listing}");
+            for excluded in ["foreign-example", "AGENTS", "old-default", "unselected"] {
+                assert!(!names.contains(&excluded), "{listing}");
+            }
+            if enabled {
+                let show = run(&[command, "show", "neighbor"]);
+                assert!(show.status.success());
+                assert!(
+                    String::from_utf8_lossy(&show.stdout).contains("Instructions for neighbor.")
+                );
+            }
+        }
+    }
+    fs::write(&config, "[discovery]\nauto_discover = 'invalid'").unwrap();
+    for command in ["agents", "skills"] {
+        assert!(!run(&[command, "list"]).status.success());
+    }
 }
 
 #[track_caller]
@@ -411,6 +495,53 @@ fn draft_text_probe_checks_build_pair_and_final_trial_settings_without_writing()
     assert_eq!(text, fs::read_to_string(&draft).unwrap());
     assert_eq!(FIXTURE_CONFIG, fs::read_to_string(&default_path).unwrap());
     assert!(!dir.join("service").exists());
+}
+
+#[test]
+fn subscription_text_probe_omits_the_trial_cap_but_checks_an_explicit_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().canonicalize().unwrap();
+    let path = dir.join("config.toml");
+    let account = SubscriptionAccount::new(&dir, SubscriptionChannel::ChatGpt, "fixture").unwrap();
+    // A forbidden temperature stops the mock trial before credential lookup or HTTP.
+    let raw = format!(
+        r#"
+default_model = {{ connection = "work", model = "fixture" }}
+[provider.work]
+format = "openai-responses"
+base_url = "https://api.openai.com/v1"
+subscription = {{ channel = "chatgpt", credential_file = {} }}
+[model.work.fixture]
+request.body.temperature = 0
+"#,
+        json!(account.credential_file())
+    );
+    let args = ["test", "--connection", "work", "--model", "fixture"];
+    let probe = || report(&config(&dir, &args), 1, &path);
+    fs::write(&path, &raw).unwrap();
+    let uncapped = probe();
+    let error = &uncapped["diagnostics"][0];
+    assert_eq!("model_test_failed", error["code"], "{uncapped}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("'temperature' is unavailable on ChatGPT sign-in"),
+        "{uncapped}"
+    );
+
+    fs::write(&path, format!("{raw}max_output_tokens = 128\n")).unwrap();
+    let capped = probe();
+    let error = &capped["diagnostics"][0];
+    assert_eq!("invalid_model_settings", error["code"], "{capped}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot enforce max_output_tokens"),
+        "{capped}"
+    );
+    assert!(!account.credential_file().exists());
 }
 
 #[test]

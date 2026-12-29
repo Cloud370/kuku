@@ -2,6 +2,7 @@ use std::path::PathBuf;
 mod activity;
 mod contextual;
 mod layout;
+mod memory;
 mod model_default;
 mod reading;
 use crossterm::event::{
@@ -19,7 +20,7 @@ use ratatui::style::Modifier;
 use serde_json::json;
 use unicode_width::UnicodeWidthStr;
 
-use super::{ActivityFrame, render, render_at};
+use super::{ActivityFrame, render, render_at, sidebar::MENU_ICON};
 use crate::app::{Address, App, KeyboardFocus, Modal};
 use crate::jobs::{Job, Update};
 use crate::menu::{Choice, ChoiceKind, MessageAction, PickerKind};
@@ -35,7 +36,7 @@ fn activity_screen(app: &mut App, width: u16, height: u16, step: Option<u128>) -
     let mut visible = false;
     let activity = ActivityFrame::test_frame(app, step);
     terminal
-        .draw(|frame| visible = render_at(frame, app, activity))
+        .draw(|frame| visible = render_at(frame, frame.area(), app, activity))
         .unwrap();
     let text = buffer_rows(terminal.backend().buffer())
         .collect::<Vec<_>>()
@@ -53,6 +54,7 @@ fn buffer_rows(buffer: &Buffer) -> impl Iterator<Item = String> + '_ {
 fn app() -> App {
     let workspace = PathBuf::from("/workspace");
     let mut app = App::new(workspace.clone(), None);
+    app.sidebar.show = Some(false); // Exercise the conversation at the requested width.
     app.update(Update::Connected {
         endpoint: "http://127.0.0.1:6789".into(),
         workspace,
@@ -163,6 +165,16 @@ fn snapshot(
     question: serde_json::Value,
     permission: serde_json::Value,
 ) -> Box<Snapshot> {
+    let questions = if question.is_null() {
+        Vec::new()
+    } else {
+        let mut request = json!({"options":["Rust tests","All tests"], "required":true});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(question.as_object().unwrap().clone());
+        vec![request]
+    };
     Box::new(
         serde_json::from_value(json!({
             "session_id": app.active.session,
@@ -173,7 +185,7 @@ fn snapshot(
             "selection": null,
             "agent": {
                 "address": app.active.agent, "creation_event_id": 1, "config": {}, "status": status, "pending_inputs": 0,
-                "execution_id": 49, "question": question, "permission": permission,
+                "execution_id": 49, "questions": questions, "permission": permission,
                 "usage": {"model_requests":0,"unreported_requests":0},
             }
         }))
@@ -248,7 +260,7 @@ fn identical_inputs_render_only_when_queued_and_admission_wins_over_a_late_recei
         |value| Update::Observation(active.clone(), serde_json::from_value(value).unwrap());
     app.update(committed(json!({
         "type":"committed", "id":55, "agent":"main", "kind":"runtime.operation",
-        "operation":"inputs_accepted", "delivery":{"status":"accepted","input_ids":[first.command_id, second.command_id]},
+        "operation":"inputs_accepted", "delivery":{"status":"accepted","receipt_ids":[53,54]},
     })));
     app.update(committed(json!({
         "type":"committed", "id":56, "agent":"main", "kind":"message.user",
@@ -262,7 +274,7 @@ fn identical_inputs_render_only_when_queued_and_admission_wins_over_a_late_recei
     assert!(
         accepted
             .lines()
-            .any(|line| line.contains("You") && line.contains("Turn 1"))
+            .any(|line| line.trim_start().starts_with('▎') && line.contains(text))
     );
     assert!(!accepted.contains("Pending inputs"));
     assert_eq!(2, accepted.matches(text).count());
@@ -374,10 +386,14 @@ fn an_idle_send_queued_receipt_only_displays_a_queue_when_bound_to_other_work_or
         let shown = screen(&mut app, 92, 24);
         assert_eq!(true_queue, shown.contains("Pending inputs"), "{shown}");
         assert_eq!(if true_queue { 1 } else { 0 }, app.input_status().queued);
-        app.update(Update::Observation(app.selection(), serde_json::from_value(json!({
-            "type":"committed","id":56,"agent":"main","kind":"runtime.operation",
-            "operation":"inputs_accepted","delivery":{"status":"accepted","input_ids":[command.command_id]}
-        })).unwrap()));
+        app.update(Update::Observation(
+            app.selection(),
+            serde_json::from_value(json!({
+                "type":"committed","id":56,"agent":"main","kind":"runtime.operation",
+                "operation":"inputs_accepted","delivery":{"status":"accepted","receipt_ids":[53]}
+            }))
+            .unwrap(),
+        ));
         assert!(app.pane().deliveries.rows().is_empty());
         assert_eq!(0, app.input_status().queued);
     }
@@ -460,6 +476,11 @@ fn clicking_the_queue_focuses_its_inline_editor_and_saves_the_exact_replacement(
 
 #[test]
 fn blank_welcome_scales_down_and_active_session_uses_one_branded_row() {
+    assert_eq!(
+        MENU_ICON.width(),
+        1,
+        "keep the sidebar icon in one terminal cell"
+    );
     let mut app = app();
     app.pane_mut().initial_config.connection = Some("work".into());
     app.pane_mut().initial_config.model = Some("fixture-model".into());
@@ -471,8 +492,15 @@ fn blank_welcome_scales_down_and_active_session_uses_one_branded_row() {
         let rows: Vec<_> = buffer_rows(frame.buffer).collect();
         let x = usize::from(app.composer_area.x);
         assert_eq!("", rows[0].trim());
+        let heading = format!("{}⢎⡱ kuku · New session", " ".repeat(x));
+        assert!(
+            rows[1].starts_with(&heading) && rows[1].trim_end().ends_with("Workspace"),
+            "{}",
+            rows[1]
+        );
+        let (button, _) = cell(frame.buffer, MENU_ICON);
+        assert!((0..button - 1).all(|x| frame.buffer[(x, 1)].bg == ratatui::style::Color::Reset));
         for (row, text) in [
-            (1, "⢎⡱  kuku · New session"),
             (3, "Workspace  /workspace"),
             (4, "Model      work/fixture-model"),
             (6, "Skills   /skill: Browse"),
@@ -499,6 +527,11 @@ fn blank_welcome_scales_down_and_active_session_uses_one_branded_row() {
         );
     }
 
+    let mut terminal = Terminal::new(TestBackend::new(118, 28)).unwrap();
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    click(&mut app, frame.buffer, cell(frame.buffer, MENU_ICON));
+    assert_eq!(app.sidebar.show, Some(true));
+    app.sidebar.show = Some(false);
     let short = screen(&mut app, 29, 6);
     assert!(short.lines().next().unwrap().contains("kuku · New session"));
     assert!(short.contains("Ask “How do I use kuku?”"));
@@ -545,6 +578,178 @@ fn blank_configuration_screen_keeps_pasted_draft_on_wide_and_narrow_terminals() 
     let view = screen(&mut app, 29, 13);
     assert!(view.contains("last e\u{301}"));
     assert!(view.contains("Offline"));
+}
+
+fn team() -> App {
+    let mut app = app();
+    app.sidebar.show = None;
+    app.select(app.active.clone(), true, "Review".into());
+    let mut state = snapshot(&app, "idle", json!(null), json!(null));
+    state.agents = (0..=10)
+        .map(|i| {
+            let agent = if i == 0 {
+                "main".to_owned()
+            } else {
+                format!("reviewer{i:02}")
+            };
+            serde_json::from_value(json!({
+                "address":agent, "creation_event_id":i+1, "status":"idle", "pending_inputs":0,
+                "model":"fixture-model", "title":(i>0).then(|| format!("审查{i:02}"))
+            }))
+            .unwrap()
+        })
+        .collect();
+    app.update(Update::Loaded(
+        app.selection(),
+        state,
+        HistoryPage {
+            entries: vec![],
+            rewind_groups: vec![],
+            next_before: None,
+        },
+    ));
+    app.pane_mut().draft.insert("unsent main");
+    app.effects.clear();
+    app
+}
+
+#[test]
+fn ten_conversations_fit_and_switch_by_address_with_separate_drafts() {
+    let mut app = team();
+    for (width, height) in [(166, 42), (106, 27), (39, 30)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        if width == 39 {
+            let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            click(&mut app, frame.buffer, cell(frame.buffer, MENU_ICON));
+        }
+        let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let rows: Vec<_> = buffer_rows(frame.buffer)
+            .map(|s| s.replace(' ', ""))
+            .collect();
+        for index in 1..=10 {
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains(&format!("审查{index:02}"))),
+                "{width}: {rows:#?}"
+            );
+        }
+        assert!(rows.iter().any(|row| row.contains("Cachehit")));
+        assert!(!rows[1].contains("/agents") && !rows[1].contains("/previous"));
+        if width == 166 {
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains("fixture-model·@reviewer10"))
+            );
+        }
+        if width == 39 {
+            let y = rows.iter().position(|row| row.contains("审查10")).unwrap();
+            click(&mut app, frame.buffer, (7, y as u16));
+        }
+    }
+    assert_eq!(app.active.agent, "reviewer10");
+    app.pane_mut().draft.insert("review notes");
+    let mut terminal = Terminal::new(TestBackend::new(106, 27)).unwrap();
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    click(&mut app, frame.buffer, text_position(frame.buffer, "@main"));
+    assert_eq!(app.active.agent, "main");
+    assert_eq!(app.pane().draft.text(), "unsent main");
+    app.select_previous_agent();
+    assert_eq!(app.pane().draft.text(), "review notes");
+    assert!(
+        !app.effects
+            .iter()
+            .any(|job| matches!(job, Job::Save(_) | Job::Send(_)))
+    );
+}
+
+#[test]
+fn drawer_keeps_keyboard_focus_through_resize_and_cannot_edit_hidden_input() {
+    let mut app = team();
+    screen(&mut app, 39, 30);
+    app.toggle_sidebar();
+    for (width, height) in [(39, 30), (18, 8), (120, 32)] {
+        let view = screen(&mut app, width, height);
+        assert!(!view.contains("unsent main"));
+        key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+        event(&mut app, Event::Paste("hidden edit".into()));
+        assert_eq!(app.pane().draft.text(), "unsent main");
+        if width == 39 {
+            key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+    }
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.active.agent, "reviewer01");
+    assert!(
+        !app.effects
+            .iter()
+            .any(|job| matches!(job, Job::Save(_) | Job::Send(_)))
+    );
+}
+
+#[test]
+fn agent_selection_enter_cannot_send_the_restored_draft() {
+    use crossterm::event::KeyEventKind;
+
+    for drawer in [false, true] {
+        let mut app = team();
+        key(&mut app, KeyCode::Right, KeyModifiers::ALT);
+        assert_eq!(app.active.agent, "reviewer01");
+        screen(&mut app, 80, 30);
+        if drawer {
+            app.toggle_sidebar();
+        } else {
+            app.open_agents();
+        }
+        screen(&mut app, 80, 30);
+        key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        screen(&mut app, 80, 30);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.active.agent, "main");
+        assert!(app.modal.is_none() && app.composer_focused());
+        app.effects.clear();
+        screen(&mut app, 80, 30);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert!(app.effects.is_empty());
+        assert_eq!(app.pane().draft.text(), "unsent main");
+        if drawer {
+            key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        } else {
+            event(
+                &mut app,
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                    KeyEventKind::Release,
+                )),
+            );
+        }
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let command = saved_input(&app);
+        assert_eq!(command.target.agent, "main");
+        assert!(matches!(command.action, Action::Send { text, .. } if text == "unsent main"));
+    }
+}
+
+#[test]
+fn path_completion_enter_keeps_the_next_send_available() {
+    let mut app = team();
+    app.pane_mut().draft.set_text("inspect Car".into());
+    app.picker(
+        PickerKind::Paths(8..11),
+        vec![Choice::new(
+            "Cargo.toml",
+            "",
+            ChoiceKind::Path("Cargo.toml".into()),
+        )],
+    );
+    screen(&mut app, 80, 26);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.pane().draft.text(), "inspect Cargo.toml ");
+    assert!(app.modal.is_none() && !app.wait_for_enter_release);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(saved_input(&app).action, Action::Send { .. }));
 }
 
 #[test]
@@ -599,11 +804,11 @@ fn switching_agent_keeps_drafts_and_read_position_and_ignores_old_observer() {
     app.select(main, true, "Example".into());
     let after = screen(&mut app, 79, 22);
     assert_eq!(
-        before.lines().skip(1).take(11).collect::<Vec<_>>(),
-        after.lines().skip(1).take(11).collect::<Vec<_>>()
+        before.lines().skip(2).take(11).collect::<Vec<_>>(),
+        after.lines().skip(2).take(11).collect::<Vec<_>>()
     );
     assert!(before.contains("Reading history · ↑↓ scroll"), "{before}");
-    assert!(after.lines().next().unwrap().contains("/agents"));
+    assert!(after.lines().nth(1).unwrap().contains("/agents"));
     assert!(after.contains("main-draft"));
     app.select(review, true, "Example".into());
     key(&mut app, KeyCode::Enter, KeyModifiers::ALT);
@@ -762,6 +967,9 @@ fn reading_arrows_and_clicks_keep_pending_input_drafts_and_live_content_scoped()
         .unwrap()
         .buffer;
     let jump = (app.reading_area.x, app.reading_area.y);
+    let left = crate::theme::session_area(buffer.area).left();
+    assert_eq!(" ", buffer[(left, jump.1)].symbol());
+    assert_eq!("│", buffer[(left, app.composer_area.y)].symbol());
     click(&mut app, buffer, jump);
     let latest = screen(&mut app, 105, 24);
     assert!(latest.contains("fresh output") && !latest.contains("Reading history"));
@@ -793,9 +1001,9 @@ fn waiting_request_is_explicit_and_escape_preserves_message_draft() {
     ));
     event(&mut app, Event::Paste("my independent draft".into()));
     let view = screen(&mut app, 82, 20);
-    assert!(view.contains("Waiting · main · F2 Reply"));
+    assert!(view.contains("main · Decision required · Tab Reply"));
     assert!(view.contains("Which test target?"));
-    key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert_eq!("my independent draft", app.pane().draft.text());
     assert!(
@@ -803,10 +1011,7 @@ fn waiting_request_is_explicit_and_escape_preserves_message_draft() {
             .iter()
             .any(|effect| matches!(effect, Job::Save(_)))
     );
-    let control_count = app.contextual_controls().len();
-    for _ in 0..control_count {
-        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-    }
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     event(&mut app, Event::Paste("workspace tests".into()));
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let action = app
@@ -858,6 +1063,8 @@ fn generic_tool_details_render_control_bytes_visibly_and_copy_original_reply() {
     assert!(view.contains("let number = 4;"));
     assert!(!view.contains('\u{001b}'));
     key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert!(screen(&mut app, 72, 25).contains("Ctrl+O hide"));
+    key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
     let view = screen(&mut app, 72, 25);
     assert!(view.contains("Ctrl+O show"));
     assert!(!view.contains("before␛[2Jafter"));
@@ -885,7 +1092,128 @@ fn user_card_keeps_its_surface_to_the_right_margin() {
     for token in ["甲", "乙"] {
         let (_, row) = cell(buffer, token);
         assert_eq!(buffer[(38, row)].bg, crate::theme::SURFACE);
-        assert_eq!(buffer[(38, row)].symbol(), "│");
+        assert_eq!(buffer[(38, row)].symbol(), " ");
+        assert_eq!(buffer[(1, row)].symbol(), "▎");
+    }
+}
+
+#[tokio::test]
+async fn first_run_guide_can_be_read_and_copied_without_a_browser_on_short_screens() {
+    use crate::setup::{ModelEditor, SetupIntent};
+    if kuku::BUILD_REVISION.is_empty() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let options = kuku_client::ConnectionOptions {
+        data_dir: Some(dir.path().join("data")),
+        ..Default::default()
+    };
+    let mut app = app();
+    app.setup_required = true;
+    app.model_editor = Some(Box::new(
+        ModelEditor::open(&options, None, SetupIntent::Default)
+            .await
+            .unwrap(),
+    ));
+    let mut terminal = Terminal::new(TestBackend::new(32, 5)).unwrap();
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    app.handle_event(
+        Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+        frame.buffer,
+        |_| Err(std::io::Error::other("headless")),
+    );
+    let text = screen(&mut app, 32, 5);
+    assert!(
+        text.contains("https://github.com") && text.contains("Copy link"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("configuration.md") && text.contains("PgDn"),
+        "{text}"
+    );
+    for _ in 0..2 {
+        key(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+    }
+    let text = screen(&mut app, 32, 5);
+    assert!(text.contains("configuration.md"), "{text}");
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        matches!(app.effects.last(), Some(Job::Copy(text)) if text == &format!("https://github.com/Cloud370/kuku/blob/{}/docs/en/start/configuration.md", kuku::BUILD_REVISION))
+    );
+    assert!(app.modal.is_none());
+    assert!(app.model_editor.is_some());
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    app.handle_event(
+        Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+        frame.buffer,
+        |_| Ok(()),
+    );
+    let text = screen(&mut app, 32, 5);
+    assert!(
+        text.contains("https://github.com") && text.contains("Copy link"),
+        "{text}"
+    );
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.model_editor.is_some() && app.modal.is_none());
+}
+
+#[test]
+fn link_fallback_shows_the_destination_and_copies_only_on_request() {
+    const URL: &str = "https://example.test/a%2Fb?q=1&next=%2f#docs";
+    for modifiers in [KeyModifiers::NONE, KeyModifiers::CONTROL] {
+        let mut app = app();
+        app.pane_mut().draft.set_text("unfinished".into());
+        app.pane_mut().transcript.apply(
+            entry(
+                1,
+                "main",
+                HistoryKind::Assistant,
+                &format!("[Reference]({URL})"),
+            ),
+            None,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(74, 25)).unwrap();
+        let buffer = terminal.draw(|f| render(f, &mut app)).unwrap().buffer;
+        let location = text_position(buffer, "Reference");
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let event = mouse(kind, location, modifiers);
+            if modifiers.is_empty() {
+                app.handle_event(event, buffer, |url| {
+                    assert_eq!(url, URL);
+                    Err(std::io::Error::other("headless"))
+                });
+            } else {
+                app.handle_event(event, buffer, |_| {
+                    panic!("Ctrl-click must not launch a browser")
+                });
+            }
+        }
+        let buffer = terminal.draw(|f| render(f, &mut app)).unwrap().buffer;
+        text_position(
+            buffer,
+            if modifiers.is_empty() {
+                "Could not launch"
+            } else {
+                "Link address"
+            },
+        );
+        text_position(buffer, URL);
+        let copy = text_position(buffer, "Copy link");
+        assert!(!app.effects.iter().any(|job| matches!(job, Job::Copy(_))));
+        if modifiers.is_empty() {
+            click(&mut app, buffer, copy);
+        } else {
+            app.event(
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                buffer,
+            );
+        }
+        assert!(matches!(app.effects.last(), Some(Job::Copy(text)) if text == URL));
+        assert!(app.modal.is_none());
+        assert_eq!("unfinished", app.pane().draft.text());
     }
 }
 
@@ -1033,6 +1361,51 @@ fn picker_drag_copies_and_click_switches_to_the_scrolled_model_row() {
 }
 
 #[test]
+fn agent_picker_click_survives_another_agents_live_preview() {
+    let mut app = team();
+    app.update(Update::WatchConnected(app.selection()));
+    let stream = |app: &mut App, content: &str| {
+        app.update(Update::Observation(
+            app.selection(),
+            Observation::Live {
+                agent: "reviewer01".into(),
+                execution_id: 53,
+                cursor: 54,
+                turn: Some(1),
+                turn_number: Some(1),
+                event: json!({"type":"text","content":content}),
+            },
+        ));
+    };
+    stream(&mut app, "first");
+    app.open_agents();
+    let mut terminal = Terminal::new(TestBackend::new(84, 32)).unwrap();
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let point = text_position(frame.buffer, "@reviewer02");
+    let left = MouseButton::Left;
+    app.event(
+        mouse(MouseEventKind::Down(left), point, KeyModifiers::NONE),
+        frame.buffer,
+    );
+    let revision = app.related_agents.revision();
+    stream(&mut app, " second");
+    assert_ne!(app.related_agents.revision(), revision);
+    assert!(
+        app.related_agents.iter().any(|agent| {
+            agent.address == "reviewer01" && agent.preview == Some("first second")
+        })
+    );
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    assert_eq!(point, text_position(frame.buffer, "@reviewer02"));
+    app.event(
+        mouse(MouseEventKind::Up(left), point, KeyModifiers::NONE),
+        frame.buffer,
+    );
+    assert_eq!(app.active.agent, "reviewer02");
+    assert!(app.modal.is_none() && !app.wait_for_enter_release);
+}
+
+#[test]
 fn picker_click_cannot_switch_agents_when_the_visible_choice_was_replaced() {
     let mut app = app();
     app.pane_mut().exists = true;
@@ -1040,9 +1413,10 @@ fn picker_click_cannot_switch_agents_when_the_visible_choice_was_replaced() {
     let session_id = app.active.session.clone();
     let choice = |agent: &str| {
         Choice::new(
-            "评审者",
             "Ready",
+            "",
             ChoiceKind::Agent {
+                title: Some("评审者".into()),
                 target: Target {
                     workspace: workspace.clone(),
                     session_id: session_id.clone(),

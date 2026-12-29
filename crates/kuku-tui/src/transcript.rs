@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{HistoryEntry, HistoryKind, HistoryPage, TurnSummary};
 use ratatui::text::Line;
 use serde_json::Value;
@@ -29,7 +30,7 @@ mod turn_summary;
 mod window;
 
 use self::agent::AgentCards;
-use self::body::Body;
+use self::body::{Body, NoticeKind};
 pub(crate) use self::details::{DetailKey, InlineOutputEffect};
 use self::details::{DetailRecord, Details, ScriptDetail};
 use self::job::JobNotice;
@@ -39,7 +40,7 @@ use self::rewound::RewindGroupState;
 pub(crate) use self::rewound::{RewindGroupAction, RewindGroupChoice, RewindGroupRequest};
 use self::timing::CardTiming;
 use self::tool::Tool;
-pub(crate) use self::tool::ToolView;
+pub(crate) use self::tool::{ChangeId, RecordedChange, ToolView, render_invocation};
 use self::window::{AutoActivity, Block, Layout, RenderCache, Window};
 
 pub(crate) const HISTORY_PAGE: usize = 48;
@@ -48,7 +49,17 @@ pub(crate) const MAX_RECORDS: usize = HISTORY_PAGE * 3;
 const MAX_LIVE_RECORDS: usize = 32;
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_VISUAL_ROWS: usize = 768;
-const DISPLAY_LIMIT_NOTICE: &str = "\n… Display limit reached";
+fn limit_notice() -> String {
+    format!("\n… {}", ui().tool_display_limit())
+}
+
+fn reply_text(text: &str, truncated: bool) -> std::borrow::Cow<'_, str> {
+    if truncated {
+        format!("{text}{}", limit_notice()).into()
+    } else {
+        text.into()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Key {
@@ -106,7 +117,9 @@ impl HistoryRequest {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum ToolDetails {
+    /// Keep active work visible and leave successful file contents and clocks on demand.
     #[default]
+    Auto,
     Expanded,
     Collapsed,
     GroupMember,
@@ -153,7 +166,7 @@ impl Transcript {
             .records
             .iter()
             .any(|record| {
-                matches!(&record.body, Body::Notice("Question", text, _) if !text.trim().is_empty())
+                matches!(&record.body, Body::Notice(NoticeKind::Question, text, _) if !text.trim().is_empty())
                     && record.question_id.as_deref() == Some(request_id)
                     || record
                         .tool()
@@ -400,6 +413,15 @@ impl Transcript {
         width: usize,
         height: usize,
     ) -> Option<HistoryRequest> {
+        self.navigate(&mut ReadingTarget::Rows(amount), width, height)
+    }
+
+    pub(crate) fn navigate(
+        &mut self,
+        target: &mut ReadingTarget,
+        width: usize,
+        height: usize,
+    ) -> Option<HistoryRequest> {
         self.link_recent_agent_cards();
         if let Some(notes) = &mut self.notes {
             notes.fit(width);
@@ -413,7 +435,7 @@ impl Transcript {
             notes: self.notes.as_ref(),
         };
         if self.reading.is_none() {
-            if amount > 0
+            if !matches!(*target, ReadingTarget::Rows(amount) if amount <= 0)
                 || (self.recent.records.is_empty() && self.recent.rewind_groups.is_empty())
             {
                 return None;
@@ -432,7 +454,7 @@ impl Transcript {
                 manual: true,
             });
         }
-        if amount == 0 {
+        if matches!(target, ReadingTarget::Rows(0)) {
             return None;
         }
         let reading = self.reading.as_mut().expect("read window");
@@ -443,55 +465,81 @@ impl Transcript {
         }
         let start = Block::position_of(&blocks, &reading.anchor);
         let bottom = Block::row_count(&blocks).saturating_sub(height);
-        let next = if amount < 0 {
-            start.saturating_add_signed(amount)
-        } else {
-            start.saturating_add_signed(amount).min(bottom.max(start))
+        let (next, older, load_more) = match target {
+            ReadingTarget::Rows(amount) => {
+                let next = start.saturating_add_signed(*amount).min(bottom.max(start));
+                let older = *amount < 0;
+                let near_edge = if older {
+                    next == 0
+                } else {
+                    next.saturating_add((height / 4).max(3)) >= bottom
+                };
+                (next, older, near_edge)
+            }
+            ReadingTarget::Turn(edge) => {
+                let (row, load_more) = edge.resolve(&blocks, height)?;
+                (row, !edge.bottom, load_more)
+            }
         };
         if let Some(anchor) = Block::anchor_at(&blocks, next) {
             reading.anchor = anchor;
         }
-        reading.visible_through = history::last_visible_card(&blocks, next, height);
+        reading.visible_through = history::viewport(&blocks, next, height).through;
         drop(blocks);
-        if amount.is_negative() && next == 0 {
+        if !load_more {
+            return None;
+        }
+        if older {
             return reading.window.older.map(HistoryRequest::Older);
         }
-        if amount > 0 {
-            let lookahead = (height / 4).max(3);
-            if next.saturating_add(lookahead) >= bottom {
-                if reading.newer.is_none() && reading.unseen {
-                    reading.newer = reading.window.last_position().filter(|after| {
-                        self.recent
-                            .last_position()
-                            .is_some_and(|recent| recent > *after)
-                    });
-                }
-                if let Some(after) = reading.newer {
-                    return Some(HistoryRequest::Newer(after));
-                }
-            }
-            if next >= bottom && self.rewind_view.is_none() {
-                self.show_latest();
-            }
+        reading.newer = reading.forward_cursor(&self.recent);
+        if let Some(after) = reading.newer {
+            return Some(HistoryRequest::Newer(after));
+        }
+        if next >= bottom && self.rewind_view.is_none() && matches!(target, ReadingTarget::Rows(_))
+        {
+            self.show_latest();
         }
         None
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TurnEdge {
+    pub(crate) turn: u64,
+    position: u64,
+    bottom: bool,
+    action: TurnAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnAction {
+    Boundary,
+    Adjacent,
+    Limit,
+}
+
+impl TurnEdge {
+    pub(crate) fn clickable(self) -> bool {
+        self.action != TurnAction::Limit
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReadingTarget {
+    Rows(isize),
+    Turn(TurnEdge),
+}
+
 pub(crate) struct TranscriptView {
+    pub(crate) edges: [Option<TurnEdge>; 2],
     pub(crate) thinking_row: Option<usize>,
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) row_insets: Vec<crate::selection::TextInsets>,
-    pub(crate) turn_surface: TurnSurface,
+    pub(crate) turn_rows: Vec<std::ops::Range<usize>>,
     pub(crate) following: bool,
     pub(crate) tool_hint: Option<String>,
     pub(crate) visible_turn_summaries: Vec<u64>,
-}
-
-pub(crate) struct TurnSurface {
-    pub(crate) rows: Vec<std::ops::Range<usize>>,
-    pub(crate) connectors: Vec<usize>,
-    pub(crate) connector_column: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -506,6 +554,16 @@ struct Reading {
 }
 
 impl Reading {
+    // Unseen changes also include live text and updates to existing cards.
+    // Only a later durable position can extend this window by paging.
+    fn forward_cursor(&self, recent: &Window) -> Option<u64> {
+        if self.newer.is_some() || !self.unseen {
+            return self.newer;
+        }
+        let after = self.window.last_position()?;
+        (recent.last_position()? > after).then_some(after)
+    }
+
     fn restore_at(self, items: &mut Details) -> Option<(u64, Anchor, AutoActivity)> {
         let mut activity = self.window.saved_activity();
         let positions = self.window.positions();
@@ -605,7 +663,11 @@ struct Record {
     body: Body,
     question_id: Option<String>,
     question_tool_call_id: Option<String>,
+    question_origin: Option<Box<str>>,
     suppress_interruption: bool,
+    // This is a property of the source, independent of translated display text.
+    stop_source: Option<kuku_client::StopSource>,
+    reply_truncated: bool,
     reasoning_preview: String,
     turn_summary: Option<TurnSummary>,
     rendered: RenderCache,
@@ -625,7 +687,10 @@ impl Clone for Record {
             body: self.body.clone(),
             question_id: self.question_id.clone(),
             question_tool_call_id: self.question_tool_call_id.clone(),
+            question_origin: self.question_origin.clone(),
             suppress_interruption: self.suppress_interruption,
+            stop_source: self.stop_source,
+            reply_truncated: self.reply_truncated,
             reasoning_preview: self.reasoning_preview.clone(),
             turn_summary: self.turn_summary.clone(),
             rendered: RenderCache::default(),
@@ -633,10 +698,33 @@ impl Clone for Record {
     }
 }
 
+fn catalog_changes(entry: &HistoryEntry) -> Option<String> {
+    let kinds = entry.details.get("catalog_changes")?.as_array()?;
+    match (
+        kinds.iter().any(|k| k == "tools"),
+        kinds.iter().any(|k| k == "skills"),
+    ) {
+        (true, true) => Some(format!("{} · Skills", ui().history_catalog_tools())),
+        (true, false) => Some(ui().history_catalog_tools().into()),
+        (false, true) => Some("Skills".into()),
+        _ => None,
+    }
+}
+
 impl Record {
     fn from_entry(mut entry: HistoryEntry) -> Option<Self> {
         let mut key = Key::Event(entry.id);
-        let mut text = capped(entry.text.as_deref(), MAX_BODY_BYTES);
+        let raw = entry.text.as_deref().unwrap_or_default();
+        let reply = matches!(entry.kind, HistoryKind::Assistant)
+            || retry::interruption_execution(&entry).is_some();
+        let mut reply_truncated = reply
+            && (raw.len() > MAX_BODY_BYTES
+                || entry.details.get("truncated").and_then(Value::as_bool) == Some(true));
+        let text = if reply {
+            cap(raw, MAX_BODY_BYTES).to_owned()
+        } else {
+            capped(Some(raw), MAX_BODY_BYTES)
+        };
         let reasoning_preview = capped(
             entry
                 .details
@@ -688,16 +776,15 @@ impl Record {
                 Body::Tool(Box::new(Tool::from_entry(&entry)))
             }
             HistoryKind::JobFinished => Body::Job(JobNotice::from_entry(&entry)),
-            HistoryKind::Question => Body::Notice("Question", text, WARNING),
-            HistoryKind::Permission => Body::Notice("Permission", text, WARNING),
-            HistoryKind::QuestionReply => Body::Notice("Answer", text, ACCENT),
+            HistoryKind::CatalogChanged => {
+                Body::Notice(NoticeKind::Catalog, catalog_changes(&entry)?, MUTED)
+            }
+            HistoryKind::Question => Body::Notice(NoticeKind::Question, text, WARNING),
+            HistoryKind::Permission => Body::Notice(NoticeKind::Permission, text, WARNING),
+            HistoryKind::QuestionReply => Body::Notice(NoticeKind::Answer, text, ACCENT),
             HistoryKind::PermissionReply => {
-                let decision = match entry.details.get("allow").and_then(Value::as_bool) {
-                    Some(true) => "Allowed",
-                    Some(false) => "Denied",
-                    None => "Recorded",
-                };
-                Body::Notice("Decision", decision.to_owned(), ACCENT)
+                let allowed = entry.details.get("allow").and_then(Value::as_bool);
+                Body::Notice(NoticeKind::Decision(allowed), String::new(), ACCENT)
             }
             HistoryKind::Status
                 if entry
@@ -705,30 +792,19 @@ impl Record {
                     .get("partial_reply")
                     .is_some_and(Value::is_string) =>
             {
-                let mut partial = capped(
-                    entry.details.get("partial_reply").and_then(Value::as_str),
-                    MAX_BODY_BYTES,
-                );
-                if entry.details.get("truncated").and_then(Value::as_bool) == Some(true)
-                    && !partial.ends_with(DISPLAY_LIMIT_NOTICE)
-                {
-                    partial.push_str(DISPLAY_LIMIT_NOTICE);
-                }
-                Body::Interrupted(partial)
+                let partial = entry.details["partial_reply"].as_str().unwrap_or_default();
+                reply_truncated = partial.len() > MAX_BODY_BYTES
+                    || entry.details.get("truncated").and_then(Value::as_bool) == Some(true);
+                Body::Interrupted(cap(partial, MAX_BODY_BYTES).to_owned())
             }
             HistoryKind::Status if retry::interruption_execution(&entry).is_some() => {
-                if entry.details.get("truncated").and_then(Value::as_bool) == Some(true)
-                    && !text.ends_with(DISPLAY_LIMIT_NOTICE)
-                {
-                    text.push_str(DISPLAY_LIMIT_NOTICE);
-                }
                 Body::Interrupted(text)
             }
             HistoryKind::Status => {
                 if entry.details.get("status").and_then(Value::as_str) == Some("interrupted") {
-                    Body::Notice("Execution interrupted", text, WARNING)
+                    Body::Notice(NoticeKind::Interrupted, text, WARNING)
                 } else {
-                    Body::Notice("Execution stopped", text, MUTED)
+                    Body::Notice(NoticeKind::Stopped, text, MUTED)
                 }
             }
             HistoryKind::Error => retry::error_body(&entry, text),
@@ -753,7 +829,17 @@ impl Record {
             body,
             question_id,
             question_tool_call_id,
+            question_origin: entry
+                .details
+                .get("question_text")
+                .and_then(Value::as_str)
+                .map(|question| cap(question, 512).into()),
             suppress_interruption: false,
+            stop_source: entry
+                .details
+                .get("stop_source")
+                .and_then(|v| serde::Deserialize::deserialize(v).ok()),
+            reply_truncated,
             reasoning_preview,
             turn_summary: entry.turn_summary,
             rendered: RenderCache::default(),
@@ -797,10 +883,37 @@ impl Record {
         matches!(&self.body, Body::Assistant(text) | Body::Interrupted(text) if !text.trim().is_empty())
     }
 
+    fn stop_title(&self, status: &str) -> String {
+        match self.stop_source {
+            Some(source) => format!("{status} · {}", ui().stop_source(source)),
+            None => status.to_owned(),
+        }
+    }
+
     fn reasoning_only(&self) -> bool {
         matches!(&self.body, Body::Assistant(text) if text.trim().is_empty())
             && !self.reasoning_preview.is_empty()
             && self.turn_summary.is_none()
+    }
+
+    // Only the reply panel owns the current question while it has focus. Keep
+    // history intact, including unrelated requests with the same wording.
+    fn in_reply_panel(&self, question: Option<&kuku_client::QuestionRequest>) -> bool {
+        let Some(q) = question else { return false };
+        if self.turn != Some(q.turn) || self.owner.as_deref() != Some(&q.agent) {
+            return false;
+        }
+        match (&self.body, &self.key) {
+            (Body::Notice(NoticeKind::Question, ..), _) => {
+                self.question_id.as_deref() == Some(&q.id)
+            }
+            (Body::Tool(tool), Key::Tool { id, .. }) => {
+                *id == q.tool_call_id
+                    && tool.name() == "ask_user"
+                    && !tool.activity_needs_attention()
+            }
+            _ => false,
+        }
     }
 
     fn visible(&self) -> bool {
@@ -829,9 +942,8 @@ impl Record {
         layout: Layout<'_>,
         retry_heading: bool,
         retry_end: bool,
-        user_turn: Option<window::TurnHeading>,
         grouped: bool,
-        question_correlated: bool,
+        question_link: QuestionLink,
     ) -> (&Key, &[Row], Option<DetailRecord<'_>>) {
         let Layout {
             width,
@@ -854,9 +966,16 @@ impl Record {
         };
         if let Some((text, interrupted)) = source_body {
             let source = &mut self.rendered.source;
-            if source.as_ref().is_none_or(|(cached, _)| *cached != width) {
-                let rows = render_assistant_source(text, width, interrupted);
-                *source = Some((width, rows));
+            if source
+                .as_ref()
+                .is_none_or(|(cached, _)| *cached != (width, ui()))
+            {
+                let rows = render_assistant_source(
+                    &reply_text(text, self.reply_truncated),
+                    width,
+                    interrupted,
+                );
+                *source = Some(((width, ui()), rows));
             }
             return (
                 &self.key,
@@ -868,7 +987,7 @@ impl Record {
             if !text.trim().is_empty() {
                 let thinking = !self.reasoning_preview.is_empty();
                 let stream = self.rendered.streaming.get_or_insert_with(Box::default);
-                let rows = stream.render(text, thinking, width);
+                let rows = stream.render(&reply_text(text, self.reply_truncated), thinking, width);
                 return (
                     &self.key,
                     rows,
@@ -901,6 +1020,7 @@ impl Record {
         };
         let inline_output = items.inline_output(&self.key);
         let cache_key = PreviewLayout {
+            locale: ui(),
             width,
             mode,
             in_timeline: grouped,
@@ -909,8 +1029,7 @@ impl Record {
             inline_output: inline_output.map(details::InlineOutput::revision),
             retry_heading,
             retry_end,
-            user_turn,
-            question_correlated,
+            question_link,
             elapsed_seconds: match &self.body {
                 Body::Compaction(entry) => entry.elapsed_seconds(),
                 _ => None,
@@ -929,21 +1048,31 @@ impl Record {
                     steering,
                     ..
                 } => {
-                    let title = if *steering && source.is_user() {
-                        self.turn_number.map_or_else(
-                            || "You · Steer".to_owned(),
-                            |number| format!("You · Steer · Turn {number}"),
+                    if source.is_user() && !steering {
+                        render_user(text, width)
+                    } else if message::from_agent(source) {
+                        message::render_markdown_record(
+                            crate::text::input_heading(source, ui().shell_you()),
+                            text,
+                            width,
                         )
                     } else {
-                        crate::text::input_label(source, "You")
-                    };
-                    render_user(&title, text, width, user_turn.filter(|_| !steering))
+                        let title = if *steering && source.is_user() {
+                            self.turn_number.map_or_else(
+                                || ui().history_you_steer().to_owned(),
+                                |number| ui().history_steer_turn(number.to_string()),
+                            )
+                        } else {
+                            crate::text::input_label(source, ui().shell_you())
+                        };
+                        message::render_activity_record(&title, crate::theme::USER, text, width)
+                    }
                 }
                 Body::Assistant(_) if cache_key.in_timeline && self.reasoning_only() => {
                     render_rows(
                         vec![Line::styled(
-                            "View thinking ›",
-                            crate::theme::emphasis(crate::theme::MODEL),
+                            ui().history_show_thinking(),
+                            ratatui::style::Style::new().fg(crate::theme::MUTED),
                         )],
                         width,
                         1,
@@ -952,37 +1081,76 @@ impl Record {
                     .collect()
                 }
                 Body::Assistant(text) => preview::render_assistant(
-                    text,
+                    &reply_text(text, self.reply_truncated),
                     !self.reasoning_preview.is_empty(),
                     matches!(self.key, Key::Preview(_)),
                     width,
                 ),
                 Body::Interrupted(text) if text.trim().is_empty() => {
-                    message::render_compact_status("Reply interrupted", WARNING, width)
+                    message::render_compact_status(
+                        &self.stop_title(message::interruption_title(width, true)),
+                        WARNING,
+                        width,
+                    )
                 }
-                Body::Interrupted(text) => {
-                    message::render_markdown_record("Interrupted", WARNING, text, width)
+                Body::Interrupted(text) => message::render_markdown_record(
+                    Line::styled(
+                        self.stop_title(ui().activity_interrupted()),
+                        crate::theme::emphasis(WARNING),
+                    ),
+                    &reply_text(text, self.reply_truncated),
+                    width,
+                ),
+                Body::Notice(NoticeKind::Stopped, _, _) if self.stop_source.is_some() => {
+                    message::render_compact_status(
+                        &self.stop_title(ui().history_stopped()),
+                        MUTED,
+                        width,
+                    )
                 }
-                Body::Notice("Execution interrupted", text, _) => {
+                Body::Notice(NoticeKind::Interrupted, text, _) => {
                     message::render_execution_interruption(text, WARNING, width)
                 }
-                Body::Notice("Question", text, _) => {
-                    let (state, color) = if question_correlated {
-                        ("Answered question", ACCENT)
+                Body::Notice(NoticeKind::Question, text, _) => {
+                    let (state, color) = if question_link == QuestionLink::Answered {
+                        (ui().history_resolved(), ACCENT)
                     } else {
-                        ("Question", WARNING)
+                        (ui().history_question(), WARNING)
                     };
-                    message::render_question(state, self.owner.as_deref(), text, color, width)
+                    message::render_question(state, self.owner.as_deref(), text, color, width, None)
                 }
-                Body::Notice("Answer", text, _) => {
-                    message::render_question("Answered", self.owner.as_deref(), text, ACCENT, width)
+                Body::Notice(NoticeKind::Answer, text, color) => {
+                    let state = ui().history_answered();
+                    let title = self.turn_number.map_or_else(
+                        || state.to_owned(),
+                        |turn| format!("{state} · {}", ui().shell_turn(turn)),
+                    );
+                    let context = if question_link == QuestionLink::Detached {
+                        self.question_origin.as_deref()
+                    } else {
+                        None
+                    };
+                    message::render_question(
+                        &title,
+                        self.owner.as_deref(),
+                        text,
+                        *color,
+                        width,
+                        context,
+                    )
                 }
-                Body::Notice(title, text, color) => {
-                    message::render_activity_record(title, *color, text, width)
-                }
-                Body::Job(job) => {
-                    message::render_activity_record("Background job", job.color, &job.text, width)
-                }
+                Body::Notice(title, text, color) => message::render_activity_record(
+                    title.title(),
+                    *color,
+                    title.content(text),
+                    width,
+                ),
+                Body::Job(job) => message::render_activity_record(
+                    ui().history_job(),
+                    job.color,
+                    &job.text(),
+                    width,
+                ),
                 Body::ModelError { .. } | Body::Retry { .. } => {
                     retry::render(&self.body, width, retry_heading, retry_end)
                         .expect("retry history or error body")
@@ -999,7 +1167,7 @@ impl Record {
                             width,
                             mode,
                             self.owner.as_deref(),
-                            question_correlated,
+                            question_link == QuestionLink::Recorded,
                         )
                         .unwrap_or_else(|| {
                             tool.render(
@@ -1017,10 +1185,12 @@ impl Record {
             if let Some(summary) = &self.turn_summary {
                 let frame = crate::theme::CardFrame::timeline(width);
                 if self.has_reply() && frame.bordered() {
-                    lines.truncate(lines.len().saturating_sub(2));
+                    if lines.last().is_some_and(|last| last.line.spans.is_empty()) {
+                        lines.pop();
+                    }
                     lines.extend(turn_summary::footer(summary, self.turn_number, &frame));
                 } else if matches!(&self.body, Body::Interrupted(text) if text.trim().is_empty())
-                    || matches!(&self.body, Body::Notice("Execution interrupted", ..))
+                    || matches!(&self.body, Body::Notice(NoticeKind::Interrupted, ..))
                 {
                     let inset = body_inset(width);
                     lines.push(
@@ -1061,6 +1231,7 @@ impl Record {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PreviewLayout {
+    locale: crate::i18n::Locale,
     width: usize,
     mode: ToolDetails,
     in_timeline: bool,
@@ -1069,9 +1240,16 @@ struct PreviewLayout {
     inline_output: Option<(u64, u64)>,
     retry_heading: bool,
     retry_end: bool,
-    user_turn: Option<window::TurnHeading>,
-    question_correlated: bool,
+    question_link: QuestionLink,
     elapsed_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuestionLink {
+    None,
+    Recorded,
+    Detached,
+    Answered,
 }
 
 fn body_inset(width: usize) -> u16 {
@@ -1098,7 +1276,7 @@ fn capped(text: Option<&str>, bytes: usize) -> String {
     let cut = cap(text, bytes);
     let mut result = cut.to_owned();
     if cut.len() < text.len() {
-        result.push_str(DISPLAY_LIMIT_NOTICE);
+        result.push_str(&limit_notice());
     }
     result
 }
@@ -1111,7 +1289,7 @@ fn append_bounded(out: &mut String, text: &str, limit: usize) -> bool {
     let prefix = cap(text, remaining);
     out.push_str(prefix);
     if prefix.len() < text.len() {
-        out.push_str(DISPLAY_LIMIT_NOTICE);
+        out.push_str(&limit_notice());
     }
     true
 }

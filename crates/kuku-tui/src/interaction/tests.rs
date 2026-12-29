@@ -14,13 +14,17 @@ use ratatui::buffer::Buffer;
 use serde_json::json;
 
 use crate::app::{App, KeyboardFocus, Modal};
-use crate::jobs::{Job, Search, Update};
+use crate::jobs::{
+    Job, Update,
+    background::{Preview, Request, Response},
+};
 use crate::menu::{Choice, ChoiceKind, MessageAction, PickerKind, PromptKind};
 use crate::transcript::MessageId;
 
 pub(super) fn connected_app() -> App {
     let workspace = PathBuf::from("/workspace");
     let mut app = App::new(workspace.clone(), None);
+    app.sidebar.show = Some(false); // Exercise the conversation at the requested width.
     app.update(Update::Connected {
         endpoint: "http://127.0.0.1:6789".into(),
         workspace,
@@ -32,6 +36,13 @@ pub(super) fn connected_app() -> App {
 
 pub(super) fn press(app: &mut App, code: KeyCode) {
     app.key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+pub(super) fn command_from_help(app: &mut App, name: &str) {
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    press(app, KeyCode::Char('/'));
+    app.paste(name);
+    press(app, KeyCode::Enter);
 }
 
 fn finish_rewind_source(app: &mut App, event_id: u64, text: &str) {
@@ -126,15 +137,19 @@ pub(super) fn draw(app: &mut App, terminal: &mut Terminal<TestBackend>) -> Buffe
 }
 
 pub(super) fn screen_position(buffer: &Buffer, text: &str) -> (u16, u16) {
+    screen_position_from(buffer, text, 0)
+}
+
+pub(super) fn screen_position_from(buffer: &Buffer, text: &str, first: u16) -> (u16, u16) {
     let width = usize::from(buffer.area.width);
-    for row in 0..usize::from(buffer.area.height) {
+    for row in usize::from(first)..usize::from(buffer.area.height) {
         let start = row * width;
         let line = buffer.content[start..start + width]
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
         if let Some(column) = line.find(text) {
-            return (column as u16, row as u16);
+            return (line[..column].chars().count() as u16, row as u16);
         }
     }
     panic!("screen text not found: {text}");
@@ -157,257 +172,645 @@ pub(super) fn click_screen(app: &mut App, buffer: &Buffer, point: (u16, u16)) {
     }
 }
 
+fn running(agent: &str, id: &str) -> JobSnapshot {
+    serde_json::from_value(json!({
+        "id":id, "agent":agent, "turn": 1, "tool_call_id":"call-1",
+        "tool":"run_command","status":"running","summary":format!("Build {agent}"),
+        "title":"cargo build","started_at":6
+    }))
+    .unwrap()
+}
+
+fn listed(app: &mut App, jobs: Vec<JobSnapshot>) {
+    let ticket = app.background.list_ticket.unwrap();
+    app.update(Update::Browsed(
+        ticket,
+        app.selection(),
+        Ok(Response::List(kuku_client::JobPage {
+            jobs,
+            next_before: None,
+        })),
+    ));
+}
+
+fn previewed(app: &mut App, ticket: u64, job: JobSnapshot) {
+    app.update(Update::Browsed(
+        ticket,
+        app.selection(),
+        Ok(Response::Preview(Box::new(Preview {
+            job,
+            output: Ok(None),
+            unchanged: false,
+            range: crate::jobs::background::Range::Tail,
+        }))),
+    ));
+}
+
+fn job_output_page(
+    app: &mut App,
+    job: &JobSnapshot,
+    range: crate::jobs::background::Range,
+    output_id: &str,
+    offset: u64,
+    text: &str,
+    total: u64,
+) {
+    let next = offset + text.len() as u64;
+    let output = serde_json::from_value(json!({
+        "output_id":output_id, "offset":offset, "next_offset":next, "total_bytes":total,
+        "segments":[{"stream":"stdout","offset":offset,"bytes":text.len(),"text":text}],
+        "summary":[],"complete":job.finished_at.is_some(),"capture_truncated":false,"cleanup_incomplete":false,
+        "lossy_utf8":false,"has_more":next < total
+    }))
+    .unwrap();
+    app.update(Update::Browsed(
+        app.background.view_ticket.unwrap(),
+        app.selection(),
+        Ok(Response::Preview(Box::new(Preview {
+            job: job.clone(),
+            output: Ok(Some(output)),
+            unchanged: false,
+            range,
+        }))),
+    ));
+}
+
 #[test]
-fn jobs_picker_lists_ids_and_cancels_the_selected_job() {
+fn sidebar_drag_and_job_click_leave_the_composer_intact() {
+    let mut app = connected_app();
+    app.sidebar.show = None;
+    app.pane_mut().exists = true;
+    app.paste("work in progress");
+    let mut terminal = Terminal::new(TestBackend::new(132, 34)).unwrap();
+    draw(&mut app, &mut terminal);
+    listed(&mut app, vec![running("worker", "job-3")]);
+    let buffer = draw(&mut app, &mut terminal);
+    let click = screen_position(&buffer, "job-3");
+    assert_eq!(buffer[click].bg, crate::theme::SIDEBAR);
+    let owner = screen_position(&buffer, "@worker");
+    assert_eq!(buffer[owner].fg, crate::theme::MODEL);
+    assert_eq!(buffer[click].fg, crate::theme::SURFACE_TEXT);
+    let handle = screen_position(&buffer, "━━━");
+    let jobs_tab = screen_position_from(&buffer, "Jobs", handle.1 + 1);
+    assert_eq!(buffer[jobs_tab].fg, crate::theme::JOBS);
+    click_screen(&mut app, &buffer, click);
+    assert!(matches!(&app.modal, Some(Modal::Jobs)));
+    assert_eq!(app.background.selected().unwrap().agent, "worker");
+    assert_eq!(app.active.agent, "main");
+    press(&mut app, KeyCode::Esc);
+    let buffer = draw(&mut app, &mut terminal);
+    let original = app.composer_area.width;
+    let divider = 132 - 132 / 4;
+    assert_eq!(buffer[(divider, 3)].bg, crate::theme::SIDEBAR);
+    for (kind, column) in [
+        (MouseEventKind::Down(MouseButton::Left), divider),
+        (MouseEventKind::Drag(MouseButton::Left), 78),
+        (MouseEventKind::Up(MouseButton::Left), 78),
+    ] {
+        app.event(
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &buffer,
+        );
+    }
+    let buffer = draw(&mut app, &mut terminal);
+    assert!(app.composer_area.width < original);
+    screen_position(&buffer, "job-3");
+    click_screen(&mut app, &buffer, screen_position(&buffer, "−"));
+    draw(&mut app, &mut terminal);
+    assert!(!app.background.visible);
+    let buffer = draw(&mut app, &mut terminal);
+    click_screen(&mut app, &buffer, screen_position(&buffer, "×"));
+    draw(&mut app, &mut terminal);
+    assert!(app.composer_area.width > original);
+    assert_eq!(app.pane().draft.text(), "work in progress");
+}
+
+#[test]
+fn job_preview_highlights_the_task_and_keeps_literal_arguments_for_expansion() {
+    let mut app = connected_app();
+    app.pane_mut().exists = true;
+    app.paste("unsent draft");
+    command_from_help(&mut app, "jobs");
+    let mut job = running("main", "job-17");
+    job.title = "Verify background output".into();
+    job.command = Some(
+        serde_json::from_value(json!({
+            "program": "sh", "args": ["-c", "printf 'ready'; sleep 6; git status --short"]
+        }))
+        .unwrap(),
+    );
+    listed(&mut app, vec![job]);
+    let mut terminal = Terminal::new(TestBackend::new(144, 42)).unwrap();
+    let buffer = draw(&mut app, &mut terminal);
+    let (x, y) = screen_position(&buffer, "Verify background output");
+    let (sx, sy) = screen_position(&buffer, "◌ Running");
+    assert_eq!(y, sy);
+    assert!(sx > x + 26);
+    assert_eq!(buffer[(x, y)].fg, crate::theme::SURFACE_TEXT);
+    assert_eq!(buffer[(sx, sy)].fg, crate::theme::ACCENT);
+    assert_eq!(screen_position(&buffer, "job-17  @main"), (x, y + 1));
+    assert_eq!(screen_position(&buffer, "sh -c printf").1, y + 2);
+    screen_position(&buffer, "unsent draft");
+    for (status, symbol, color) in [
+        (JobStatus::Completed, "✓", crate::theme::SUCCESS),
+        (JobStatus::Failed, "×", crate::theme::ERROR),
+    ] {
+        app.background.page[0].status = status;
+        let view = draw(&mut app, &mut terminal);
+        let point = screen_position_from(&view, symbol, y);
+        assert_eq!(point.1, y);
+        assert_eq!(view[point].fg, color);
+    }
+    press(&mut app, KeyCode::Enter);
+    let expanded = draw(&mut app, &mut terminal);
+    screen_position(&expanded, r#"sh ["-c","printf"#);
+    let editor = (app.composer_area.x, app.composer_area.y);
+    click_screen(&mut app, &expanded, editor);
+    assert!(matches!(app.modal, Some(Modal::Jobs)));
+    assert!(app.background.zoom);
+    press(&mut app, KeyCode::Enter);
+    let restored = draw(&mut app, &mut terminal);
+    click_screen(&mut app, &restored, editor);
+    assert!(app.modal.is_none());
+    assert_eq!(app.pane().draft.text(), "unsent draft");
+}
+
+#[test]
+fn jobs_bind_selection_to_the_owning_agent_and_ignore_late_results() {
+    let mut app = connected_app();
+    app.pane_mut().exists = true;
+    app.paste("draft");
+    let active = app.selection();
+    command_from_help(&mut app, "jobs");
+    assert!(
+        matches!(app.effects.last(),Some(Job::Browse(_,s,Request::List{current:false,before:None})) if s==&active)
+    );
+    let first = running("main", "job-9");
+    let next = running("review", "job-3");
+    listed(&mut app, vec![first.clone(), next.clone()]);
+    let late = app.background.view_ticket.unwrap();
+    press(&mut app, KeyCode::Down);
+    let current = app.background.view_ticket.unwrap();
+    previewed(&mut app, current, next.clone());
+    previewed(&mut app, late, first);
+    assert_eq!(app.background.selected().unwrap().agent, "review");
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.background.confirm.is_none());
+    press(&mut app, KeyCode::Enter);
+    assert!(app.background.zoom);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+    assert_eq!(active, app.selection());
+    assert_eq!(app.pane().draft.text(), "draft");
+}
+
+#[test]
+fn jobs_searches_summaries_and_holds_identity_when_a_new_job_arrives() {
     let mut app = connected_app();
     app.pane_mut().exists = true;
     press(&mut app, KeyCode::Char('/'));
     app.paste("jobs");
     press(&mut app, KeyCode::Enter);
-    let Some(Job::Find(ticket, Search::Jobs(target))) = app.effects.pop() else {
-        panic!("jobs picker should query the selected Agent");
-    };
-    assert_eq!(target, app.selection().target);
-    let mut job: JobSnapshot = serde_json::from_value(json!({
-        "id": "job-1", "agent": "main", "turn": 1, "tool_call_id": "call-1",
-        "tool": "run_command", "status": "running", "summary": "Run tests", "started_at": 6,
-    }))
-    .unwrap();
-    app.update(Update::Found(
-        ticket,
-        Ok((
-            vec![Choice::new(
-                "job-1",
-                "Running",
-                ChoiceKind::BackgroundJob(Box::new(job.clone())),
-            )],
-            String::new(),
-        )),
-    ));
-    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
-        if matches!(picker.kind, PickerKind::Jobs)
-            && picker.visible_choices()[0].label == "job-1"
-            && picker.visible_choices()[0].detail == "Running"));
+    let main = running("main", "job-9");
+    let other = running("docs", "job-8");
+    listed(&mut app, vec![main.clone(), other.clone()]);
+    press(&mut app, KeyCode::Char('/'));
+    for ch in "build docs".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
     press(&mut app, KeyCode::Enter);
-    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
-        if matches!(picker.kind, PickerKind::JobActions)
-            && picker.visible_choices()[0].label == "Cancel job"));
-    press(&mut app, KeyCode::Enter);
-    assert!(
-        matches!(app.effects.last(), Some(Job::CancelBackground(selection, id))
-        if selection.target == target && id == "job-1")
-    );
-    job.status = JobStatus::Cancelled;
-    app.update(Update::BackgroundJobCancelled(app.selection(), Ok(job)));
-    assert!(matches!(&app.notice, Some(notice) if notice.text == "job-1 · Cancelled"));
+    assert_eq!(app.background.selected().unwrap().id, "job-8");
+    press(&mut app, KeyCode::Char('r'));
+    listed(&mut app, vec![running("docs", "job-10"), main, other]);
+    assert_eq!(app.background.selected().unwrap().id, "job-8");
+    assert_eq!(app.background.matching().count(), 2);
 }
 
 #[test]
-fn jobs_picker_prioritizes_status_and_identity_and_preserves_search_selection_on_refresh() {
+fn picker_search_jobs_refresh_reselects_only_when_the_summary_stops_matching() {
+    let mut app = connected_app();
+    app.pane_mut().exists = true;
+    command_from_help(&mut app, "jobs");
+    let mut first = running("main", "job-9");
+    let mut second = running("docs", "job-8");
+    first.summary = "job-9 running: cargo build".into();
+    second.summary = "job-8 running: cargo build".into();
+    listed(&mut app, vec![first.clone(), second.clone()]);
+    press(&mut app, KeyCode::Char('/'));
+    app.paste("rnng");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.background.selected().unwrap().id, "job-9");
+
+    let finish = |job: &mut JobSnapshot| {
+        job.status = JobStatus::Completed;
+        job.finished_at = Some(7);
+        job.summary = "Build complete".into();
+    };
+    finish(&mut first);
+    press(&mut app, KeyCode::Char('r'));
+    let late = app.background.view_ticket.unwrap();
+    listed(&mut app, vec![first.clone(), second.clone()]);
+    previewed(&mut app, late, first.clone());
+    assert_eq!(app.background.matching().count(), 1);
+    assert_eq!(app.background.selected().unwrap().id, "job-8");
+    let current = app.background.view_ticket.unwrap();
+    previewed(&mut app, current, second.clone());
+
+    finish(&mut second);
+    press(&mut app, KeyCode::Char('r'));
+    listed(&mut app, vec![first, second]);
+    assert_eq!(app.background.matching().count(), 0);
+    assert!(app.background.selected.is_none());
+    assert!(app.background.detail.is_none());
+    assert!(app.background.view_ticket.is_none());
+}
+
+#[test]
+fn job_search_keeps_the_query_tail_and_cursor_visible_on_a_narrow_screen() {
     let mut app = connected_app();
     app.pane_mut().exists = true;
     app.open_jobs();
-    let Some(Job::Find(ticket, Search::Jobs(_))) = app.effects.pop() else {
-        panic!("initial jobs query expected");
-    };
-    let snapshot = |id, status, title: &str, elapsed_ms| -> JobSnapshot {
-        serde_json::from_value(json!({
-            "id":id,"status":status,"title":title,"elapsed_ms":elapsed_ms,
-            "agent":"main","turn":1,"tool_call_id":id,"tool":"run_command",
-            "summary":"command exited 0 in 161877ms, stdout 10 lines, stderr 0 lines",
-            "started_at":1,"output_id":"saved-job",
-        }))
-        .unwrap()
-    };
-    let running = snapshot("job-4", "running", &"Long build name ".repeat(12), 1400);
-    let failed = snapshot("job-2", "failed", "Poll retry", 61000);
-    let completed = snapshot("job-23", "completed", "Poll status", 161877);
-    let cancelled = snapshot("job-1", "cancelled", "Cleanup", 220);
-    let choices =
-        |jobs: &[JobSnapshot]| jobs.iter().cloned().map(crate::jobs::job_choice).collect();
-    app.update(Update::Found(
-        ticket,
-        Ok((
-            choices(&[
-                running.clone(),
-                failed.clone(),
-                completed.clone(),
-                cancelled.clone(),
-            ]),
-            "Select a job to see available actions".into(),
-        )),
-    ));
-    let screen = |app: &mut App, width, height| {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        let buffer = draw(app, &mut terminal);
-        buffer
-            .content
-            .chunks(width as usize)
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let wide = screen(&mut app, 120, 32);
-    assert!(
-        wide.contains("Completed · Poll status · 2m 42s · job-23"),
-        "{wide}"
+    listed(&mut app, vec![running("main", "job-23")]);
+    let mut terminal = Terminal::new(TestBackend::new(32, 21)).unwrap();
+    press(&mut app, KeyCode::Char('/'));
+    screen_position(&draw(&mut app, &mut terminal), "/▏");
+    app.paste("build");
+    screen_position(&draw(&mut app, &mut terminal), "/build▏");
+    let suffix = format!("{}-42", "远程编译".repeat(12));
+    app.paste(&suffix);
+    let view = draw(&mut app, &mut terminal);
+    let row = screen_position(&view, "/…").1;
+    assert_eq!(screen_position(&view, "译").1, row);
+    assert_eq!(screen_position(&view, "-42▏").1, row);
+    press(&mut app, KeyCode::Enter);
+    let view = draw(&mut app, &mut terminal);
+    assert_eq!(screen_position(&view, "-42").1, row);
+    assert_eq!(app.background.query, format!("build{suffix}"));
+}
+
+#[test]
+fn job_output_opens_at_tail_and_scrolls_on_a_narrow_screen() {
+    let mut app = connected_app();
+    app.pane_mut().exists = true;
+    app.paste("/jobs");
+    press(&mut app, KeyCode::Enter);
+    let mut job = running("main", "job-23");
+    job.output_id = Some("build".into());
+    listed(&mut app, vec![job.clone()]);
+    let text = format!("first-line\n{}last-line\n", "more output\n".repeat(40));
+    job_output_page(
+        &mut app,
+        &job,
+        crate::jobs::background::Range::Tail,
+        "build",
+        0,
+        &text,
+        text.len() as u64,
     );
-    assert!(
-        !wide.contains("stdout 10 lines") && !wide.contains("161877ms"),
-        "{wide}"
-    );
-    let narrow = screen(&mut app, 34, 24);
-    for (status, id) in [
-        ("Running", "job-4"),
-        ("Failed", "job-2"),
-        ("Completed", "job-23"),
-        ("Cancelled", "job-1"),
-    ] {
-        assert!(
-            narrow
-                .lines()
-                .any(|line| line.contains(status) && line.contains(id)),
-            "{narrow}"
-        );
+    let mut terminal = Terminal::new(TestBackend::new(38, 21)).unwrap();
+    let view = draw(&mut app, &mut terminal);
+    screen_position(&view, "job-23");
+    screen_position(&view, "last-line");
+    for _ in 0..20 {
+        press(&mut app, KeyCode::PageUp);
     }
-    app.paste("poll");
-    press(&mut app, KeyCode::Down);
-    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
-        if matches!(picker.selected_choice(), Some(ChoiceKind::BackgroundJob(job)) if job.id == "job-23")));
-    app.update(Update::Observation(
-        app.selection(),
+    screen_position(&draw(&mut app, &mut terminal), "first-line");
+    assert!(!app.background.follow);
+    job.finished_at = Some(42);
+    job.status = JobStatus::Completed;
+    // A fresh observer can have skipped the finish event during reconnection.
+    use kuku_client::HistoryPage;
+    let snapshot = serde_json::from_value(json!({
+        "session_id": app.active.session,
+        "workspace": app.workspace,
+        "cursor": 4,
+        "pending": [],
+        "session_costs":kuku_client::SessionCostSummary::default(), "agents": [],
+        "agent": {
+            "address": app.active.agent, "creation_event_id": 1, "config": {}, "status": "idle", "pending_inputs": 0,
+            "last_output": null,
+            "usage": {"model_requests": 0, "unreported_requests": 0},
+        }
+    }))
+    .unwrap();
+    let selection = app.selection();
+    app.update(Update::Loaded(
+        selection,
+        Box::new(snapshot),
+        HistoryPage {
+            entries: Vec::new(),
+            rewind_groups: Vec::new(),
+            next_before: None,
+        },
+    ));
+
+    listed(&mut app, vec![job.clone()]);
+    assert!(
+        matches!(app.effects.last(), Some(Job::Browse(_,_, Request::Preview {known: Some(page), ..})) if page.paused)
+    );
+    let ticket = app.background.view_ticket.unwrap();
+    previewed(&mut app, ticket, job);
+    assert_eq!(
+        app.background.selected().unwrap().status,
+        JobStatus::Completed
+    );
+    screen_position(&draw(&mut app, &mut terminal), "first-line");
+    press(&mut app, KeyCode::End);
+    screen_position(&draw(&mut app, &mut terminal), "last-line");
+}
+
+#[test]
+fn job_page_clicks_match_keys_and_anchor_only_after_the_new_page_arrives() {
+    use crate::jobs::background::Range;
+
+    let mut app = connected_app();
+    app.pane_mut().exists = true;
+    app.open_jobs();
+    let mut job = running("main", "job-24");
+    job.output_id = Some("build".into());
+    listed(&mut app, vec![job.clone()]);
+    let earlier = format!("{}previous-end\n", "日志\n".repeat(490));
+    let tail = format!(
+        "tail-start.....\n{}tail-end.......\n",
+        "123456789012345\n".repeat(254)
+    );
+    assert_eq!(tail.len(), crate::output::OUTPUT_PAGE_BYTES);
+    let offset = earlier.len() as u64;
+    let total = offset + tail.len() as u64;
+    job_output_page(&mut app, &job, Range::Tail, "build", offset, &tail, total);
+    let mut terminal = Terminal::new(TestBackend::new(46, 23)).unwrap();
+    let view = draw(&mut app, &mut terminal);
+    let bottom = app.background.top;
+    click_screen(&mut app, &view, screen_position(&view, "PgUp"));
+    let moved = app.background.top;
+    assert!(moved < bottom);
+    let view = draw(&mut app, &mut terminal);
+    click_screen(&mut app, &view, screen_position(&view, "Dn"));
+    assert_eq!(app.background.top, bottom);
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(app.background.top, moved);
+
+    for _ in 0..moved.div_ceil(app.background.page_step() as usize) {
+        press(&mut app, KeyCode::PageUp);
+    }
+    press(&mut app, KeyCode::PageUp);
+    assert!(matches!(app.effects.last(),
+        Some(Job::Browse(_, _, Request::Preview { range: Range::Before(end), known: Some(page), .. }))
+            if *end == offset && page.paused && page.id == "build"));
+    screen_position(&draw(&mut app, &mut terminal), "tail-start");
+    job_output_page(
+        &mut app,
+        &job,
+        Range::Before(offset),
+        "build",
+        0,
+        &earlier,
+        total,
+    );
+    screen_position(&draw(&mut app, &mut terminal), "previous-end");
+    press(&mut app, KeyCode::PageDown);
+    assert!(matches!(app.effects.last(),
+        Some(Job::Browse(_, _, Request::Preview { range: Range::From(start), .. })) if *start == offset));
+    screen_position(&draw(&mut app, &mut terminal), "previous-end");
+    job_output_page(
+        &mut app,
+        &job,
+        Range::From(offset),
+        "build",
+        offset,
+        &tail,
+        total,
+    );
+    screen_position(&draw(&mut app, &mut terminal), "tail-start");
+}
+
+fn finish_script(job: &mut JobSnapshot) {
+    job.status = JobStatus::Completed;
+    job.finished_at = Some(42);
+    job.result = Some(
         serde_json::from_value(json!({
-            "type":"committed","id":2,"agent":"main","kind":"runtime.operation",
-            "operation":"job_finished",
-            "entry":{"type":"job_finished","id":2,"agent":"main","turn":1,"job_id":"job-4",
-                     "status":"completed","summary":"Completed"}
+            "status":"ok","summary":"finished","truncated":false,
+            "structured":{"console_output_ref":{"id":"console"}},
+            "output_persistence_failed":false,"cleanup_incomplete":false
         }))
         .unwrap(),
-    ));
-    let ticket = app
-        .effects
-        .iter()
-        .rev()
-        .find_map(|effect| match effect {
-            Job::Find(ticket, Search::Jobs(_)) => Some(*ticket),
-            _ => None,
-        })
-        .expect("job completion refreshes the current picker");
-    let mut finished_running = running;
-    finished_running.status = JobStatus::Completed;
-    app.update(Update::Found(
-        ticket,
-        Ok((
-            choices(&[completed.clone(), failed, cancelled, finished_running]),
-            String::new(),
-        )),
-    ));
-    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
-        if picker.query.text() == "poll"
-            && matches!(picker.selected_choice(), Some(ChoiceKind::BackgroundJob(job)) if job.id == "job-23")));
-    press(&mut app, KeyCode::Enter);
-    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
-        if picker.kind == PickerKind::JobActions
-            && picker.visible_choices()[0].label == "Read saved output"
-            && picker.header.contains("stdout 10 lines")));
-    press(&mut app, KeyCode::Enter);
-    assert!(
-        matches!(&app.modal, Some(Modal::Output(viewer)) if viewer.tool.output_id.as_deref() == Some("saved-job"))
     );
 }
 
 #[test]
-fn jobs_picker_searches_hidden_summary_and_scrolls_narrow_job_details() {
+fn job_console_survives_follow_changes_during_a_final_refresh() {
+    use crate::jobs::background::Range;
+
+    for paused_first in [true, false] {
+        let mut app = connected_app();
+        app.pane_mut().exists = true;
+        app.open_jobs();
+        let mut job = running("main", "job-26");
+        job.tool = "run_js".into();
+        job.output_id = Some("console".into());
+        listed(&mut app, vec![job.clone()]);
+        let text = "console line\n".repeat(32);
+        let before = text.len() as u64;
+        let appended = "final console line\n";
+        let total = before + appended.len() as u64;
+        job_output_page(&mut app, &job, Range::Tail, "console", 0, &text, before);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        draw(&mut app, &mut terminal);
+        if paused_first {
+            press(&mut app, KeyCode::PageUp);
+        }
+        press(&mut app, KeyCode::Char('r'));
+        assert!(matches!(app.effects.last(),
+            Some(Job::Browse(_, _, Request::Preview { range: Range::Tail, known: Some(k), .. }))
+                if k.paused == paused_first && k.id == "console"));
+        press(
+            &mut app,
+            if paused_first {
+                KeyCode::PageDown
+            } else {
+                KeyCode::PageUp
+            },
+        );
+        assert_eq!(app.background.follow, paused_first);
+        let top = app.background.top;
+
+        finish_script(&mut job);
+        job.output_id = Some("result".into());
+        if !paused_first {
+            // The tail read followed the new primary output while we paged up.
+            job_output_page(&mut app, &job, Range::Tail, "result", 0, "{}", 2);
+            assert!(matches!(app.effects.last(),
+                Some(Job::Browse(_, _, Request::Preview { range: Range::Measure, console: true, known: Some(k), .. }))
+                    if k.paused && k.id == "console" && k.bytes == before));
+            screen_position(&draw(&mut app, &mut terminal), "console line");
+            assert_eq!(app.background.top, top);
+        }
+        // A refresh requested while paused already measures the original console.
+        job_output_page(&mut app, &job, Range::Measure, "console", 0, "c", total);
+        assert!(app.background.view_ticket.is_none());
+        assert!(app.background.console);
+        assert!(!app.background.follow);
+        let chunk = app.background.chunk.as_ref().unwrap();
+        assert_eq!(chunk.output_id, "console");
+        assert_eq!(chunk.next_offset, before);
+        assert_eq!(chunk.total_bytes, total);
+        assert!(chunk.complete && chunk.has_more);
+        screen_position(&draw(&mut app, &mut terminal), "console line");
+        assert_eq!(app.background.top, top);
+        if !paused_first {
+            press(&mut app, KeyCode::PageDown);
+        }
+        press(&mut app, KeyCode::PageDown);
+        assert!(matches!(app.effects.last(),
+            Some(Job::Browse(_, _, Request::Preview { range: Range::From(n), console: true, .. }))
+                if *n == before));
+        job_output_page(
+            &mut app,
+            &job,
+            Range::From(before),
+            "console",
+            before,
+            appended,
+            total,
+        );
+        screen_position(&draw(&mut app, &mut terminal), "final console line");
+    }
+}
+
+#[test]
+fn job_output_switch_requires_two_distinct_outputs_and_keeps_a_paused_console() {
+    use crate::jobs::background::Range;
+
     let mut app = connected_app();
     app.pane_mut().exists = true;
     app.open_jobs();
-    let Some(Job::Find(ticket, Search::Jobs(_))) = app.effects.pop() else {
-        panic!("initial jobs query expected");
-    };
-    let job: JobSnapshot = serde_json::from_value(json!({
-        "id":"job-23","status":"failed","title":"Long build task ".repeat(24),
-        "elapsed_ms":161877,"agent":"main","turn":1,"tool_call_id":"build",
-        "tool":"run_command","started_at":1,"output_id":"saved-job",
-        "summary":"unique-diagnostic: command exited 7 in 161877ms, stdout 10 lines, stderr 1 lines",
-    }))
-    .unwrap();
-    app.update(Update::Found(
-        ticket,
-        Ok((vec![crate::jobs::job_choice(job)], String::new())),
+    let mut job = running("main", "job-25");
+    job.tool = "run_js".into();
+    job.output_id = Some("console".into());
+    listed(&mut app, vec![job.clone()]);
+    let text = "console line\n".repeat(32);
+    job_output_page(
+        &mut app,
+        &job,
+        Range::Tail,
+        "console",
+        0,
+        &text,
+        text.len() as u64,
+    );
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    draw(&mut app, &mut terminal);
+    press(&mut app, KeyCode::PageUp);
+    let top = app.background.top;
+    press(&mut app, KeyCode::Char('o'));
+    assert!(app.background.view_ticket.is_none());
+    assert!(!app.background.console);
+    assert!(app.background.chunk.is_some());
+
+    finish_script(&mut job);
+    press(&mut app, KeyCode::Char('r'));
+    let ticket = app.background.view_ticket.unwrap();
+    previewed(&mut app, ticket, job.clone());
+    press(&mut app, KeyCode::Char('o'));
+    assert!(app.background.view_ticket.is_none());
+    assert!(!app.background.console);
+
+    job.output_id = Some("result".into());
+    press(&mut app, KeyCode::Char('r'));
+    let ticket = app.background.view_ticket.unwrap();
+    previewed(&mut app, ticket, job);
+    assert!(app.background.console);
+    screen_position(&draw(&mut app, &mut terminal), "console line");
+    assert_eq!(app.background.top, top);
+    press(&mut app, KeyCode::Char('o'));
+    assert!(matches!(
+        app.effects.last(),
+        Some(Job::Browse(
+            _,
+            _,
+            Request::Preview {
+                console: false,
+                known: None,
+                ..
+            }
+        ))
     ));
-    app.paste("unique-diagnostic");
-    let mut terminal = Terminal::new(TestBackend::new(34, 16)).unwrap();
-    let text = |buffer: &Buffer| {
-        buffer
-            .content
-            .chunks(34)
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let list = text(&draw(&mut app, &mut terminal));
-    assert!(list.contains("Failed") && list.contains("job-23"), "{list}");
-    assert!(!list.contains("command exited") && !list.contains("161877ms"));
-    press(&mut app, KeyCode::Enter);
-    let first_buffer = draw(&mut app, &mut terminal);
-    let first = text(&first_buffer);
-    assert!(
-        first.contains("Failed · job-23") && first.contains("2m 42s"),
-        "{first}"
-    );
-    assert!(first.contains("PgUp/Dn") && !first.contains("unique-diagnostic"));
-    app.event(
-        Event::Mouse(MouseEvent {
-            kind: MouseEventKind::ScrollDown,
-            column: 5,
-            row: 5,
-            modifiers: KeyModifiers::NONE,
-        }),
-        &first_buffer,
-    );
-    assert!(matches!(&app.modal, Some(Modal::Picker(picker)) if picker.header_top > 0));
-    let mut details = text(&draw(&mut app, &mut terminal));
-    for _ in 0..32 {
-        if details.contains("unique-diagnostic") {
-            break;
-        }
-        press(&mut app, KeyCode::PageDown);
-        details = text(&draw(&mut app, &mut terminal));
-    }
-    assert!(details.contains("unique-diagnostic"), "{details}");
-    for _ in 0..32 {
-        press(&mut app, KeyCode::PageUp);
-        let _ = draw(&mut app, &mut terminal);
-    }
-    let returned = text(&draw(&mut app, &mut terminal));
-    assert!(returned.contains("Failed · job-23"), "{returned}");
-    press(&mut app, KeyCode::Enter);
-    assert!(
-        matches!(&app.modal, Some(Modal::Output(viewer)) if viewer.tool.output_id.as_deref() == Some("saved-job"))
-    );
+    press(&mut app, KeyCode::Char('o'));
+    assert!(matches!(
+        app.effects.last(),
+        Some(Job::Browse(
+            _,
+            _,
+            Request::Preview {
+                console: true,
+                known: None,
+                ..
+            }
+        ))
+    ));
 }
 
 #[test]
-fn slash_jobs_cancel_works_typed_or_pasted_without_submitting_a_turn() {
-    let mut app = connected_app();
-    app.pane_mut().exists = true;
-    let selection = app.selection();
-    press(&mut app, KeyCode::Char('/'));
-    app.paste("jobs cancel job-7");
-    press(&mut app, KeyCode::Enter);
-    assert!(
-        matches!(app.effects.last(), Some(Job::CancelBackground(target, id))
-        if target == &selection && id == "job-7")
-    );
-
-    app.effects.clear();
-    app.paste("/jobs cancel job-8");
-    press(&mut app, KeyCode::Enter);
-    assert!(
-        matches!(app.effects.as_slice(), [Job::CancelBackground(target, id)]
-        if target == &selection && id == "job-8")
-    );
-    assert!(app.pane().draft.text().is_empty());
+fn slash_jobs_cancel_checks_identity_and_completion_before_acting() {
+    for pasted in [false, true] {
+        let mut app = connected_app();
+        app.pane_mut().exists = true;
+        let who = app.selection();
+        if pasted {
+            app.paste("/jobs cancel job-7");
+        } else {
+            press(&mut app, KeyCode::Char('/'));
+            app.paste("jobs cancel job-7");
+        }
+        press(&mut app, KeyCode::Enter);
+        let job = running("main", "job-7");
+        let ticket = app.background.view_ticket.unwrap();
+        previewed(&mut app, ticket, job.clone());
+        assert!(!app.background.confirm.as_ref().unwrap().selected);
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            !app.effects
+                .iter()
+                .any(|j| matches!(j, Job::CancelBackground(..) | Job::Save(_)))
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        press(&mut app, KeyCode::Char('x'));
+        screen_position(&draw(&mut app, &mut terminal), "Files already written");
+        press(&mut app, KeyCode::Down);
+        let mut tiny = Terminal::new(TestBackend::new(23, 10)).unwrap();
+        draw(&mut app, &mut tiny);
+        assert!(app.background.hits.is_empty());
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            !app.effects
+                .iter()
+                .any(|j| matches!(j, Job::CancelBackground(..)))
+        );
+        press(&mut app, KeyCode::Char('x'));
+        screen_position(&draw(&mut app, &mut terminal), "Keep running");
+        press(&mut app, KeyCode::Down);
+        if pasted {
+            let mut done = job;
+            done.status = JobStatus::Completed;
+            done.finished_at = Some(7);
+            listed(&mut app, vec![done]);
+            assert!(app.background.confirm.is_none());
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            !pasted,
+            app.effects
+                .iter()
+                .any(|j| matches!(j,Job::CancelBackground(s,id) if s==&who && id=="job-7"))
+        );
+        assert!(app.pane().draft.text().is_empty());
+    }
 }
 
 #[test]
@@ -582,25 +985,25 @@ fn deferred_queued_withdrawal_uses_the_refreshed_input_identity() {
 }
 
 #[test]
-fn help_shortcuts_are_read_only_and_slash_opens_actions() {
+fn help_is_read_only_and_slash_opens_actions() {
     let mut app = connected_app();
     app.paste("unsent draft");
-    for key in [
-        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
-        KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
-    ] {
-        app.key(key);
-        assert!(matches!(&app.modal, Some(Modal::Help)));
-        assert_eq!("unsent draft", app.pane().draft.text());
-        app.paste("ignored paste");
-        press(&mut app, KeyCode::F(3));
-        press(&mut app, KeyCode::Enter);
-        assert!(matches!(&app.modal, Some(Modal::Help)));
-        assert_eq!("unsent draft", app.pane().draft.text());
-        assert!(app.effects.is_empty());
-        press(&mut app, KeyCode::Esc);
-        assert!(app.effects.is_empty());
-    }
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert!(matches!(&app.modal, Some(Modal::Help(_))));
+    assert_eq!("unsent draft", app.pane().draft.text());
+    app.paste("ignored paste");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(&app.modal, Some(Modal::Help(_))));
+    assert_eq!("unsent draft", app.pane().draft.text());
+    assert!(app.effects.is_empty());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.effects.is_empty());
+
+    command_from_help(&mut app, "permissions");
+    assert!(matches!(&app.modal, Some(Modal::Permissions(_))));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!("unsent draft", app.pane().draft.text());
     press(&mut app, KeyCode::Char('/'));
     assert_eq!("unsent draft/", app.pane().draft.text());
     assert!(app.modal.is_none());
@@ -776,7 +1179,8 @@ fn cancelling_loaded_history_and_switching_panes_keeps_enter_guarded() {
 fn contextual_focus_consumes_alt_enter_and_ctrl_c_keeps_the_draft() {
     let mut app = connected_app();
     app.paste("unsent draft");
-    assert!(app.focus_context_control(crate::contextual::ContextControl::Messages));
+    app.connection_problem = Some("offline".into());
+    press(&mut app, KeyCode::Tab);
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
     assert!(!app.composer_focused());
     assert!(app.modal.is_none());
@@ -785,12 +1189,7 @@ fn contextual_focus_consumes_alt_enter_and_ctrl_c_keeps_the_draft() {
     app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
     assert!(app.composer_focused());
     assert_eq!(app.pane().draft.text(), "unsent draft");
-    assert!(app.focus_context_control(crate::contextual::ContextControl::Messages));
-    press(&mut app, KeyCode::Enter);
-    assert!(
-        matches!(&app.modal, Some(Modal::Picker(picker)) if picker.kind == PickerKind::Messages)
-    );
-    assert_eq!(app.pane().draft.text(), "unsent draft");
+    assert!(app.effects.is_empty());
 }
 
 #[test]
@@ -903,7 +1302,10 @@ fn escape_from_running_history_focus_returns_to_composer_before_interrupting() {
     };
     assert!(matches!(
         command.action,
-        Action::Interrupt { execution_id: 42 }
+        Action::Interrupt {
+            execution_id: 42,
+            ..
+        }
     ));
     assert!(app.composer_focused());
     assert_eq!("first\nsecond", app.pane().draft.text());
@@ -927,7 +1329,7 @@ fn agent_cards(app: &mut App) {
         json!({
             "type":"tool_result", "tool_call_id":"check", "status":"ok",
             "summary":"session operation committed",
-            "structured":[{"address":"reviewer","status":"running"}]
+            "structured":{"agents":[{"address":"reviewer","status":"running"}],"has_more":false,"next_after":null}
         }),
     ].into_iter().enumerate() {
         event["id"] = json!(index + 1);
@@ -1074,11 +1476,25 @@ fn tab_inserts_paths_and_skills_in_the_draft() {
     let mut app = connected_app();
     let path = Choice::new("Cargo.toml", "", ChoiceKind::Path("Cargo.toml".into()));
     app.paste("inspect Car");
-    let range = app.pane().draft.completion_range();
-    app.picker(PickerKind::Paths(range), vec![path]);
+    press(&mut app, KeyCode::Tab);
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!("Tab opens path completion when there are no pending actions")
+    };
+    assert!(matches!(picker.kind, PickerKind::Paths(_)));
+    assert_eq!(picker.query.text(), "Car");
+    let ticket = picker.ticket;
+    app.update(Update::Found(ticket, Ok((vec![path], String::new()))));
+    // A new action while completing a path must not steal the next Tab.
+    app.connection_problem = Some("offline".into());
     press(&mut app, KeyCode::Tab);
     assert_eq!("inspect Cargo.toml ", app.pane().draft.text());
     assert!(app.modal.is_none());
+    assert!(app.composer_focused());
+    press(&mut app, KeyCode::Tab);
+    assert!(app.pane().contextual_focus.active);
+    assert!(app.modal.is_none());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!("inspect Cargo.toml ", app.pane().draft.text());
 
     let skill = Choice::new("/skill:review", "", ChoiceKind::Skill("review".into()));
     app.picker(PickerKind::Commands, vec![skill]);
@@ -1090,34 +1506,6 @@ fn tab_inserts_paths_and_skills_in_the_draft() {
 
 #[test]
 fn obsolete_message_commands_are_absent_from_picker() {
-    use kuku_client::HistoryPage;
-
-    let mut app = connected_app();
-    let snapshot = serde_json::from_value(json!({
-        "session_id": app.active.session,
-        "workspace": app.workspace,
-        "cursor": 4,
-        "pending": [],
-        "session_costs":kuku_client::SessionCostSummary::default(), "agents": [],
-        "agent": {
-            "address": app.active.agent, "creation_event_id": 1, "config": {}, "status": "idle", "pending_inputs": 0,
-            "last_output": null,
-            "usage": {"model_requests": 0, "unreported_requests": 0},
-        }
-    }))
-    .unwrap();
-    let selection = app.selection();
-    app.update(Update::Loaded(
-        selection,
-        Box::new(snapshot),
-        HistoryPage {
-            entries: Vec::new(),
-            rewind_groups: Vec::new(),
-            next_before: None,
-        },
-    ));
-    app.effects.clear();
-
     let commands = Choice::commands();
     for name in ["/copy", "/source", "/notes", "/details", "/tools"] {
         assert!(commands.iter().all(|choice| choice.label != name), "{name}");
@@ -1151,18 +1539,14 @@ fn restart_requires_confirmation_and_preserves_draft_across_cancel_defer_and_suc
             matches!(&app.modal, Some(Modal::Picker(picker)) if picker.kind == PickerKind::Restart && picker.selected == 1)
         );
     };
-    for _ in 0..4 {
-        press(&mut app, KeyCode::F(2));
-    }
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::BackTab);
+    assert!(app.composer_focused());
     assert!(!app.restarting);
     assert!(
         !app.effects
             .iter()
             .any(|job| matches!(job, Job::PrepareRestart(_) | Job::Restart(_)))
     );
-    press(&mut app, KeyCode::Esc);
-
     confirm_dialog(&mut app);
     press(&mut app, KeyCode::Enter);
     assert!(!app.restarting);
@@ -1216,6 +1600,7 @@ fn editing_a_message_preserves_the_attachment_and_the_prior_draft() {
                 marker: marker.clone(),
                 data: "encoded-fixture".into(),
                 transparent: false,
+                source_dir: None,
             }],
         }),
     ));

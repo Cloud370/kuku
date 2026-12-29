@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use kuku_client::{HistoryEntry, HistoryKind};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use serde_json::Value;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
@@ -9,16 +9,10 @@ use crate::text::{format_duration_ms, format_elapsed};
 use crate::theme::{CardFrame, TranscriptTone};
 
 use super::window::BlockGap;
-use super::{Block, Record, Row, body_inset};
-
-pub(super) fn connector_column(frame: &CardFrame) -> Option<usize> {
-    frame
-        .bordered()
-        .then(|| frame.content_inset() + usize::from(body_inset(frame.content_width())))
-}
+use super::{Block, Record, Row};
 
 pub(super) fn space_timed_cards(blocks: &mut [Block<'_>], width: usize) {
-    let inset = connector_column(&CardFrame::timeline(width)).map_or(1, |column| column + 2);
+    let available = CardFrame::timeline(width).title_width();
     let mut previous_timed_turn = None;
     for block in blocks.iter_mut().filter(|block| block.height() != 0) {
         if previous_timed_turn.is_some() && previous_timed_turn == block.turn && block.gap.is_none()
@@ -31,7 +25,7 @@ pub(super) fn space_timed_cards(blocks: &mut [Block<'_>], width: usize) {
             .or_else(|| block.body_rows().next_back())
             .or_else(|| block.group.as_ref()?.rows.last());
         previous_timed_turn = block.turn.filter(|_| {
-            trailing.is_some_and(|row| row.line.spans.is_empty()) && block.timing.fits(width, inset)
+            trailing.is_some_and(|row| row.line.spans.is_empty()) && block.timing.fits(available)
         });
     }
 }
@@ -115,16 +109,15 @@ impl CardTiming {
         })
     }
 
-    fn fits(self, width: usize, inset: usize) -> bool {
+    fn fits(self, available: usize) -> bool {
         if let Some(timestamp) = self.end.or(self.start) {
-            let available = width.saturating_sub(inset);
             available >= 9 || (available == 8 && client_stamp(timestamp).1.is_empty())
         } else {
-            self.measured_ms.is_some() && self.line(width, inset).is_some()
+            self.measured_ms.is_some() && self.line(available).is_some()
         }
     }
 
-    pub(super) fn line(self, width: usize, inset: usize) -> Option<Line<'static>> {
+    pub(super) fn line(self, width: usize) -> Option<Line<'static>> {
         let timestamp = self.end.or(self.start);
         let mut line = timestamp.map_or_else(Line::default, |timestamp| {
             let (stamp, zone) = client_stamp(timestamp);
@@ -145,7 +138,7 @@ impl CardTiming {
                 _ => (format_duration_ms(ms), ""),
             };
             let separator = if timestamp.is_some() { " · " } else { "" };
-            Row::metric(separator, value, unit, TranscriptTone::Value)
+            Row::metric(separator, value, unit, TranscriptTone::Label)
         });
         let turn_elapsed = self
             .turn_started_at_ms
@@ -156,26 +149,23 @@ impl CardTiming {
                     .checked_sub(start)
             });
         if let Some(ms) = turn_elapsed {
-            let offset = Row::metric(
-                " · T+",
-                format_elapsed(Duration::from_millis(ms)),
-                "",
-                TranscriptTone::Value,
+            let offset = Line::styled(
+                format!(" · T+{}", format_elapsed(Duration::from_millis(ms))),
+                TranscriptTone::Label.style(),
             );
             let duration_width = duration.as_ref().map_or(0, Line::width);
-            if inset + line.width() + offset.width() + duration_width <= width {
+            if line.width() + offset.width() + duration_width <= width {
                 line.extend(offset.spans);
             }
         }
         if let Some(duration) = duration {
-            if inset + line.width() + duration.width() <= width {
+            if line.width() + duration.width() <= width {
                 line.extend(duration.spans);
             }
         }
-        if line.spans.is_empty() || inset + line.width() > width {
+        if line.spans.is_empty() || line.width() > width {
             return None;
         }
-        line.spans.insert(0, Span::raw(" ".repeat(inset)));
         Some(line)
     }
 }
@@ -222,16 +212,13 @@ mod tests {
                     ..CardTiming::default()
                 };
                 assert_eq!(
-                    timing.line(60, 0).unwrap().to_string(),
+                    timing.line(60).unwrap().to_string(),
                     format!("{clock} · T+3s · 2.0s")
                 );
-                assert!(timing.fits(10, 2));
-                assert_eq!(
-                    timing.line(10, 2).unwrap().to_string(),
-                    format!("  {clock}")
-                );
-                assert!(!timing.fits(9, 2));
-                assert!(timing.line(9, 2).is_none());
+                assert!(timing.fits(8));
+                assert_eq!(timing.line(8).unwrap().to_string(), clock);
+                assert!(!timing.fits(7));
+                assert!(timing.line(7).is_none());
             }
             return;
         }

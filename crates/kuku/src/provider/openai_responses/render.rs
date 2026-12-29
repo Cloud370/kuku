@@ -5,7 +5,7 @@ use crate::context::{CanonicalMessage, MessageBlock, Role};
 use crate::execution::ModelImage;
 
 use super::super::media::{ImageTargets, ToolImageTarget};
-use super::super::replay::native_replay;
+use super::super::replay::{AssistantReplay, assistant_replay};
 use super::super::types::ProviderRequest;
 
 fn convert_to_input_items(
@@ -13,13 +13,10 @@ fn convert_to_input_items(
     input_offset: usize,
     mut images: Option<&mut ImageTargets>,
 ) -> Vec<Value> {
-    if message.role == Role::Assistant {
-        if let Some(items) = native_replay(message, ProviderFormat::OpenAiResponses)
-            .and_then(|value| value.get("output"))
-            .and_then(Value::as_array)
-        {
-            return items.clone();
-        }
+    if let Some(AssistantReplay::Items(items)) =
+        assistant_replay(message, Some(ProviderFormat::OpenAiResponses))
+    {
+        return items.to_vec();
     }
     match message.role {
         Role::User => {
@@ -133,24 +130,24 @@ fn input_text_parts(text_parts: &[String]) -> Value {
 }
 
 #[cfg(test)]
-pub(crate) fn render_body(request: &ProviderRequest<'_>) -> crate::error::Result<Value> {
+pub(crate) fn render_body(request: &ProviderRequest<'_>) -> Value {
     render_body_with_images(request, None)
 }
 
 pub(crate) fn render_body_with_images(
     request: &ProviderRequest<'_>,
     mut images: Option<&mut ImageTargets>,
-) -> crate::error::Result<Value> {
+) -> Value {
     let mut input_items = Vec::new();
 
-    if !request.assembly.system_prompt.is_empty() {
+    if !request.system_prompt.is_empty() {
         input_items.push(json!({
             "type": "message",
             "role": "developer",
-            "content": [{"type":"input_text", "text": request.assembly.system_prompt}],
+            "content": [{"type":"input_text", "text": request.system_prompt}],
         }));
     }
-    for message in &request.assembly.prelude_messages {
+    for message in request.prelude_messages {
         let offset = input_items.len();
         input_items.extend(convert_to_input_items(
             message,
@@ -158,13 +155,7 @@ pub(crate) fn render_body_with_images(
             images.as_deref_mut(),
         ));
     }
-    if let Some(content) = request.render_handoff()? {
-        input_items.push(json!({
-            "role": "user",
-            "content": content,
-        }));
-    }
-    for (index, message) in request.assembly.history.iter().enumerate() {
+    for (index, message) in request.history.iter().enumerate() {
         let offset = input_items.len();
         if let Some(images) = images.as_deref_mut()
             && images.current_user_index == Some(index)
@@ -186,24 +177,9 @@ pub(crate) fn render_body_with_images(
     if let Some(max_tokens) = request.max_output_tokens {
         body["max_output_tokens"] = json!(max_tokens);
     }
-    if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
-    }
-    if request.think_level != crate::config::ThinkLevel::Off {
-        let effort = match request.think_level.as_str() {
-            "low" => "low",
-            "medium" => "medium",
-            "high" => "xhigh",
-            _ => "medium",
-        };
-        body["reasoning"] = json!({
-            "effort": effort,
-        });
-    }
-    if !request.assembly.tools.is_empty() {
+    if !request.tools.is_empty() {
         body["tools"] = json!(
             request
-                .assembly
                 .tools
                 .iter()
                 .map(|schema| {
@@ -218,5 +194,5 @@ pub(crate) fn render_body_with_images(
         );
     }
 
-    Ok(body)
+    body
 }

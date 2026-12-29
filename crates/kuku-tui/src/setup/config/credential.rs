@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -33,7 +34,7 @@ pub(super) fn stage_key(settings: &Settings, key: &str) -> io::Result<StagedKey>
         if directory_created {
             let directory = file_path
                 .parent()
-                .ok_or_else(|| invalid_config("credential file has no parent directory"))?;
+                .ok_or_else(|| invalid_config(ui().setup_key_parent()))?;
             sync_private_file(directory)?;
         }
         #[cfg(not(unix))]
@@ -51,30 +52,28 @@ pub(super) fn stage_key_with_sync(
         Ok(_) => false,
         Err(error) if error.kind() == io::ErrorKind::NotFound => true,
         Err(_) => {
-            return Err(invalid_config(
-                "cannot create a private credential directory",
-            ));
+            return Err(invalid_config(ui().setup_key_dir()));
         }
     };
-    settings.check_storage(true).map_err(|_| {
-        invalid_config("stored keys are unavailable; use Environment or a different --data-dir")
-    })?;
+    settings
+        .check_storage(true)
+        .map_err(|_| invalid_config(ui().setup_key_store()))?;
     let mut file = Builder::new()
         .prefix("key-")
         .suffix(".credential")
         .tempfile_in(&settings.credentials_dir)
-        .map_err(|_| invalid_config("cannot create a private credential file"))?;
+        .map_err(|_| invalid_config(ui().setup_key_create()))?;
     #[cfg(windows)]
     kuku::util::set_config_temp_security(None, file.path(), file.as_file())
-        .map_err(|_| invalid_config("cannot secure the private credential file"))?;
+        .map_err(|_| invalid_config(ui().setup_key_create()))?;
     file.write_all(key.as_bytes())
         .and_then(|()| file.as_file().sync_all())
-        .map_err(|_| invalid_config("cannot save the private credential file"))?;
+        .map_err(|_| invalid_config(ui().setup_key_write()))?;
     let (_, path) = file
         .keep()
-        .map_err(|_| invalid_config("cannot save the private credential file"))?;
+        .map_err(|_| invalid_config(ui().setup_key_write()))?;
     let staged = StagedKey { path, keep: false };
     sync_publication(&staged.path, directory_created)
-        .map_err(|_| invalid_config("cannot sync private credential storage"))?;
+        .map_err(|_| invalid_config(ui().setup_key_sync()))?;
     Ok(staged)
 }

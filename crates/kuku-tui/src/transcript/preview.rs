@@ -1,13 +1,14 @@
+use crate::i18n::ui;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::text::shorten;
-use crate::theme::{MUTED, SURFACE_TEXT, emphasis};
+use crate::theme::{ASSISTANT, MUTED, emphasis};
 
 use super::{
-    Body, DISPLAY_LIMIT_NOTICE, Key, MAX_BODY_BYTES, MAX_VISUAL_ROWS, RenderCache, Row, Transcript,
-    append_bounded, render_rows,
+    Body, Key, MAX_BODY_BYTES, MAX_VISUAL_ROWS, RenderCache, Row, Transcript, append_bounded,
+    limit_notice, render_rows,
 };
 
 #[derive(Debug)]
@@ -38,7 +39,11 @@ impl Transcript {
                         Body::Assistant(String::new())
                     });
                     if let Body::Assistant(body) = &mut record.body {
-                        if append_bounded(body, text, MAX_BODY_BYTES) {
+                        if !record.reply_truncated && !text.is_empty() {
+                            let delta =
+                                crate::text::cap(text, MAX_BODY_BYTES.saturating_sub(body.len()));
+                            record.reply_truncated = delta.len() < text.len();
+                            body.push_str(delta);
                             record.rendered.preview = None;
                             record.rendered.source = None;
                             self.mark_unseen();
@@ -184,7 +189,7 @@ impl Transcript {
         }
     }
 
-    pub(crate) fn live_thinking(&self) -> Option<(u64, &str)> {
+    pub(crate) fn live_thinking(&self) -> Option<&str> {
         let id = self.current_execution?;
         let record = self
             .recent
@@ -192,7 +197,7 @@ impl Transcript {
             .iter()
             .rev()
             .find(|r| r.key == Key::Preview(id))?;
-        (!record.reasoning_preview.is_empty()).then_some((id, record.reasoning_preview.as_str()))
+        (!record.reasoning_preview.is_empty()).then_some(record.reasoning_preview.as_str())
     }
 
     pub(crate) fn begin_thinking(
@@ -223,15 +228,16 @@ impl Transcript {
             self.clear_reply_preview();
             return;
         }
-        if text.len() > MAX_BODY_BYTES || truncated {
-            text.truncate(text.floor_char_boundary(MAX_BODY_BYTES.min(text.len())));
-            text.push_str(DISPLAY_LIMIT_NOTICE);
-        }
+        let truncated = truncated || text.len() > MAX_BODY_BYTES;
+        text.truncate(text.floor_char_boundary(MAX_BODY_BYTES.min(text.len())));
         let key = Key::Preview(execution);
         let record = self
             .recent
             .record_or_insert(key, turn, turn_number, || Body::Assistant(String::new()));
-        if !matches!(&record.body, Body::Assistant(previous) if previous == &text) {
+        if record.reply_truncated != truncated
+            || !matches!(&record.body, Body::Assistant(previous) if previous == &text)
+        {
+            record.reply_truncated = truncated;
             record.body = Body::Assistant(text);
             record.rendered = RenderCache::default();
             self.mark_unseen();
@@ -253,8 +259,8 @@ impl Transcript {
         truncated: bool,
     ) {
         let mut prefix = super::capped(Some(text), MAX_BODY_BYTES);
-        if truncated && !prefix.ends_with(DISPLAY_LIMIT_NOTICE) {
-            prefix.push_str(DISPLAY_LIMIT_NOTICE);
+        if truncated && text.len() <= MAX_BODY_BYTES {
+            prefix.push_str(&limit_notice());
         }
         if prefix.is_empty() && !self.recent.contains(&Key::Preview(execution)) {
             return;
@@ -309,8 +315,8 @@ pub(super) fn render_assistant(
         let (mut lines, links) =
             crate::markup::linked_markdown(text, assistant_width(width), MAX_VISUAL_ROWS);
         trim_assistant_end(&mut lines);
-        rows.extend(assistant_body(lines, &links, width, MAX_VISUAL_ROWS));
-        rows.extend(Row::frame_end(&crate::theme::CardFrame::timeline(width)));
+        rows.extend(assistant_body(lines, &links, width, MAX_VISUAL_ROWS, true));
+        rows.push(Row::plain(Line::default()));
     }
     rows
 }
@@ -330,12 +336,19 @@ pub(super) fn assistant_body<'a>(
     links: &'a crate::markup::LinkLayout,
     width: usize,
     limit: usize,
+    first: bool,
 ) -> impl Iterator<Item = Row> + 'a {
     let frame = crate::theme::CardFrame::timeline(width);
-    render_rows(lines, frame.content_width(), limit, 0).map(move |mut row| {
-        row.links = links.resolve(&mut row.line);
-        row.framed(&frame)
-    })
+    render_rows(lines, frame.content_width(), limit, 0)
+        .enumerate()
+        .map(move |(i, mut row)| {
+            row.links = links.resolve(&mut row.line);
+            if i == 0 && first {
+                row.marked(&frame, "✦ ")
+            } else {
+                row.framed(&frame)
+            }
+        })
 }
 
 pub(super) fn assistant_header(
@@ -347,27 +360,34 @@ pub(super) fn assistant_header(
     let frame = crate::theme::CardFrame::timeline(width);
     let width = frame.content_width();
     let mut rows = Vec::new();
-    let role = if width >= 9 { "Assistant" } else { "AI" };
+    let role = if width >= 9 {
+        ui().history_assistant()
+    } else {
+        "AI"
+    };
     let placeholder = live && !has_reply;
-    let joined = has_thinking && width >= 27;
+    let joined = has_thinking && (has_reply || live) && width >= 27;
     if has_thinking {
         let mut title = Line::default();
         if joined {
-            title.push_span(Span::styled(format!("{role}   "), emphasis(SURFACE_TEXT)));
+            title.push_span(Span::styled(format!("{role}   "), emphasis(ASSISTANT)));
         }
         title.push_span(Span::styled(
-            shorten("View thinking ›", width.saturating_sub(title.width())),
-            emphasis(crate::theme::MODEL),
+            shorten(
+                ui().history_show_thinking(),
+                width.saturating_sub(title.width()),
+            ),
+            Style::new().fg(MUTED),
         ));
         rows.push(Row::plain(title));
     }
     if placeholder {
-        if !has_thinking {
-            rows.push(Row::plain(Line::styled(role, emphasis(SURFACE_TEXT))));
-        }
-        rows.push(Row::plain(Line::styled("Thinking", Style::new().fg(MUTED))));
-    } else if has_reply && !joined {
-        let title = Line::styled(role, emphasis(SURFACE_TEXT));
+        rows.push(Row::plain(Line::styled(
+            ui().activity_thinking(),
+            Style::new().fg(MUTED),
+        )));
+    } else if has_reply && !joined && frame.content_inset() == 0 {
+        let title = Line::styled(role, emphasis(ASSISTANT));
         rows.extend(render_rows(vec![title], width, MAX_VISUAL_ROWS, 0));
     }
     let mut rows: Vec<_> = rows
@@ -382,7 +402,7 @@ pub(super) fn assistant_header(
         })
         .collect();
     if placeholder || (has_thinking && !has_reply) {
-        rows.extend(Row::frame_end(&frame));
+        rows.push(Row::plain(Line::default()));
     }
     rows
 }

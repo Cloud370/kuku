@@ -77,6 +77,234 @@ fn action_picker(app: &mut App, query: &str) {
     app.paste(query);
 }
 
+#[test]
+fn picker_search_does_not_exit_on_a_description_or_a_pending_skill() {
+    for (query, skill, key) in [
+        ("learn", None, KeyCode::Enter),
+        ("ex", Some("ex"), KeyCode::Enter),
+        ("qui", Some("qui"), KeyCode::Enter),
+        ("qt", Some("qt"), KeyCode::Enter),
+        ("qt", Some("qt-tools"), KeyCode::Tab),
+    ] {
+        let mut app = connected_app();
+        action_picker(&mut app, query);
+        let Some(Modal::Picker(picker)) = &app.modal else {
+            panic!("missing action menu")
+        };
+        let ticket = picker.ticket;
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.quit && matches!(app.modal, Some(Modal::Picker(_))));
+
+        let choices = skill
+            .into_iter()
+            .map(|name| {
+                crate::menu::Choice::new(
+                    format!("/skill:{name}"),
+                    "Skill",
+                    ChoiceKind::Skill(name.into()),
+                )
+            })
+            .collect();
+        app.update(Update::Found(ticket, Ok((choices, String::new()))));
+        press(&mut app, key);
+        assert!(!app.quit, "{query}");
+        if let Some(name) = skill {
+            assert_eq!(app.pane().draft.text(), format!("/skill:{name} "));
+        }
+    }
+}
+
+#[test]
+fn picker_search_quit_requires_a_full_alias_or_explicit_selection() {
+    for query in ["ex", "qui", "qt"] {
+        for failed in [false, true] {
+            let mut app = connected_app();
+            action_picker(&mut app, query);
+            let Some(Modal::Picker(picker)) = &app.modal else {
+                panic!()
+            };
+            let ticket = picker.ticket;
+            let result = if failed {
+                Err(kuku_client::Error::Options("offline".into()))
+            } else {
+                Ok((Vec::new(), String::new()))
+            };
+            app.update(Update::Found(ticket, result));
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                !app.quit && matches!(app.modal, Some(Modal::Picker(_))),
+                "{query}"
+            );
+        }
+    }
+    for query in ["quit", "exit", "q", "EXIT"] {
+        let mut app = connected_app();
+        action_picker(&mut app, query);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.quit, "{query}");
+    }
+    let mut app = connected_app();
+    action_picker(&mut app, "ex");
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!()
+    };
+    let ticket = picker.ticket;
+    let skill = crate::menu::Choice::new("/skill:ex", "", ChoiceKind::Skill("ex".into()));
+    app.update(Update::Found(ticket, Ok((vec![skill], String::new()))));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.quit);
+}
+
+#[test]
+fn picker_search_failed_skill_lookup_preserves_selection_and_guards_tab() {
+    let mut app = connected_app();
+    action_picker(&mut app, "it");
+    press(&mut app, KeyCode::Down);
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!()
+    };
+    let ticket = picker.ticket;
+    assert!(matches!(
+        picker.selected_choice(),
+        Some(ChoiceKind::Command(crate::menu::CommandMenu::InputHistory))
+    ));
+    app.update(Update::Found(
+        ticket,
+        Err(kuku_client::Error::Options("offline".into())),
+    ));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.pane().draft.text(), "/input-history");
+
+    let mut app = connected_app();
+    action_picker(&mut app, "qt");
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!()
+    };
+    let ticket = picker.ticket;
+    press(&mut app, KeyCode::Tab);
+    assert!(app.pane().draft.text().is_empty());
+    app.update(Update::Found(
+        ticket,
+        Err(kuku_client::Error::Options("offline".into())),
+    ));
+    press(&mut app, KeyCode::Tab);
+    assert!(app.pane().draft.text().is_empty());
+    assert!(matches!(app.modal, Some(Modal::Picker(_))));
+}
+
+#[test]
+fn picker_search_strips_mixed_case_skill_prefix_before_request_and_ranking() {
+    let mut app = connected_app();
+    action_picker(&mut app, "sKiLl:KUKU-docs");
+    let Some(Job::Find(ticket, crate::jobs::Search::Skills(query))) = app.effects.last() else {
+        panic!("missing Skill request");
+    };
+    assert_eq!(query, "KUKU-docs");
+    let skills = ["other", "kuku-docs"]
+        .into_iter()
+        .map(|name| {
+            crate::menu::Choice::new(
+                format!("/skill:{name}"),
+                "kuku-docs",
+                ChoiceKind::Skill(name.into()),
+            )
+        })
+        .collect();
+    app.update(Update::Found(*ticket, Ok((skills, String::new()))));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.pane().draft.text(), "/skill:kuku-docs ");
+}
+
+#[test]
+fn picker_search_offline_edits_discard_results_and_retire_pending_requests() {
+    for (kind, query, choice) in [
+        (
+            PickerKind::Paths(0..0),
+            "docs",
+            ChoiceKind::Path("docs".into()),
+        ),
+        (
+            PickerKind::Commands,
+            "/docs",
+            ChoiceKind::Skill("docs".into()),
+        ),
+        (
+            PickerKind::Sessions,
+            "docs",
+            ChoiceKind::Session {
+                id: "docs".into(),
+                title: "docs".into(),
+                exists: true,
+            },
+        ),
+    ] {
+        for late in [false, true] {
+            let mut app = connected_app();
+            app.picker(kind.clone(), Vec::new());
+            app.paste(query);
+            let Some(Modal::Picker(picker)) = &app.modal else {
+                panic!()
+            };
+            let ticket = picker.ticket;
+            let result = || {
+                Update::Found(
+                    ticket,
+                    Ok((
+                        vec![crate::menu::Choice::new("docs", "", choice.clone())],
+                        String::new(),
+                    )),
+                )
+            };
+            if !late {
+                app.update(result());
+                assert!(
+                    matches!(&app.modal, Some(Modal::Picker(p)) if p.selected_choice().is_some())
+                );
+            }
+            app.connection_problem = Some("offline".into());
+            press(&mut app, KeyCode::Delete); // Already at the end of the query.
+            assert!(matches!(&app.modal, Some(Modal::Picker(p)) if p.ticket == ticket));
+            app.paste("zzz");
+            if late {
+                assert!(matches!(app.effects.last(), Some(Job::ClosePicker)));
+                app.update(result());
+            }
+            let Some(Modal::Picker(picker)) = &app.modal else {
+                panic!()
+            };
+            assert_ne!(picker.ticket, ticket);
+            assert!(
+                !picker.loading && picker.selected_choice().is_none(),
+                "{kind:?}"
+            );
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.modal, Some(Modal::Picker(_))));
+            assert!(app.pane().draft.text().is_empty());
+        }
+    }
+}
+
+#[test]
+fn picker_search_keeps_an_explicit_command_when_a_better_skill_arrives() {
+    let mut app = connected_app();
+    action_picker(&mut app, "mo");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Up);
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!("missing action menu")
+    };
+    let ticket = picker.ticket;
+    let skill = crate::menu::Choice::new("/skill:mo", "", ChoiceKind::Skill("mo".into()));
+    app.update(Update::Found(ticket, Ok((vec![skill], String::new()))));
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!("missing action menu")
+    };
+    assert_eq!(picker.visible_choices()[0].label, "/skill:mo");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.pane().draft.text(), "/model");
+}
+
 fn frame(app: &mut App, width: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, 28)).unwrap();
     terminal
@@ -124,6 +352,36 @@ fn slash_deletion_closes_the_list_without_changing_the_draft() {
 }
 
 #[test]
+fn failed_model_catalog_keeps_the_add_action_visible_and_clickable() {
+    let mut app = connected_app();
+    app.open_models();
+    let Some(Modal::Picker(picker)) = &mut app.modal else {
+        panic!()
+    };
+    picker.loading = false;
+    picker.problem = Some("Cannot load models".into());
+    for width in [96, 40] {
+        let buffer = frame(&mut app, width);
+        position(&buffer, "Cannot load models");
+        let (x, y) = position(&buffer, "Alt+A Add");
+        assert!(
+            !lines(&buffer)
+                .iter()
+                .any(|line| line.contains("No matches"))
+        );
+        let Some(Modal::Picker(picker)) = &app.modal else {
+            panic!()
+        };
+        assert!(
+            picker
+                .shortcuts
+                .iter()
+                .any(|(rect, _)| rect.contains((x, y).into()))
+        );
+    }
+}
+
+#[test]
 fn command_and_model_lists_wrap_and_stay_above_the_composer() {
     let mut app = connected_app();
     press(&mut app, KeyCode::Char('/'));
@@ -139,18 +397,30 @@ fn command_and_model_lists_wrap_and_stay_above_the_composer() {
         position(&buffer, "Actions and Skills").1,
         position(&buffer, "Actions and Skills   /").1
     );
-    assert!(lines(&buffer).iter().any(|line| line.contains("›/new")));
+    assert!(lines(&buffer).iter().any(|line| line.contains("› /new")));
     press(&mut app, KeyCode::Esc);
 
     app.pane_mut().draft.set_text("keep this draft".into());
     app.open_models();
-    press(&mut app, KeyCode::Up);
-    let buffer = frame(&mut app, 60);
-    assert!(
-        lines(&buffer)
-            .iter()
-            .any(|line| line.contains("›Set current model as default"))
+    let Some(Modal::Picker(p)) = &mut app.modal else {
+        panic!()
+    };
+    assert!(p.visible_choices().is_empty());
+    let model = serde_json::from_value(json!({"connection":"fixture","model":"one"})).unwrap();
+    p.set_results(
+        vec![crate::menu::Choice::new(
+            "one",
+            "fixture",
+            ChoiceKind::ModelRoute {
+                model: Box::new(model),
+                current: true,
+            },
+        )],
+        String::new(),
     );
+    let buffer = frame(&mut app, 60);
+    position(&buffer, "Alt+A Add");
+    position(&buffer, "Alt+X Remove");
     assert_eq!(
         position(&buffer, "Model route").1,
         position(&buffer, "Search models…").1
@@ -176,19 +446,22 @@ fn jobs_alias_preserves_arguments_through_completion_paste_and_execution() {
     assert_eq!("/jobs  cancel JOB-8", app.pane().draft.text());
     assert!(app.modal.is_none());
     press(&mut app, KeyCode::Enter);
-    assert!(
-        matches!(app.effects.last(), Some(Job::CancelBackground(selection, id))
-        if *selection == app.selection() && id == "JOB-8")
-    );
+    let check_preview = |app: &mut App, id: &str| {
+        assert!(
+            matches!(app.effects.last(),Some(Job::Browse(_,s,crate::jobs::background::Request::Preview{key,..})) if s==&app.selection() && key.id==id)
+        );
+        press(app, KeyCode::Esc);
+    };
+    check_preview(&mut app, "JOB-8");
     assert!(app.alias_hint.is_none());
 
     app.paste("/job cancel JOB-9");
     press(&mut app, KeyCode::Enter);
-    assert!(matches!(app.effects.last(), Some(Job::CancelBackground(_, id)) if id == "JOB-9"));
+    check_preview(&mut app, "JOB-9");
     assert_eq!("/job → /jobs", app.alias_hint.take().unwrap().text);
     app.paste("/job cancel JOB-10");
     press(&mut app, KeyCode::Enter);
-    assert!(matches!(app.effects.last(), Some(Job::CancelBackground(_, id)) if id == "JOB-10"));
+    check_preview(&mut app, "JOB-10");
     assert!(app.alias_hint.is_none());
 
     app.effects.clear();
@@ -221,7 +494,9 @@ fn bare_exit_words_only_open_local_confirmation_on_both_submit_keys() {
             let buffer = frame(&mut app, width);
             let (x, y) = position(&buffer, "Exit kuku? Enter exit · Esc edit");
             assert_eq!(app.composer_area.x, x);
-            assert!(y < app.composer_area.y && app.composer_area.y - y <= 4);
+            assert_eq!(buffer[(x, y - 1)].bg, crate::theme::INPUT);
+            assert_eq!(buffer[(x, y + 1)].bg, crate::theme::INPUT);
+            assert!(y < app.composer_area.y && app.composer_area.y - y <= 5);
         }
         press(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none());
@@ -325,18 +600,18 @@ fn composer_lists_keep_alignment_draft_selection_and_reading_position() {
         let suggestions = frame(&mut app, width);
         let label = lines(&suggestions)
             .into_iter()
-            .find(|line| line.contains("›/model "))
+            .find(|line| line.contains("› /model "))
             .unwrap();
         assert_eq!(
             (column, row),
             position(&suggestions, "draft stays in place")
         );
-        assert_eq!(column, position(&suggestions, "›/model ").0 + 1);
+        assert_eq!(column, position(&suggestions, "› /model ").0);
         assert!(label.trim_end().width() <= 76 + usize::from(column));
         let menu_row = position(&suggestions, "Actions and Skills").1;
         let right = width - crate::theme::horizontal_gutter(width) - 1;
-        assert_eq!(suggestions[(right, menu_row)].bg, crate::theme::SURFACE);
-        assert_eq!(suggestions[(right, row)].bg, crate::theme::SURFACE);
+        assert_eq!(suggestions[(right, menu_row)].bg, crate::theme::INPUT);
+        assert_eq!(suggestions[(right, row)].bg, crate::theme::INPUT);
         assert!(
             suggestions[(column, row)]
                 .modifier
@@ -364,8 +639,9 @@ fn composer_lists_keep_alignment_draft_selection_and_reading_position() {
         press(&mut app, KeyCode::Down);
         let thinking = frame(&mut app, width);
         let text = lines(&thinking).join("\n");
+        assert_eq!(column, position(&thinking, "Thinking · gemini-4-neon").0);
         assert_eq!(
-            column,
+            column + 2,
             position(&thinking, "Use default · Model default · Low").0
         );
         assert!(text.contains("Medium ✓ · Agent override"), "{text}");
@@ -504,7 +780,7 @@ fn speed_uses_the_composer_and_applies_declared_tiers_without_probing() {
     action_picker(&mut app, "speed");
     press(&mut app, KeyCode::Enter);
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
-        if picker.kind == PickerKind::Speed && picker.kind.composer_anchored()));
+        if picker.kind == PickerKind::Speed && picker.kind.compact_list()));
     assert!(
         app.effects
             .iter()
@@ -547,12 +823,45 @@ fn reviewer_speed_fixture() -> App {
 }
 
 #[test]
+fn picker_search_completes_real_tiers_before_follow_and_matches_declared_aliases() {
+    for query in ["ft", "priority", "prio", "prty"] {
+        let mut app = reviewer_speed_fixture();
+        action_picker(&mut app, "service-tier");
+        press(&mut app, KeyCode::Enter);
+        app.paste(query);
+        let Some(Modal::Picker(picker)) = &app.modal else {
+            panic!("missing tier menu")
+        };
+        assert_eq!(picker.visible_choices()[0].label, "fast", "{query}");
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(&app.modal, Some(Modal::Picker(picker)) if picker.query.text() == "fast"));
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.effects
+                .iter()
+                .any(|job| matches!(job, Job::Save(command)
+            if command.target.agent == "reviewer" && matches!(&command.action,
+                Action::Configure { config } if config.service_tier.as_deref() == Some("fast")
+                    && config.reasoning_effort.as_deref() == Some("high")))),
+            "{query}"
+        );
+    }
+    let mut app = reviewer_speed_fixture();
+    app.open_speed(None);
+    app.paste("pyt");
+    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
+        if matches!(picker.selected_choice(),
+            Some(ChoiceKind::Speed(crate::app::speed::SpeedAction::Custom(tier))) if tier == "pyt")));
+}
+
+#[test]
 fn speed_commands_configure_the_selected_agent() {
     for (command, tier) in [
         ("speed", "ultrafast"),
         ("fast", "fast"),
         ("ultrafast", "ultrafast"),
         ("ultra", "ultrafast"),
+        ("uf", "ultrafast"),
     ] {
         let mut app = reviewer_speed_fixture();
         action_picker(&mut app, command);
@@ -560,7 +869,7 @@ fn speed_commands_configure_the_selected_agent() {
         if command == "speed" {
             assert!(matches!(&app.modal, Some(Modal::Picker(picker))
                 if picker.kind == PickerKind::Speed && picker.header == "reviewer · reviewer-model"));
-            app.paste("ul");
+            app.paste("uf");
             assert!(matches!(&app.modal, Some(Modal::Picker(picker))
                 if matches!(picker.selected_choice(),
                     Some(ChoiceKind::Speed(crate::app::speed::SpeedAction::Apply(Some(ref tier))))
@@ -593,7 +902,23 @@ fn custom_speed_can_be_saved_without_probing_and_then_applied() {
     action_picker(&mut app, "speed turbo");
     press(&mut app, KeyCode::Enter);
     assert!(matches!(&app.modal, Some(Modal::Picker(picker))
-        if picker.kind == PickerKind::CustomSpeed && picker.kind.composer_anchored()));
+        if picker.kind == PickerKind::CustomSpeed && picker.kind.compact_list()));
+    for width in [60, 120] {
+        let buffer = frame(&mut app, width);
+        let (text_x, heading_y) = position(&buffer, "Custom service tier");
+        let (cursor_x, first_y) = position(&buffer, "› Probe and use");
+        assert_eq!(text_x, cursor_x);
+        assert_eq!(buffer[(text_x, heading_y - 1)].bg, crate::theme::INPUT);
+        assert_eq!(buffer[(text_x, heading_y - 1)].symbol(), " ");
+        assert_eq!(buffer[(cursor_x + 1, first_y)].bg, crate::theme::FOCUS);
+        assert_eq!(buffer[(cursor_x + 1, first_y)].symbol(), " ");
+        assert_eq!(buffer[(cursor_x - 1, first_y)].bg, crate::theme::FOCUS);
+        assert_eq!(buffer[(cursor_x - 1, first_y)].symbol(), " ");
+        assert_eq!(
+            position(&buffer, "Skip probe and use"),
+            (text_x + 2, first_y + 1)
+        );
+    }
     assert!(
         app.effects
             .iter()
@@ -778,6 +1103,8 @@ fn model_picker_explicit_default_action_requires_confirmation() {
         false,
         Ok(crate::model_default::test_plan(route)),
     ));
+    assert!(matches!(&app.modal, Some(Modal::Picker(picker)) if picker.choice_count()==0));
+    frame(&mut app, 100);
     assert!(matches!(&app.modal, Some(Modal::Picker(picker)) if picker.selected == 1));
     press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Enter);
@@ -821,7 +1148,6 @@ fn model_picker_aligns_details_and_fits_the_account_and_route_markers() {
                 "ChatGPT · team-operations · ali***e@exa***.com · Current · Default",
             ),
             route("gpt-6.2-astra", "ChatGPT · other · sam***e@exa***.com"),
-            Choice::new("Set current model as default", "", ChoiceKind::Close),
         ],
     );
     let screen = frame(&mut app, 94);
@@ -844,6 +1170,7 @@ fn paste_fixture_image(app: &mut App) {
                 pixels: image::DynamicImage::ImageRgba8(rgba),
                 encoded: None,
                 transparent: true,
+                source_dir: None,
             },
         )),
     ));

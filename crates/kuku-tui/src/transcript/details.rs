@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -98,9 +99,9 @@ impl ScriptDetail {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Action(_) => "Host action",
-            Self::Return => "Output",
-            Self::Source => "Input",
+            Self::Action(_) => ui().details_host(),
+            Self::Return => ui().setup_output(),
+            Self::Source => ui().setup_input(),
         }
     }
 }
@@ -320,7 +321,14 @@ impl VisibleDetail {
             row..row + 1,
             key,
             DetailKind::Script(detail),
-            format!("{} {subject}", if open { "Collapse" } else { "Expand" }),
+            format!(
+                "{} {subject}",
+                if open {
+                    ui().details_collapse()
+                } else {
+                    ui().action_expand()
+                }
+            ),
             crate::text::single_line(description),
             open,
         ))
@@ -363,7 +371,7 @@ impl VisibleDetail {
                 rows,
                 key,
                 DetailKind::Reasoning,
-                "View thinking".into(),
+                ui().details_thinking().into(),
                 shorten(
                     &crate::text::single_line(crate::text::cap(excerpt, 256)),
                     66,
@@ -375,9 +383,9 @@ impl VisibleDetail {
                 key,
                 DetailKind::Compaction,
                 if open {
-                    "Collapse checkpoint"
+                    ui().details_close_checkpoint()
                 } else {
-                    "Expand checkpoint"
+                    ui().details_open_checkpoint()
                 }
                 .into(),
                 shorten(
@@ -517,7 +525,11 @@ impl Transcript {
             .collect::<Vec<_>>();
         let rewind_groups: Vec<RewindGroupChoice> = self.rewind_group_choices();
         for group in rewind_groups.into_iter().rev() {
-            let action = if group.expanded { "Collapse" } else { "Expand" };
+            let action = if group.expanded {
+                ui().details_collapse()
+            } else {
+                ui().action_expand()
+            };
             let key = Key::RewindGroup(group.rewind_event_id);
             choices.push((
                 DetailKey {
@@ -528,9 +540,9 @@ impl Transcript {
                 format!("Agent {} · {}", group.agent, group.summary),
             ));
             let action = if group.can_retry {
-                Some((DetailKind::RewindGroupRetry, "Retry loading"))
+                Some((DetailKind::RewindGroupRetry, ui().details_retry()))
             } else if group.can_load_more {
-                Some((DetailKind::RewindGroupMore, "Load earlier"))
+                Some((DetailKind::RewindGroupMore, ui().details_earlier()))
             } else {
                 None
             };

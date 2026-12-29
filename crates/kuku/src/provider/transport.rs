@@ -18,12 +18,15 @@ pub(crate) struct TransportResponse {
     pub(super) contains_images: bool,
 }
 
-pub(crate) async fn send_prepared(
-    config: &ResolvedProvider,
-    prepared: &PreparedProviderRequest,
-    trace_metadata: Option<ProviderTraceMetadata>,
-) -> Result<TransportResponse, ProviderFailure> {
-    send(config, prepared, trace_metadata, None).await
+/// This per-attempt value never enters the journal or a retry cache.
+pub(crate) struct TransportRequest<'a> {
+    config: &'a ResolvedProvider,
+    prepared: &'a PreparedProviderRequest,
+    client: wreq::Client,
+    request: wreq::Request,
+    api_key: String,
+    trace: Option<ProviderTrace>,
+    contains_images: bool,
 }
 
 pub(super) async fn send_trial(
@@ -31,15 +34,18 @@ pub(super) async fn send_trial(
     prepared: &PreparedProviderRequest,
     error_body: &mut String,
 ) -> Result<TransportResponse, ProviderFailure> {
-    send(config, prepared, None, Some(error_body)).await
+    prepare(config, prepared, None, true)
+        .await?
+        .send(Some(error_body))
+        .await
 }
 
-async fn send(
-    config: &ResolvedProvider,
-    prepared: &PreparedProviderRequest,
+pub(crate) async fn prepare<'a>(
+    config: &'a ResolvedProvider,
+    prepared: &'a PreparedProviderRequest,
     trace_metadata: Option<ProviderTraceMetadata>,
-    trial_error_body: Option<&mut String>,
-) -> Result<TransportResponse, ProviderFailure> {
+    trial: bool,
+) -> Result<TransportRequest<'a>, ProviderFailure> {
     let expected_url = super::prepare::request_url(config)?;
     if config.connection_name != prepared.connection_name
         || config.kind != prepared.kind
@@ -97,76 +103,119 @@ async fn send(
         .post(&prepared.url)
         .headers(headers)
         .body(prepared.body.as_bytes().clone());
-    if trial_error_body.is_some()
+    if trial
         || subscription.is_some()
         || !prepared.fields.headers.is_empty()
         || !prepared.fields.private_body_keys.is_empty()
     {
         request = request.redirect(wreq::redirect::Policy::none());
     }
-    let response = request.send().await.map_err(|error| {
-        let failure = transport_error(&error);
-        if let Some(trace) = &trace {
-            trace.failure(failure.kind, None);
-        }
-        failure
-    })?;
-    let status = response.status();
-    if let Some(trace) = &trace {
-        trace.response(&prepared.url, status.as_u16(), response.headers());
-    }
-    if !status.is_success() {
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| super::error::retry_after(value, std::time::SystemTime::now()));
-        let request_id = response
-            .headers()
-            .get("x-request-id")
-            .or_else(|| response.headers().get("request-id"))
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        let (mut body, truncated) = read_error_body(response).await;
-        redact_secret(&mut body, &api_key, truncated);
-        for value in prepared
-            .fields
-            .headers
-            .values()
-            .filter(|value| value.is_sensitive())
-        {
-            if let Ok(value) = std::str::from_utf8(value.as_bytes()) {
-                redact_secret(&mut body, value, truncated);
-            }
-        }
-        let mut failure = classify_http_error(status.as_u16(), &body);
-        if contains_images {
-            failure.message = image_error_summary(
-                failure.kind,
-                failure.status,
-                trace.as_ref().is_some_and(ProviderTrace::full),
-            );
-        }
-        failure.retry_after = retry_after;
-        if let Some(delay) = retry_after {
-            failure
-                .message
-                .push_str(&format!(" (Retry-After: {}s)", delay.as_secs_f64().ceil()));
-        }
-        failure.provider_request_id = request_id;
-        if let Some(trace) = &trace {
-            trace.failure(failure.kind, Some((&body, truncated)));
-        }
-        if let Some(capture) = trial_error_body {
-            *capture = body;
-        }
-        return Err(failure);
-    }
-    Ok(TransportResponse {
-        response,
+    let (client, request) = request.build_split();
+    let request = request.map_err(|error| invalid_request(&error.to_string()))?;
+    Ok(TransportRequest {
+        config,
+        prepared,
+        client,
+        request,
+        api_key,
         trace,
         contains_images,
     })
+}
+
+impl TransportRequest<'_> {
+    pub(crate) async fn stream(self) -> Result<super::ProviderChunkStream, ProviderFailure> {
+        let config = self.config;
+        let prepared = self.prepared;
+        let response = self.send(None).await?;
+        Ok(match prepared.kind {
+            ProviderKind::Anthropic => {
+                super::anthropic::stream_response(config, prepared, response)
+            }
+            ProviderKind::OpenAiCompatible => {
+                super::openai_compat::stream_response(config, prepared, response)
+            }
+            ProviderKind::OpenAiResponses => super::openai_responses::stream_response(response),
+        })
+    }
+
+    async fn send(
+        self,
+        trial_error_body: Option<&mut String>,
+    ) -> Result<TransportResponse, ProviderFailure> {
+        let Self {
+            prepared,
+            client,
+            request,
+            api_key,
+            trace,
+            contains_images,
+            ..
+        } = self;
+        let response = client.execute(request).await.map_err(|error| {
+            let failure = transport_error(&error);
+            if let Some(trace) = &trace {
+                trace.failure(failure.kind, None);
+            }
+            failure
+        })?;
+        let status = response.status();
+        if let Some(trace) = &trace {
+            trace.response(&prepared.url, status.as_u16(), response.headers());
+        }
+        if !status.is_success() {
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| super::error::retry_after(value, std::time::SystemTime::now()));
+            let request_id = response
+                .headers()
+                .get("x-request-id")
+                .or_else(|| response.headers().get("request-id"))
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let (mut body, truncated) = read_error_body(response).await;
+            redact_secret(&mut body, &api_key, truncated);
+            for value in prepared
+                .fields
+                .headers
+                .values()
+                .filter(|value| value.is_sensitive())
+            {
+                if let Ok(value) = std::str::from_utf8(value.as_bytes()) {
+                    redact_secret(&mut body, value, truncated);
+                }
+            }
+            let mut failure = classify_http_error(status.as_u16(), &body);
+            if contains_images {
+                failure.message = image_error_summary(
+                    failure.kind,
+                    failure.status,
+                    trace.as_ref().is_some_and(ProviderTrace::full),
+                );
+            }
+            failure.retry_after = retry_after;
+            if let Some(delay) = retry_after {
+                failure
+                    .message
+                    .push_str(&format!(" (Retry-After: {}s)", delay.as_secs_f64().ceil()));
+            }
+            failure.provider_request_id = request_id;
+            if let Some(trace) = &trace {
+                trace.failure(failure.kind, Some((&body, truncated)));
+            }
+            if let Some(capture) = trial_error_body {
+                *capture = body;
+            }
+            return Err(failure);
+        }
+        Ok(TransportResponse {
+            response,
+            trace,
+            contains_images,
+        })
+    }
 }
 
 fn request_headers(
@@ -237,7 +286,7 @@ mod tests {
             url: "http://localhost/v1/messages".into(),
             body: PreparedBody::from_json(json!({})),
             settings: Default::default(),
-            correlation_id: None,
+            correlation_id: Some("kuku-anonymous-id".into()),
             fields: Default::default(),
         }
     }
@@ -247,8 +296,9 @@ mod tests {
             config,
             &request.url,
             &mut json!({}),
-            super::super::request_fields::RequestPurpose::Inference,
-            request.correlation_id.as_deref(),
+            super::super::request_fields::RequestPurpose::Inference(
+                request.correlation_id.as_deref().unwrap(),
+            ),
             || None,
         )
         .unwrap();
@@ -323,7 +373,6 @@ mod tests {
             .unwrap(),
         );
         let mut request = prepared(&config);
-        request.correlation_id = Some("kuku-anonymous-id".into());
         with_preset(&config, &mut request);
         let first = request_headers(&config, &request, "fixture-token").unwrap();
         let retry = request_headers(&config, &request, "fixture-token").unwrap();
@@ -370,7 +419,7 @@ mod tests {
         };
         let mut request = prepared(&config);
         request.url = super::super::prepare::request_url(&config).unwrap();
-        let failure = send_prepared(&config, &request, None)
+        let failure = prepare(&config, &request, None, false)
             .await
             .err()
             .expect("missing credentials must fail before HTTP");

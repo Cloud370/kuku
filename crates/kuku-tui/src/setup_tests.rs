@@ -139,6 +139,48 @@ async fn source_selection_backtracking_and_cancel_do_not_write_config_or_keys() 
 }
 
 #[tokio::test]
+async fn browsing_a_provider_does_not_reset_or_transfer_a_draft() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = Settings::load(options(directory.path())).await.unwrap();
+    let mut state = SetupState::new(&settings);
+    let send = |s: &mut SetupState, key| {
+        s.handle(
+            Event::Key(KeyEvent::new(key, KeyModifiers::NONE)),
+            &settings,
+            SetupMode::FirstRun,
+        )
+    };
+    crate::i18n::Locale::Zh.using(|| {
+        let frame = screen(&settings, &mut state, SetupMode::FirstRun, 80, 24).replace(' ', "");
+        assert!(frame.contains("模型初始化") && frame.contains("可能计费"));
+        send(&mut state, KeyCode::Down);
+        send(&mut state, KeyCode::Enter);
+        send(&mut state, KeyCode::Esc);
+        assert!(
+            screen(&settings, &mut state, SetupMode::FirstRun, 80, 24)
+                .replace(' ', "")
+                .contains("›编辑配置文件")
+        );
+        assert!(!state.authorized);
+    });
+    send(&mut state, KeyCode::Up);
+    send(&mut state, KeyCode::Enter);
+    send(&mut state, KeyCode::Enter);
+    state.address.set_text("https://local.test".into());
+    state.stored_key.set_text("fixture-input".into());
+    for key in [KeyCode::Esc, KeyCode::Down, KeyCode::Up, KeyCode::Enter] {
+        send(&mut state, key);
+    }
+    assert_eq!(state.address.text(), "https://local.test");
+    assert_eq!(state.stored_key.text(), "fixture-input");
+    for key in [KeyCode::Esc, KeyCode::Down, KeyCode::Enter] {
+        send(&mut state, key);
+    }
+    assert_ne!(state.address.text(), "https://local.test");
+    assert!(state.stored_key.text().is_empty());
+}
+
+#[tokio::test]
 async fn minimum_size_renders_the_working_connection_choices() {
     let directory = tempfile::tempdir().unwrap();
     let settings = Settings::load(options(directory.path())).await.unwrap();
@@ -146,22 +188,51 @@ async fn minimum_size_renders_the_working_connection_choices() {
     state.step = SetupStep::Connection;
     let rendered = screen(&settings, &mut state, SetupMode::Session, 60, 20);
     assert!(rendered.contains("Choose a provider"));
-    assert!(rendered.contains("› New custom connection"));
-    assert!(rendered.find("New custom connection") < rendered.find("Preset"));
-    assert!(
-        rendered
-            .lines()
-            .nth(18)
-            .unwrap()
-            .starts_with("│Esc previous step")
+    assert!(rendered.contains("Esc previous step"));
+    let check_order = |frame: &str, labels: &[&str]| {
+        let mut remaining = frame;
+        for label in labels {
+            remaining = remaining
+                .split_once(label)
+                .unwrap_or_else(|| panic!("missing or out-of-order {label} in\n{frame}"))
+                .1;
+        }
+    };
+    check_order(
+        &rendered,
+        &[
+            "› New custom connection",
+            "Preset · ChatGPT subscription",
+            "Preset · DeepSeek official",
+            "Preset · OpenRouter",
+            "Preset · OpenAI API",
+            "Preset · Claude",
+        ],
     );
-    assert!(rendered.contains("Preset · Anthropic"));
-    assert!(rendered.contains("Preset · OpenAI"));
+    crate::i18n::Locale::Zh.using(|| {
+        let frame = screen(&settings, &mut state, SetupMode::Session, 60, 20);
+        check_order(
+            &frame.replace(' ', ""),
+            &[
+                "›新建自定义连接",
+                "预设·ChatGPT订阅",
+                "预设·DeepSeek官方",
+                "预设·OpenRouter",
+                "预设·OpenAI官方",
+                "预设·Claude",
+            ],
+        );
+    });
 
     state.step = SetupStep::Consent;
     let consent = screen(&settings, &mut state, SetupMode::FirstRun, 60, 20);
-    assert!(consent.contains("F1  Configuration guide"));
-    assert!(consent.lines().nth(18).unwrap().starts_with("│Esc exit"));
+    assert!(consent.contains("Ctrl+P  Configuration guide"));
+    assert!(
+        consent
+            .lines()
+            .any(|line| line.contains("Esc Set up later") && line.contains("Enter choose"))
+    );
+    assert!(consent.contains("╭") && consent.contains("╯"));
 }
 
 #[tokio::test]

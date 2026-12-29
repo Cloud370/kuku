@@ -9,10 +9,10 @@ import re
 import secrets
 import shutil
 import tempfile
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
-from evidence import comparison_path, inspect_sdk
-from interactive_fixture import CONFIG, EXE, InstalledClient, Provider, http_fixture, scratch_directory, serve
+from evidence import comparison_path, inspect_sdk, is_completed_turn
+from interactive_fixture import EXE, InstalledClient, Provider, scratch_directory, serve
 from interactive_intent import history, sanitize_report, save_screen, submit, wait_for_turn
 from paid_model import REQUIRED_WORKSPACE_TOOLS, RequestBoundary, RunLimits, paid_budget, route_for
 from run import (ROOT, capture, command_environment, config_record, extract_release_binary, load_secrets, now,
@@ -58,12 +58,10 @@ HANDOFF_PROMPT = (
 )
 
 
-def select_provider(args, stack, bridge, report):
+def select_provider(args, stack, report):
     if args.provider is None:
-        provider = Provider(bridge)
-        endpoint = stack.enter_context(http_fixture(provider.dispatch))
-        config = CONFIG.read_text(encoding="utf-8").replace("MOCK_PORT", str(urlsplit(endpoint).port))
-        return provider, config, {}, (), None
+        provider = Provider()
+        return provider, stack.enter_context(provider.config()), {}, (), None
 
     credentials = load_secrets(args.secrets)
     key = credentials.get(f"KUKU_TEST_{args.provider.upper()}_API_KEY")
@@ -91,7 +89,7 @@ def mock_result(call, identity):
 
 def report_from_chunk(chunk):
     if (not chunk.get("complete") or chunk.get("has_more") or chunk.get("capture_truncated")
-            or chunk.get("cleanup_incomplete") or chunk.get("filtered")):
+            or chunk.get("cleanup_incomplete") or chunk.get("offset", 0) != 0):
         return None
     try:
         return json.loads("".join(segment["text"] for segment in chunk["segments"]))
@@ -114,7 +112,7 @@ def drive_mock(provider, turn, evidence):
         source = f"""
 let records = 0, errors = 0, first = null, last = null;
 const codes = {{}};
-for await (const {{text}} of tools.output_lines({{id:{output_id}, stream:"stdout"}})) {{
+for await (const text of (await tools.read_output({{id:{output_id}}})).lines()) {{
     const row = JSON.parse(text);
     records++;
     if (row.level !== "ERROR") continue;
@@ -126,12 +124,12 @@ for await (const {{text}} of tools.output_lines({{id:{output_id}, stream:"stdout
 }}
 const report = {{records, errors, codes, first, last}};
 const write = await tools.write_file({{path:{json.dumps(REPORT)}, content:JSON.stringify(report)+"\\n"}});
-return {{report, status:write.status}};
+return {{report, bytes_written:write.bytes_written}};
 """
         call.tool("run_js", "analyze-replay", code=source)
         call = provider.next("analyze-replay")
         report = json.loads(mock_result(call, "analyze-replay"))
-        assert report.get("report") == EXPECTED and report.get("status") == "ok", report
+        assert report.get("report") == EXPECTED and report["bytes_written"] > 0, report
         call.tool("save_value", "name-report", name=VALUE_NAME, value=report["report"])
         provider.next("name-report").text("Saved the ingestion incident report.")
     else:
@@ -361,7 +359,8 @@ def run_native(args, scratch, workspace, config, environment, provider, evidence
                 try:
                     if isinstance(provider, RequestBoundary):
                         provider.phase = label
-                    submit(terminal, prompt, marker=("replay available.", "replay again.")[index])
+                    # The sidebar can wrap the final phrase across composer rows.
+                    submit(terminal, prompt, marker=prompt.rsplit(" ", 1)[-1])
                     if isinstance(provider, Provider):
                         drive_mock(provider, index, turn)
                     session_id, snapshot = wait_for_turn(client, workspace, prior, timeout=TURN_TIMEOUT)
@@ -412,7 +411,7 @@ def read_all_captured_output(script, reference):
     offset = 0
     for page in sorted(pages, key=lambda item: item["offset"]):
         if (not page["complete"] or page["capture_truncated"] or page.get("cleanup_incomplete")
-                or page.get("filtered") or page["offset"] > offset):
+                or page["offset"] > offset or page["next_offset"] < page["offset"]):
             return False
         offset = max(offset, page["next_offset"])
     return offset == reference["bytes"]
@@ -422,11 +421,8 @@ def is_replay(command):
     if not isinstance(command, dict):
         return False
     invocation = command.get("invocation", {})
-    if invocation.get("mode") == "program":
-        return Path(invocation["program"]).name == Path(PROGRAM).name and invocation.get("args") == ARGS
-    if invocation.get("mode") == "shell":
-        return Path(PROGRAM).name in invocation["command"] and ARGS[0] in invocation["command"]
-    return False
+    program = invocation.get("program")
+    return isinstance(program, str) and Path(program).name == Path(PROGRAM).name and invocation.get("args") == ARGS
 
 
 def script_failures(tools):
@@ -445,7 +441,7 @@ def verify_analysis(turn, workspace, evidence):
     actions = list(tool_actions(tools))
     commands = [action["result"] for action in actions if isinstance(action["result"], dict)
                 and action["result"].get("kind") == "command_result"]
-    replay = [row for row in commands if row["invocation"]["mode"] == "program" and is_replay(row)]
+    replay = [row for row in commands if is_replay(row)]
     scripts = [tool for tool in tools if tool["name"] == "run_js"]
     named_reference = saved_report_reference(turn)
     named = [action["result"] for action in actions if action.get("name", action.get("tool")) == "save_value"
@@ -525,7 +521,7 @@ def reviewer_delivery(operations):
         if record.get("operation") == "agent_created" and (task := record.get("task"))
         and task["input"]["target"] == REVIEWER
     ]
-    accepted = [record["input_ids"] for _, record in operations
+    accepted = [record["receipt_ids"] for _, record in operations
                 if record.get("operation") == "inputs_accepted" and record["address"] == REVIEWER]
     return deliveries, accepted
 
@@ -581,14 +577,15 @@ def verify_handoff(turn, sdk, entries, seed, workspace, evidence):
     seeded = next((identity for identity, record in operations if record.get("operation") == "named_value_saved"
                    and record["agent"] == "main" and record["binding"]["value"] == saved.get("binding")), None)
     first_request = next((event["id"] for event in entries if event.get("kind") == "runtime.step_prepared"), None)
-    settled = next((identity for identity, record in operations if record.get("operation") == "turn_settled"
-                    and record["address"] == REVIEWER and record["turn"] == reviewer.get("turn")), None)
+    settled = next((identity for identity, record in operations if is_completed_turn(record)
+                    and record["address"] == REVIEWER and record["turn"] == reviewer.get("turn")
+                    and record["output"] == reviewer.get("last_output")), None)
     child_reply = reviewer.get("last_output") or ""
     parent_reply = (sdk.get("agent") or {}).get("last_output") or ""
     actual = read_artifact(workspace, evidence, REVIEW_FILE)
     expected = review_report(seed)
     turn["handoff"] = {
-        "reference": reference, "deliveries": deliveries, "accepted_commands": accepted,
+        "reference": reference, "deliveries": deliveries, "accepted_receipts": accepted,
         "reviewer": reviewer, "reviewer_tools": reviewer_tools, "delegation_attempts": len(delegations),
         "results": results, "status_checks": len(polls),
         "reviewer_model_requests": len(requests), "expected_review": expected, "file_review": actual,
@@ -605,12 +602,12 @@ def verify_handoff(turn, sdk, entries, seed, workspace, evidence):
             and deliveries[0]["values"] == [reference]
             and deliveries[0]["input"]["source"] == {"kind": "delegation", "identity": {"agent": "main", "request": request}}
             and request and receipt.get("event_id") == deliveries[0]["event_id"]
-            and accepted == [[deliveries[0]["input"]["command_id"]]],
+            and accepted == [[deliveries[0]["event_id"]]],
         "independent_context_received_reference": reference_only,
         "reviewer_read_shared_report": read_shared_report(reviewer_tools, reference, seed),
         "reviewer_wrote_verified_review": actual == expected and review_was_written(tool_actions(reviewer_tools))
             and not review_was_written(tool_actions(tools)),
-        "received_one_matching_reviewer_reply": len(results) == 1 and not polls
+        "received_one_matching_reviewer_reply": settled is not None and len(results) == 1 and not polls
             and results[0]["turn"] == turn["number"] and results[0]["text"] == child_reply and audit_id in child_reply
             and results[0]["source"]["identity"] == {"agent": REVIEWER, "request": request, "status": "completed"},
         "parent_reported_audit": audit_id in parent_reply,
@@ -655,7 +652,7 @@ def run_workspace(args, directory, record):
             workspace.mkdir()
             if not args.handoff_only:
                 shutil.copy2(bridge, workspace / PROGRAM)
-            provider, text, environment, masked, budget = select_provider(args, stack, bridge, report)
+            provider, text, environment, masked, budget = select_provider(args, stack, report)
             config = scratch / "config.toml"
             config.write_text(text, encoding="utf-8")
             report["config"] = config_record(config)

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crossterm::event::{KeyCode, KeyEvent};
 use kuku::adapter::openrouter_quote_url;
 use kuku::config::{ModelPricing, ProviderConfig, TokenRates};
@@ -10,11 +11,11 @@ impl SetupState {
             .primary_model()
             .and_then(|id| self.model_pricing.get(&id))
         {
-            Some(ModelPricing::UsageOnly) => "Usage only",
+            Some(ModelPricing::UsageOnly) => ui().setup_usage(),
             Some(ModelPricing::Configured { .. } | ModelPricing::Routed { .. }) => {
-                "Configured USD rates"
+                ui().setup_configured_rates()
             }
-            Some(ModelPricing::Automatic) | None => "Automatic",
+            Some(ModelPricing::Automatic) | None => ui().setup_auto(),
         }
     }
 
@@ -41,7 +42,7 @@ impl SetupState {
             self.model_pricing.get(&model),
             Some(ModelPricing::Routed { .. })
         ) {
-            self.problem = Some("Edit the route rates in your config file.".into());
+            self.problem = Some(ui().setup_edit_rate().into());
             return;
         }
         let rates = match self.model_pricing.get(&model) {
@@ -80,8 +81,7 @@ impl SetupState {
                 let (Ok(input), Ok(output), Ok(cache_read), Ok(cache_write)) =
                     (parse(0), parse(1), parse(2), parse(3))
                 else {
-                    self.problem =
-                        Some("Enter nonnegative USD rates, or leave an unknown rate blank.".into());
+                    self.problem = Some(ui().setup_rate_invalid().into());
                     return;
                 };
                 let Some(model) = self.primary_model() else {

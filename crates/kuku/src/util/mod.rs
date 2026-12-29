@@ -4,6 +4,10 @@ pub(crate) mod json;
 pub mod path;
 mod private_directory;
 mod private_file;
+mod process_tree;
+pub mod search;
+pub use json::{fingerprint, write_bounded_json};
+pub use process_tree::ProcessTree;
 pub mod yaml;
 
 pub use private_directory::private_directory;

@@ -7,7 +7,7 @@ mod values;
 pub(crate) use commands::{INTERNAL_CREATE_PREFIX, input_status};
 pub(crate) use values::SaveValue;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,9 @@ use kuku::permission::PermissionMode;
 use kuku::session::{
     HistoryPoint, Input, Session, SessionHistory, SessionOptions, TurnIndex, TurnSummary,
 };
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{
+    Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, RwLockReadGuard, Semaphore, watch,
+};
 
 use crate::error_mapping::{ApiError, Result};
 use crate::wire::{Command, CommandResult};
@@ -33,12 +35,34 @@ pub struct RunManager {
 }
 
 struct Registry {
+    admission: Admission,
     slots: Mutex<HashMap<PathBuf, Arc<Slot>>>,
     workspace_permissions: Mutex<HashMap<PathBuf, Option<PermissionMode>>>,
     closed_history: Mutex<VecDeque<Arc<CachedHistory>>>,
     catalog_reads: Arc<Semaphore>,
     changed: watch::Sender<()>,
     permits: Arc<Semaphore>,
+}
+
+/// Commands, snapshot recovery and background wakes share the shutdown barrier.
+#[derive(Default)]
+pub(crate) struct Admission {
+    pub(crate) gate: RwLock<()>,
+    pub(crate) draining: AtomicBool,
+}
+
+impl Admission {
+    pub(crate) async fn enter(&self) -> Result<RwLockReadGuard<'_, ()>> {
+        let guard = self.gate.read().await;
+        if self.draining.load(Ordering::Acquire) {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_draining",
+                "the server is releasing Sessions before restart",
+            ));
+        }
+        Ok(guard)
+    }
 }
 
 struct CachedHistory {
@@ -105,7 +129,14 @@ struct Slot {
 
 struct OpenSession {
     session: Session,
-    permits: HashMap<String, OwnedSemaphorePermit>,
+    reschedule: watch::Sender<()>,
+    capacity: ExecutionCapacity,
+}
+
+#[derive(Default)]
+struct ExecutionCapacity {
+    permits: Vec<OwnedSemaphorePermit>,
+    agents: HashSet<String>,
 }
 
 struct SessionOperation<'a>(&'a AtomicBool);
@@ -128,6 +159,7 @@ impl RunManager {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
             inner: Arc::new(Registry {
+                admission: Admission::default(),
                 slots: Mutex::new(HashMap::new()),
                 workspace_permissions: Mutex::new(HashMap::new()),
                 closed_history: Mutex::new(VecDeque::new()),
@@ -138,7 +170,11 @@ impl RunManager {
         }
     }
 
-    /// Return identities of active Session commands, executions, Jobs, and tool cleanup.
+    pub(crate) fn admission(&self) -> &Admission {
+        &self.inner.admission
+    }
+
+    /// Return identities of active Session commands, executions, Jobs and cleanup.
     pub fn active_run_ids(&self) -> Vec<String> {
         let slots = self.inner.slots.lock().unwrap();
         let mut ids = Vec::new();
@@ -210,14 +246,6 @@ impl RunManager {
             .acquire_owned()
             .await
             .unwrap()
-    }
-
-    pub(crate) fn turn_lookup(&self, path: &Path, minimum_cursor: u64) -> Result<TurnLookup> {
-        if let Some(session) = self.open_session(path) {
-            return Ok(TurnLookup::Live(session));
-        }
-        let saved = self.closed_history(path, minimum_cursor)?;
-        Ok(TurnLookup::Closed(saved.index.clone()))
     }
 
     pub(crate) fn history(
@@ -299,18 +327,11 @@ impl RunManager {
         }
         let path =
             kuku::session::session_events_path(&options.data_dir, &options.workspace, session_id)?;
-        let images = command.decode_images()?;
+        let (input_images, images) = command.decode_images()?.into_iter().unzip();
         let mut input = command.input(command_id, address)?;
         if let Some(input) = &mut input {
-            input.images = images
-                .iter()
-                .map(|(marker, bytes)| {
-                    kuku::execution::InputImage::from_bytes(bytes)
-                        .map(|image| image.with_marker((*marker).clone()))
-                })
-                .collect::<kuku::Result<_>>()?;
+            input.images = input_images;
         }
-        let images = images.into_iter().map(|(_, bytes)| bytes).collect();
         let slot = self.slot(&path, &options.workspace, session_id);
         let mut open = slot.open.lock().await;
         let _operation = SessionOperation::begin(&slot.active_operation);
@@ -408,36 +429,122 @@ impl RunManager {
                 None if exists => Session::open(options).await?,
                 None => return Err(ApiError::session_not_found()),
             };
-            self.publish_session_permissions(slot, &session);
-            *open = Some(OpenSession {
-                session,
-                permits: permit
-                    .into_iter()
-                    .map(|permit| (request.address.into(), permit))
-                    .collect(),
-            });
-            self.monitor(path.to_owned(), slot.clone());
-            self.inner.changed.send_replace(());
+            let mut entry = self.track(path, slot, session);
+            if let Some(permit) = permit {
+                entry.capacity.reserve(request.address, permit);
+            }
+            *open = Some(entry);
         }
         let open = open.as_mut().expect("Session is open");
         if let Some((config, input)) = creation {
             open.session
                 .verify_creation(input, config, initial_prompts.as_deref())?;
         }
-        self.execute_command(open, request).await
+        let result = self.execute_command(open, request).await;
+        open.reschedule.send_replace(());
+        result
     }
 
-    fn monitor(&self, path: PathBuf, slot: Arc<Slot>) {
+    /// Reopen a Session with queued wakes before its first snapshot.
+    pub(crate) async fn restore_session(
+        &self,
+        path: &Path,
+        mut options: SessionOptions,
+    ) -> Result<Session> {
+        // The read-only part of a snapshot can outlast a shutdown. Enter
+        // before registering a writer so close_all cannot miss this slot.
+        let _admission = self.admission().enter().await?;
+        let id = options.session_id.as_deref().expect("explicit Session ID");
+        let slot = self.slot(path, &options.workspace, id);
+        let mut open = slot.open.lock().await;
+        if let Some(entry) = open.as_ref() {
+            return Ok(entry.session.clone());
+        }
+        if !path.is_file() {
+            self.release_slot(path, &slot);
+            return Err(ApiError::session_not_found());
+        }
+        let _operation = SessionOperation::begin(&slot.active_operation);
+        if let Some(mode) = self
+            .workspace_permission(&options.data_dir, &options.workspace)
+            .inspect_err(|_| self.release_slot(path, &slot))?
+        {
+            options.permission_mode = mode;
+        }
+        let session = Session::open(options)
+            .await
+            .inspect_err(|_| self.release_slot(path, &slot))?;
+        *open = Some(self.track(path, &slot, session.clone()));
+        Ok(session)
+    }
+
+    fn track(&self, path: &Path, slot: &Arc<Slot>, session: Session) -> OpenSession {
+        self.publish_session_permissions(slot, &session);
+        let (reschedule, changed) = watch::channel(());
+        self.monitor(path.to_owned(), slot.clone(), changed);
+        self.inner.changed.send_replace(());
+        OpenSession {
+            session,
+            reschedule,
+            capacity: ExecutionCapacity::default(),
+        }
+    }
+
+    fn monitor(&self, path: PathBuf, slot: Arc<Slot>, mut changed: watch::Receiver<()>) {
         let manager = self.clone();
         tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(RELEASE_INTERVAL).await;
-                let mut open = slot.open.lock().await;
-                let Some(entry) = open.as_mut() else {
+            let mut reserved = None;
+            let mut wake_failed = false;
+            'monitor: loop {
+                // Take the same lock order as shutdown. Never hold admission
+                // while waiting for capacity or releasing an idle Session.
+                let Ok(admission) = manager.admission().enter().await else {
                     manager.release_slot(&path, &slot);
                     break;
                 };
-                if entry.release_idle_permits() || entry.session.has_active_jobs() {
+                let mut open = slot.open.lock().await;
+                // The sender belongs to this opening, even if the slot is reused.
+                let Ok(rescheduled) = changed.has_changed() else {
+                    manager.release_slot(&path, &slot);
+                    break;
+                };
+                if rescheduled {
+                    changed.mark_unchanged();
+                    wake_failed = false;
+                }
+                let entry = open.as_mut().expect("live Session monitor");
+                let busy = entry.release_idle_permits() || entry.session.has_active_jobs();
+                let mut needs_permit = false;
+                if !wake_failed {
+                    // A delivery can become ready without an HTTP command,
+                    // including during another Agent's Turn or after recovery.
+                    for receipt in entry.session.pending_wakes() {
+                        if !entry.capacity.reserve_wake(&receipt.agent, &mut reserved) {
+                            needs_permit = true;
+                            continue;
+                        }
+                        let _operation = SessionOperation::begin(&slot.active_operation);
+                        if let Err(error) = entry.session.wake_input(&receipt) {
+                            tracing::warn!(%error, session = %slot.session_id, agent = %receipt.agent, "Cannot activate queued input");
+                            wake_failed = true;
+                        }
+                        // Reconcile the new execution group before the next wake.
+                        continue 'monitor;
+                    }
+                }
+                drop(reserved.take());
+                drop(admission);
+                if busy || needs_permit {
+                    // Only active SDK work can change readiness without a command.
+                    // An idle Session waiting for capacity needs no periodic check.
+                    drop(open);
+                    tokio::select! {
+                        _ = changed.changed() => wake_failed = false,
+                        _ = tokio::time::sleep(RELEASE_INTERVAL), if busy => {}
+                        permit = manager.inner.permits.clone().acquire_owned(), if needs_permit => {
+                            reserved = permit.ok();
+                        }
+                    }
                     continue;
                 }
                 let history = entry.session.history_snapshot().ok();
@@ -523,10 +630,40 @@ impl RunManager {
 
 impl OpenSession {
     fn release_idle_permits(&mut self) -> bool {
-        let active = self.session.active_executions();
-        self.permits
-            .retain(|agent, _| active.iter().any(|(address, _)| address == agent));
-        !active.is_empty()
+        self.capacity
+            .reconcile(self.session.active_execution_groups())
+    }
+}
+
+impl ExecutionCapacity {
+    fn reserve(&mut self, address: &str, permit: OwnedSemaphorePermit) {
+        self.agents.insert(address.to_owned());
+        self.permits.push(permit);
+    }
+
+    fn covers(&self, address: &str) -> bool {
+        self.agents.contains(address)
+    }
+
+    fn reserve_wake(&mut self, address: &str, reserved: &mut Option<OwnedSemaphorePermit>) -> bool {
+        if self.covers(address) {
+            return true;
+        }
+        let Some(permit) = reserved.take() else {
+            return false;
+        };
+        self.reserve(address, permit);
+        true
+    }
+
+    // Slots count independent submissions. A sender can fail between host
+    // snapshots, leaving only its worker running. Count live groups before
+    // releasing capacity, even if none of the old addresses survived.
+    fn reconcile(&mut self, groups: Vec<Vec<String>>) -> bool {
+        self.permits.truncate(groups.len());
+        self.agents.clear();
+        self.agents.extend(groups.into_iter().flatten());
+        !self.agents.is_empty()
     }
 }
 
@@ -546,7 +683,21 @@ mod tests {
     use std::pin::pin;
     use std::task::Poll;
 
-    use super::{RunManager, SessionOperation};
+    use super::{Arc, ExecutionCapacity, RunManager, Semaphore, SessionOperation};
+
+    #[test]
+    fn foreground_work_survives_a_change_of_address_between_host_snapshots() {
+        let limit = Arc::new(Semaphore::new(1));
+        let mut capacity = ExecutionCapacity::default();
+        capacity.reserve("sender", limit.clone().try_acquire_owned().unwrap());
+        // Both the dispatch and the sender's failure preceded the next snapshot.
+        assert!(capacity.reconcile(vec![vec!["worker".into()]]));
+        assert_eq!(0, limit.available_permits());
+        assert!(capacity.covers("worker"));
+        assert!(!capacity.covers("sender"));
+        assert!(!capacity.reconcile(Vec::new()));
+        assert_eq!(1, limit.available_permits());
+    }
 
     #[tokio::test]
     async fn an_idle_slot_release_blocks_close_but_is_not_active_work() {

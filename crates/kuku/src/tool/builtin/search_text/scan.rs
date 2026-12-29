@@ -15,7 +15,7 @@ pub(super) const LINE_BYTES: IoLimit = IoLimit("a line exceeds the search buffer
 pub(super) struct FileSearch {
     regex: Regex,
     filter: Option<ByteRegex>,
-    literal: bool,
+    literal_len: Option<usize>,
     buffer: Vec<u8>,
     buffer_limit: usize,
     deadline: ScanDeadline,
@@ -33,14 +33,15 @@ impl FileSearch {
     ) -> Result<Self, regex::Error> {
         let regex = Regex::new(pattern)?;
         let hir = regex_syntax::parse(pattern).ok();
-        let literal = hir
-            .as_ref()
-            .is_some_and(|hir| matches!(hir.kind(), HirKind::Literal(_)));
+        let literal_len = hir.as_ref().and_then(|hir| match hir.kind() {
+            HirKind::Literal(literal) => Some(literal.0.len()),
+            _ => None,
+        });
         let filter = hir.as_ref().and_then(candidate_filter);
         Ok(Self {
             regex,
             filter,
-            literal,
+            literal_len,
             buffer: vec![0; FILE_BUFFER_BYTES.min(line_bytes.saturating_add(1))],
             buffer_limit: line_bytes.saturating_add(1),
             deadline,
@@ -115,7 +116,9 @@ impl FileSearch {
                 let end = memchr(b'\n', &lines[hit.end()..])
                     .map_or(lines.len(), |offset| hit.end() + offset + 1);
                 let line = line_text(&lines[start..end])?;
-                let literal_in_line = self.literal && hit.end() <= start + line.len();
+                // The extractor can shorten even a single literal to a prefix.
+                let literal_in_line =
+                    self.literal_len == Some(hit.len()) && hit.end() <= start + line.len();
                 if (literal_in_line || self.regex.is_match(line)) && !matched(*line_number, line) {
                     return Ok(false);
                 }
@@ -210,6 +213,22 @@ mod tests {
                 .unwrap();
             assert_eq!(expected, observed, "{pattern}");
         }
+    }
+
+    #[test]
+    fn a_candidate_prefix_is_not_a_complete_literal_match() {
+        let prefix = "x".repeat(160);
+        let pattern = format!("{prefix}yes");
+        let body = format!("{prefix}no\n{pattern}\n");
+        let mut rows = Vec::new();
+        FileSearch::new(&pattern, 1024, ScanDeadline::default())
+            .unwrap()
+            .scan(&mut body.as_bytes(), &mut 1024, |number, _| {
+                rows.push(number);
+                true
+            })
+            .unwrap();
+        assert_eq!(rows, [2]);
     }
 
     #[test]

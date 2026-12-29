@@ -1,15 +1,13 @@
+use crate::i18n::ui;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use kuku::config::ModelRef;
-use kuku_client::{
-    Connection, ConnectionOptions, Error, JobSnapshot, JobStatus, ModelCatalog, SessionStatus,
-};
+use kuku_client::{Connection, ConnectionOptions, Error, ModelCatalog, SessionStatus};
 
 use crate::menu::{Choice, ChoiceKind};
 
-use super::{Search, busy, job_choice, job_detail, value_choice};
-use crate::transcript::ToolView;
+use super::{Search, busy, value_choice};
 
 const SEARCH_DELAY: Duration = Duration::from_millis(70);
 
@@ -21,21 +19,20 @@ pub(super) async fn find(
     if matches!(query, Search::Server) {
         return Ok((Vec::new(), service_status(options, connection).await?));
     }
-    let connection = connection.ok_or_else(|| Error::Options("Reconnect with Ctrl+R".into()))?;
+    let connection = connection.ok_or_else(|| Error::Options(ui().service_reconnect().into()))?;
     let client = &connection.client;
     let workspace = &connection.workspace;
     let choices = match query {
         Search::Skills(query) => {
             tokio::time::sleep(SEARCH_DELAY).await;
-            let query = query.trim_start_matches('/').trim_start_matches("skill:");
             client
-                .skills(workspace, Some(query))
+                .skills(workspace, Some(&query))
                 .await?
                 .into_iter()
                 .map(|skill| {
                     Choice::new(
                         format!("/skill:{}", skill.name),
-                        format!("Skill · {}", skill.description),
+                        ui().service_skill(skill.description),
                         ChoiceKind::Skill(skill.name),
                     )
                 })
@@ -47,7 +44,13 @@ pub(super) async fn find(
                 .workspace_files(workspace, &query)
                 .await?
                 .into_iter()
-                .map(|path| Choice::new(&path, "Workspace path", ChoiceKind::Path(path.clone())))
+                .map(|path| {
+                    Choice::new(
+                        &path,
+                        ui().service_workspace(),
+                        ChoiceKind::Path(path.clone()),
+                    )
+                })
                 .collect()
         }
         Search::Sessions(query) => {
@@ -58,12 +61,12 @@ pub(super) async fn find(
                 .into_iter()
                 .map(|session| {
                     let state = if !session.waiting_agents.is_empty() {
-                        "Waiting"
+                        ui().activity_waiting()
                     } else {
                         match session.status {
-                            SessionStatus::Active => "Active",
-                            SessionStatus::Done => "Done",
-                            SessionStatus::Interrupted => "Interrupted",
+                            SessionStatus::Active => ui().service_active(),
+                            SessionStatus::Done => ui().service_done(),
+                            SessionStatus::Interrupted => ui().activity_interrupted(),
                         }
                     };
                     let title = if session.title.trim().is_empty() {
@@ -73,11 +76,11 @@ pub(super) async fn find(
                     };
                     Choice::new(
                         &title,
-                        format!(
-                            "{} · {state} · {} · {} Turns",
+                        ui().service_session(
                             session.session_id.chars().take(8).collect::<String>(),
+                            state.to_string(),
                             session.mtime,
-                            session.turn_count
+                            session.turn_count,
                         ),
                         ChoiceKind::Session {
                             id: session.session_id,
@@ -99,34 +102,21 @@ pub(super) async fn find(
                 .map(value_choice)
                 .collect();
             let header = if choices.is_empty() {
-                "No saved values · /save to name pasted text".into()
+                ui().service_values().into()
             } else {
                 String::new()
             };
             return Ok((choices, header));
-        }
-        Search::JobDetail { target, id, review } => {
-            return Ok(job_actions(client.job(&target, &id).await?, review));
-        }
-        Search::Jobs(target) => {
-            let mut jobs = client.jobs(&target).await?;
-            // Keep active work near the top even when numerous newer Jobs
-            // have already settled. Retain the service order within a group.
-            jobs.sort_by_key(|job| job.status != JobStatus::Running);
-            let choices: Vec<_> = jobs.into_iter().map(job_choice).collect();
-            let header = if choices.is_empty() {
-                "No background jobs for this Agent"
-            } else {
-                "Select a job to see available actions"
-            };
-            return Ok((choices, header.into()));
         }
         Search::Server => unreachable!("handled above"),
     };
     Ok((choices, String::new()))
 }
 
-fn model_choices(catalog: ModelCatalog, current: Option<&ModelRef>) -> (Vec<Choice>, String) {
+pub(crate) fn model_choices(
+    catalog: ModelCatalog,
+    current: Option<&ModelRef>,
+) -> (Vec<Choice>, String) {
     let mut choices = Vec::new();
     let default = &catalog.default_model;
     let labels = subscription_labels(&catalog.connections);
@@ -136,10 +126,10 @@ fn model_choices(catalog: ModelCatalog, current: Option<&ModelRef>) -> (Vec<Choi
         let is_model = |id: &ModelRef| id.connection == model.connection && id.model == model.model;
         let selected = current.is_some_and(is_model);
         if selected {
-            detail.push_str(" · Current");
+            detail.push_str(&format!(" · {}", ui().label_current()));
         }
         if is_model(default) {
-            detail.push_str(" · New Sessions default");
+            detail.push_str(&format!(" · {}", ui().service_new_default()));
         }
         if let Some(purpose) = model
             .purpose
@@ -170,7 +160,7 @@ fn model_choices(catalog: ModelCatalog, current: Option<&ModelRef>) -> (Vec<Choi
         .unwrap_or(&default.connection);
     (
         choices,
-        format!("New Sessions default · {} · {connection}", default.model),
+        ui().service_default(default.model.as_str(), connection.as_str()),
     )
 }
 
@@ -197,7 +187,7 @@ pub(super) async fn send_route_labels(
                     .cloned()
                     .unwrap_or_else(|| connection.name.clone())
             })
-            .or_else(|| (index == 0).then(|| "Removed connection".to_owned()))
+            .or_else(|| (index == 0).then(|| ui().service_removed().to_owned()))
     })
 }
 
@@ -236,81 +226,31 @@ async fn service_status(
         connection.map_or_else(|| options.workspace(), |item| Ok(item.workspace.clone()))?;
     if let Some(client) = options.remote_connection()? {
         let status = client.service_status().await?;
-        return Ok(format!(
-            "Remote {}\nWorkspace {}\nBuild {}\n{}",
-            client.endpoint(),
-            workspace.display(),
-            status.version,
-            busy(&status.busy, status.draining)
+        return Ok(ui().service_remote(
+            client.endpoint().to_string(),
+            crate::text::single_line_path(&workspace),
+            status.version.as_str(),
+            busy(&status.busy, status.draining),
         ));
     }
     let service = options.local_service()?;
     if let Some(record) = service.status().await? {
         let status = record.status();
-        return Ok(format!(
-            "Local {}\nWorkspace {}\nConfig {}\nBuild {}\n{}",
-            record.endpoint(),
-            workspace.display(),
-            status.config_path.as_deref().unwrap_or("Unavailable"),
-            status.version,
-            busy(&status.busy, status.draining)
+        return Ok(ui().service_local(
+            record.endpoint().to_string(),
+            crate::text::single_line_path(&workspace),
+            status
+                .config_path
+                .as_deref()
+                .unwrap_or(ui().label_unavailable()),
+            status.version.as_str(),
+            busy(&status.busy, status.draining),
         ));
     }
-    Ok(format!(
-        "Local service stopped\nWorkspace {}\nData {}",
-        workspace.display(),
-        service.data_dir().display()
+    Ok(ui().service_stopped(
+        crate::text::single_line_path(&workspace),
+        crate::text::single_line_path(service.data_dir()),
     ))
-}
-
-pub(crate) fn job_actions(job: JobSnapshot, review: bool) -> (Vec<Choice>, String) {
-    let header = job_detail(&job);
-    let mut choices = Vec::new();
-    if job.status == JobStatus::Running {
-        choices.push(Choice::new(
-            "Cancel job",
-            &job.id,
-            ChoiceKind::CancelBackground(job.id.clone()),
-        ));
-    }
-    let console = job
-        .result
-        .as_ref()
-        .and_then(|result| result.structured.as_ref())
-        .and_then(|facts| facts["console_output_ref"]["id"].as_str());
-    let primary = if job.status == JobStatus::Running {
-        "Read output"
-    } else {
-        "Read saved output"
-    };
-    for (label, id) in [
-        (primary, job.output_id.as_deref()),
-        (
-            "Read console output",
-            console.filter(|id| Some(*id) != job.output_id.as_deref()),
-        ),
-    ] {
-        if let Some(id) = id {
-            choices.push(Choice::new(
-                label,
-                &job.id,
-                ChoiceKind::Tool(ToolView {
-                    name: job.id.clone(),
-                    summary: job.summary.clone(),
-                    output_id: Some(id.to_owned()),
-                    ..ToolView::default()
-                }),
-            ));
-        }
-    }
-    if review {
-        choices.push(Choice::new(
-            "Review cleanup",
-            "Confirm after checking the job's effects",
-            ChoiceKind::ReviewJobCleanup(job.id),
-        ));
-    }
-    (choices, header)
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::collections::HashMap;
 
 use ratatui::style::Style;
@@ -5,7 +6,7 @@ use ratatui::text::Line;
 
 use crate::markup::render_literal;
 use crate::text::shorten;
-use crate::theme::{ACCENT, CardFrame, MUTED, TranscriptTone, emphasis};
+use crate::theme::{CardFrame, MUTED, SURFACE_TEXT, TranscriptTone, emphasis};
 
 use super::{
     GROUP_DETAIL_ROWS, GroupHeading, GroupKind, GroupSummary, Record, Row, inspection_composition,
@@ -78,11 +79,15 @@ pub(super) fn summary(records: &[Record]) -> GroupSummary {
     let mut inspections = inspection.split(" · ").filter(|part| !part.is_empty());
     let categories = [
         inspections.next().unwrap_or_default().to_owned(),
-        count_label(changes, "file change", "file changes"),
-        count_label(attention, "needs attention", "need attention"),
-        count_label(commands, "command", "commands"),
-        count_label(pending, "result not loaded", "results not loaded"),
-        count_label(other, "other call", "other calls"),
+        count_label(changes, ui().details_change(), ui().details_changes()),
+        count_label(
+            attention,
+            ui().details_attention(),
+            ui().details_attentions(),
+        ),
+        count_label(commands, ui().tool_command_one(), ui().tool_command_many()),
+        count_label(pending, ui().details_pending(), ui().details_pending_many()),
+        count_label(other, ui().details_other(), ui().details_others()),
     ];
     let mut labels = categories
         .iter()
@@ -110,22 +115,22 @@ fn count_label(count: usize, singular: &str, plural: &str) -> String {
 
 pub(in crate::transcript) fn footer(frame: &CardFrame, remaining: usize) -> Vec<Row> {
     if remaining == 0 {
-        return Row::frame_end(frame);
+        return vec![Row::plain(Line::default())];
     }
     let label = Row::plain(Row::fit(
         Row::metric(
             "",
             remaining.to_string(),
             if remaining == 1 {
-                " more call"
+                format!(" {}", ui().tool_call_more())
             } else {
-                " more calls"
+                format!(" {}", ui().tool_calls_more())
             },
-            TranscriptTone::Value,
+            TranscriptTone::Label,
         ),
         frame.content_width(),
     ));
-    vec![label.framed_footer(frame), Row::plain(Line::default())]
+    vec![label.framed(frame), Row::plain(Line::default())]
 }
 
 pub(super) fn heading(
@@ -143,7 +148,7 @@ pub(super) fn heading(
     let mut rows = vec![
         Row::plain(Line::styled(
             shorten(label, frame.content_width()),
-            emphasis(ACCENT),
+            emphasis(SURFACE_TEXT),
         ))
         .framed_title(frame),
     ];

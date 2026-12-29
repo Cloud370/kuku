@@ -182,7 +182,7 @@ impl fmt::Debug for ProviderEntry {
         };
         f.debug_struct("ProviderEntry")
             .field("format", &self.format)
-            .field("base_url", &self.base_url)
+            .field("base_url", &super::journal_url(&self.base_url, false))
             .field("api_key", &api_key)
             .field("options", &self.options)
             .finish()
@@ -204,7 +204,7 @@ pub struct Config {
     pub update: UpdateConfig,
 }
 
-/// Configuration for session handoff behaviour (threshold, history retention).
+/// Automatic context compaction and history retained across route or workspace changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HandoffConfig {
     pub enabled: bool,
@@ -271,6 +271,7 @@ impl From<RawLogsConfig> for LogsConfig {
     }
 }
 
+/// Discovery of Skills in user and project packages.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PluginConfig {
     #[serde(default)]
@@ -344,12 +345,23 @@ impl Default for ModelConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ProviderConfig {
     pub format: ProviderFormat,
     pub base_url: String,
     pub api_key: ApiKey,
     pub options: super::provider::ProviderOptions,
+}
+
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("format", &self.format)
+            .field("base_url", &super::journal_url(&self.base_url, false))
+            .field("api_key", &self.api_key)
+            .field("options", &self.options)
+            .finish()
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -422,14 +434,6 @@ impl FromStr for ThinkLevel {
     }
 }
 
-/// Per-level thinking budget overrides (retained for provider adapter override support).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ResolvedThinking {
-    pub low: Option<toml::Value>,
-    pub medium: Option<toml::Value>,
-    pub high: Option<toml::Value>,
-}
-
 /// Lightweight model registration and settings information.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ModelInfo {
@@ -473,7 +477,7 @@ impl Config {
         self.providers.get(name)
     }
 
-    /// Return the handoff configuration.
+    /// Return the context compaction and history retention settings.
     pub fn handoff(&self) -> HandoffConfig {
         self.handoff.clone()
     }
@@ -485,8 +489,13 @@ impl Config {
 
     /// Inspect all registered models and their configured settings.
     pub fn model_infos(&self) -> Vec<ModelInfo> {
+        self.model_infos_from(0).collect()
+    }
+
+    pub(crate) fn model_infos_from(&self, offset: usize) -> impl Iterator<Item = ModelInfo> + '_ {
         self.models
             .iter()
+            .skip(offset)
             .map(|(selection, config)| ModelInfo {
                 connection: selection.connection.clone(),
                 purpose: config.purpose.clone(),
@@ -500,7 +509,6 @@ impl Config {
                 image_input: super::ImageInputSupport::Unconfirmed,
                 output: config.output,
             })
-            .collect()
     }
 
     /// Redacted display suitable for `kuku config show`.
@@ -546,12 +554,15 @@ impl Config {
             out.push_str(&format!("[provider.{}]\n", toml_edit::Key::new(name)));
             out.push_str(&format!("format = \"{}\"\n", provider.format.as_str()));
             if !provider.base_url.is_empty() {
-                out.push_str(&format!("base_url = {:?}\n", provider.base_url));
+                let base = super::journal_url(&provider.base_url, false);
+                out.push_str(&format!("base_url = {base:?}\n"));
             }
             if let Some(endpoint) = &provider.options.endpoint_url {
+                let endpoint = super::journal_url(endpoint, true);
                 out.push_str(&format!("endpoint_url = {endpoint:?}\n"));
             }
             if let Some(models) = &provider.options.models_url {
+                let models = super::journal_url(models, true);
                 out.push_str(&format!("models_url = {models:?}\n"));
             }
             if let Some(account) = &provider.options.subscription {

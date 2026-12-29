@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use kuku::adapter::ProbeBatch;
 use kuku::config::{
@@ -91,25 +92,25 @@ pub(super) enum ReviewAction {
 impl ReviewAction {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::SaveAndContinue => "Save and continue",
-            Self::SaveAndExit => "Save and exit",
-            Self::Save => "Save models",
-            Self::SaveEarly => "Save early",
-            Self::Settings => "Settings",
-            Self::ApiType => "API type",
-            Self::Thinking => "Thinking",
-            Self::Service => "Service tier",
-            Self::Output => "Output",
-            Self::Advanced => "Model capabilities",
-            Self::TestModel => "Test model",
-            Self::TestTools => "Test tools",
-            Self::RepairCredential => "Paste API key",
-            Self::TrialResults => "Model tests",
-            Self::ViewRequests => "View requests",
-            Self::FixModels => "Fix failed models",
-            Self::UseAnotherDefault => "Use another default",
-            Self::Pricing => "Costs",
-            Self::Back => "Back",
+            Self::SaveAndContinue => ui().setup_continue(),
+            Self::SaveAndExit => ui().setup_exit(),
+            Self::Save => ui().setup_save(),
+            Self::SaveEarly => ui().setup_early(),
+            Self::Settings => ui().setup_settings(),
+            Self::ApiType => ui().setup_api_type(),
+            Self::Thinking => ui().setup_thinking(),
+            Self::Service => ui().setup_tier(),
+            Self::Output => ui().setup_output(),
+            Self::Advanced => ui().setup_capabilities(),
+            Self::TestModel => ui().setup_test_model(),
+            Self::TestTools => ui().setup_test_tools(),
+            Self::RepairCredential => ui().setup_paste(),
+            Self::TrialResults => ui().setup_tests(),
+            Self::ViewRequests => ui().setup_requests(),
+            Self::FixModels => ui().setup_repair(),
+            Self::UseAnotherDefault => ui().setup_other(),
+            Self::Pricing => ui().setup_costs(),
+            Self::Back => ui().setup_back(),
         }
     }
 }
@@ -124,6 +125,7 @@ pub(crate) enum SetupIntent {
 pub(super) struct SetupState {
     pub(super) choices: Vec<ConnectionChoice>,
     pub(super) selected: usize,
+    loaded: usize,
     pub(super) intent: SetupIntent,
     pub(super) protocol: ProviderFormat,
     pub(super) protocol_fixed: bool,
@@ -171,6 +173,12 @@ impl SetupState {
     }
 
     pub(super) fn for_intent(settings: &Settings, intent: SetupIntent) -> Self {
+        let mut state = Self::initial(settings, intent);
+        state.load_selection(settings);
+        state
+    }
+
+    fn initial(settings: &Settings, intent: SetupIntent) -> Self {
         let edit = match &intent {
             SetupIntent::Edit(model) => Some(model),
             SetupIntent::Default | SetupIntent::Add => None,
@@ -184,9 +192,10 @@ impl SetupState {
             .iter()
             .position(|choice| *choice == initial)
             .unwrap_or(0);
-        let mut state = Self {
+        Self {
             choices,
             selected,
+            loaded: selected,
             step: SetupStep::Consent,
             intent,
             protocol: ProviderFormat::OpenAiChat,
@@ -225,9 +234,7 @@ impl SetupState {
             saved_key_available: false,
             subscription_available: false,
             can_store_key: settings.can_store_key(),
-        };
-        state.load_selection(settings);
-        state
+        }
     }
 
     pub(super) fn choice(&self) -> &ConnectionChoice {
@@ -285,9 +292,7 @@ impl SetupState {
             return None;
         }
         match settings.key_for(self.choice()) {
-            Some(ApiKey::File(_) | ApiKey::Plaintext(_)) => {
-                Some("Leave blank to keep your saved key.")
-            }
+            Some(ApiKey::File(_) | ApiKey::Plaintext(_)) => Some(ui().setup_leave_blank()),
             _ => None,
         }
     }
@@ -423,8 +428,8 @@ impl SetupState {
                 }
             }
             SetupStep::Connection => match key.code {
-                KeyCode::Up | KeyCode::Left => self.change_choice(-1, settings),
-                KeyCode::Down | KeyCode::Right => self.change_choice(1, settings),
+                KeyCode::Up | KeyCode::Left => self.change_choice(-1),
+                KeyCode::Down | KeyCode::Right => self.change_choice(1),
                 KeyCode::Enter => self.advance(settings),
                 _ => {}
             },
@@ -554,6 +559,10 @@ impl SetupState {
         self.problem = None;
         match self.step {
             SetupStep::Connection => {
+                // Browsing providers must not erase a draft or carry credentials into another route.
+                if self.loaded != self.selected {
+                    self.load_selection(settings);
+                }
                 self.models.cursor = 0;
                 if let ConnectionChoice::Subscription(channel) = self.choice() {
                     self.open_subscription(*channel);
@@ -603,7 +612,7 @@ impl SetupState {
                     }
                 } else if self.problem.is_none() {
                     self.problem = Some(if settings.can_store_key() {
-                        "Enter a key, or use a saved key for this connection.".into()
+                        ui().setup_input_key().into()
                     } else {
                         settings.storage_problem().to_owned()
                     });
@@ -656,7 +665,7 @@ impl SetupState {
         if self.cancel_repair_at_start() {
             return;
         }
-        self.models.cursor = 0;
+        self.models.cursor = usize::from(self.step == SetupStep::ManualConfig);
         self.step = match self.step {
             SetupStep::Consent => return,
             SetupStep::ManualConfig | SetupStep::Connection => SetupStep::Consent,
@@ -761,14 +770,14 @@ impl SetupState {
         }
     }
 
-    fn change_choice(&mut self, direction: isize, settings: &Settings) {
+    fn change_choice(&mut self, direction: isize) {
         let length = self.choices.len() as isize;
         self.selected = (self.selected as isize + direction).rem_euclid(length) as usize;
-        self.load_selection(settings);
         self.problem = None;
     }
 
     pub(super) fn load_selection(&mut self, settings: &Settings) {
+        self.loaded = self.selected;
         let choice = self.choice().clone();
         let original = self.configured_model(settings).filter(
             |model| matches!(&choice, ConnectionChoice::Existing(name) if *name == model.connection),
@@ -947,7 +956,7 @@ impl SetupState {
         let choices = self.review_choices(mode);
         let Some(action) = choices.get(self.review_selection).copied() else {
             self.review_selection = 0;
-            self.problem = Some("Choose a setup action.".into());
+            self.problem = Some(ui().setup_action().into());
             return;
         };
         match action {

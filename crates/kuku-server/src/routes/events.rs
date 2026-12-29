@@ -25,13 +25,12 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::{ReceiverStream, WatchStream};
 
-use super::Params;
-use super::{SessionTarget, WorkspaceQuery, journal_task, manager};
+use super::{AgentTarget, Params, SessionTarget, WorkspaceQuery, journal_task, manager};
 use crate::AppState;
 use crate::error_mapping::{ApiError, Result};
 use crate::run_manager::{RunManager, TurnLookup};
 use crate::wire::{
-    agent_activity_frame, committed_frame, event_agent, history_entry_for_agent, live_frame,
+    agent_activity_frame, committed_frame_for_agent, history_entry_for_agent, live_frame,
     reply_preview_frame,
 };
 
@@ -75,12 +74,12 @@ pub(super) struct ObserveQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct OutputQuery {
     workspace: PathBuf,
     agent: Option<String>,
     offset: Option<u64>,
     max_bytes: Option<usize>,
-    search: Option<String>,
 }
 
 pub(super) async fn events(
@@ -111,16 +110,13 @@ pub(super) async fn events(
         } else {
             None
         };
-        let filtered = events
-            .iter()
-            .filter(|event| {
-                query.agent.as_ref().is_none_or(|agent| {
-                    matches!(event.payload, EventPayload::SessionCreated { .. })
-                        || event_agent(&event.payload).unwrap_or("main") == agent
-                })
-            })
-            .map(|event| json!({"id":event.id,"payload":event.payload}))
-            .collect::<Vec<_>>();
+        let mut matches = EventStore::agent_filter(&target.path, query.agent.as_deref());
+        let mut filtered = Vec::new();
+        for event in events {
+            if matches(&event)? {
+                filtered.push(json!({"id":event.id,"payload":event.payload}));
+            }
+        }
         Ok(Json(
             json!({"ok":true,"events":filtered,"next_after":next_after,"next_before":next_before}),
         ))
@@ -128,16 +124,10 @@ pub(super) async fn events(
     .await
 }
 
-#[derive(Deserialize)]
-pub(super) struct MessageDraftQuery {
-    workspace: PathBuf,
-    agent: String,
-}
-
 pub(super) async fn message_draft(
     State(state): State<Arc<AppState>>,
     Path((id, event_id)): Path<(String, u64)>,
-    Params(query): Params<MessageDraftQuery>,
+    Params(query): Params<AgentTarget>,
 ) -> Result<Json<MessageDraft>> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
@@ -166,7 +156,7 @@ pub(super) async fn message_draft(
                 "the selected message belongs to another Agent",
             ));
         }
-        encode_draft(&target.path, &agent, session.as_ref(), text, &images).map(Json)
+        encode_draft(&target, &agent, session.as_ref(), text, &images).map(Json)
     })
     .await
 }
@@ -174,7 +164,7 @@ pub(super) async fn message_draft(
 pub(super) async fn queued_draft(
     State(state): State<Arc<AppState>>,
     Path((id, input_id)): Path<(String, String)>,
-    Params(query): Params<MessageDraftQuery>,
+    Params(query): Params<AgentTarget>,
 ) -> Result<Json<MessageDraft>> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
@@ -190,40 +180,38 @@ pub(super) async fn queued_draft(
             .find(|entry| entry.input.command_id == input_id && entry.input.source.is_user())
             .ok_or(kuku::Error::InputNotQueued(input_id))?
             .input;
-        encode_draft(
-            &target.path,
-            &agent,
-            session.as_ref(),
-            input.text,
-            &input.images,
-        )
-        .map(Json)
+        encode_draft(&target, &agent, session.as_ref(), input.text, &input.images).map(Json)
     })
     .await
 }
 
 fn encode_draft(
-    events_path: &FsPath,
+    target: &SessionTarget,
     agent: &str,
     session: Option<&Session>,
     text: String,
     images: &[kuku::execution::InputImage],
 ) -> Result<MessageDraft> {
-    let bytes = if images.is_empty() {
+    let attachments = if images.is_empty() {
         Vec::new()
     } else if let Some(session) = session {
+        let snapshot = session.agent(agent)?;
         images
             .iter()
-            .map(|image| session.read_input_image(agent, image))
+            .map(|image| {
+                let bytes = session.read_input_image(agent, image)?;
+                let source = snapshot.draft_image_source(&target.workspace, image);
+                Ok((bytes, source.map(str::to_owned)))
+            })
             .collect::<kuku::Result<Vec<_>>>()?
     } else {
-        Session::read_saved_input_images(events_path, agent, images)?
+        Session::read_saved_input_images(&target.path, &target.workspace, agent, images)?
     };
     let mut next_label = 0;
     let images = images
         .iter()
-        .zip(bytes)
-        .map(|(image, bytes)| {
+        .zip(attachments)
+        .map(|(image, (bytes, source_dir))| {
             let marker = image.marker().cloned().unwrap_or_else(|| {
                 let label = loop {
                     next_label += 1;
@@ -239,6 +227,7 @@ fn encode_draft(
             });
             ImageAttachment {
                 marker,
+                source_dir,
                 data: base64::engine::general_purpose::STANDARD.encode(bytes),
                 transparent: image.is_transparent(),
             }
@@ -490,10 +479,7 @@ pub(super) async fn output(
 ) -> Result<Json<Value>> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
-    let mut read = OutputRead {
-        search: query.search,
-        ..OutputRead::default()
-    };
+    let mut read = OutputRead::default();
     if let Some(offset) = query.offset {
         read.offset = offset;
     }
@@ -794,8 +780,17 @@ async fn follow(
                 let frame = match observation {
                     Observation::Committed(event) => {
                         after = event.id;
-                        let mut frame =
-                            committed_frame(&event, agent, include_agent_activity, &turns);
+                        let owner = event
+                            .payload
+                            .permission_turn()
+                            .and_then(|turn| session.turn_agent(turn));
+                        let mut frame = committed_frame_for_agent(
+                            &event,
+                            owner.as_deref(),
+                            agent,
+                            include_agent_activity,
+                            &turns,
+                        );
                         frame["live_commit"] = json!(event.id > replay_through);
                         Some(frame)
                     }
@@ -845,10 +840,20 @@ async fn follow(
             target.require_exists()?;
             let events = EventStore::read_page(&target.path, after, READ_PAGE_SIZE)?;
             if let Some(last) = events.last() {
-                let turns = manager.turn_lookup(&target.path, last.id)?;
+                let (history, turns) = manager.history(&target.path, last.id)?;
                 for event in events {
                     after = event.id;
-                    let mut frame = committed_frame(&event, agent, include_agent_activity, &turns);
+                    let owner = event
+                        .payload
+                        .permission_turn()
+                        .map(|_| history.agent(&event));
+                    let mut frame = committed_frame_for_agent(
+                        &event,
+                        owner,
+                        agent,
+                        include_agent_activity,
+                        &turns,
+                    );
                     frame["live_commit"] = json!(event.id > replay_through);
                     if !write_frame(send, frame).await {
                         return Ok(());
@@ -912,7 +917,12 @@ mod tests {
                 turn: id,
                 text: text.into(),
                 source: kuku::InputSource::User,
-                delivery: None,
+                delivery: kuku::event::types::MessageDelivery {
+                    command_id: "input".into(),
+                    channel: None,
+                    steering: false,
+                    values: Vec::new(),
+                },
                 images: Vec::new(),
             },
         }

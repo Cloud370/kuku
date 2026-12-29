@@ -10,4 +10,4 @@
 
 ## 可直接嵌入的 Rust 运行时
 
-你可以直接把 Rust SDK 嵌进自己的程序里进程内跑 Agent、管日志，不需要额外起守护进程或 CLI 子进程。终端、脚本和浏览器通过 HTTP 服务使用的也是同一套运行时。[Rust SDK](../reference/sdk.md) · [服务端 API](../reference/server-api.md)
+直接嵌入 Rust SDK，就能在自己的进程内运行 Agent 并保存 Session。先[发送首个请求](../reference/sdk.md#发送首个请求)，再[提供 Harness](../reference/sdk.md#选择下一步动作)，决定何时调用模型、委派、等待或交付。终端、脚本和浏览器通过 [HTTP 服务](../reference/server-api.md)使用同一套运行时。

@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::ffi::OsStr;
+use std::path::Path;
 
 use crate::execution::{CommandInvocation, CommandOutputRange, CommandOutputSummary, OutputStream};
 
@@ -59,6 +61,32 @@ pub(super) struct Summary {
     pub(super) text: String,
     pub(super) source: CommandOutputSummary,
     pub(super) script_hint: Option<&'static str>,
+}
+
+pub(super) fn missing_program_hint(program: &str) -> &'static str {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return "Check the absolute executable path.";
+    }
+    if path.file_name() != Some(OsStr::new(program)) {
+        return "Check the executable path relative to the command's cwd.";
+    }
+    match formats::program_name(program).as_ref() {
+        name if formats::python_launcher(name) => {
+            if cfg!(windows) {
+                r"Check the project's Python interpreter path (e.g. .venv\Scripts\python.exe if configured)."
+            } else {
+                "Check the project's Python interpreter path (e.g. .venv/bin/python if configured)."
+            }
+        }
+        "npm" | "npx" | "pnpm" | "yarn" if cfg!(windows) => {
+            "Check the project's package manager. A .cmd entry point requires explicit cmd.exe /D /C."
+        }
+        "node" | "nodejs" | "npm" | "npx" | "pnpm" | "yarn" | "bun" | "deno" => {
+            "Check the runtime and package manager specified by the project."
+        }
+        _ => "Verify the executable name or its path on the host running the command.",
+    }
 }
 
 impl Collector {

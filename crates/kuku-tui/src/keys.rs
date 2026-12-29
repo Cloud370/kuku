@@ -16,7 +16,7 @@ impl AgentDirection {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shortcut {
     code: KeyCode,
     modifiers: KeyModifiers,
@@ -25,12 +25,10 @@ pub(crate) struct Shortcut {
 
 impl Shortcut {
     pub(crate) const ACTIONS: Self = Self::control('p', "Ctrl+P");
-    pub(crate) const ACTIONS_ALIAS: Self = Self::plain(KeyCode::F(1), "F1");
-    pub(crate) const REPLY: Self = Self::plain(KeyCode::F(2), "F2");
-    pub(crate) const PERMISSIONS: Self = Self::plain(KeyCode::F(3), "F3");
     pub(crate) const ESCAPE: Self = Self::plain(KeyCode::Esc, "Esc");
     pub(crate) const ENTER: Self = Self::plain(KeyCode::Enter, "Enter");
     pub(crate) const TAB: Self = Self::plain(KeyCode::Tab, "Tab");
+    pub(crate) const BACK_TAB: Self = Self::new(KeyCode::BackTab, KeyModifiers::SHIFT, "Shift+Tab");
     pub(crate) const UP: Self = Self::plain(KeyCode::Up, "↑");
     pub(crate) const DOWN: Self = Self::plain(KeyCode::Down, "↓");
     pub(crate) const PREVIOUS_PROMPT: Self =
@@ -54,6 +52,8 @@ impl Shortcut {
     pub(crate) const MODEL: Self = Self::control('l', "Ctrl+L");
     pub(crate) const MODEL_DEFAULT: Self =
         Self::new(KeyCode::Char('d'), KeyModifiers::ALT, "Alt+D");
+    pub(crate) const MODEL_ADD: Self = Self::new(KeyCode::Char('a'), KeyModifiers::ALT, "Alt+A");
+    pub(crate) const MODEL_REMOVE: Self = Self::new(KeyCode::Char('x'), KeyModifiers::ALT, "Alt+X");
     pub(crate) const MODEL_EDIT: Self = Self::new(KeyCode::Char('e'), KeyModifiers::ALT, "Alt+E");
     pub(crate) const CYCLE_THINKING: Self = Self::control('t', "Ctrl+T");
     pub(crate) const DETAILS: Self = Self::control('o', "Ctrl+O");
@@ -98,11 +98,15 @@ impl Shortcut {
                 && key.modifiers == KeyModifiers::CONTROL.union(KeyModifiers::SHIFT))
     }
 
+    pub(crate) fn event(self) -> KeyEvent {
+        KeyEvent::new(self.code, self.modifiers)
+    }
+
     pub(crate) fn matches(self, key: KeyEvent) -> bool {
         key.code == self.code && key.modifiers == self.modifiers
     }
 
-    const fn plain(code: KeyCode, label: &'static str) -> Self {
+    pub(crate) const fn plain(code: KeyCode, label: &'static str) -> Self {
         Self::new(code, KeyModifiers::NONE, label)
     }
 

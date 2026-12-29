@@ -56,6 +56,7 @@ impl ConnectionArgs {
     /// Copy CLI choices into the shared client's connection options.
     pub fn options(&self) -> ConnectionOptions {
         ConnectionOptions {
+            channel: Some("kuku CLI".into()),
             workspace: self.workspace.clone(),
             data_dir: self.data_dir.clone(),
             config: self.config.clone(),
@@ -96,6 +97,30 @@ impl ConnectionArgs {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Record a live TUI session or replay a recording offline
+    #[cfg(feature = "ui-lab")]
+    Lab {
+        /// Open the real client and save observed conversation data to a new private file
+        #[arg(
+            long,
+            value_name = "FILE",
+            conflicts_with = "replay",
+            required_unless_present = "replay"
+        )]
+        record: Option<PathBuf>,
+        /// Play a local recording without connecting or running tools
+        #[arg(long, value_name = "FILE", required_unless_present = "record")]
+        replay: Option<PathBuf>,
+    },
+    /// Serve a local Agent Client Protocol (ACP v1) connection on stdio
+    Acp {
+        /// Trust the connected client to launch local MCP stdio programs
+        #[arg(long)]
+        allow_mcp: bool,
+        /// Block writes and commands instead of requesting approval
+        #[arg(long)]
+        read_only: bool,
+    },
     /// Execute an agent task (non-interactive)
     Run(RunArgs),
     /// Reply to one durable question or authorization request
@@ -207,7 +232,7 @@ pub struct SubscriptionProxyArgs {
 /// Manage saved subscriptions on the service host.
 #[derive(Subcommand)]
 pub enum SubscriptionAuthCommand {
-    /// Authorize a channel in your browser and paste its callback in the terminal.
+    /// Sign in using a local browser or paste the callback URL from another device.
     Login {
         channel: SubscriptionChannelArg,
         /// Name a new account or reauthorize the existing account with this name.

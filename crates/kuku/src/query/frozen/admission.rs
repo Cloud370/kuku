@@ -1,11 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::context::runtime::{AdmittedMessage, MessageOrigin};
 use crate::context::{CanonicalMessage, MessageBlock};
 use crate::skill::session::{admission_body, has_admission};
 use crate::{Error, Result};
 
-use super::PendingRun;
+use super::TurnState;
 
 pub(super) fn model_history(messages: &[AdmittedMessage], turn: u64) -> Vec<CanonicalMessage> {
     let media_turn = messages
@@ -36,17 +36,100 @@ pub(super) fn model_history(messages: &[AdmittedMessage], turn: u64) -> Vec<Cano
         .collect()
 }
 
-pub(super) fn select_turns(messages: &mut Vec<AdmittedMessage>, through: u64, keep: usize) {
-    let retained = messages
-        .iter()
-        .filter(|message| message.turn <= through)
-        .map(|message| message.turn)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .rev()
-        .take(keep)
-        .collect::<BTreeSet<_>>();
-    messages.retain(|message| message.turn > through || retained.contains(&message.turn));
+pub(super) fn select_turns(
+    messages: &mut Vec<AdmittedMessage>,
+    current: u64,
+    accepted: &HashSet<u64>,
+    keep: usize,
+) {
+    // A retry can re-admit several inputs without rewriting their original
+    // messages. Their Turns are active work, outside the history allowance.
+    let active = |turn| turn >= current || accepted.contains(&turn);
+    let mut retained = BTreeSet::new();
+    for message in messages.iter().filter(|message| !active(message.turn)) {
+        retained.insert(message.turn);
+        if retained.len() > keep {
+            retained.pop_first();
+        }
+    }
+    // Resolve replacements before filtering Turns. Keeping a retry's original
+    // input must never revive a rule withdrawn in a later, discarded Turn.
+    let mut scopes = HashSet::new();
+    let mut latest = HashSet::new();
+    for (index, entry) in messages.iter().enumerate().rev() {
+        if let Some(rule) = &entry.instructions
+            && scopes.insert(&rule.scope)
+        {
+            latest.insert(index);
+        }
+    }
+    // Filter in place. A discarded Turn may have introduced the channel of
+    // a later retained input, possibly with unrelated deliveries in between.
+    let mut channels = ChannelSelection::default();
+    let mut write = 0;
+    for index in 0..messages.len() {
+        let entry = &messages[index];
+        if entry.instructions.is_some() && !latest.contains(&index) {
+            continue;
+        }
+        if entry.origin == MessageOrigin::InputChannel {
+            channels.pending = Some(index);
+            continue;
+        }
+        if !active(entry.turn) && !retained.contains(&entry.turn) {
+            continue;
+        }
+        if entry.origin == MessageOrigin::Input
+            && let Some(notice) = channels.take_notice(messages, &messages[..write])
+        {
+            messages.swap(write, notice);
+            messages[write].turn = messages[index].turn;
+            messages[write].admitted_at = messages[index].admitted_at;
+            write += 1;
+        }
+        // A delivery can move into the pending notice's slot before the
+        // next user input. Keep track of where the swap leaves that notice.
+        if channels.pending == Some(write) {
+            channels.pending = Some(index);
+        }
+        messages.swap(write, index);
+        write += 1;
+    }
+    messages.truncate(write);
+}
+
+/// A successor can omit any number of channel switches. Carry the exact
+/// admitted fact to the first surviving user input only if still needed.
+#[derive(Default)]
+pub(super) struct ChannelSelection {
+    pub(super) pending: Option<usize>,
+    visible: Option<usize>,
+}
+
+impl ChannelSelection {
+    pub(super) fn take_notice(
+        &mut self,
+        source: &[AdmittedMessage],
+        selected: &[AdmittedMessage],
+    ) -> Option<usize> {
+        let pending = self.pending.take()?;
+        let previous = self
+            .visible
+            .and_then(|index| selected[index].input_channel());
+        if previous == source[pending].input_channel() {
+            return None;
+        }
+        self.visible = Some(selected.len());
+        Some(pending)
+    }
+}
+
+pub(super) fn before_input(messages: &[AdmittedMessage], index: usize) -> usize {
+    if index > 0 && messages[index - 1].origin == MessageOrigin::InputChannel {
+        index - 1
+    } else {
+        index
+    }
 }
 
 pub(super) fn input_admissions(
@@ -55,26 +138,25 @@ pub(super) fn input_admissions(
     resume_input_turn: Option<u64>,
 ) -> impl DoubleEndedIterator<Item = &AdmittedMessage> {
     messages.iter().filter(move |entry| {
-        entry.origin == MessageOrigin::Input
-            && (entry.turn == turn || Some(entry.turn) == resume_input_turn)
+        entry.origin.is_input() && (entry.turn == turn || Some(entry.turn) == resume_input_turn)
     })
 }
 
 pub(super) fn append_input_skills(
-    pending: &PendingRun,
+    pending: &TurnState,
     messages: &mut Vec<AdmittedMessage>,
     prelude: &[CanonicalMessage],
 ) -> Result<Vec<String>> {
-    let mut names = pending.query.input_skills.clone();
+    let mut names = pending.input_skills.clone();
     if names.is_empty() {
         return Ok(names);
     }
-    if pending.query.disable_skills {
+    if pending.selection.no_skills {
         return Err(Error::InvalidArgument(
             "selected input skill cannot load while skills are disabled".into(),
         ));
     }
-    let admitted_at = input_admissions(messages, pending.turn, pending.query.resume_input_turn)
+    let admitted_at = input_admissions(messages, pending.turn, pending.resume_input_turn)
         .next_back()
         .map_or(pending.turn, |message| message.admitted_at);
     let mut seen = BTreeSet::new();
@@ -100,6 +182,7 @@ pub(super) fn append_input_skills(
             origin: MessageOrigin::Runtime,
             message: CanonicalMessage::user_text(body),
             admitted_at,
+            instructions: None,
         });
     }
     Ok(admitted)

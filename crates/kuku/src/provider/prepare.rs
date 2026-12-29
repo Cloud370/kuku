@@ -17,22 +17,9 @@ use super::types::{
 pub(crate) fn prepare_provider_request(
     config: &ResolvedProvider,
     request: &ProviderRequest<'_>,
-    correlation: Option<&ProviderCorrelation>,
+    correlation: &ProviderCorrelation,
 ) -> Result<PreparedProviderRequest, ProviderFailure> {
-    prepare(
-        config,
-        request,
-        correlation,
-        None,
-        RequestPurpose::Inference,
-    )
-}
-
-pub(super) fn prepare_single_request(
-    config: &ResolvedProvider,
-    request: &ProviderRequest<'_>,
-) -> Result<PreparedProviderRequest, ProviderFailure> {
-    prepare(config, request, None, None, RequestPurpose::SingleRequest)
+    prepare(config, request, correlation, None)
 }
 
 pub(crate) fn prepare_provider_request_with_media(
@@ -49,14 +36,13 @@ pub(crate) fn prepare_provider_request_with_media(
     prepare(
         config,
         request,
-        Some(correlation),
+        correlation,
         Some(Media {
             limit,
             current_user_index,
             load: &mut load,
             load_user: &mut load_user,
         }),
-        RequestPurpose::Inference,
     )
 }
 
@@ -70,16 +56,15 @@ struct Media<'a> {
 fn prepare(
     config: &ResolvedProvider,
     request: &ProviderRequest<'_>,
-    correlation: Option<&ProviderCorrelation>,
+    correlation: &ProviderCorrelation,
     media: Option<Media<'_>>,
-    purpose: RequestPurpose,
 ) -> Result<PreparedProviderRequest, ProviderFailure> {
     if request.model != config.model {
         return Err(invalid_request(
             "request model differs from the resolved connection",
         ));
     }
-    if correlation.is_some_and(|value| value.connection_name != config.connection_name) {
+    if correlation.connection_name != config.connection_name {
         return Err(invalid_request(
             "transport correlation belongs to another connection",
         ));
@@ -92,7 +77,7 @@ fn prepare(
             "This Agent requests image output. The built-in runtime supports text output only.",
         ));
     }
-    if config.capabilities.tool_calls == Some(false) && !request.assembly.tools.is_empty() {
+    if config.capabilities.tool_calls == Some(false) && !request.tools.is_empty() {
         return Err(invalid_request(
             "This OpenAI model requires Responses for tool calls. Switch the model route to Responses.",
         ));
@@ -117,21 +102,20 @@ fn prepare(
             request,
             media.as_ref().map(|_| &mut images),
         ),
-    }
-    .map_err(|error| invalid_request(&error.to_string()))?;
+    };
     apply_settings(config, &mut body, true);
-    let correlation_id = correlation.map(super::request_fields::correlation_id);
+    let correlation_id = super::request_fields::correlation_id(correlation);
     let fields = super::request_fields::prepare(
         config,
         &url,
         &mut body,
-        purpose,
-        correlation_id.as_deref(),
+        RequestPurpose::Inference(&correlation_id),
         || prompt_cache_key(config, correlation, &url),
     )?;
     if let Some(account) = &config.options.subscription {
         super::subscription::apply_request_shape(account.channel(), &mut body);
     }
+    let mut tool_image_ids = Default::default();
     if let Some(media) = media {
         let wire = ImageWire::for_kind(config.kind);
         media::attach_user_images(
@@ -148,7 +132,7 @@ fn prepare(
             .then(|| request.catalog.render_chat_tool_image_continuation())
             .transpose()
             .map_err(|error| invalid_request(&error.to_string()))?;
-            media::attach_tool_images(
+            tool_image_ids = media::attach_tool_images(
                 wire,
                 &mut body,
                 images.tools,
@@ -170,14 +154,16 @@ fn prepare(
                     .is_none_or(|parts| !parts.is_empty())
         });
     }
+    let mut body = PreparedBody::from_json(body);
+    body.tool_image_count = tool_image_ids.len() as u32;
     Ok(PreparedProviderRequest {
         kind: config.kind,
         connection_name: config.connection_name.clone(),
         model: config.model.clone(),
         url,
-        body: PreparedBody::from_json(body),
+        body,
         settings: config.settings.clone(),
-        correlation_id,
+        correlation_id: Some(correlation_id),
         fields,
     })
 }
@@ -194,6 +180,36 @@ pub(crate) fn request_url(config: &ResolvedProvider) -> Result<String, ProviderF
         config.options.endpoint_url.as_deref(),
     )
     .map_err(|error| invalid_request(&error.to_string()))
+}
+
+// Keep this out of the signature and provider serializer so an admitted segment
+// reuses its original declaration, including when reopened by a newer binary.
+pub(crate) fn adapt_new_segment_tools(
+    resolved: &ResolvedProvider,
+    tools: &mut [crate::context::ToolSchema],
+) {
+    if resolved.kind != ProviderKind::OpenAiCompatible
+        || !resolved.model.starts_with("google/gemini-")
+        || !request_url(resolved)
+            .ok()
+            .and_then(|url| url::Url::parse(&url).ok())
+            .is_some_and(|url| is_official_openrouter(&url))
+    {
+        return;
+    }
+    // OpenRouter's Gemini conversion turns a root oneOf into a required "input"
+    // object. Keep the properties flat; the tool handlers still enforce exactly
+    // one selector for retained output and one evidence source for memory.
+    for tool in tools {
+        if matches!(
+            tool.name.as_str(),
+            "read_output" | "search_output" | "save_value" | "update_memory"
+        ) {
+            if let Some(schema) = tool.input_schema.as_object_mut() {
+                schema.remove("oneOf");
+            }
+        }
+    }
 }
 
 pub(crate) fn is_official_openrouter(url: &url::Url) -> bool {
@@ -252,18 +268,6 @@ pub(crate) fn invalid_response(message: &str) -> ProviderFailure {
 }
 
 pub(super) fn apply_settings(config: &ResolvedProvider, body: &mut Value, streaming: bool) {
-    let object = body
-        .as_object_mut()
-        .expect("protocol renderer returns an object");
-    for key in [
-        "thinking",
-        "reasoning",
-        "reasoning_effort",
-        "output_config",
-        "service_tier",
-    ] {
-        object.remove(key);
-    }
     if streaming {
         body["stream"] = json!(true);
     }
@@ -346,24 +350,19 @@ pub(super) fn apply_settings(config: &ResolvedProvider, body: &mut Value, stream
 
 fn prompt_cache_key(
     config: &ResolvedProvider,
-    correlation: Option<&ProviderCorrelation>,
+    correlation: &ProviderCorrelation,
     url: &str,
 ) -> Option<String> {
     if config.kind != ProviderKind::OpenAiResponses {
         return None;
     }
-    let correlation = correlation?;
     let scope = config.options.prompt_cache_scope;
-    if scope == PromptCacheScope::Off {
-        return None;
-    }
-
-    let mut hash = Sha256::new();
     let scope_value = match scope {
         PromptCacheScope::Workspace => "workspace",
         PromptCacheScope::Session => "session",
-        PromptCacheScope::Off => "off",
+        PromptCacheScope::Off => return None,
     };
+    let mut hash = Sha256::new();
     for value in [
         "kuku-prompt-cache-v1".as_bytes(),
         scope_value.as_bytes(),
@@ -373,23 +372,19 @@ fn prompt_cache_key(
     ] {
         update_hash_field(&mut hash, value);
     }
-    match scope {
-        PromptCacheScope::Workspace => {
-            let workspace = std::fs::canonicalize(&correlation.workspace).ok()?;
-            for component in workspace.components() {
-                update_hash_field(&mut hash, component.as_os_str().as_encoded_bytes());
-            }
+    if scope == PromptCacheScope::Workspace {
+        let workspace = std::fs::canonicalize(&correlation.workspace).ok()?;
+        for component in workspace.components() {
+            update_hash_field(&mut hash, component.as_os_str().as_encoded_bytes());
         }
-        PromptCacheScope::Session => {
-            for value in [
-                correlation.session_id.as_bytes(),
-                correlation.agent_address.as_bytes(),
-                correlation.connection_name.as_bytes(),
-            ] {
-                update_hash_field(&mut hash, value);
-            }
+    } else {
+        for value in [
+            correlation.session_id.as_bytes(),
+            correlation.agent_address.as_bytes(),
+            correlation.connection_name.as_bytes(),
+        ] {
+            update_hash_field(&mut hash, value);
         }
-        PromptCacheScope::Off => return None,
     }
     Some(format!("{:x}", hash.finalize()))
 }
@@ -403,17 +398,8 @@ fn validate_replay(
     config: &ResolvedProvider,
     request: &ProviderRequest<'_>,
 ) -> Result<(), ProviderFailure> {
-    let protocol = match config.kind {
-        ProviderKind::Anthropic => ProviderFormat::Anthropic,
-        ProviderKind::OpenAiCompatible => ProviderFormat::OpenAiChat,
-        ProviderKind::OpenAiResponses => ProviderFormat::OpenAiResponses,
-    };
-    for message in request
-        .assembly
-        .prelude_messages
-        .iter()
-        .chain(&request.assembly.history)
-    {
+    let protocol = config.kind.format();
+    for message in request.prelude_messages.iter().chain(request.history) {
         for block in &message.blocks {
             if let MessageBlock::ProviderReplay {
                 protocol: source, ..
@@ -459,20 +445,22 @@ fn validate_replay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::{CanonicalMessage, ContextAssembly, ToolSchema};
-    use crate::provider::types::{CanonicalPromptInput, ProviderSettings};
+    use crate::context::{CanonicalMessage, ToolSchema};
+    use crate::provider::types::ProviderSettings;
 
-    fn assembly() -> ContextAssembly {
-        ContextAssembly {
-            system_prompt: "fixed system".into(),
-            prelude_messages: Vec::new(),
-            history: vec![CanonicalMessage::user_text("fixed input")],
-            tools: Vec::new(),
-            prompt_asset_sources: Vec::new(),
-            project_instruction_sources: Vec::new(),
-            memory_sources: Vec::new(),
-            runtime_context: None,
-            handoff_summary: None,
+    fn request<'a>(
+        model: &'a str,
+        catalog: &'a crate::prompt::PromptCatalog,
+        history: &'a [CanonicalMessage],
+    ) -> ProviderRequest<'a> {
+        ProviderRequest {
+            system_prompt: "fixed system",
+            prelude_messages: &[],
+            history,
+            tools: &[],
+            catalog,
+            model,
+            max_output_tokens: Some(64),
         }
     }
 
@@ -492,23 +480,50 @@ mod tests {
         config
     }
 
+    fn correlation(config: &ResolvedProvider) -> ProviderCorrelation {
+        ProviderCorrelation {
+            session_id: "session".into(),
+            agent_address: "main".into(),
+            connection_name: config.connection_name.clone(),
+            workspace: std::path::PathBuf::from("."),
+        }
+    }
+
     fn prepared_request(
         config: &ResolvedProvider,
-        correlation: Option<&ProviderCorrelation>,
+        correlation: &ProviderCorrelation,
     ) -> PreparedProviderRequest {
         let catalog = crate::prompt::builtin_prompt_catalog();
-        let request = ProviderRequest {
-            assembly: assembly(),
-            catalog: &catalog,
-            current_input: CanonicalPromptInput { parts: Vec::new() },
-            model: config.model.clone(),
-            max_output_tokens: Some(64),
-            temperature: None,
-            stream: true,
-            think_level: crate::config::ThinkLevel::Off,
-            thinking: Default::default(),
-        };
+        let history = [CanonicalMessage::user_text("fixed input")];
+        let request = request(&config.model, &catalog, &history);
         prepare_provider_request(config, &request, correlation).unwrap()
+    }
+
+    #[test]
+    fn messages_uses_the_resolved_native_effort_and_omits_unrequested_thinking() {
+        let mut config = provider_config(
+            ProviderKind::Anthropic,
+            ProviderProfile::Anthropic,
+            "claude-sonnet-4-6",
+        );
+        let correlation = correlation(&config);
+        let prepared = prepared_request(&config, &correlation);
+        let body = prepared.body.as_json();
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("output_config").is_none());
+        assert_eq!(true, body["stream"]);
+
+        for effort in ["low", "medium", "high", "max"] {
+            config.settings.reasoning_effort = Some(effort.into());
+            let prepared = prepared_request(&config, &correlation);
+            let body = prepared.body.as_json();
+            assert_eq!(
+                json!({"type":"adaptive","display":"summarized"}),
+                body["thinking"]
+            );
+            assert_eq!(effort, body["output_config"]["effort"]);
+            assert!(body.get("budget_tokens").is_none());
+        }
     }
 
     #[test]
@@ -537,12 +552,12 @@ mod tests {
         ] {
             let mut config = provider_config(ProviderKind::Anthropic, profile, model);
             config.settings.reasoning_effort = Some("high".into());
-            let body = prepared_request(&config, None).body;
+            let body = prepared_request(&config, &correlation(&config)).body;
             assert_eq!(expected, body.as_json()["thinking"]);
             assert_eq!("high", body.as_json()["output_config"]["effort"]);
 
             config.settings.reasoning_effort = Some("none".into());
-            let body = prepared_request(&config, None).body;
+            let body = prepared_request(&config, &correlation(&config)).body;
             assert_eq!(json!({"type":"disabled"}), body.as_json()["thinking"]);
             assert!(body.as_json().get("output_config").is_none());
         }
@@ -569,7 +584,7 @@ mod tests {
             ] {
                 let mut config = provider_config(kind, ProviderProfile::OpenRouter, model);
                 config.capabilities.prompt_cache_control = true;
-                let prepared = prepared_request(&config, Some(&correlation));
+                let prepared = prepared_request(&config, &correlation);
                 assert_eq!(
                     json!({"type": "ephemeral"}),
                     prepared.body.as_json()["cache_control"]
@@ -581,6 +596,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn connection_trials_keep_routing_without_session_or_inference_cache_fields() {
+        let mut config = provider_config(
+            ProviderKind::Anthropic,
+            ProviderProfile::OpenRouter,
+            "anthropic/claude-sonnet-5.5",
+        );
+        config.capabilities.prompt_cache_control = true;
+        let mut body = json!({});
+        let fields = super::super::request_fields::prepare(
+            &config,
+            &request_url(&config).unwrap(),
+            &mut body,
+            RequestPurpose::Trial,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(true, body["provider"]["require_parameters"]);
+        assert_eq!("enabled", fields.headers["x-openrouter-metadata"]);
+        assert!(body.get("session_id").is_none());
+        assert!(body.get("cache_control").is_none());
     }
 
     #[test]
@@ -625,7 +663,7 @@ mod tests {
 
         for (kind, profile, model) in cases {
             let config = provider_config(kind, profile, model);
-            let prepared = prepared_request(&config, None);
+            let prepared = prepared_request(&config, &correlation(&config));
             assert!(
                 prepared.body.as_json().get("cache_control").is_none(),
                 "unexpected cache_control for {kind:?}, {profile:?}, {model}"
@@ -641,7 +679,7 @@ mod tests {
             (ProviderProfile::Compatible, "fixture"),
         ] {
             let config = provider_config(ProviderKind::OpenAiResponses, profile, model);
-            let request = prepared_request(&config, None);
+            let request = prepared_request(&config, &correlation(&config));
             assert!(request.body.as_json().get("instructions").is_none());
             assert!(request.body.as_json().get("include").is_none());
             let input = request.body.as_json()["input"].as_array().unwrap();
@@ -684,13 +722,8 @@ metadata = { scope = "{{session_id}}", number = 7 }
             )
             .unwrap(),
         );
-        let correlation = ProviderCorrelation {
-            session_id: "session".into(),
-            agent_address: "main".into(),
-            connection_name: "router".into(),
-            workspace: std::path::PathBuf::from("."),
-        };
-        let request = prepared_request(&config, Some(&correlation));
+        let correlation = correlation(&config);
+        let request = prepared_request(&config, &correlation);
         let body = request.body.as_json();
         assert_eq!("route title", request.fields.headers["x-title"]);
         assert_eq!(
@@ -709,7 +742,7 @@ metadata = { scope = "{{session_id}}", number = 7 }
         assert!(body.get("cache_control").is_none());
 
         config.route_request.as_mut().unwrap().inherit = false;
-        let request = prepared_request(&config, Some(&correlation));
+        let request = prepared_request(&config, &correlation);
         assert!(!request.fields.headers.contains_key("http-referer"));
         assert!(request.body.as_json().get("session_id").is_none());
         assert!(request.body.as_json().get("provider").is_none());
@@ -725,16 +758,11 @@ metadata = { scope = "{{session_id}}", number = 7 }
         );
         config.connection_name = "openai".into();
         let correlation = response_correlation(workspace.path(), "session", "main");
-        assert_eq!(None, response_cache_key(&config, Some(&correlation)));
+        assert_eq!(None, response_cache_key(&config, &correlation));
 
         config.options.request =
             Some(toml::from_str("[body]\nprompt_cache_key = \"{{prompt_cache_key}}\"").unwrap());
-        assert_eq!(
-            64,
-            response_cache_key(&config, Some(&correlation))
-                .unwrap()
-                .len()
-        );
+        assert_eq!(64, response_cache_key(&config, &correlation).unwrap().len());
     }
 
     #[test]
@@ -751,7 +779,7 @@ metadata = { scope = "{{session_id}}", number = 7 }
             "claude-haiku-5-5",
         );
         for config in [&openrouter, &direct] {
-            let prepared = prepared_request(config, None);
+            let prepared = prepared_request(config, &correlation(config));
             assert_eq!(
                 json!({"type": "ephemeral"}),
                 prepared.body.as_json()["cache_control"]
@@ -768,7 +796,7 @@ metadata = { scope = "{{session_id}}", number = 7 }
             (ProviderKind::Anthropic, "deepseek-chat"),
         ] {
             let deepseek = provider_config(kind, ProviderProfile::DeepSeek, model);
-            let prepared = prepared_request(&deepseek, None);
+            let prepared = prepared_request(&deepseek, &correlation(&deepseek));
             assert!(prepared.body.as_json().get("cache_control").is_none());
         }
     }
@@ -788,25 +816,11 @@ metadata = { scope = "{{session_id}}", number = 7 }
             ..Default::default()
         };
         config.capabilities.profile = ProviderProfile::OpenRouter;
-        let mut request = ProviderRequest {
-            assembly: assembly(),
-            catalog: &catalog,
-            current_input: CanonicalPromptInput { parts: Vec::new() },
-            model: config.model.clone(),
-            max_output_tokens: Some(64),
-            temperature: None,
-            stream: true,
-            think_level: crate::config::ThinkLevel::High,
-            thinking: Default::default(),
-        };
-        let correlation = ProviderCorrelation {
-            session_id: "session".into(),
-            agent_address: "main".into(),
-            connection_name: "router".into(),
-            workspace: std::path::PathBuf::from("."),
-        };
-        let first = prepare_provider_request(&config, &request, Some(&correlation)).unwrap();
-        let repeated = prepare_provider_request(&config, &request, Some(&correlation)).unwrap();
+        let history = [CanonicalMessage::user_text("fixed input")];
+        let mut request = request(&config.model, &catalog, &history);
+        let correlation = correlation(&config);
+        let first = prepare_provider_request(&config, &request, &correlation).unwrap();
+        let repeated = prepare_provider_request(&config, &request, &correlation).unwrap();
         assert_eq!(first, repeated);
         assert_eq!("low", first.body.as_json()["reasoning"]["effort"]);
         assert_eq!(true, first.body.as_json()["provider"]["require_parameters"]);
@@ -814,7 +828,7 @@ metadata = { scope = "{{session_id}}", number = 7 }
             first.correlation_id.as_deref(),
             first.body.as_json()["session_id"].as_str()
         );
-        request.assembly.system_prompt = "later system".into();
+        request.system_prompt = "later system";
         assert_eq!(
             "fixed system",
             first.body.as_json()["messages"][0]["content"]
@@ -822,10 +836,10 @@ metadata = { scope = "{{session_id}}", number = 7 }
         let other = prepare_provider_request(
             &config,
             &request,
-            Some(&ProviderCorrelation {
+            &ProviderCorrelation {
                 agent_address: "reviewer".into(),
                 ..correlation
-            }),
+            },
         )
         .unwrap();
         assert_ne!(first.correlation_id, other.correlation_id);
@@ -839,22 +853,9 @@ metadata = { scope = "{{session_id}}", number = 7 }
 
     fn response_cache_key(
         config: &ResolvedProvider,
-        correlation: Option<&ProviderCorrelation>,
+        correlation: &ProviderCorrelation,
     ) -> Option<String> {
-        let catalog = crate::prompt::builtin_prompt_catalog();
-        let request = ProviderRequest {
-            assembly: assembly(),
-            catalog: &catalog,
-            current_input: CanonicalPromptInput { parts: Vec::new() },
-            model: config.model.clone(),
-            max_output_tokens: Some(64),
-            temperature: None,
-            stream: true,
-            think_level: crate::config::ThinkLevel::Off,
-            thinking: Default::default(),
-        };
-        prepare_provider_request(config, &request, correlation)
-            .unwrap()
+        prepared_request(config, correlation)
             .body
             .as_json()
             .get("prompt_cache_key")
@@ -890,16 +891,16 @@ metadata = { scope = "{{session_id}}", number = 7 }
         let main = response_correlation(workspace.path(), "session-one", "main");
         let dotted_workspace = workspace.path().join(".");
         let explore = response_correlation(&dotted_workspace, "session-two", "explore");
-        let first = response_cache_key(&config, Some(&main)).unwrap();
+        let first = response_cache_key(&config, &main).unwrap();
         assert_eq!(64, first.len());
-        assert_eq!(first, response_cache_key(&config, Some(&explore)).unwrap());
+        assert_eq!(first, response_cache_key(&config, &explore).unwrap());
         let raw_workspace = workspace.path().to_string_lossy();
         assert!(!first.contains(raw_workspace.as_ref()));
 
         let other_workspace = response_correlation(other_workspace.path(), "session-one", "main");
         assert_ne!(
             first,
-            response_cache_key(&config, Some(&other_workspace)).unwrap()
+            response_cache_key(&config, &other_workspace).unwrap()
         );
 
         let mut other_route = config.clone();
@@ -912,7 +913,7 @@ metadata = { scope = "{{session_id}}", number = 7 }
         };
         assert_ne!(
             first,
-            response_cache_key(&other_route, Some(&other_route_correlation)).unwrap()
+            response_cache_key(&other_route, &other_route_correlation).unwrap()
         );
     }
 
@@ -932,16 +933,12 @@ metadata = { scope = "{{session_id}}", number = 7 }
             ..Default::default()
         };
         config.capabilities.profile = ProviderProfile::OpenAi;
-        let first = response_cache_key(&config, Some(&main)).unwrap();
+        let first = response_cache_key(&config, &main).unwrap();
         assert_ne!(
             first,
             response_cache_key(
                 &config,
-                Some(&response_correlation(
-                    workspace.path(),
-                    "session-two",
-                    "main"
-                ))
+                &response_correlation(workspace.path(), "session-two", "main")
             )
             .unwrap()
         );
@@ -949,11 +946,7 @@ metadata = { scope = "{{session_id}}", number = 7 }
             first,
             response_cache_key(
                 &config,
-                Some(&response_correlation(
-                    workspace.path(),
-                    "session-one",
-                    "explore"
-                ))
+                &response_correlation(workspace.path(), "session-one", "explore")
             )
             .unwrap()
         );
@@ -962,20 +955,15 @@ metadata = { scope = "{{session_id}}", number = 7 }
             first,
             response_cache_key(
                 &config,
-                Some(&response_correlation(
-                    other_workspace.path(),
-                    "session-one",
-                    "main"
-                ))
+                &response_correlation(other_workspace.path(), "session-one", "main")
             )
             .unwrap()
         );
-        assert_eq!(first, response_cache_key(&config, Some(&main)).unwrap());
+        assert_eq!(first, response_cache_key(&config, &main).unwrap());
 
         let mut off = config;
         off.options.prompt_cache_scope = PromptCacheScope::Off;
-        assert_eq!(None, response_cache_key(&off, Some(&main)));
-        assert_eq!(None, response_cache_key(&off, None));
+        assert_eq!(None, response_cache_key(&off, &main));
 
         let missing_path = workspace.path().join("missing");
         let missing_workspace = response_correlation(&missing_path, "session", "main");
@@ -983,12 +971,12 @@ metadata = { scope = "{{session_id}}", number = 7 }
         workspace_scope.options.prompt_cache_scope = PromptCacheScope::Workspace;
         assert_eq!(
             None,
-            response_cache_key(&workspace_scope, Some(&missing_workspace))
+            response_cache_key(&workspace_scope, &missing_workspace)
         );
     }
 
     #[test]
-    fn prompt_cache_key_is_responses_only_and_requires_correlation() {
+    fn prompt_cache_key_is_responses_only_and_rejects_a_mismatched_connection() {
         let workspace = tempfile::tempdir().unwrap();
         let correlation = response_correlation(workspace.path(), "session", "main");
         let mut config = ResolvedProvider {
@@ -998,11 +986,17 @@ metadata = { scope = "{{session_id}}", number = 7 }
             base_url: "https://api.openai.com/v1".into(),
             ..Default::default()
         };
-        assert_eq!(None, response_cache_key(&config, Some(&correlation)));
+        assert_eq!(None, response_cache_key(&config, &correlation));
         config.kind = ProviderKind::Anthropic;
-        assert_eq!(None, response_cache_key(&config, Some(&correlation)));
+        assert_eq!(None, response_cache_key(&config, &correlation));
         config.kind = ProviderKind::OpenAiResponses;
-        assert_eq!(None, response_cache_key(&config, None));
+        let catalog = crate::prompt::builtin_prompt_catalog();
+        let history = [CanonicalMessage::user_text("fixed input")];
+        let request = request(&config.model, &catalog, &history);
+        config.connection_name = "other".into();
+        let failure = prepare_provider_request(&config, &request, &correlation).unwrap_err();
+        assert_eq!(ProviderFailureKind::InvalidRequest, failure.kind);
+        assert!(failure.message.contains("another connection"));
     }
 
     #[test]
@@ -1014,22 +1008,13 @@ metadata = { scope = "{{session_id}}", number = 7 }
         };
         config.capabilities.profile = ProviderProfile::DeepSeek;
         config.settings.reasoning_effort = Some("none".into());
-        let request = ProviderRequest {
-            assembly: assembly(),
-            catalog: &catalog,
-            current_input: CanonicalPromptInput { parts: Vec::new() },
-            model: config.model.clone(),
-            max_output_tokens: Some(64),
-            temperature: None,
-            stream: true,
-            think_level: crate::config::ThinkLevel::Off,
-            thinking: Default::default(),
-        };
-        let chat = prepare_provider_request(&config, &request, None).unwrap();
+        let history = [CanonicalMessage::user_text("fixed input")];
+        let request = request(&config.model, &catalog, &history);
+        let chat = prepare_provider_request(&config, &request, &correlation(&config)).unwrap();
         assert_eq!("disabled", chat.body.as_json()["thinking"]["type"]);
         assert!(chat.body.as_json().get("reasoning_effort").is_none());
         config.kind = ProviderKind::OpenAiResponses;
-        let responses = prepare_provider_request(&config, &request, None).unwrap();
+        let responses = prepare_provider_request(&config, &request, &correlation(&config)).unwrap();
         assert_eq!(false, responses.body.as_json()["store"]);
         assert_eq!("none", responses.body.as_json()["reasoning"]["effort"]);
         assert!(
@@ -1049,26 +1034,19 @@ metadata = { scope = "{{session_id}}", number = 7 }
             "properties": {"task": {"type": "string"}, "connection": {"type": "string"}},
             "required": ["task"],
         });
-        let mut assembly = assembly();
-        assembly.tools.push(ToolSchema {
+        let tools = [ToolSchema {
             name: "delegate".into(),
             description: "Start an Agent".into(),
             input_schema: schema.clone(),
-        });
+        }];
+        let history = [CanonicalMessage::user_text("fixed input")];
         let request = ProviderRequest {
-            assembly,
-            catalog: &catalog,
-            current_input: CanonicalPromptInput { parts: Vec::new() },
-            model: "fixture".into(),
-            max_output_tokens: Some(64),
-            temperature: None,
-            stream: true,
-            think_level: crate::config::ThinkLevel::Off,
-            thinking: Default::default(),
+            tools: &tools,
+            ..request("fixture", &catalog, &history)
         };
         let mut config = ResolvedProvider {
             kind: ProviderKind::OpenAiResponses,
-            model: request.model.clone(),
+            model: request.model.into(),
             ..Default::default()
         };
         for (profile, expected_strict) in [
@@ -1078,7 +1056,8 @@ metadata = { scope = "{{session_id}}", number = 7 }
             (ProviderProfile::Compatible, None),
         ] {
             config.capabilities.profile = profile;
-            let prepared = prepare_provider_request(&config, &request, None).unwrap();
+            let prepared =
+                prepare_provider_request(&config, &request, &correlation(&config)).unwrap();
             let tool = &prepared.body.as_json()["tools"][0];
             assert_eq!("function", tool["type"]);
             assert_eq!(expected_strict, tool["strict"].as_bool());
@@ -1086,7 +1065,7 @@ metadata = { scope = "{{session_id}}", number = 7 }
         }
         config.kind = ProviderKind::OpenAiCompatible;
         config.capabilities.profile = ProviderProfile::OpenAi;
-        let chat = prepare_provider_request(&config, &request, None).unwrap();
+        let chat = prepare_provider_request(&config, &request, &correlation(&config)).unwrap();
         assert!(
             chat.body.as_json()["tools"][0]["function"]
                 .get("strict")

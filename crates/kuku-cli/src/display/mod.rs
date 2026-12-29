@@ -3,7 +3,6 @@ mod json;
 pub mod text;
 pub mod util;
 
-pub(crate) use event::event_conversation;
 pub use event::{
     derive_final_output, derive_final_output_for_conversation, filter_events_for_conversation,
     render_event_brief,
@@ -107,7 +106,7 @@ mod tests {
         let line = d.permission_decision("allow", "run_command", "user");
         assert!(line.contains("allow"), "should contain decision");
         assert!(line.contains("run_command"), "should contain tool");
-        assert!(line.contains("user"), "should contain rule");
+        assert!(line.contains("user"), "should contain source");
     }
 
     #[test]
@@ -281,7 +280,7 @@ mod tests {
     #[test]
     fn session_completed_json_all_fields_present() {
         use crate::display::{OutputLine, RunMetrics, RunUsageSummary};
-        use kuku::query::ToolSummary;
+        use kuku::ToolSummary;
         let summary = RunMetrics {
             session_id: "abc123".into(),
             connection: "gateway".into(),
@@ -357,7 +356,7 @@ mod tests {
                 model_requests: 0,
                 thinking_duration_ms: 0,
             },
-            tools: kuku::query::ToolSummary::default(),
+            tools: kuku::ToolSummary::default(),
         };
         let line = OutputLine::session_completed(summary);
         let json: serde_json::Value = serde_json::from_str(line.to_json_line().trim()).unwrap();
@@ -389,7 +388,7 @@ mod tests {
                 model_requests: 0,
                 thinking_duration_ms: 0,
             },
-            tools: kuku::query::ToolSummary::default(),
+            tools: kuku::ToolSummary::default(),
         };
         let line = OutputLine::session_completed(summary);
         let json: serde_json::Value = serde_json::from_str(line.to_json_line().trim()).unwrap();
@@ -417,7 +416,7 @@ mod tests {
                 model_requests: 0,
                 thinking_duration_ms: 0,
             },
-            tools: kuku::query::ToolSummary::default(),
+            tools: kuku::ToolSummary::default(),
         });
         let json: serde_json::Value = serde_json::from_str(line.to_json_line().trim()).unwrap();
         assert_eq!(json["response"], serde_json::Value::Null);
@@ -444,7 +443,7 @@ mod tests {
                 model_requests: 0,
                 thinking_duration_ms: 0,
             },
-            tools: kuku::query::ToolSummary::default(),
+            tools: kuku::ToolSummary::default(),
         });
         let json: serde_json::Value = serde_json::from_str(line.to_json_line().trim()).unwrap();
         assert_eq!(json["response"], "partial");
@@ -471,7 +470,7 @@ mod tests {
                 model_requests: 3,
                 thinking_duration_ms: 0,
             },
-            tools: kuku::query::ToolSummary::default(),
+            tools: kuku::ToolSummary::default(),
         };
         let line = OutputLine::session_completed(summary);
         let json: serde_json::Value = serde_json::from_str(line.to_json_line().trim()).unwrap();

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Weak;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
 const INPUT_IMAGE_STAGING_SECS: u64 = 60;
@@ -30,6 +30,28 @@ struct OutputEntry {
     bytes: u64,
     retained_since: SystemTime,
     writing: bool,
+    // A live script can open a reader before promotion and page after the Turn ends.
+    // Reopening never resumes a VM, so these references are process-local.
+    #[serde(skip)]
+    script_readers: Weak<()>,
+}
+
+/// A single operation protects its selected output through approval and execution.
+/// Dropping it on denial, failure or cancellation leaves other readers untouched.
+#[must_use]
+pub(crate) struct ScriptOutputPin {
+    pub(crate) id: String,
+    lease: Arc<()>,
+}
+
+/// Successful reads keep one lease per distinct output for later pages.
+#[derive(Default)]
+pub(crate) struct ScriptOutputPins(Mutex<HashMap<String, Arc<()>>>);
+
+impl ScriptOutputPins {
+    pub(super) fn retain(&self, pin: ScriptOutputPin) {
+        self.0.lock().unwrap().insert(pin.id, pin.lease);
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -195,14 +217,18 @@ impl State {
         pinned
     }
 
+    pub(super) fn turn_is_running(&self, address: &str, turn: u64) -> Result<bool> {
+        let snapshot = &self.agent(address)?.snapshot;
+        Ok(snapshot.status == AgentStatus::Running && snapshot.turn == Some(turn))
+    }
+
     pub(super) fn pin_current_turn(
         &mut self,
         address: String,
         turn: u64,
         ids: Vec<String>,
     ) -> Result<()> {
-        let snapshot = &self.agent(&address)?.snapshot;
-        if snapshot.status == AgentStatus::Running && snapshot.turn == Some(turn) {
+        if self.turn_is_running(&address, turn)? {
             self.values.pin(address, turn, ids);
         }
         Ok(())
@@ -210,6 +236,18 @@ impl State {
 }
 
 impl OutputStore {
+    pub(super) fn pin_for_script(&mut self, id: String) -> Result<ScriptOutputPin> {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return Err(Error::OutputUnavailable(id));
+        };
+        let lease = entry.script_readers.upgrade().unwrap_or_else(|| {
+            let lease = Arc::new(());
+            entry.script_readers = Arc::downgrade(&lease);
+            lease
+        });
+        Ok(ScriptOutputPin { id, lease })
+    }
+
     pub(super) fn restore_ownership(&mut self, checkpoint: Self) {
         for (id, previous) in checkpoint.entries {
             if let Some(current) = self.entries.get_mut(&id) {
@@ -223,7 +261,7 @@ impl OutputStore {
     pub(super) fn one(id: &str, metadata: fs::Metadata) -> Self {
         Self {
             charged_bytes: metadata.len(),
-            entries: HashMap::from([(id.into(), file_entry(metadata, None))]),
+            entries: HashMap::from([(id.into(), file_entry(metadata))]),
         }
     }
 
@@ -270,7 +308,7 @@ impl OutputStore {
                 if validate_output_id(id).is_ok() && entry.file_type()?.is_file() {
                     let metadata = entry.metadata()?;
                     store.charged_bytes = store.charged_bytes.saturating_add(metadata.len());
-                    store.entries.insert(id.into(), file_entry(metadata, None));
+                    store.entries.insert(id.into(), file_entry(metadata));
                 }
             }
         }
@@ -289,7 +327,8 @@ impl OutputStore {
         self.entries.iter().filter_map(move |(id, entry)| {
             let owner = entry.owner.as_deref()?;
             let origin = entry.origin.as_ref()?;
-            jobs.capture_active(owner, origin.turn, &origin.tool_call_id)
+            jobs.active_call(owner, origin.turn, &origin.tool_call_id)
+                .is_some()
                 .then(|| id.clone())
         })
     }
@@ -323,7 +362,11 @@ impl OutputStore {
                 || now
                     .duration_since(entry.retained_since)
                     .is_ok_and(|age| age.as_secs() >= retention_secs);
-            if entry.writing || pinned.contains(id) || (entry.owner.is_some() && !expired) {
+            if entry.writing
+                || pinned.contains(id)
+                || (entry.owner.is_some() && !expired)
+                || entry.script_readers.strong_count() != 0
+            {
                 return true;
             }
             let path = output_path(dir, id).expect("catalogued output ID was validated");
@@ -351,6 +394,7 @@ impl OutputStore {
                 bytes,
                 retained_since: SystemTime::now(),
                 writing: true,
+                script_readers: Weak::new(),
             },
         );
         self.charged_bytes += bytes;
@@ -367,9 +411,9 @@ impl OutputStore {
         match fs::metadata(path) {
             Ok(metadata) => {
                 self.charged_bytes = self.charged_bytes - entry.bytes + metadata.len();
-                let origin = entry.origin.take();
-                *entry = file_entry(metadata, entry.owner.take());
-                entry.origin = origin;
+                // A script may already be reading this live capture.
+                entry.bytes = metadata.len();
+                entry.retained_since = metadata.modified().unwrap_or_else(|_| SystemTime::now());
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.charged_bytes -= entry.bytes;
@@ -404,13 +448,14 @@ pub(super) fn output_id(event_id: u64) -> String {
     format!("out_{event_id}")
 }
 
-fn file_entry(metadata: fs::Metadata, owner: Option<String>) -> OutputEntry {
+fn file_entry(metadata: fs::Metadata) -> OutputEntry {
     OutputEntry {
-        owner,
+        owner: None,
         origin: None,
         bytes: metadata.len(),
         retained_since: metadata.modified().unwrap_or_else(|_| SystemTime::now()),
         writing: false,
+        script_readers: Weak::new(),
     }
 }
 
@@ -498,7 +543,7 @@ mod tests {
     use crate::tool::builtin::run_command::output::{OutputLimits, OutputWriter, read_open_output};
     use crate::{OutputRead, OutputStream};
 
-    use super::{OutputStore, open_retained_output, output_path};
+    use super::{OutputStore, ScriptOutputPins, open_retained_output, output_path};
 
     #[tokio::test]
     async fn capture_writes_continue_while_output_readers_hold_locks() {
@@ -537,6 +582,29 @@ mod tests {
         let reader = open_retained_output(dir.path(), "capture").unwrap();
         let chunk = read_open_output(reader, "capture", OutputRead::default()).unwrap();
         assert_eq!(chunk.segments[0].as_bytes(), b"capture");
+    }
+
+    #[test]
+    fn script_readers_share_a_live_capture_until_the_last_reader_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = output_path(dir.path(), "capture").unwrap();
+        let mut store = OutputStore::default();
+        store.begin("main", "capture", 128, None);
+        let first = ScriptOutputPins::default();
+        first.retain(store.pin_for_script("capture".into()).unwrap());
+        std::fs::write(&path, b"captured bytes").unwrap();
+        store.finish("capture", &path, true);
+        let second = ScriptOutputPins::default();
+        second.retain(store.pin_for_script("capture".into()).unwrap());
+        drop(store.pin_for_script("capture".into()).unwrap());
+        drop(second);
+        store.collect(dir.path(), 0, &Default::default()).unwrap();
+        assert_eq!(14, store.charged_bytes);
+        assert!(path.exists());
+        drop(first);
+        store.collect(dir.path(), 0, &Default::default()).unwrap();
+        assert_eq!(0, store.charged_bytes);
+        assert!(!path.exists());
     }
 
     #[test]

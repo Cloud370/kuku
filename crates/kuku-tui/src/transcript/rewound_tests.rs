@@ -24,7 +24,6 @@ fn all_rows(transcript: &mut Transcript) -> Vec<String> {
 fn active_message_ids(transcript: &Transcript) -> Vec<MessageId> {
     transcript
         .message_entries("main")
-        .into_iter()
         .map(|entry| entry.id)
         .collect()
 }

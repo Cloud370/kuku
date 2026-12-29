@@ -10,6 +10,9 @@ readme = "../../README.md"
 [lints]
 workspace = true
 
+[features]
+recording = []
+
 [dependencies]
 bytes = "1"
 fslock = "0.2"

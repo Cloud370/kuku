@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use std::cmp::Reverse;
 use std::path::{MAIN_SEPARATOR, Path};
 
@@ -70,10 +71,10 @@ impl StatusLine {
                 .ok_or_else(|| {
                     let name = shorten(&single_line(name), 24);
                     let valid = Field::all().map(Field::name).collect::<Vec<_>>().join(", ");
-                    format!("unknown field {name:?}. Valid fields are {valid}.")
+                    ui().shell_status_field(format!("{name:?}"), valid)
                 })?;
             if fields.contains(&field) {
-                return Err(format!("Field list repeats {name}."));
+                return Err(ui().shell_status_repeat(name));
             }
             fields.push(field);
         }
@@ -94,7 +95,7 @@ impl StatusLine {
         width: usize,
         height: u16,
         activity: Activity,
-    ) -> Vec<Line<'static>> {
+    ) -> Vec<StatusRow> {
         let usage = app
             .pane()
             .snapshot
@@ -103,8 +104,8 @@ impl StatusLine {
         let custom = self.fields.is_some();
         let narrow = width < COMPACT_STATUS_WIDTH;
         let compact = !custom && narrow;
-        let mut segments: Vec<_> = self
-            .fields()
+        let fields = self.fields();
+        let mut segments: Vec<_> = fields
             .iter()
             .filter(|field| custom || usage.is_some() || !field.is_measurement())
             .filter_map(|field| {
@@ -118,7 +119,7 @@ impl StatusLine {
                 segments.insert(1, (Field::Connection, notice));
             }
         }
-        if !self.fields().contains(&Field::Cache) {
+        if !fields.contains(&Field::Cache) {
             if let Some(warning) = cache_warning(app) {
                 segments.push((Field::Cache, warning));
             }
@@ -132,7 +133,7 @@ impl StatusLine {
                     .position(|(field, _)| *field == Field::Workspace)
             };
             if let Some(split) = split {
-                let mut first: Vec<_> = segments.into_iter().map(|(_, segment)| segment).collect();
+                let mut first = segments;
                 let second = first.split_off(split);
                 return [first, second]
                     .into_iter()
@@ -152,7 +153,7 @@ impl StatusLine {
                 .iter()
                 .position(|(field, _)| field.is_measurement())
         };
-        let mut segments = segments.into_iter().map(|(_, segment)| segment);
+        let mut segments = segments.into_iter();
         let line = if let Some(split) = split {
             let left = segments.by_ref().take(split).collect();
             render_groups(left, segments.collect(), width, separator)
@@ -180,7 +181,7 @@ impl StatusLine {
                 .submission
                 .is_some_and(SubmissionStatus::is_sending)
         {
-            "Sending".len()
+            ui().delivery_sending().len()
         } else {
             0
         }
@@ -206,21 +207,19 @@ impl StatusLine {
             return Some(Span::styled(input.fit(width), input.style));
         }
         if let Some(effort) = app.pane().next_thinking() {
-            let label = format!("Next {}", effort_label(effort));
+            let label = ui().shell_next(effort_label(effort));
             return Some(Span::styled(
                 shorten(&label, width),
                 Style::new().fg(ACCENT),
             ));
         }
-        if let Some(input) = input {
-            return Some(Span::styled(input.fit(width), input.style));
-        }
-        notice.map(|notice| {
-            Span::styled(
+        if let Some(notice) = notice {
+            return Some(Span::styled(
                 shorten(&single_line(&notice.text), width),
                 Style::default().fg(MUTED),
-            )
-        })
+            ));
+        }
+        input.map(|item| Span::styled(item.fit(width), item.style))
     }
 }
 
@@ -309,7 +308,10 @@ impl Field {
             Self::Connection => return connection(app, custom),
             Self::PermissionMode => Segment::details(
                 app.permission_mode
-                    .map_or("Permissions unset", crate::app::permissions::mode_name)
+                    .map_or(
+                        ui().shell_no_permission(),
+                        crate::app::permissions::mode_name,
+                    )
                     .into(),
                 Priority::Agent,
             ),
@@ -328,7 +330,7 @@ impl Field {
                         .filter(|value| {
                             *value != kuku::config::ThinkLevel::ProviderDefault.as_str()
                         })
-                        .unwrap_or("Default");
+                        .unwrap_or(ui().models_default());
                     let effort = shorten(&single_line(effort), MAX_EFFORT_WIDTH);
                     let resolved = pane.effective_model_settings();
                     let service_tier = resolved.and_then(|(settings, _)| {
@@ -343,7 +345,7 @@ impl Field {
                                 .max()
                         })
                         .map_or(effort.width(), |width| {
-                            width.max(effort.width()).max("Default".width())
+                            width.max(effort.width()).max(ui().models_default().width())
                         });
                     let show_connection = custom
                         && resolved.is_none_or(|(_, caps)| caps.subscription_channel.is_none());
@@ -357,9 +359,9 @@ impl Field {
                 } else {
                     let label = pane.effective_model_label().unwrap_or_else(|| {
                         if pane.model_problem.is_some() {
-                            "Model unavailable".into()
+                            ui().shell_model_unavailable().into()
                         } else {
-                            "Model pending".into()
+                            ui().shell_model_pending().into()
                         }
                     });
                     Segment::model(single_line(&label), None, None, None, 0)
@@ -369,18 +371,18 @@ impl Field {
             Self::InputTokens => tokens(
                 usage.and_then(|usage| usage.input_tokens),
                 usage.is_some_and(UsageTotals::input_tokens_complete),
-                "in",
+                ui().history_in(),
             ),
             Self::OutputTokens => tokens(
                 usage.and_then(|usage| usage.output_tokens),
                 usage.is_some_and(UsageTotals::output_tokens_complete),
-                "out",
+                ui().history_out(),
             ),
             Self::Cache => cache_warning(app).unwrap_or_else(|| {
                 let (label, missing) = if compact {
-                    ("Cache", "Cache —")
+                    (ui().shell_cache(), ui().shell_cache_none())
                 } else {
-                    ("Cache hit", "Cache hit —")
+                    (ui().shell_hit(), ui().shell_hit_none())
                 };
                 Segment::measurement(
                     usage.and_then(UsageTotals::cache_hit_percent),
@@ -400,9 +402,9 @@ impl Field {
                 Segment::metric(costs.flatten(), "—")
             }
             Self::Throughput => Segment::measurement(
-                usage.and_then(UsageTotals::average_generation_tokens_per_second),
+                usage.and_then(UsageTotals::average_output_tokens_per_second),
                 "— TPS",
-                tokens_per_second,
+                |rate| format!("{} TPS", rate_value(rate)),
             ),
         };
         Some(segment)
@@ -410,9 +412,20 @@ impl Field {
 }
 
 fn context(usage: Option<&UsageTotals>, compact: bool, custom: bool) -> Segment {
-    let label = if compact { "Ctx" } else { "Context" };
+    let label = if compact {
+        ui().shell_ctx()
+    } else {
+        ui().shell_context()
+    };
     let Some(sample) = usage.and_then(|usage| usage.latest_context.as_ref()) else {
-        return Segment::metric(None, if compact { "Ctx —" } else { "Context —" });
+        return Segment::metric(
+            None,
+            if compact {
+                ui().shell_ctx_blank()
+            } else {
+                ui().shell_context_blank()
+            },
+        );
     };
     let (Some(percent), Some(limit)) = (sample.percent(), sample.input_limit_tokens) else {
         return Segment::labels(
@@ -425,15 +438,15 @@ fn context(usage: Option<&UsageTotals>, compact: bool, custom: bool) -> Segment 
         );
     };
     let mut labels = vec![if compact {
-        format!("Ctx {percent:.0}%")
+        ui().shell_ctx_percent(format!("{percent:.0}"))
     } else {
-        format!("Context {percent:.0}% used")
+        ui().shell_context_percent(format!("{percent:.0}"))
     }];
     if !compact && !custom {
-        labels.push(format!(
-            "Context {}/{} ({percent:.0}%)",
+        labels.push(ui().shell_context_usage(
             compact_token_count(sample.input_tokens),
             compact_token_count(u64::from(limit)),
+            format!("{percent:.0}"),
         ));
     }
     Segment::labels(labels, USAGE, Priority::Metric)
@@ -443,8 +456,8 @@ fn cache_warning(app: &App) -> Option<Segment> {
     let warning = app.cache_warning()?;
     Some(Segment::labels(
         vec![
-            format!("⚠ Cache hit {}%", warning.latest_percent),
-            "⚠ Cache".into(),
+            ui().shell_cache_percent(warning.latest_percent.to_string()),
+            ui().shell_cache_warning().into(),
         ],
         WARNING,
         Priority::Attention,
@@ -531,7 +544,7 @@ impl Segment {
 
     fn workspace(workspace: Option<&Path>) -> Self {
         let text = workspace.map_or_else(
-            || "Workspace —".into(),
+            || ui().shell_no_workspace().into(),
             |path| {
                 let full = single_line_path(path);
                 path.file_name()
@@ -612,26 +625,22 @@ impl Segment {
                 let mut suffix = effort
                     .as_ref()
                     .map_or_else(String::new, |effort| format!(" {effort}"));
-                let service_tier = service_tier
-                    .as_ref()
-                    .filter(|tier| id.width() + suffix.width() + 1 + tier.width() <= width);
-                if let Some(tier) = service_tier {
+                let id_width = id.width();
+                if let Some(tier) = service_tier
+                    && id_width + suffix.width() + 1 + tier.width() <= width
+                {
                     suffix.push(' ');
                     suffix.push_str(tier);
                 }
-                let id_min = if service_tier.is_some() {
-                    id.width()
-                } else {
-                    1
-                };
+                // Keep adjacent fields stable only with space left after the full label.
                 let pad = effort.as_ref().map_or(0, |effort| {
                     effort_slot
                         .saturating_sub(effort.width())
-                        .min(width.saturating_sub(suffix.width() + id_min))
+                        .min(width.saturating_sub(id_width + suffix.width()))
                 });
                 let available = width - pad;
                 let mut text = if let Some(connection) = connection.as_ref().filter(|connection| {
-                    id.width() + suffix.width() + 3 + connection.width() <= available
+                    id_width + suffix.width() + 3 + connection.width() <= available
                 }) {
                     format!("{id}{suffix} ({connection})")
                 } else if available > suffix.width() {
@@ -655,17 +664,25 @@ impl Segment {
     }
 }
 
+/// Retain control positions through fitting. Text can vary with locale, width or user data.
+#[derive(Default)]
+pub(crate) struct StatusRow {
+    pub(crate) line: Line<'static>,
+    pub(crate) connection: bool,
+    pub(crate) cache: Option<(usize, usize)>,
+}
+
 fn render_groups(
-    left: Vec<Segment>,
-    right: Vec<Segment>,
+    left: Vec<(Field, Segment)>,
+    right: Vec<(Field, Segment)>,
     width: usize,
     separator: &'static str,
-) -> Option<Line<'static>> {
+) -> Option<StatusRow> {
     let minimum_left = if left.is_empty() {
         0
     } else {
         left.iter()
-            .map(|segment| segment.compact_width(width))
+            .map(|(_, segment)| segment.compact_width(width))
             .sum::<usize>()
             + separator.width() * (left.len() - 1)
             + GROUP_GAP.width()
@@ -674,30 +691,35 @@ fn render_groups(
     let Some(right) = render_segments(right, right_width, separator) else {
         return render_segments(left, width, separator);
     };
-    let left_width = width - right.width();
+    let left_width = width - right.line.width();
     let mut line = render_segments(
         left,
         left_width.saturating_sub(GROUP_GAP.width()),
         separator,
     )
     .unwrap_or_default();
-    line.push_span(" ".repeat(left_width - line.width()));
-    line.extend(right.spans);
+    line.line
+        .push_span(" ".repeat(left_width - line.line.width()));
+    line.connection |= right.connection;
+    if let Some((x, len)) = right.cache {
+        line.cache = Some((left_width + x, len));
+    }
+    line.line.extend(right.line.spans);
     Some(line)
 }
 
 fn render_segments(
-    segments: Vec<Segment>,
+    segments: Vec<(Field, Segment)>,
     width: usize,
     gap: &'static str,
-) -> Option<Line<'static>> {
+) -> Option<StatusRow> {
     let mut by_priority: Vec<_> = (0..segments.len()).collect();
-    by_priority.sort_by_key(|index| Reverse(segments[*index].priority));
+    by_priority.sort_by_key(|index| Reverse(segments[*index].1.priority));
     let mut reserved = vec![0; segments.len()];
     let mut remaining = width;
     for &index in &by_priority {
         let separator = if remaining == width { 0 } else { gap.width() };
-        let compact = segments[index].compact_width(width);
+        let compact = segments[index].1.compact_width(width);
         if compact + separator <= remaining || separator == 0 {
             reserved[index] = compact.min(remaining);
             remaining -= reserved[index] + separator;
@@ -708,18 +730,32 @@ fn render_segments(
     for index in by_priority {
         if reserved[index] > 0 {
             let available = reserved[index] + remaining;
-            let text = segments[index].fit(available);
+            let text = segments[index].1.fit(available);
             remaining = available - text.width();
-            spans[index] = Some(Span::styled(text, segments[index].style));
+            spans[index] = Some((
+                segments[index].0,
+                Span::styled(text, segments[index].1.style),
+            ));
         }
     }
-    let mut spans = spans.into_iter().flatten();
-    let mut line = vec![spans.next()?];
-    for span in spans {
-        line.push(Span::styled(gap, Style::default().fg(MUTED)));
-        line.push(span);
+    let mut row = StatusRow::default();
+    let mut offset = 0;
+    for (field, span) in spans.into_iter().flatten() {
+        if !row.line.spans.is_empty() {
+            row.line
+                .push_span(Span::styled(gap, Style::default().fg(MUTED)));
+            offset += gap.width();
+        }
+        let cells = span.width();
+        match field {
+            Field::Connection => row.connection = true,
+            Field::Cache => row.cache = Some((offset, cells)),
+            _ => {}
+        }
+        row.line.push_span(span);
+        offset += cells;
     }
-    Some(Line::from(line))
+    (!row.line.spans.is_empty()).then_some(row)
 }
 
 fn connection(app: &App, show_connected: bool) -> Option<Segment> {
@@ -739,21 +775,24 @@ fn connection(app: &App, show_connected: bool) -> Option<Segment> {
     };
     let mut labels = match status {
         ServiceStatus::SetupRequired => vec![status.label().into()],
-        ServiceStatus::Offline => vec![
-            "kuku service offline".into(),
-            "kuku service offline · Ctrl+R".into(),
-        ],
+        ServiceStatus::Offline => {
+            vec![ui().shell_offline().into(), ui().shell_offline_key().into()]
+        }
         ServiceStatus::UpdatesUnavailable => vec![
-            "kuku service updates unavailable".into(),
-            "kuku service updates unavailable · Ctrl+R".into(),
+            ui().shell_no_updates().into(),
+            ui().shell_no_updates_key().into(),
         ],
-        ServiceStatus::Reconnecting => vec!["Reconnecting to kuku service".into()],
+        ServiceStatus::Reconnecting => vec![ui().shell_connecting().into()],
         ServiceStatus::Connected | ServiceStatus::Connecting | ServiceStatus::Restarting => {
             vec![status.label().to_owned()]
         }
     };
     if show_connected && status != ServiceStatus::SetupRequired {
-        let kind = if app.remote { "Remote" } else { "Local" };
+        let kind = if app.remote {
+            ui().shell_remote()
+        } else {
+            ui().shell_local()
+        };
         labels.push(format!("{} {kind}", status.label()));
     }
     Some(Segment::labels(labels, color, priority))
@@ -785,7 +824,7 @@ fn execution(app: &App, activity: Activity) -> Option<Segment> {
     let label = if connected || pane.snapshot.is_none() || activity == Activity::Opening {
         activity.label().into()
     } else {
-        format!("Last seen {}", activity.label())
+        ui().shell_last(activity.label())
     };
     Some(Segment::labels(vec![label], color, priority))
 }
@@ -834,7 +873,7 @@ fn input_with_submission(
     if let Some(submission) = submission.filter(|_| priority != Priority::Input) {
         facts.push(
             if heading && in_flight {
-                "Sending"
+                ui().delivery_sending()
             } else {
                 submission.label()
             }
@@ -842,10 +881,10 @@ fn input_with_submission(
         );
     }
     if input.queued > 0 && show_queued {
-        facts.push(format!("{} queued", input.queued));
+        facts.push(ui().shell_queue(input.queued));
     }
     if input.draft {
-        facts.push("Draft".into());
+        facts.push(ui().ask_draft().into());
     }
     if let Some(submission) = submission.filter(|status| {
         priority == Priority::Input
@@ -871,7 +910,7 @@ fn tokens(value: Option<u64>, complete: bool, direction: &str) -> Segment {
     Segment::metric(label, &format!("— {direction}"))
 }
 
-fn compact_cost(reported: u64, estimated: u64, unknown: u64) -> Option<String> {
+pub(crate) fn compact_cost(reported: u64, estimated: u64, unknown: u64) -> Option<String> {
     let total = u128::from(reported) + u128::from(estimated);
     if total == 0 && unknown != 0 {
         return None;
@@ -907,13 +946,13 @@ fn compact_cost(reported: u64, estimated: u64, unknown: u64) -> Option<String> {
     ))
 }
 
-fn tokens_per_second(rate: f64) -> String {
+pub(crate) fn rate_value(rate: f64) -> String {
     if rate == 0.0 {
-        "0 TPS".into()
+        "0".into()
     } else if rate < 0.1 {
-        "<0.1 TPS".into()
+        "<0.1".into()
     } else {
-        format!("{rate:.1} TPS")
+        format!("{rate:.1}")
     }
 }
 

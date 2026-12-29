@@ -11,7 +11,6 @@ use crate::{Error, Result};
 
 pub(crate) const CHATGPT_RESOURCE: &str = "https://api.openai.com/v1";
 pub(crate) const CHATGPT_MODELS: &str = "https://api.openai.com/v1/models";
-pub(crate) const CHATGPT_RESPONSES: &str = "https://api.openai.com/v1/responses";
 
 /// A provider's subscription authorization and inference channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +25,13 @@ impl SubscriptionChannel {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ChatGpt => "chatgpt",
+        }
+    }
+
+    /// The exact endpoint that accepts inference requests for this channel.
+    pub fn inference_url(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "https://api.openai.com/v1/responses",
         }
     }
 
@@ -125,7 +131,7 @@ impl SubscriptionAccount {
             SubscriptionChannel::ChatGpt => {
                 if format != ProviderFormat::OpenAiResponses
                     || resolve_request_url(format, base, options.endpoint_url.as_deref())?
-                        != CHATGPT_RESPONSES
+                        != self.channel.inference_url()
                     || resolve_models_url(format, base, options)? != CHATGPT_MODELS
                     || options.auth == Some(ProviderAuth::ApiKey)
                     || !matches!(

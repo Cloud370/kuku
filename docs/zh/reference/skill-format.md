@@ -2,7 +2,7 @@
 
 ## 目录位置与结构
 
-- 用户级：`~/.kuku/skills/<name>/`
+- 用户级：`<data-dir>/skills/<name>/`（默认为 `~/.kuku/skills/<name>/`）
 - 项目级：`<workspace>/.kuku/skills/<name>/`
 
 ```text
@@ -14,7 +14,7 @@
 └── assets/
 ```
 
-只有 `SKILL.md` 是必需的。其余目录不会自动预加载，保留在 Skill 目录下供指令或工具按需引用。
+只有 `SKILL.md` 是必需的。其他文件留在磁盘上，按需读取。其他工具的目录和同名优先级见[自动发现](config.md#discovery)。
 
 ## `SKILL.md` 格式
 
@@ -37,31 +37,22 @@ Before writing any code:
 
 ## Frontmatter 字段
 
-必填：
-
 | 字段 | 规则 |
 |---|---|
-| `name` | 1–64 个字符（小写字母、数字、连字符），必须与目录名一致 |
-| `description` | 1–1024 个字符，说明用途与适用时机 |
+| `name` | 默认使用目录名，填写时必须与目录名一致。长度为 1–64 个字符，可用 ASCII 小写字母和数字，组间可用单个连字符分隔。 |
+| `description` | 必填的非空字符串，说明 Skill 的用途与适用时机。 |
+| `license` | 可选的许可说明。 |
+| `compatibility` | 可选的运行环境要求。 |
+| `metadata` | 可选的描述性字段。此映射中的键优先于 frontmatter 中的同名扩展字段。 |
 
-可选：
-
-| 字段 | 类型 | 含义 |
-|---|---|---|
-| `allowed-tools` | string[] | 解析为建议工具的元数据 |
-| `disallowed-tools` | string[] | 解析为排除工具的元数据 |
-| `max-turns` | integer | 解析为元数据 |
-| `model` | string | 解析为元数据 |
-| `metadata` | table | 任意自定义元数据 |
-
-这些元数据用于描述 Skill。Agent 配置、运行时限额和宿主权限策略决定模型选择、执行预算和工具权限。
+加载器将额外的 frontmatter 字段保留为元数据。Agent 配置、运行时限额和宿主权限策略决定模型选择、执行预算和工具权限。
 
 ## 运行时快照
 
-每个新 Turn 开始时，kuku 重新发现 Skill（`plugin.enabled = true` 时包含 Package 里的 Skill）。Session 日志只记指纹；未变更的目录共用一份不可变快照，存于服务数据目录的 `skill-catalogs/`。迁移或备份服务数据时，请将该目录与 Session 日志一并保留。
+每个新 Turn 开始时，kuku 重新发现 Skill，`plugin.enabled = true` 时也会纳入包内的 Skill。[Session 日志](file-layout.md#session-layout)中每个不同的 Skill 目录只存一次。使用相同目录的 Turn 都引用 `events.jsonl` 中的同一份不可变快照。
 
 - 默认 Session 的首次模型上下文列出所有可用 Skill 的完整名称。描述共用约 8,192 tokens 的预算；放得下就保留完整描述，缩短时会标记，不会为了预算省略名称。正文仍按需加载。
-- 新 Turn 的首个请求会追加一条相对上次模型可见目录的新增、版本变更和移除通知，不回写已冻结的前缀。同一 Turn 沿用当前目录；只有排序变化时不发通知。
+- 新 Turn 的首个请求会追加一条相对上次模型可见目录的新增、版本变更和移除通知，不回写已冻结的前缀。同一 Turn 沿用当前目录。只调整顺序，或在压缩后恢复相同目录，都不会重复通知。手动压缩会把新的修订通知留给下一次任务请求。通知会提醒 Agent 已经读过的指令是否过期。
 - `list_skills`、`search_skills` 与 `use_skill` 均读取当前 Turn 的快照，不中途重读磁盘。
 - 恢复既有 Turn 时沿用其持久化的快照。
 - 磁盘上的修改在下一次新 Turn 生效。

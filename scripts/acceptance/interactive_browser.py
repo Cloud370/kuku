@@ -53,7 +53,7 @@ def browser_handoff(client):
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
         terminal.submit(prompt)
-        client.provider.next(prompt).tool("ask_user", "browser-waiting-fixture", question=question)
+        client.provider.ask(client.provider.next(prompt), "browser-waiting-fixture", question, ["First", "Second"])
         terminal.expect(question)
         terminal.exit_cleanly()
     session = client.session(workspace)
@@ -64,7 +64,8 @@ def browser_handoff(client):
         try:
             with open_session(browser, client, workspace, session) as page:
                 expect(page.get_by_text(question, exact=True).first).to_be_visible()
-                page.get_by_role("textbox", name="Answer", exact=True).fill(answer)
+                expect(page.get_by_role("button", name="First (recommended)", exact=True)).to_be_visible()
+                page.get_by_role("textbox", name=f"Answer main · {question}", exact=True).fill(answer)
                 page.get_by_role("button", name="Send answer", exact=True).click()
                 client.gated_tool(workspace, client.provider.next(answer), tool_id)
 
@@ -76,6 +77,7 @@ def browser_handoff(client):
             client.verify_tool(workspace)
 
             with open_session(browser, client, workspace, session) as page:
+                expect(page.get_by_text(answer, exact=False)).to_have_count(1)
                 result = page.get_by_text(final, exact=True)
                 expect(result).to_have_count(1)
                 expect(result).to_be_visible()

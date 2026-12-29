@@ -1,9 +1,8 @@
 use std::future::{Future, ready};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tokio_stream::StreamExt;
 
@@ -11,9 +10,7 @@ use crate::tool::ToolResultEnvelope;
 use crate::{OutputReference, OutputStream};
 
 use super::run_command::ModelOutputAccess;
-use super::run_command::output::{
-    MAX_FRAME_BYTES, OutputDraft, OutputLimits, OutputWriter, framed_bytes,
-};
+use super::run_command::output::{MAX_FRAME_BYTES, OutputLimits, OutputWriter, framed_bytes};
 
 const MAX_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_URL_BYTES: usize = 8192;
@@ -28,8 +25,7 @@ pub(crate) struct FetchRetention<'a> {
 
 pub(crate) async fn fetch_url(
     args: &Value,
-    _workspace: &Path,
-    retained: Option<FetchRetention<'_>>,
+    retained: FetchRetention<'_>,
     cancel: &Notify,
 ) -> ToolResultEnvelope {
     match fetch_url_request(args) {
@@ -40,7 +36,7 @@ pub(crate) async fn fetch_url(
     }
 }
 
-pub(super) fn validate_url(url: &str) -> Result<(), ToolResultEnvelope> {
+fn validate_url(url: &str) -> Result<(), ToolResultEnvelope> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(ToolResultEnvelope::error(
             "failed: invalid url protocol",
@@ -88,156 +84,9 @@ struct DownloadDigest {
     sha256: String,
 }
 
-enum DownloadOutput<'a> {
-    Retained {
-        writer: Box<OutputWriter>,
-        draft: OutputDraft,
-        id: &'a str,
-        pending: Vec<u8>,
-    },
-    Temporary {
-        file: tokio::fs::File,
-        filename: String,
-        directory: tempfile::TempDir,
-    },
-}
-
-enum DownloadLocation {
-    Retained(OutputReference),
-    Temporary(PathBuf),
-}
-
-impl<'a> DownloadOutput<'a> {
-    async fn open(
-        filename: &str,
-        retained: Option<FetchRetention<'a>>,
-    ) -> Result<Self, ToolResultEnvelope> {
-        if let Some(retained) = retained {
-            let (writer, draft) =
-                OutputWriter::create_staged(retained.dir, retained.id, retained.limits)
-                    .await
-                    .map_err(retained_write_error)?;
-            return Ok(Self::Retained {
-                writer: Box::new(writer),
-                draft,
-                id: retained.id,
-                pending: Vec::with_capacity(MAX_FRAME_BYTES),
-            });
-        }
-        let directory = tempfile::Builder::new()
-            .prefix("kuku-fetch-")
-            .tempdir()
-            .map_err(temp_write_error)?;
-        let path = directory.path().join(filename);
-        let file = tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-            .await
-            .map_err(temp_write_error)?;
-        Ok(Self::Temporary {
-            file,
-            filename: filename.into(),
-            directory,
-        })
-    }
-
-    async fn write(&mut self, mut bytes: &[u8]) -> Result<(), ToolResultEnvelope> {
-        match self {
-            Self::Temporary { file, .. } => file.write_all(bytes).await.map_err(temp_write_error),
-            Self::Retained {
-                writer, pending, ..
-            } => {
-                while !bytes.is_empty() {
-                    let (part, remaining) =
-                        bytes.split_at(bytes.len().min(MAX_FRAME_BYTES - pending.len()));
-                    pending.extend_from_slice(part);
-                    if pending.len() == MAX_FRAME_BYTES {
-                        write_frame(writer, pending).await?;
-                        pending.clear();
-                    }
-                    bytes = remaining;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    async fn finish(self, cancel: &Notify) -> Result<DownloadLocation, ToolResultEnvelope> {
-        match self {
-            Self::Retained {
-                mut writer,
-                draft,
-                id,
-                pending,
-            } => {
-                let finalized = async {
-                    if let Err(error) = write_frame(&mut writer, &pending).await {
-                        writer.close().await;
-                        return Err(error);
-                    }
-                    let metadata = writer.finish(false).await.map_err(retained_write_error)?;
-                    until_cancelled(cancel, ready(metadata)).await
-                }
-                .await;
-                let metadata = match finalized {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        draft.discard().map_err(retained_cleanup_error)?;
-                        return Err(error);
-                    }
-                };
-                draft.publish().map_err(retained_write_error)?;
-                Ok(DownloadLocation::Retained(OutputReference {
-                    id: id.into(),
-                    offset: 0,
-                    bytes: metadata.stored_bytes,
-                }))
-            }
-            Self::Temporary {
-                mut file,
-                filename,
-                directory,
-            } => {
-                let flushed = file.flush().await;
-                drop(file.into_std().await);
-                flushed.map_err(temp_write_error)?;
-                Ok(DownloadLocation::Temporary(directory.keep().join(filename)))
-            }
-        }
-    }
-
-    async fn close(self) -> Result<(), ToolResultEnvelope> {
-        match self {
-            Self::Retained { writer, draft, .. } => {
-                writer.close().await;
-                draft.discard().map_err(retained_cleanup_error)
-            }
-            Self::Temporary {
-                file, directory, ..
-            } => {
-                drop(file.into_std().await);
-                drop(directory);
-                Ok(())
-            }
-        }
-    }
-}
-
-async fn write_frame(writer: &mut OutputWriter, frame: &[u8]) -> Result<(), ToolResultEnvelope> {
-    writer
-        .write(OutputStream::Stdout, frame)
-        .await
-        .map_err(retained_write_error)?;
-    if writer.quota_truncated() {
-        return Err(quota_error());
-    }
-    Ok(())
-}
-
 async fn download(
     url: &str,
-    retained: Option<FetchRetention<'_>>,
+    retained: FetchRetention<'_>,
     cancel: &Notify,
 ) -> Result<ToolResultEnvelope, ToolResultEnvelope> {
     let client = crate::provider::http_client::fetch_client();
@@ -249,37 +98,64 @@ async fn download(
                 format!("failed to fetch URL: {error}"),
             )
         })?;
-    let quota = retained
-        .as_ref()
-        .map(|retained| retained.limits.max_output_bytes);
-    let access = retained
-        .as_ref()
-        .map_or(ModelOutputAccess::Unavailable, |retained| retained.access);
+    let quota = retained.limits.max_output_bytes;
     if let Some(size) = response.content_length() {
         check_size(size, quota)?;
     }
     let headers = download_headers(url, &response);
-    let mut output = DownloadOutput::open(&headers.filename, retained).await?;
-    let digest = match transfer(response, &mut output, quota, cancel).await {
+    let (writer, draft) = OutputWriter::create_staged(retained.dir, retained.id, retained.limits)
+        .await
+        .map_err(retained_write_error)?;
+    let digest = match capture(response, writer, quota, cancel).await {
         Ok(digest) => digest,
         Err(error) => {
-            output.close().await?;
+            draft.discard().map_err(retained_cleanup_error)?;
             return Err(error);
         }
     };
-    let location = output.finish(cancel).await?;
-    Ok(render_download(url, headers, digest, location, access))
+    draft.publish().map_err(retained_write_error)?;
+    Ok(render_download(
+        url,
+        headers,
+        digest,
+        retained.id,
+        retained.access,
+    ))
+}
+
+async fn capture(
+    response: wreq::Response,
+    mut writer: OutputWriter,
+    quota: u64,
+    cancel: &Notify,
+) -> Result<DownloadDigest, ToolResultEnvelope> {
+    let sha256 = match transfer(response, &mut writer, quota, cancel).await {
+        Ok(hash) => hash,
+        Err(error) => {
+            writer.close().await;
+            return Err(error);
+        }
+    };
+    let metadata = writer.finish(false).await.map_err(retained_write_error)?;
+    // Finish pending file I/O before checking cancellation at the publication boundary.
+    let digest = DownloadDigest {
+        size: metadata.stored_bytes,
+        sha256,
+    };
+    until_cancelled(cancel, ready(digest)).await
 }
 
 async fn transfer(
     response: wreq::Response,
-    output: &mut DownloadOutput<'_>,
-    quota: Option<u64>,
+    writer: &mut OutputWriter,
+    quota: u64,
     cancel: &Notify,
-) -> Result<DownloadDigest, ToolResultEnvelope> {
+) -> Result<String, ToolResultEnvelope> {
     let mut stream = response.bytes_stream();
     let mut size = 0;
     let mut digest = Sha256::new();
+    // Pack network chunks into full frames so fragmentation cannot consume extra quota.
+    let mut pending = Vec::with_capacity(MAX_FRAME_BYTES);
     while let Some(chunk) = until_cancelled(cancel, stream.next()).await? {
         let chunk = chunk.map_err(|error| {
             ToolResultEnvelope::error(
@@ -289,20 +165,44 @@ async fn transfer(
         })?;
         size += chunk.len() as u64;
         check_size(size, quota)?;
-        until_cancelled(cancel, output.write(&chunk)).await??;
+        let mut bytes = &chunk[..];
+        while !bytes.is_empty() {
+            let (part, remaining) =
+                bytes.split_at(bytes.len().min(MAX_FRAME_BYTES - pending.len()));
+            pending.extend_from_slice(part);
+            if pending.len() == MAX_FRAME_BYTES {
+                write_frame(writer, &pending, cancel).await?;
+                pending.clear();
+            }
+            bytes = remaining;
+        }
         digest.update(&chunk);
     }
-    Ok(DownloadDigest {
-        size,
-        sha256: format!("{:x}", digest.finalize()),
-    })
+    if !pending.is_empty() {
+        write_frame(writer, &pending, cancel).await?;
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
-fn check_size(size: u64, quota: Option<u64>) -> Result<(), ToolResultEnvelope> {
+async fn write_frame(
+    writer: &mut OutputWriter,
+    frame: &[u8],
+    cancel: &Notify,
+) -> Result<(), ToolResultEnvelope> {
+    until_cancelled(cancel, writer.write(OutputStream::Stdout, frame))
+        .await?
+        .map_err(retained_write_error)?;
+    if writer.quota_truncated() {
+        return Err(quota_error());
+    }
+    Ok(())
+}
+
+fn check_size(size: u64, quota: u64) -> Result<(), ToolResultEnvelope> {
     if size > MAX_DOWNLOAD_BYTES {
         return Err(size_error(size));
     }
-    if quota.is_some_and(|quota| framed_bytes(size) > quota) {
+    if framed_bytes(size) > quota {
         return Err(quota_error());
     }
     Ok(())
@@ -330,43 +230,31 @@ fn render_download(
     url: &str,
     headers: DownloadHeaders,
     digest: DownloadDigest,
-    location: DownloadLocation,
+    output_id: &str,
     access: ModelOutputAccess,
 ) -> ToolResultEnvelope {
-    let mut facts = json!({
+    let reference = OutputReference {
+        id: output_id.into(),
+        offset: 0,
+        bytes: digest.size,
+    };
+    let facts = json!({
         "kind": "fetch_url", "url": url, "status": headers.status,
         "content_type": headers.content_type, "content_type_truncated": headers.content_type_truncated,
         "filename": headers.filename, "size": digest.size, "sha256": digest.sha256,
+        "output_ref": reference, "capture_complete": true,
     });
     let suffix = if headers.content_type_truncated {
         "…"
     } else {
         ""
     };
-    let (summary, content) = match location {
-        DownloadLocation::Retained(reference) => {
-            let retrieval = retained_body_hint(access, &headers, digest.size, &reference.id);
-            let content = format!(
-                "HTTP {} returned {} bytes with Content-Type {}{suffix}. SHA-256 {}. {retrieval}",
-                headers.status, digest.size, headers.content_type, digest.sha256,
-            );
-            facts["output_ref"] = json!(reference);
-            facts["capture_complete"] = json!(true);
-            (format!("downloaded {} bytes", digest.size), content)
-        }
-        DownloadLocation::Temporary(path) => {
-            let path = path.to_string_lossy();
-            let content = format!(
-                "file_path: {path}\nstatus: {}\ncontent_type: {}{suffix}\nsize: {} bytes",
-                headers.status, headers.content_type, digest.size,
-            );
-            facts["file_path"] = json!(path);
-            (
-                format!("downloaded {path} ({} bytes)", digest.size),
-                content,
-            )
-        }
-    };
+    let retrieval = retained_body_hint(access, &headers, digest.size, output_id);
+    let content = format!(
+        "HTTP {} returned {} bytes with Content-Type {}{suffix}. SHA-256 {}. {retrieval}",
+        headers.status, digest.size, headers.content_type, digest.sha256,
+    );
+    let summary = format!("downloaded {} bytes", digest.size);
     if headers.content_type_truncated {
         ToolResultEnvelope::ok_truncated(summary, content, facts)
     } else {
@@ -385,9 +273,9 @@ fn retained_body_hint(
     }
     let selector = json!({"id": output_id});
     let raw = format!(
-        "Read the body with read_output({selector}). Use next_offset while has_more. Optional search filters text by a literal. Segments include raw_bytes when display text differs."
+        "Read the body with read_output({selector}). While has_more is true, pass next_offset as offset. Segments include raw_bytes when display text differs."
     );
-    if access != ModelOutputAccess::Script
+    if !matches!(access, ModelOutputAccess::Script { .. })
         || headers.content_type_truncated
         || bytes > crate::tool::run_js::MAX_OUTPUT_TEXT_BYTES as u64
     {
@@ -404,12 +292,12 @@ fn retained_body_hint(
         || (media_type.starts_with("application/") && media_type.ends_with("+json"))
     {
         return format!(
-            "To extract fields in run_js, use JSON.parse(await tools.output_text({selector})) and return the needed values. {raw}"
+            "In run_js, use `const body = await (await tools.read_output({selector})).json()` and return only the needed fields. {raw}"
         );
     }
     if media_type.starts_with("text/") && bytes > MAX_FRAME_BYTES as u64 {
         return format!(
-            "To process the text in run_js, use await tools.output_text({selector}) and return the needed excerpt. {raw}"
+            "In run_js, use `const body = await (await tools.read_output({selector})).text()` and return only the needed excerpt. {raw}"
         );
     }
     raw
@@ -441,13 +329,6 @@ fn retained_cleanup_error(error: std::io::Error) -> ToolResultEnvelope {
         error.to_string(),
         "fetch_url",
         true,
-    )
-}
-
-fn temp_write_error(error: std::io::Error) -> ToolResultEnvelope {
-    ToolResultEnvelope::error(
-        "failed: write error",
-        format!("failed to write download: {error}"),
     )
 }
 

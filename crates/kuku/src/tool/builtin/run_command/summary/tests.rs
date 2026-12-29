@@ -4,18 +4,18 @@ use crate::execution::{
 
 use super::super::super::test_helpers::workspace;
 use super::super::output::{OutputLimits, OutputRead, read_output};
-use super::super::{CommandCapture, CommandCwd, ModelOutputAccess, run_command_to};
+use super::super::{CommandCapture, ModelOutputAccess, run_command_to};
 use super::Collector;
 
 fn cargo(args: &[&str]) -> CommandInvocation {
-    CommandInvocation::Program {
+    CommandInvocation {
         program: "cargo".into(),
         args: args.iter().map(|arg| (*arg).into()).collect(),
     }
 }
 
 fn node(args: &[&str]) -> CommandInvocation {
-    CommandInvocation::Program {
+    CommandInvocation {
         program: "node".into(),
         args: args.iter().map(|arg| (*arg).into()).collect(),
     }
@@ -164,7 +164,7 @@ fn declines_machine_reporters_and_unrecognized_captures() {
 
 #[test]
 fn pytest_rule_requires_a_test_report_and_preserves_failure_context() {
-    let invocation = |program: &str, args: &[&str]| CommandInvocation::Program {
+    let invocation = |program: &str, args: &[&str]| CommandInvocation {
         program: program.into(),
         args: args.iter().map(|arg| (*arg).into()).collect(),
     };
@@ -210,7 +210,7 @@ fn pytest_rule_requires_a_test_report_and_preserves_failure_context() {
 }
 
 fn go_test(args: &[&str]) -> CommandInvocation {
-    CommandInvocation::Program {
+    CommandInvocation {
         program: "go".into(),
         args: args.iter().map(|arg| (*arg).into()).collect(),
     }
@@ -300,7 +300,7 @@ fn go_test_requires_plain_package_evidence_and_consistent_exit() {
 
 #[test]
 fn tsc_groups_exact_repeats_and_keeps_other_diagnostics_and_source_ranges() {
-    let invocation = CommandInvocation::Program {
+    let invocation = CommandInvocation {
         program: "tsc".into(),
         args: vec!["--pretty".into(), "false".into()],
     };
@@ -335,7 +335,7 @@ fn tsc_groups_exact_repeats_and_keeps_other_diagnostics_and_source_ranges() {
 
 #[test]
 fn git_status_counts_large_captures_and_keeps_quoted_conflict_and_rename_rows() {
-    let git = |args: &[&str]| CommandInvocation::Program {
+    let git = |args: &[&str]| CommandInvocation {
         program: "git".into(),
         args: std::iter::once("status")
             .chain(args.iter().copied())
@@ -407,16 +407,16 @@ async fn cargo_rule_retains_assertions_and_the_original_output() {
         &serde_json::json!({
             "program": env!("CARGO"),
             "args": ["test", "--offline", "--color", "always", "--target-dir", "build"],
-            "cwd": ".",
+            "cwd": dir.path().canonicalize().unwrap(),
         }),
-        CommandCwd::unprepared(dir.path()),
+        dir.path(),
         None,
         None,
         CommandCapture::model(
             &outputs,
             "cargo-test",
             OutputLimits::default(),
-            ModelOutputAccess::Script,
+            ModelOutputAccess::Script { search: true },
         ),
     )
     .await;
@@ -459,7 +459,6 @@ async fn cargo_rule_retains_assertions_and_the_original_output() {
             OutputRead {
                 offset: range.offset,
                 limit: (range.end_offset - range.offset) as usize,
-                search: None,
             },
         )
         .unwrap();

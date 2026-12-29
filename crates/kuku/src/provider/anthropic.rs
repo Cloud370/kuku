@@ -9,10 +9,12 @@ use crate::execution::ModelImage;
 
 use super::chunk::ProviderChunk;
 use super::media::{ImageTargets, ToolImageTarget};
-use super::replay::{MAX_REPLAY_ITEMS, ReplayBudget, native_replay, validate_replay_size};
+use super::replay::{
+    AssistantReplay, MAX_REPLAY_ITEMS, ReplayBudget, assistant_replay, validate_replay_size,
+};
 use super::report::ReportAccumulator;
 use super::sse::{parse_sse_frame, stream_sse_events};
-use super::transport::send_prepared;
+use super::transport::TransportResponse;
 use super::types::{PreparedProviderRequest, ProviderFailure, ProviderRequest, ResolvedProvider};
 
 const TRUNCATED_STREAM_MESSAGE: &str = "provider stream ended before message_stop";
@@ -22,29 +24,23 @@ const TRUNCATED_STREAM_MESSAGE: &str = "provider stream ended before message_sto
 mod thinking_tests;
 
 #[cfg(test)]
-pub(crate) fn render_body(request: &ProviderRequest<'_>) -> crate::error::Result<Value> {
+pub(crate) fn render_body(request: &ProviderRequest<'_>) -> Value {
     render_body_with_images(request, None)
 }
 
 pub(super) fn render_body_with_images(
     request: &ProviderRequest<'_>,
     mut images: Option<&mut ImageTargets>,
-) -> crate::error::Result<Value> {
+) -> Value {
     let mut messages = Vec::new();
-    for message in &request.assembly.prelude_messages {
+    for message in request.prelude_messages {
         messages.push(convert_canonical_message(
             message,
             messages.len(),
             images.as_deref_mut(),
         ));
     }
-    if let Some(content) = request.render_handoff()? {
-        messages.push(json!({
-            "role": "user",
-            "content": content,
-        }));
-    }
-    for (index, message) in request.assembly.history.iter().enumerate() {
+    for (index, message) in request.history.iter().enumerate() {
         let offset = messages.len();
         if let Some(images) = images.as_deref_mut()
             && images.current_user_index == Some(index)
@@ -61,36 +57,18 @@ pub(super) fn render_body_with_images(
     let mut body = json!({
         "model": request.model,
         "messages": messages,
-        "stream": false,
         "system": [{
             "type": "text",
-            "text": request.assembly.system_prompt,
+            "text": request.system_prompt,
         }],
     });
 
     if let Some(max_tokens) = request.max_output_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
-    if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
-    }
-    if request.think_level != crate::config::ThinkLevel::Off {
-        body["thinking"] = json!({
-            "type": "adaptive",
-            "display": "summarized",
-        });
-        let effort = match request.think_level.as_str() {
-            "low" => "low",
-            "medium" => "medium",
-            "high" => "max",
-            _ => "medium",
-        };
-        body["output_config"] = json!({ "effort": effort });
-    }
-    if !request.assembly.tools.is_empty() {
+    if !request.tools.is_empty() {
         body["tools"] = json!(
             request
-                .assembly
                 .tools
                 .iter()
                 .map(|schema| {
@@ -103,7 +81,7 @@ pub(super) fn render_body_with_images(
                 .collect::<Vec<_>>()
         );
     }
-    Ok(body)
+    body
 }
 
 fn convert_canonical_message(
@@ -111,14 +89,10 @@ fn convert_canonical_message(
     index: usize,
     mut images: Option<&mut ImageTargets>,
 ) -> Value {
-    if message.role == Role::Assistant {
-        if let Some(native) = native_replay(message, ProviderFormat::Anthropic) {
-            if native.get("role").and_then(Value::as_str) == Some("assistant")
-                && native.get("content").is_some_and(Value::is_array)
-            {
-                return native.clone();
-            }
-        }
+    if let Some(AssistantReplay::Message(native)) =
+        assistant_replay(message, Some(ProviderFormat::Anthropic))
+    {
+        return native.clone();
     }
     match message.role {
         Role::User => {
@@ -187,12 +161,11 @@ fn convert_canonical_message(
     }
 }
 
-pub(crate) async fn stream_prepared(
+pub(super) fn stream_response(
     config: &ResolvedProvider,
     prepared: &PreparedProviderRequest,
-    trace_metadata: Option<super::trace::ProviderTraceMetadata>,
-) -> Result<super::ProviderChunkStream, ProviderFailure> {
-    let transport = send_prepared(config, prepared, trace_metadata).await?;
+    transport: TransportResponse,
+) -> super::ProviderChunkStream {
     let parser = Arc::new(Mutex::new(AnthropicSseParser::for_request(
         config.capabilities.profile,
         &config.model,
@@ -200,11 +173,11 @@ pub(crate) async fn stream_prepared(
     )));
     let frame_parser = Arc::clone(&parser);
     let eof_parser = Arc::clone(&parser);
-    Ok(stream_sse_events(
+    stream_sse_events(
         transport,
         move |frame| frame_parser.lock().unwrap().feed(frame),
         move || eof_parser.lock().unwrap().finish(),
-    ))
+    )
 }
 
 pub(super) fn supports_summarized_thinking(profile: ProviderProfile, model: &str) -> bool {
@@ -340,6 +313,10 @@ impl AnthropicSseParser {
                         ),
                         Some("redacted_thinking") => self.chunks.push(ProviderChunk::Reasoning),
                         Some("tool_use") => {
+                            let Some(input) = block.get("input").and_then(Value::as_object) else {
+                                self.invalidate_tool_stream();
+                                return Ok(self.take_chunks());
+                            };
                             self.tool_blocks.insert(index);
                             let id = block
                                 .get("id")
@@ -351,16 +328,9 @@ impl AnthropicSseParser {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
-                            self.chunks.push(ProviderChunk::ToolCallStart {
-                                index,
-                                id: id.clone(),
-                                name: name.clone(),
-                            });
-                            if let Some(input) = block
-                                .get("input")
-                                .and_then(Value::as_object)
-                                .filter(|input| !input.is_empty())
-                            {
+                            self.chunks
+                                .push(ProviderChunk::ToolCallStart { index, id, name });
+                            if !input.is_empty() {
                                 self.chunks.push(ProviderChunk::ToolCallArgDelta {
                                     index,
                                     fragment: serde_json::to_string(input).expect("input is JSON"),
@@ -377,13 +347,16 @@ impl AnthropicSseParser {
                         self.invalidate_tool_stream();
                         return Ok(self.take_chunks());
                     };
+                    let delta_type = delta.get("type").and_then(Value::as_str);
                     if !self.content_blocks.contains_key(&index)
                         || self.completed_blocks.contains(&index)
+                        || self.tool_blocks.contains(&index)
+                            != (delta_type == Some("input_json_delta"))
                     {
                         self.invalidate_tool_stream();
                         return Ok(self.take_chunks());
                     }
-                    match delta.get("type").and_then(Value::as_str) {
+                    match delta_type {
                         Some("text_delta") => {
                             let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
                             if self.append_native(index, "text", "text", text)? && !text.is_empty()
@@ -408,17 +381,17 @@ impl AnthropicSseParser {
                             }
                         }
                         Some("input_json_delta") => {
-                            let fragment = delta
-                                .get("partial_json")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if !self.tool_blocks.contains(&index)
-                                || self
-                                    .content_blocks
-                                    .get(&index)
-                                    .and_then(|block| block.get("input"))
-                                    .and_then(Value::as_object)
-                                    .is_some_and(|input| !input.is_empty())
+                            let Some(fragment) = delta.get("partial_json").and_then(Value::as_str)
+                            else {
+                                self.invalidate_tool_stream();
+                                return Ok(self.take_chunks());
+                            };
+                            if self
+                                .content_blocks
+                                .get(&index)
+                                .and_then(|block| block.get("input"))
+                                .and_then(Value::as_object)
+                                .is_none_or(|input| !input.is_empty())
                             {
                                 self.invalidate_tool_stream();
                             } else if !fragment.is_empty() {
@@ -436,6 +409,8 @@ impl AnthropicSseParser {
                         }
                         _ => {}
                     }
+                } else {
+                    self.invalidate_tool_stream();
                 }
             }
             "content_block_stop" => {
@@ -460,12 +435,13 @@ impl AnthropicSseParser {
                                 self.invalidate_tool_stream();
                             }
                         }
-                    } else if self
-                        .content_blocks
-                        .get(&index)
-                        .and_then(|block| block.get("input"))
-                        .and_then(Value::as_object)
-                        .is_some_and(|input| input.is_empty())
+                    } else if !self.invalid_tool_stream
+                        && self
+                            .content_blocks
+                            .get(&index)
+                            .and_then(|block| block.get("input"))
+                            .and_then(Value::as_object)
+                            .is_some_and(|input| input.is_empty())
                     {
                         self.chunks.push(ProviderChunk::ToolCallArgDelta {
                             index,
@@ -628,82 +604,6 @@ impl AnthropicSseParser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::{CanonicalMessage, ContextAssembly};
-    use crate::prompt::PromptCatalog;
-    use crate::provider::types::ProviderRequest;
-
-    fn minimal_request<'a>(
-        think_level: crate::config::ThinkLevel,
-        catalog: &'a PromptCatalog,
-    ) -> ProviderRequest<'a> {
-        ProviderRequest {
-            assembly: ContextAssembly {
-                system_prompt: "test".into(),
-                prelude_messages: vec![],
-                history: vec![],
-                tools: vec![],
-                prompt_asset_sources: vec![],
-                project_instruction_sources: vec![],
-                memory_sources: vec![],
-                runtime_context: None,
-                handoff_summary: None,
-            },
-            catalog,
-            current_input: crate::provider::types::CanonicalPromptInput {
-                parts: vec![CanonicalMessage::user_text("input")],
-            },
-            model: "test-model".into(),
-            max_output_tokens: Some(1024),
-            temperature: None,
-            stream: false,
-            think_level,
-            thinking: crate::config::ResolvedThinking {
-                low: None,
-                medium: None,
-                high: None,
-            },
-        }
-    }
-
-    #[test]
-    fn render_body_adaptive_thinking_high() {
-        let catalog = crate::prompt::builtin_prompt_catalog();
-        let body =
-            render_body(&minimal_request(crate::config::ThinkLevel::High, &catalog)).unwrap();
-        assert_eq!(body["thinking"]["type"], "adaptive");
-        assert_eq!(body["thinking"]["display"], "summarized");
-        assert_eq!(body["output_config"]["effort"], "max");
-        assert!(body.get("budget_tokens").is_none());
-    }
-
-    #[test]
-    fn render_body_adaptive_thinking_medium() {
-        let catalog = crate::prompt::builtin_prompt_catalog();
-        let body = render_body(&minimal_request(
-            crate::config::ThinkLevel::Medium,
-            &catalog,
-        ))
-        .unwrap();
-        assert_eq!(body["thinking"]["type"], "adaptive");
-        assert_eq!(body["output_config"]["effort"], "medium");
-    }
-
-    #[test]
-    fn render_body_adaptive_thinking_low() {
-        let catalog = crate::prompt::builtin_prompt_catalog();
-        let body = render_body(&minimal_request(crate::config::ThinkLevel::Low, &catalog)).unwrap();
-        assert_eq!(body["thinking"]["type"], "adaptive");
-        assert_eq!(body["output_config"]["effort"], "low");
-    }
-
-    #[test]
-    fn render_body_no_thinking_when_off() {
-        let catalog = crate::prompt::builtin_prompt_catalog();
-        let body = render_body(&minimal_request(crate::config::ThinkLevel::Off, &catalog)).unwrap();
-        assert!(body.get("thinking").is_none());
-        assert!(body.get("output_config").is_none());
-    }
-
     #[test]
     fn messages_initial_output_is_not_normalized_as_final_usage() {
         let mut parser = AnthropicSseParser::new(true, false);
@@ -818,6 +718,48 @@ mod tests {
             ProviderChunk::ToolCallArgDelta { index: 1, fragment },
             ProviderChunk::ToolCallStop { index: 1 }
         ] if fragment == "{}"));
+    }
+
+    #[test]
+    fn tool_arguments_reject_missing_input_and_malformed_json_deltas() {
+        for delta in [
+            None,
+            Some(json!({"partial_json":"{}"})),
+            Some(json!({"type":"input_json_delta"})),
+            Some(json!({"type":"input_json_delta","partial_json":null})),
+            Some(json!({"type":"input_json_delta","partial_json":[]})),
+        ] {
+            let mut parser = AnthropicSseParser::new(true, false);
+            let mut block = json!({"type":"tool_use","id":"call","name":"find_files"});
+            if delta.is_some() {
+                block["input"] = json!({});
+            }
+            let start = json!({"type":"content_block_start","index":0,"content_block":block});
+            parser.feed(&format!("data: {start}")).unwrap();
+            if let Some(delta) = delta {
+                let event = json!({"type":"content_block_delta","index":0,"delta":delta});
+                parser.feed(&format!("data: {event}")).unwrap();
+            }
+            let stop = parser
+                .feed(r#"data: {"type":"content_block_stop","index":0}"#)
+                .unwrap();
+            assert!(
+                !stop
+                    .iter()
+                    .any(|chunk| matches!(chunk, ProviderChunk::ToolCallArgDelta { .. }))
+            );
+            let terminal = parser
+                .feed(r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#)
+                .unwrap();
+            assert!(matches!(
+                terminal.as_slice(),
+                [ProviderChunk::StopReason {
+                    reason: ModelStopReason::InvalidResponse
+                }]
+            ));
+            let ended = parser.feed(r#"data: {"type":"message_stop"}"#).unwrap();
+            assert!(matches!(ended.as_slice(), [ProviderChunk::StreamEnd]));
+        }
     }
 
     #[test]

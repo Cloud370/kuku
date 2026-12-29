@@ -10,7 +10,7 @@ use kuku::config::{ProviderFormat, ProviderProfile, ThinkLevel};
 use kuku::event::{EventPayload, EventStore};
 use kuku::{
     AdapterFuture, AgentConfig, AgentStatus, Error, Input, ModelAdapter, ModelRequest, ModelStream,
-    Observation, ProviderFailureKind, Session, SessionOptions,
+    Observation, ProviderFailureKind, Session, SessionObserver, SessionOptions,
 };
 
 type AttemptRecord = (String, Vec<u8>);
@@ -96,8 +96,7 @@ async fn settle(session: &Session) -> kuku::AgentSnapshot {
     .expect("provider fixture did not settle")
 }
 
-async fn wait_for_retry_phase(session: &Session, phase: &str) -> Value {
-    let mut observer = session.observe(0);
+async fn wait_for_retry_phase(observer: &mut SessionObserver, phase: &str) -> Value {
     tokio::time::timeout(common::SESSION_EVENT_TIMEOUT, async {
         loop {
             let update = observer
@@ -136,34 +135,6 @@ fn retry_events(session: &Session) -> Vec<Value> {
         .collect()
 }
 
-async fn wait_for_retry_phase_count(session: &Session, phase: &str, count: usize) -> Vec<Value> {
-    for _ in 0..100 {
-        let events = retry_events(session);
-        if events
-            .iter()
-            .filter(|event| event["phase"] == phase)
-            .count()
-            >= count
-        {
-            return events;
-        }
-        tokio::time::advance(Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-    }
-    panic!("expected retry phase was not persisted");
-}
-
-async fn wait_for_model_attempts(attempts: &RecordedAttempts, count: usize) {
-    for _ in 0..100 {
-        if attempts.lock().unwrap().len() >= count {
-            return;
-        }
-        tokio::time::advance(Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-    }
-    panic!("expected provider attempt was not dispatched");
-}
-
 #[tokio::test(start_paused = true)]
 async fn actual_provider_retries_stop_after_six_total_attempts() {
     let workspace = tempfile::tempdir().unwrap();
@@ -177,26 +148,20 @@ async fn actual_provider_retries_stop_after_six_total_attempts() {
         .send(Input::new("six-attempts", "main", "keep request unchanged"))
         .unwrap();
 
-    for failed_attempt in 1..=6 {
-        wait_for_model_attempts(&attempts, failed_attempt).await;
-        if failed_attempt < 6 {
-            let events = wait_for_retry_phase_count(&session, "waiting", failed_attempt).await;
-            let waiting = events
-                .iter()
-                .filter(|event| event["phase"] == "waiting")
-                .nth(failed_attempt - 1)
-                .unwrap();
-            assert_eq!(failed_attempt + 1, waiting["attempt"]);
-            assert_eq!(failed_attempt, waiting["failed_attempt"]);
-            let delay_ms = waiting["delay_ms"].as_u64().unwrap();
-            let base_ms = [2_000, 4_000, 8_000, 16_000, 32_000][failed_attempt - 1];
-            assert!((base_ms..=base_ms * 5 / 4).contains(&delay_ms));
-            tokio::time::advance(Duration::from_millis(delay_ms + 1)).await;
-            tokio::task::yield_now().await;
-        }
+    // Preparing the first request includes real workspace I/O on a blocking
+    // thread. Advance virtual time only after the retry delay is committed.
+    let mut observer = session.observe(0);
+    for (index, base_ms) in [2_000, 4_000, 8_000, 16_000, 32_000]
+        .into_iter()
+        .enumerate()
+    {
+        let waiting = wait_for_retry_phase(&mut observer, "waiting").await;
+        assert_eq!(index + 1, attempts.lock().unwrap().len());
+        let delay_ms = waiting["delay_ms"].as_u64().unwrap();
+        assert!((base_ms..=base_ms * 5 / 4).contains(&delay_ms));
+        tokio::time::advance(Duration::from_millis(delay_ms + 1)).await;
     }
-
-    wait_for_retry_phase_count(&session, "stopped", 1).await;
+    wait_for_retry_phase(&mut observer, "stopped").await;
     let final_snapshot = settle(&session).await;
     assert_eq!(AgentStatus::Interrupted, final_snapshot.status);
     {
@@ -236,6 +201,63 @@ async fn actual_provider_retries_stop_after_six_total_attempts() {
 }
 
 #[tokio::test]
+async fn disabled_effort_overrides_high_thinking_in_request_and_input_budget() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let request = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/retry-stream/v1/messages")
+                .body_contains(r#""thinking":{"type":"disabled"}"#);
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(common::anthropic_sse_response(json!({
+                    "id":"disabled","type":"message","role":"assistant",
+                    "content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn"
+                })));
+        })
+        .await;
+    let mut options = anthropic_options(&server, workspace.path(), data.path());
+    let model = options
+        .config
+        .models
+        .get_mut(&options.config.default_model)
+        .unwrap();
+    model.think = ThinkLevel::High;
+    model.context_window = Some(16_000);
+    model.max_output_tokens = Some(1_024);
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                reasoning_effort: Some("none".into()),
+                tools: Some(Vec::new()),
+                no_agents: true,
+                no_skills: true,
+                ..AgentConfig::default()
+            },
+        )
+        .unwrap();
+    session.send(Input::new("test", "main", "hello")).unwrap();
+    let snapshot = settle(&session).await;
+    assert_eq!(
+        AgentStatus::Idle,
+        snapshot.status,
+        "{:?}",
+        snapshot.last_error
+    );
+    assert_eq!(
+        Some(12_928),
+        snapshot.usage.latest_request.unwrap().input_limit_tokens
+    );
+    request.assert_hits_async(1).await;
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn anthropic_first_overload_error_retries_before_any_stream_effect() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
@@ -258,7 +280,7 @@ async fn anthropic_first_overload_error_retries_before_any_stream_effect() {
         .send(Input::new("retry", "main", "retry on initial overload"))
         .unwrap();
 
-    let waiting = wait_for_retry_phase(&session, "waiting").await;
+    let waiting = wait_for_retry_phase(&mut session.observe(0), "waiting").await;
     assert_eq!("provider_unavailable", waiting["failed_kind"]);
     assert_eq!(1, waiting["failed_attempt"]);
     assert_eq!(2, waiting["attempt"]);
@@ -333,7 +355,7 @@ async fn response_failed_with_usage_is_preflighted_as_rate_limit() {
     session
         .send(Input::new("retry", "main", "retry response failure"))
         .unwrap();
-    let waiting = wait_for_retry_phase(&session, "waiting").await;
+    let waiting = wait_for_retry_phase(&mut session.observe(0), "waiting").await;
     assert_eq!("rate_limited", waiting["failed_kind"]);
     assert_eq!(Value::Null, waiting["status"]);
     first.assert_hits_async(1).await;
@@ -359,8 +381,25 @@ async fn response_failed_with_usage_is_preflighted_as_rate_limit() {
         snapshot.last_error
     );
     assert_eq!(Some("response retried"), snapshot.last_output.as_deref());
+    let usage = snapshot.usage;
+    assert_eq!(2, usage.model_requests);
+    assert_eq!(0, usage.unreported_requests);
+    assert_eq!(Some(24), usage.input_tokens);
+    assert_eq!(Some(2), usage.output_tokens);
+    assert_eq!(
+        Some(12),
+        usage.latest_request.as_ref().unwrap().input_tokens
+    );
+    assert_eq!(1, usage.ttft_requests);
+    assert_eq!(2, usage.measured_output_tokens);
+    assert_eq!(0, usage.costs.reported_requests);
     retry.assert_hits_async(1).await;
+    let path = session.events_path().to_owned();
     session.close().await.unwrap();
+    assert_eq!(
+        usage,
+        Session::read_view(&path, "main").unwrap().snapshot.usage
+    );
 }
 
 #[tokio::test]
@@ -386,7 +425,7 @@ async fn chat_code_only_quota_error_is_not_retried() {
     session
         .send(Input::new("quota", "main", "do not retry quota"))
         .unwrap();
-    let stopped = wait_for_retry_phase(&session, "stopped").await;
+    let stopped = wait_for_retry_phase(&mut session.observe(0), "stopped").await;
     assert_eq!("quota_exhausted", stopped["failed_kind"]);
     assert_eq!("non_retryable", stopped["stop_reason"]);
     assert_eq!(false, stopped["will_retry"]);
@@ -424,13 +463,17 @@ async fn partial_stream_error_stops_with_stream_started_and_no_redispatch() {
             "do not repeat partial output",
         ))
         .unwrap();
-    let stopped = wait_for_retry_phase(&session, "stopped").await;
+    let stopped = wait_for_retry_phase(&mut session.observe(0), "stopped").await;
     assert_eq!("provider_unavailable", stopped["failed_kind"]);
     assert_eq!("stream_started", stopped["stop_reason"]);
     assert_eq!(1, stopped["attempt"]);
     assert_eq!(false, stopped["will_retry"]);
     let snapshot = settle(&session).await;
     assert_eq!(AgentStatus::Interrupted, snapshot.status);
+    assert_eq!(Some(1), snapshot.usage.input_tokens);
+    assert_eq!(None, snapshot.usage.output_tokens);
+    assert_eq!(1, snapshot.usage.unreported_requests);
+    assert_eq!(0, snapshot.usage.ttft_requests);
     partial.assert_hits_async(1).await;
     let events = EventStore::replay(session.events_path()).unwrap();
     assert!(!events.iter().any(|event| matches!(
@@ -457,11 +500,11 @@ async fn cancellation_during_retry_wait_does_not_start_or_count_an_attempt() {
     session
         .send(Input::new("cancel", "main", "cancel retry wait"))
         .unwrap();
-    let waiting = wait_for_retry_phase(&session, "waiting").await;
+    let waiting = wait_for_retry_phase(&mut session.observe(0), "waiting").await;
     assert_eq!(30_000, waiting["delay_ms"]);
     let execution = session.agent("main").unwrap().execution_id.unwrap();
     session
-        .cancel_execution("cancel-retry", "main", execution)
+        .cancel_execution("cancel-retry", "main", execution, kuku::StopRequester::User)
         .await
         .unwrap();
     first.assert_hits_async(1).await;
@@ -474,5 +517,63 @@ async fn cancellation_during_retry_wait_does_not_start_or_count_an_attempt() {
             .map(|event| event["phase"].as_str().unwrap())
             .collect::<Vec<_>>()
     );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn retry_without_credentials_preserves_the_remaining_dispatch_budget() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let key = data.path().join("fixture-key");
+    common::write_fixture_key(&key);
+    let mut options = anthropic_options(&server, workspace.path(), data.path());
+    options
+        .config
+        .providers
+        .get_mut("anthropic")
+        .unwrap()
+        .api_key = kuku::config::ApiKey::File(key.clone());
+    options.limits.max_requests_per_open = Some(2);
+    let first = server
+        .mock_async(|when, then| {
+            when.method(POST).path("/retry-stream/v1/messages");
+            then.status(429).body("too many requests");
+        })
+        .await;
+    let session = open_session(options).await;
+    session
+        .send(Input::new("retry", "main", "keep this input"))
+        .unwrap();
+    wait_for_retry_phase(&mut session.observe(0), "waiting").await;
+    std::fs::remove_file(&key).unwrap();
+    let stopped = settle(&session).await;
+    assert_eq!(AgentStatus::Interrupted, stopped.status);
+    assert!(stopped.last_error.unwrap().contains("credentials"));
+    assert_eq!(1, stopped.usage.model_requests);
+    let phases: Vec<_> = retry_events(&session)
+        .into_iter()
+        .map(|v| v["phase"].clone())
+        .collect();
+    assert_eq!(phases, ["waiting", "stopped"]);
+    first.assert_hits_async(1).await;
+    first.delete_async().await;
+    let next = server
+        .mock_async(|when, then| {
+            when.method(POST).path("/retry-stream/v1/messages");
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(common::anthropic_sse_response(json!({
+                    "id":"success","type":"message","role":"assistant",
+                    "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"
+                })));
+        })
+        .await;
+    common::write_fixture_key(&key);
+    session.advance("main").unwrap();
+    let done = settle(&session).await;
+    assert_eq!(AgentStatus::Idle, done.status, "{:?}", done.last_error);
+    assert_eq!(2, done.usage.model_requests);
+    next.assert_hits_async(1).await;
     session.close().await.unwrap();
 }

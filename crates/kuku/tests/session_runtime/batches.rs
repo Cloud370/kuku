@@ -7,6 +7,9 @@ use kuku::{
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
+#[path = "batch_recovery.rs"]
+mod recovery;
+
 #[tokio::test]
 async fn workspace_reads_overlap_and_wait_for_earlier_mutations_in_the_batch() {
     let server = MockServer::start_async().await;
@@ -82,6 +85,31 @@ async fn workspace_reads_overlap_and_wait_for_earlier_mutations_in_the_batch() {
     assert_eq!(result.status, AgentStatus::Idle, "{:?}", result.last_error);
     assert_eq!(result.last_output.as_deref(), Some("results received"));
     let events = session.events(0, 256).unwrap();
+    let submitted = events
+        .iter()
+        .find(|event| event.payload.kind_name() == "runtime.tool_batch_submitted")
+        .unwrap();
+    let EventPayload::Unknown(receipt) = &submitted.payload else {
+        unreachable!()
+    };
+    assert_eq!(receipt["agent"], "main");
+    assert_eq!(receipt["turn"], result.turn.unwrap());
+    assert_eq!(
+        receipt["tool_call_ids"],
+        json!(["before", "other", "edit", "after", "missing"])
+    );
+    let mut proposals = 0;
+    for event in &events {
+        if let EventPayload::ToolCall { request_id, .. } = &event.payload {
+            assert!(event.id < submitted.id);
+            assert_eq!(receipt["request_id"], *request_id);
+            proposals += 1;
+        }
+        if event.payload.kind_name() == "runtime.tool_prepared" {
+            assert!(submitted.id < event.id);
+        }
+    }
+    assert_eq!(proposals, 5);
     let dispatched = |call: &str| {
         events
             .iter()
@@ -178,6 +206,7 @@ enum ArgumentReply {
     NonObject,
     Read,
     Write,
+    Pair,
     Done,
 }
 
@@ -209,6 +238,12 @@ impl ModelAdapter for ToolArgumentModel {
                         _ => r#"{"path":broken-argument"#,
                     };
                     add_tool(&mut events, 1, "rejected-read", "read_file", args);
+                    events.push(ModelEvent::StreamUsage {
+                        input_tokens: Some(101),
+                        output_tokens: Some(7),
+                        cache_read_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                    });
                     ModelStopReason::ToolUse
                 }
                 ArgumentReply::Read => {
@@ -228,6 +263,17 @@ impl ModelAdapter for ToolArgumentModel {
                         "valid-write",
                         "write_file",
                         r#"{"path":"answer.txt","content":"verified answer"}"#,
+                    );
+                    ModelStopReason::ToolUse
+                }
+                ArgumentReply::Pair => {
+                    add_tool(&mut events, 0, "first", "record_call", r#"{"key":"first"}"#);
+                    add_tool(
+                        &mut events,
+                        1,
+                        "second",
+                        "record_call",
+                        r#"{"key":"second"}"#,
                     );
                     ModelStopReason::ToolUse
                 }
@@ -314,6 +360,220 @@ async fn workspace_creation_batch_writes_nested_files_in_one_model_turn() {
     }
     first.assert_hits_async(1).await;
     last.assert_hits_async(1).await;
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn argument_regeneration_defers_steering_and_route_changes_to_the_next_harness_step() {
+    use kuku::{Action, BatchDecision, Harness, ProposedCall, Turn};
+    use sha2::{Digest, Sha256};
+    use tokio::sync::Notify;
+
+    #[derive(Debug)]
+    struct Probe {
+        model: ToolArgumentModel,
+        calls: Mutex<Vec<String>>,
+        started: Notify,
+        release: Notify,
+    }
+
+    impl Harness for Probe {
+        fn next(&self, turn: &Turn<'_>) -> kuku::Result<Action> {
+            let action = kuku::DefaultHarness.next(turn)?;
+            self.calls
+                .lock()
+                .unwrap()
+                .push(if turn.candidate.is_some() {
+                    "deliver".into()
+                } else {
+                    "model".into()
+                });
+            Ok(action)
+        }
+
+        fn review(
+            &self,
+            turn: &Turn<'_>,
+            calls: &[ProposedCall<'_>],
+        ) -> kuku::Result<BatchDecision> {
+            assert_eq!(turn.inputs()?.len(), 1);
+            self.calls
+                .lock()
+                .unwrap()
+                .extend(calls.iter().map(|call| call.id.to_owned()));
+            Ok(BatchDecision::Submit)
+        }
+    }
+
+    impl ModelAdapter for Probe {
+        fn stream(&self, request: ModelRequest) -> AdapterFuture<'_, ModelStream> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push(request.request_id.clone());
+                if request.request_id == "req_1" {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                self.model.stream(request).await
+            })
+        }
+    }
+
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("evidence.txt"), "valid tool evidence").unwrap();
+    let probe = Arc::new(Probe {
+        model: ToolArgumentModel {
+            requests: Mutex::new(Vec::new()),
+            replies: &[
+                ArgumentReply::Invalid,
+                ArgumentReply::Read,
+                ArgumentReply::Done,
+            ],
+        },
+        calls: Mutex::new(Vec::new()),
+        started: Notify::new(),
+        release: Notify::new(),
+    });
+    let mut settings =
+        options(&server, workspace.path(), data.path()).with_harness("main", probe.clone());
+    let route = kuku::config::ModelRef::new("openai", "next-route");
+    let model = settings.config.models[settings.config.default_model()].clone();
+    settings.config.models.insert(route.clone(), model);
+    settings.model_adapter = Some(probe.clone());
+    settings.limits.max_requests_per_open = Some(3);
+    let session = Session::open(settings).await.unwrap();
+    let agent = AgentConfig {
+        no_agents: true,
+        ..Default::default()
+    };
+    session
+        .create_agent("create", "main", agent.clone())
+        .unwrap();
+    session
+        .send(Input::new("task", "main", "Read the evidence file."))
+        .unwrap();
+    tokio::time::timeout(
+        crate::common::SESSION_EVENT_TIMEOUT,
+        probe.started.notified(),
+    )
+    .await
+    .unwrap();
+    session
+        .send(Input::new("steer", "main", "Include the second item."))
+        .unwrap();
+    session
+        .configure_agent(
+            "update",
+            "main",
+            AgentConfig {
+                connection: Some(route.connection),
+                model: Some(route.model),
+                ..agent
+            },
+        )
+        .unwrap();
+    probe.release.notify_one();
+    let snapshot = settled(&session, "main").await;
+    assert_eq!(
+        snapshot.status,
+        AgentStatus::Idle,
+        "{:?}",
+        snapshot.last_error
+    );
+    assert_eq!(snapshot.usage.model_requests, 3);
+    assert_eq!(snapshot.usage.input_tokens, Some(101));
+    assert_eq!(snapshot.usage.output_tokens, Some(7));
+    assert_eq!(
+        *probe.calls.lock().unwrap(),
+        [
+            "model",
+            "req_1",
+            "req_2",
+            "valid-read",
+            "model",
+            "req_3",
+            "deliver"
+        ]
+    );
+    assert!(!workspace.path().join("NODISPATCH").exists());
+    let events = session.events(0, 128).unwrap();
+    let records = |kind: &str| {
+        events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::Unknown(value) if value["kind"] == kind => Some(value),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let prepared = records("runtime.step_prepared");
+    let dispatched = records("runtime.model_dispatched");
+    let measured = records("runtime.model_usage");
+    let retries = records("runtime.model_retry");
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["request_id"], "req_1");
+    for rows in [&prepared, &dispatched, &measured] {
+        let ids = rows
+            .iter()
+            .map(|row| row["request_id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["req_1", "req_2", "req_3"]);
+    }
+    assert_eq!(measured[0]["usage"]["input_tokens"], 101);
+    assert_eq!(measured[0]["usage"]["output_tokens"], 7);
+    let first = prepared[0];
+    let retry = prepared[1];
+    for key in [
+        "body_hash",
+        "request_bytes",
+        "prefix_hash",
+        "segment",
+        "source_head",
+        "context_head",
+        "current_input",
+        "correlation_id",
+    ] {
+        assert_eq!(first[key], retry[key], "{key}");
+    }
+    assert_eq!(first["context_head"], retry["prefix_context_head"]);
+    assert_eq!(retry["context_events_read"], 0);
+    assert_eq!(retry["context_prepare_us"], 0);
+    assert_eq!(retry["request_prepare_us"], 0);
+    let prefix = records("runtime.context_admitted")
+        .into_iter()
+        .filter(|record| record["segment"] == first["segment"])
+        .map(|record| {
+            serde_json::from_value::<kuku::context::CanonicalMessage>(record["message"].clone())
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(first["context_head"], prefix.len());
+    assert_eq!(
+        retry["history_prefix_hash"],
+        format!("{:x}", Sha256::digest(serde_json::to_vec(&prefix).unwrap()))
+    );
+    {
+        let requests = probe.model.requests.lock().unwrap();
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(requests[1]["model"], "runtime-test");
+        assert_eq!(requests[2]["model"], "next-route");
+        assert_eq!(
+            super::user_message_count(&requests[1], "Include the second item."),
+            0
+        );
+        assert_eq!(
+            super::user_message_count(&requests[2], "Include the second item."),
+            1
+        );
+        assert_eq!(
+            retry["body_hash"],
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&requests[1]).unwrap())
+            )
+        );
+    }
     session.close().await.unwrap();
 }
 
@@ -422,7 +682,9 @@ async fn malformed_tool_arguments_regenerate_per_step_with_the_same_admitted_con
         let actual_dispatches = events
             .iter()
             .filter_map(|event| match &event.payload {
-                EventPayload::ToolCall { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched" => {
+                    value["tool_call_id"].as_str()
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();

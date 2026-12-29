@@ -21,7 +21,12 @@ fn write_session_events(home: &std::path::Path, workspace: &std::path::Path, ses
             turn: 1,
             text: "main message".into(),
             source: kuku::InputSource::User,
-            delivery: None,
+            delivery: kuku::event::types::MessageDelivery {
+                command_id: "input".into(),
+                channel: None,
+                steering: false,
+                values: Vec::new(),
+            },
             images: Vec::new(),
         })
         .unwrap();
@@ -32,7 +37,12 @@ fn write_session_events(home: &std::path::Path, workspace: &std::path::Path, ses
             turn: 1,
             text: "review message".into(),
             source: kuku::InputSource::User,
-            delivery: None,
+            delivery: kuku::event::types::MessageDelivery {
+                command_id: "input".into(),
+                channel: None,
+                steering: false,
+                values: Vec::new(),
+            },
             images: Vec::new(),
         })
         .unwrap();
@@ -46,14 +56,14 @@ fn write_session_events(home: &std::path::Path, workspace: &std::path::Path, ses
             thinking: None,
             input_tokens_total: None,
             output_tokens_total: None,
-            stop_reason: None,
+            stop_reason: kuku::event::ModelStopReason::EndTurn,
         })
         .unwrap();
     store
         .append(EventPayload::ToolCall {
             ts: "2026-06-09T00:00:04.600Z".into(),
             turn: 1,
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             tool_call_id: "tool_main".into(),
             request_id: "req_main".into(),
             index: 0,
@@ -65,25 +75,21 @@ fn write_session_events(home: &std::path::Path, workspace: &std::path::Path, ses
         .append(EventPayload::ToolResult {
             ts: "2026-06-09T00:00:04.700Z".into(),
             turn: 1,
-            conversation: Some("main".into()),
+            conversation: "main".into(),
             tool_call_id: "tool_main".into(),
             status: "ok".into(),
             summary: "read README.md".into(),
             model_content: "contents".into(),
             truncated: false,
-            files_read: vec!["README.md".into()],
-            files_changed: Vec::new(),
-            commands_run: Vec::new(),
-            memory_changed: None,
             structured: None,
         })
         .unwrap();
     store
-        .append(EventPayload::TurnCompleted {
-            ts: "2026-06-09T00:00:05Z".into(),
-            conversation: "review".into(),
-            turn: 1,
-        })
+        .append(EventPayload::Unknown(serde_json::json!({
+            "ts":"2026-06-09T00:00:05Z", "kind":"runtime.operation",
+            "record":{"operation":"turn_settled","address":"review","turn":1,
+                "status":"idle","output":"review reply","usage":kuku::UsageTotals::default()}
+        })))
         .unwrap();
 }
 
@@ -121,6 +127,12 @@ async fn raw_event_pages_filter_agent_but_advance_the_full_ledger_cursor() {
     assert_eq!(3, review_entries.len());
     assert_eq!("session.created", review_entries[0]["payload"]["kind"]);
     assert_eq!("review message", review_entries[1]["payload"]["text"]);
+    assert_eq!("runtime.operation", review_entries[2]["payload"]["kind"]);
+    assert_eq!(
+        "turn_settled",
+        review_entries[2]["payload"]["record"]["operation"]
+    );
+    assert_eq!("review", review_entries[2]["payload"]["record"]["address"]);
 
     let main: serde_json::Value = server
         .session_request(id, "events", &[("agent", "main")])
@@ -140,7 +152,8 @@ async fn raw_event_pages_filter_agent_but_advance_the_full_ledger_cursor() {
     assert!(
         main_entries
             .iter()
-            .all(|entry| entry["payload"]["conversation"] != "review")
+            .all(|entry| entry["payload"]["conversation"] != "review"
+                && entry["payload"]["record"]["address"] != "review")
     );
 
     let page: serde_json::Value = server
@@ -212,7 +225,12 @@ async fn history_pages_are_bounded_by_the_requested_snapshot_cursor() {
             turn: 2,
             text: "message after the saved cursor".into(),
             source: kuku::InputSource::User,
-            delivery: None,
+            delivery: kuku::event::types::MessageDelivery {
+                command_id: "input".into(),
+                channel: None,
+                steering: false,
+                values: Vec::new(),
+            },
             images: Vec::new(),
         })
         .unwrap();
@@ -270,6 +288,46 @@ async fn history_pages_are_bounded_by_the_requested_snapshot_cursor() {
 }
 
 #[tokio::test]
+async fn picker_search_ranks_skill_names_before_truncating_description_hits() {
+    let mock = mock_provider::start_mock_provider().await;
+    let mut config = mock_provider::make_test_config(mock.port());
+    config.discovery.auto_discover = false;
+    config.plugin.enabled = false;
+    let server = TestServer::start(config).await;
+    let workspace = server.workspace.path();
+    let add_skill = |name: &str, description: &str| {
+        let dir = workspace.join(".kuku/skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n\nTest skill.\n"),
+        )
+        .unwrap();
+    };
+    for i in 0..40 {
+        add_skill(&format!("a-{i:02}"), "qt");
+    }
+    add_skill("qt", "Exact");
+    add_skill("qt-tools", "Prefix");
+    add_skill("quiet", "Abbreviation");
+    let response: serde_json::Value = server
+        .request(wreq::Method::GET, "/workspaces/skills")
+        .query(&[("workspace", workspace.to_str().unwrap()), ("query", "QT")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let skills = response["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 40);
+    assert_eq!(skills[0]["name"], "qt");
+    assert_eq!(skills[1]["name"], "qt-tools");
+    assert_eq!(skills[2]["name"], "quiet");
+    assert_eq!(skills[3]["name"], "a-00");
+}
+
+#[tokio::test]
 async fn file_completion_exposes_only_visible_workspace_relative_paths() {
     let mock = mock_provider::start_mock_provider().await;
     let server = TestServer::start(mock_provider::make_test_config(mock.port())).await;
@@ -291,6 +349,21 @@ async fn file_completion_exposes_only_visible_workspace_relative_paths() {
     assert_eq!(
         serde_json::json!(["src/", "src/visible.rs"]),
         response["paths"]
+    );
+    let abbreviated: serde_json::Value = server
+        .request(wreq::Method::GET, "/workspaces/files")
+        .query(&[("workspace", workspace.to_str().unwrap()), ("query", "svr")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(serde_json::json!(["src/visible.rs"]), abbreviated["paths"]);
+    std::fs::write(workspace.join("svr"), b"").unwrap();
+    assert_eq!(
+        kuku::util::path::visible_workspace_paths(workspace, "svr", 1).unwrap(),
+        ["svr"]
     );
     let response = server
         .request(wreq::Method::GET, "/workspaces/files")
@@ -344,7 +417,12 @@ fn append_group_user(store: &mut EventStore, agent: &str, turn: u64, text: &str)
             turn,
             text: text.into(),
             source: kuku::InputSource::User,
-            delivery: None,
+            delivery: kuku::event::types::MessageDelivery {
+                command_id: "input".into(),
+                channel: None,
+                steering: false,
+                values: Vec::new(),
+            },
             images: Vec::new(),
         })
         .unwrap();
@@ -363,7 +441,7 @@ fn append_group_response(store: &mut EventStore, agent: &str, turn: u64, text: &
             thinking: None,
             input_tokens_total: None,
             output_tokens_total: None,
-            stop_reason: None,
+            stop_reason: kuku::event::ModelStopReason::EndTurn,
         })
         .unwrap();
     id
@@ -419,7 +497,12 @@ async fn history_preserves_sources_across_reopen_and_only_human_messages_are_dra
                 turn: 1,
                 text: "[from: admin] identical".into(),
                 source: source.clone(),
-                delivery: None,
+                delivery: kuku::event::types::MessageDelivery {
+                    command_id: "input".into(),
+                    channel: None,
+                    steering: false,
+                    values: Vec::new(),
+                },
                 images: vec![],
             })
             .unwrap();

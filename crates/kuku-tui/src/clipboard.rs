@@ -1,6 +1,7 @@
+use crate::i18n::ui;
 use std::fs::File;
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
@@ -33,6 +34,7 @@ pub(crate) struct ClipboardImage {
     pub(crate) pixels: DynamicImage,
     pub(crate) encoded: Option<Vec<u8>>,
     pub(crate) transparent: bool,
+    pub(crate) source_dir: Option<String>,
 }
 
 impl std::fmt::Debug for ClipboardImage {
@@ -50,7 +52,7 @@ impl ClipboardImage {
     pub(crate) fn encode(&self, original: bool) -> Result<String, String> {
         if original && let Some(bytes) = &self.encoded {
             if bytes.len() > MAX_MODEL_IMAGE_BYTES {
-                return Err("Original image exceeds 1 MiB".into());
+                return Err(ui().service_large().into());
             }
             return Ok(base64::engine::general_purpose::STANDARD.encode(bytes));
         }
@@ -74,7 +76,7 @@ impl ClipboardImage {
                 return Ok(base64::engine::general_purpose::STANDARD.encode(bytes));
             }
             if original || (pixels.width() == 1 && pixels.height() == 1) {
-                return Err("Original image exceeds 1 MiB".into());
+                return Err(ui().service_large().into());
             }
             let width = (pixels.width() * 3 / 4).max(1);
             let height = (pixels.height() * 3 / 4).max(1);
@@ -124,7 +126,7 @@ fn image_from_text(workspace: &Path, text: String) -> Result<Pasted, String> {
     };
     let path = resolve_image_path(workspace, path);
     if path.is_file() {
-        read_file(&path).map(Pasted::Image)
+        read_file(workspace, &path).map(Pasted::Image)
     } else {
         Ok(Pasted::Text(text))
     }
@@ -208,22 +210,23 @@ fn read_native_clipboard(workspace: &Path, image_only: bool) -> Result<Pasted, S
             .map(|path| resolve_image_path(workspace, path))
             .find(|path| path.is_file())
     {
-        return read_file(&path).map(Pasted::Image);
+        return read_file(workspace, &path).map(Pasted::Image);
     }
     match clipboard.get_image() {
         Ok(bitmap) => {
             if bitmap.width.saturating_mul(bitmap.height) > MAX_SOURCE_PIXELS {
-                return Err("Clipboard image exceeds the pixel limit".into());
+                return Err(ui().service_pixels().into());
             }
             let width = u32::try_from(bitmap.width).map_err(|error| error.to_string())?;
             let height = u32::try_from(bitmap.height).map_err(|error| error.to_string())?;
             let rgba = RgbaImage::from_raw(width, height, bitmap.bytes.into_owned())
-                .ok_or_else(|| "Clipboard image has invalid dimensions".to_owned())?;
+                .ok_or_else(|| ui().service_dimensions().to_owned())?;
             let transparent = rgba.pixels().any(|pixel| pixel.0[3] != 255);
             Ok(Pasted::Image(ClipboardImage {
                 pixels: DynamicImage::ImageRgba8(rgba),
                 encoded: None,
                 transparent,
+                source_dir: None,
             }))
         }
         Err(arboard::Error::ContentNotAvailable) if image_only => Ok(Pasted::Text(String::new())),
@@ -235,10 +238,18 @@ fn read_native_clipboard(workspace: &Path, image_only: bool) -> Result<Pasted, S
     }
 }
 
-fn read_file(path: &Path) -> Result<ClipboardImage, String> {
+// The service supplies a canonical workspace. Resolve the entire file, including
+// a possible final symlink, and open that same target on the clipboard worker.
+fn read_file(workspace: &Path, path: &Path) -> Result<ClipboardImage, String> {
+    let resolved = if path.components().any(|part| part == Component::ParentDir) {
+        None
+    } else {
+        path.canonicalize().ok()
+    };
+    let path = resolved.as_deref().unwrap_or(path);
     let metadata = path.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
-        return Err("Clipboard file must be a regular image file up to 32 MiB".into());
+        return Err(ui().service_file().into());
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     File::open(path)
@@ -247,9 +258,34 @@ fn read_file(path: &Path) -> Result<ClipboardImage, String> {
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_SOURCE_BYTES {
-        return Err("Clipboard image file exceeds 32 MiB".into());
+        return Err(ui().service_limit().into());
     }
-    decode_image(bytes)
+    let mut image = decode_image(bytes)?;
+    image.source_dir = resolved
+        .as_deref()
+        .and_then(|file| source_directory(file.parent()?.strip_prefix(workspace).ok()?));
+    Ok(image)
+}
+
+fn source_directory(relative: &Path) -> Option<String> {
+    let mut directory = String::new();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        let name = name.to_str()?;
+        if name.contains(['\\', ':']) || name.chars().any(char::is_control) {
+            return None;
+        }
+        if !directory.is_empty() {
+            directory.push('/');
+        }
+        if directory.len() + name.len() > 4096 {
+            return None;
+        }
+        directory.push_str(name);
+    }
+    (!directory.is_empty()).then_some(directory)
 }
 
 pub(crate) fn decode_image(bytes: Vec<u8>) -> Result<ClipboardImage, String> {
@@ -257,12 +293,12 @@ pub(crate) fn decode_image(bytes: Vec<u8>) -> Result<ClipboardImage, String> {
         .with_guessed_format()
         .map_err(|error| error.to_string())?;
     if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)) {
-        return Err("Clipboard file must be PNG or JPEG".into());
+        return Err(ui().service_type().into());
     }
     let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
     let (width, height) = decoder.dimensions();
     if (width as usize).saturating_mul(height as usize) > MAX_SOURCE_PIXELS {
-        return Err("Clipboard image exceeds the pixel limit".into());
+        return Err(ui().service_pixels().into());
     }
     let orientation = decoder.orientation().map_err(|error| error.to_string())?;
     let mut pixels = DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
@@ -273,12 +309,15 @@ pub(crate) fn decode_image(bytes: Vec<u8>) -> Result<ClipboardImage, String> {
         pixels,
         encoded: Some(bytes),
         transparent,
+        source_dir: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PasteSource, Pasted, image_path_candidate};
+    use std::path::Path;
+
+    use super::{PasteSource, Pasted, image_path_candidate, read_file, source_directory};
 
     #[test]
     fn a_readable_pasted_path_retains_the_original_file() {
@@ -296,6 +335,8 @@ mod tests {
         };
         assert_eq!(image.encoded.as_deref(), Some(original.as_slice()));
         assert!(image.transparent);
+        assert_eq!(image.source_dir, None);
+        assert_eq!(super::decode_image(original).unwrap().source_dir, None);
 
         let prompt = "missing.png";
         let pasted = PasteSource::ImagePath(prompt.into())
@@ -303,5 +344,55 @@ mod tests {
             .unwrap();
         assert!(matches!(pasted, Pasted::Text(text) if text == prompt));
         assert!(image_path_candidate("two lines\nmissing.png").is_none());
+    }
+
+    #[test]
+    fn source_directories_are_unambiguous_relative_utf8_and_bounded_in_bytes() {
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "x/../y",
+            "/absolute",
+            "x:y",
+            "x\ny",
+            "x\u{85}y",
+        ] {
+            assert_eq!(source_directory(Path::new(invalid)), None);
+        }
+        #[cfg(unix)]
+        assert_eq!(source_directory(Path::new(r"x\y")), None);
+        let limit = format!("x/{}ab", "图".repeat(1364));
+        assert_eq!(source_directory(Path::new(&limit)).as_ref(), Some(&limit));
+        assert_eq!(source_directory(Path::new(&format!("{limit}c"))), None);
+    }
+
+    #[test]
+    fn external_images_still_load_without_a_directory_even_through_a_file_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap().join("project");
+        let inside = workspace.join("screens");
+        std::fs::create_dir_all(&inside).unwrap();
+        let outside = root.path().join("outside.png");
+        image::RgbImage::new(1, 1).save(&outside).unwrap();
+        assert_eq!(read_file(&workspace, &outside).unwrap().source_dir, None);
+        #[cfg(unix)]
+        {
+            let link = inside.join("link.png");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert_eq!(read_file(&workspace, &link).unwrap().source_dir, None);
+
+            let target = inside.join("actual.png");
+            std::fs::copy(&outside, &target).unwrap();
+            let traversal = inside.join("../screens/actual.png");
+            assert_eq!(read_file(&workspace, &traversal).unwrap().source_dir, None);
+
+            let alias = workspace.join("alias.png");
+            std::os::unix::fs::symlink(target, &alias).unwrap();
+            assert_eq!(
+                read_file(&workspace, &alias).unwrap().source_dir.as_deref(),
+                Some("screens")
+            );
+        }
     }
 }

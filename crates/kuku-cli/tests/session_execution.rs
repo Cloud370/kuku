@@ -218,7 +218,16 @@ async fn expect_main_output(
                 assert_eq!(Some(expected), snapshot.agent.last_output.as_deref());
                 break;
             }
-            assert_eq!(AgentStatus::Running, snapshot.agent.status);
+            // The worker's reply can already be durable while the host is
+            // reserving capacity to resume its sender. No human input is due.
+            if snapshot.agent.status == AgentStatus::Waiting {
+                assert!(!snapshot.agent.pending_delegations.is_empty());
+                assert!(snapshot.agent.pending_inputs > 0);
+                assert!(snapshot.agent.permission.is_none());
+                assert!(snapshot.agent.questions.is_empty());
+            } else {
+                assert_eq!(AgentStatus::Running, snapshot.agent.status);
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
@@ -540,11 +549,25 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
     let mock = MockServer::start_async().await;
     let question = mock.mock(|when, then| {
         when.method(Method::POST).path("/v1/messages").matches(|request| {
-            !String::from_utf8_lossy(request.body.as_deref().unwrap_or_default()).contains("color=blue")
+            tool_round(request) == 0
         });
         then.status(200).body(kuku::test_support::anthropic_sse_response(json!({
-            "id":"ask","type":"message","role":"assistant","content":[{"type":"tool_use","id":"ask-color","name":"ask_user","input":{"question":"Which color?"}}],
+            "id":"ask","type":"message","role":"assistant","content":[{"type":"tool_use","id":"ask-color","name":"ask_user","input":{"question":"Which color?","options":["red","blue"],"required":true}}],
             "stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":6}
+        })));
+    });
+    mock_round(
+        &mock,
+        1,
+        json!([{"type":"text","text":"Waiting for your choice."}]),
+        "end_turn",
+    );
+    let independent = mock.mock(|when, then| {
+        when.method(Method::POST).path("/v1/messages").body_contains("check the build")
+            .matches(|request| !String::from_utf8_lossy(request.body.as_deref().unwrap_or_default()).contains("color=blue"));
+        then.status(200).body(kuku::test_support::anthropic_sse_response(json!({
+            "id":"independent","type":"message","role":"assistant","content":[{"type":"text","text":"Build 23."}],
+            "stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":4}
         })));
     });
     let answer = mock.mock(|when, then| {
@@ -568,7 +591,14 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
     );
     assert_eq!("waiting", waiting["event"]);
     let session_id = waiting["session_id"].as_str().unwrap();
-    let request_id = waiting["question"]["id"].as_str().unwrap();
+    let request_id = waiting["questions"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        waiting["questions"],
+        json!([{
+            "id":request_id, "agent":"main", "turn":waiting["turns"], "tool_call_id":"ask-color",
+            "text":"Which color?", "options":["red","blue"], "required":true
+        }])
+    );
     let duplicate = result(&invoke(
         workspace.path(),
         home.path(),
@@ -586,8 +616,21 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
     assert_eq!(true, duplicate["replayed"]);
     assert_eq!(waiting["receipt"], duplicate["receipt"]);
     assert_eq!("accepted", duplicate["input_status"]);
-    assert!(duplicate["question"].is_null());
+    assert!(duplicate["questions"].is_null());
 
+    let interrupted = result_with_code(
+        &invoke(
+            workspace.path(),
+            home.path(),
+            &config,
+            &["--session", session_id, "--json", "check the build"],
+        ),
+        3,
+    );
+    assert_eq!(waiting["questions"], interrupted["questions"]);
+    assert_eq!(waiting["turns"], interrupted["turns"]);
+    assert!(interrupted["receipt"]["command_id"].is_string());
+    independent.assert_hits(1);
     let reply = |command_id: &str| {
         Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
             .current_dir(workspace.path())
@@ -600,6 +643,7 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
     };
     let first = result(&reply("reply-color"));
     assert_eq!("Blue recorded.", first["last_output"]);
+    assert_eq!(waiting["turns"], first["turn"]);
     assert_eq!("idle", first["status"]);
     let retry = result(&reply("reply-color"));
     assert_eq!("acknowledged", retry["event"]);
@@ -607,6 +651,51 @@ async fn cli_reopens_question_and_rejects_stale_answers_without_new_work() {
     assert!(!reply("stale-new-command").status.success());
     question.assert_hits(1);
     answer.assert_hits(1);
+    stop_managed(home.path()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn optional_question_does_not_set_a_waiting_exit_status() {
+    let mock = MockServer::start_async().await;
+    mock_round(
+        &mock,
+        0,
+        json!([{
+            "type":"tool_use","id":"ask","name":"ask_user",
+            "input":{"question":"Language next time?", "options":["en","fr"], "required":false}
+        }]),
+        "tool_use",
+    );
+    mock_round(
+        &mock,
+        1,
+        json!([{"type":"text","text":"Build 132."}]),
+        "end_turn",
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = config_file(home.path(), mock.port(), mock.port());
+    let output = invoke(
+        workspace.path(),
+        home.path(),
+        &config,
+        &["--stream-json", "report the build"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let records = json_lines(&output);
+    let delivered = records.last().unwrap();
+    assert_eq!("completed", delivered["event"]);
+    assert_eq!("Build 132.", delivered["response"]);
+    let question = &delivered["questions"][0];
+    assert_eq!(false, question["required"]);
+    let result = records.iter().find(|r| r["type"] == "tool_result").unwrap();
+    let receipt: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["id"], question["id"]);
+    assert_eq!(receipt["status"], "pending");
+    assert_eq!(receipt["required"], false);
+    let mut structured = question.clone();
+    structured["status"] = json!("pending");
+    assert_eq!(result["structured"], structured);
     stop_managed(home.path()).await;
 }
 
@@ -633,9 +722,15 @@ async fn cli_reports_the_question_blocking_a_delegated_task() {
         &secondary,
         0,
         json!([{
-            "type":"tool_use","id":"ask","name":"ask_user","input":{"question":"Which color?"}
+            "type":"tool_use","id":"ask","name":"ask_user","input":{"question":"Which color?","options":["red","blue"],"required":true}
         }]),
         "tool_use",
+    );
+    mock_round(
+        &secondary,
+        1,
+        json!([{"type":"text","text":"Waiting for your choice."}]),
+        "end_turn",
     );
     let workspace = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
@@ -650,8 +745,9 @@ async fn cli_reports_the_question_blocking_a_delegated_task() {
         3,
     );
     assert_eq!("waiting", waiting["event"]);
-    assert_eq!("worker", waiting["question"]["agent"]);
-    assert_eq!("Which color?", waiting["question"]["text"]);
+    assert_eq!("worker", waiting["questions"][0]["agent"]);
+    assert_eq!(true, waiting["questions"][0]["required"]);
+    assert_eq!("Which color?", waiting["questions"][0]["text"]);
     // Answer the worker directly. The original CLI has exited, so only the
     // runtime can resume the parent and finish the delegated task.
     mock_round(
@@ -674,7 +770,7 @@ async fn cli_reports_the_question_blocking_a_delegated_task() {
             .args([
                 "reply",
                 id,
-                waiting["question"]["id"].as_str().unwrap(),
+                waiting["questions"][0]["id"].as_str().unwrap(),
                 "--config",
             ])
             .arg(&config)
@@ -862,6 +958,64 @@ async fn cli_disconnect_keeps_server_work_running_and_replay_does_not_restart_it
 }
 
 #[test]
+fn remote_events_continue_across_filtered_pages_in_both_directions() {
+    let server = MockServer::start();
+    let workspace = tempfile::tempdir().unwrap();
+    server.mock(|when, then| {
+        when.method(Method::GET).path("/workspaces/resolve");
+        then.json_body(json!({"workspace":workspace.path()}));
+    });
+    for (cursor, start) in [("after", "1"), ("before", "100")] {
+        server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/sessions/a/events")
+                .query_param("agent", "reviewer")
+                .query_param(cursor, start);
+            then.json_body(json!({"events":[],"next_after":49,"next_before":51}));
+        });
+        server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/sessions/a/events")
+                .query_param("agent", "reviewer")
+                .query_param(cursor, if cursor == "after" { "49" } else { "51" });
+            then.json_body(
+                json!({"next_after":50,"next_before":50,"events":[{"id":50,"payload":{
+                    "ts":"2026-06-09T00:00:00Z","kind":"permission.allow","turn":10,
+                    "tool_call_id":"change","tool":"write_file","source":"host"
+                }}]}),
+            );
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
+            .env("KUKU_HOME", workspace.path())
+            .arg("--workspace")
+            .arg(workspace.path())
+            .args([
+                "--remote",
+                &server.base_url(),
+                "--token",
+                "fixture",
+                "events",
+                "a",
+                "--agent",
+                "reviewer",
+                "--json",
+                "--limit",
+                "1",
+                &format!("--{cursor}"),
+                start,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(json_lines(&output)[0]["id"], 50);
+    }
+}
+
+#[test]
 fn events_inspect_a_copied_file_without_a_service() {
     let home = tempfile::tempdir().unwrap();
     let journal = home.path().join("copied-session");
@@ -915,5 +1069,22 @@ fn events_inspect_a_copied_file_without_a_service() {
     let (ids, stderr) = inspect(&["--all", "--after", "97"]);
     assert_eq!(ids, [98, 99, 100]);
     assert!(stderr.is_empty());
+    let input = json!({"id":1,"kind":"runtime.operation","record":{
+        "operation":"input_delivered","input":{"target":"reviewer","command_id":"review"}
+    }});
+    let admission = json!({"id":2,"kind":"runtime.operation","record":{
+        "operation":"inputs_accepted","address":"reviewer","receipt_ids":[1],"message_indices":[0]
+    }});
+    let deny = json!({"id":3,"ts":"2026-06-09T00:00:00Z","kind":"permission.deny",
+        "turn":2,"tool_call_id":"change","tool":"write_file","reason":"rejected","source":"host"});
+    std::fs::write(&journal, format!("{input}\n{admission}\n{deny}\n")).unwrap();
+    for agent in ["main", "reviewer"] {
+        let expected = if agent == "main" { vec![] } else { vec![3] };
+        assert_eq!(inspect(&["--agent", agent, "--after", "2"]).0, expected);
+        assert_eq!(
+            inspect(&["--agent", agent, "--kind", "permission.deny"]).0,
+            expected
+        );
+    }
     assert!(!home.path().join("copied-session.lock").exists());
 }

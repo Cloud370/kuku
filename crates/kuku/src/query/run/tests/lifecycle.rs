@@ -1,486 +1,250 @@
-use super::{
-    EventPayload, EventStore, PendingStep, Run, RunState, StreamingChunkState, UiEvent,
-    fixture_stream, make_cancelled_run, make_test_pending,
-};
+use super::*;
+use crate::log::{BufferedLogWriter, LogLevel};
+use crate::query::provider::emit_runtime_log;
+
+fn reply() -> Vec<ProviderChunk> {
+    vec![
+        ProviderChunk::TextDelta {
+            text: "complete".into(),
+        },
+        ProviderChunk::StopReason {
+            reason: ModelStopReason::EndTurn,
+        },
+        ProviderChunk::StreamEnd,
+    ]
+}
 
 #[tokio::test]
-async fn cancel_when_idle_produces_turn_end() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    {
-        let mut store = EventStore::open(&events_path).unwrap();
-        store
-            .append(EventPayload::SessionCreated {
-                ts: "2026-05-20T00:00:00Z".to_string(),
-                session_id: "test".to_string(),
-                created_at: "2026-05-20T00:00:00Z".to_string(),
-                default_model: None,
-            })
-            .unwrap();
-        store
-            .append(EventPayload::TurnStarted {
-                turn: 1,
-                ts: "2026-05-20T00:00:00Z".to_string(),
-                conversation: "main".to_string(),
-            })
-            .unwrap();
-    }
-
-    let mut run = make_cancelled_run(events_path.clone(), 1);
-    let result = run.next().await.unwrap();
-    assert!(matches!(result, Some(UiEvent::Cancelled { turn: 1 })));
-    let result = run.next().await.unwrap();
-    assert!(result.is_none());
-
-    let events = EventStore::replay(&events_path).unwrap();
-    let last = events.last().unwrap();
+async fn completion_without_an_observer_does_not_settle_the_turn() {
+    let mut fixture = Fixture::new().await;
+    let turn = fixture.run.work.turn;
+    fixture.stream(reply());
+    let WorkerExit::Completed(output) = fixture.drive().await.unwrap() else {
+        panic!("expected the model reply");
+    };
+    assert_eq!(output.text, "complete");
+    assert_eq!(output.turn, turn);
+    assert!(fixture.events().iter().any(|event| matches!(
+        &event.payload, EventPayload::ModelResponse { text, .. } if text == "complete"
+    )));
+    fixture.assert_unsettled();
     assert!(matches!(
-        &last.payload,
-        EventPayload::TurnCancelled { turn: 1, .. }
+        fixture.drive().await,
+        Err(DriveFailure::Execution(Error::InvalidEventStream(message)))
+            if message.contains("without a durable completion")
     ));
 }
 
 #[tokio::test]
-async fn cancel_sets_token_and_transitions_state() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let cancel_token = std::sync::Arc::new(tokio::sync::Notify::new());
-    let (slot_event_tx, slot_event_rx) = tokio::sync::mpsc::channel(16);
-    let run = Run {
-        agent: crate::conversation::address::ConversationAddress::MAIN,
-        cleanup_context: None,
-        session_id: "test".to_string(),
-        state: RunState::Cancelled {
-            events_path: events_path.clone(),
-            turn: 1,
+async fn question_pause_releases_execution_and_returns_a_typed_exit() {
+    let mut fixture = Fixture::new().await;
+    let pending = &fixture.run.work;
+    pending
+        .session
+        .request_question(
+            "main",
+            pending.execution,
+            pending.turn,
+            "ask",
+            serde_json::from_value(serde_json::json!({
+                "question": "Choose a target", "options": ["first", "second"], "required": true
+            }))
+            .unwrap(),
+            "Wait for a target.",
+        )
+        .unwrap();
+    fixture.stream(reply());
+    assert!(matches!(fixture.drive().await, Ok(WorkerExit::Paused)));
+    assert!(fixture.session().active_executions().is_empty());
+    assert_eq!(
+        fixture.session().agent("main").unwrap().status,
+        crate::AgentStatus::Waiting
+    );
+    fixture.assert_unsettled();
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::TurnInterrupted { .. }))
+    );
+}
+
+#[tokio::test]
+async fn partial_stream_error_returns_visible_text_for_session_settlement() {
+    let mut fixture = Fixture::new().await;
+    fixture.stream(vec![
+        ProviderChunk::TextDelta {
+            text: "unfinished".into(),
         },
-        slots: std::collections::HashMap::new(),
-        slot_event_tx,
-        slot_event_rx,
-        cancel_token: cancel_token.clone(),
-        lock_path: std::path::PathBuf::new(),
-        deferred_runtime_logs: std::collections::VecDeque::new(),
-    };
-
-    cancel_token.notify_waiters();
-    assert!(matches!(&run.state, RunState::Cancelled { .. }));
-}
-
-#[test]
-fn runtime_log_emit_fans_out_before_best_effort_persistence_failure() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut pending = make_test_pending(
-        dir.path().join("events.jsonl"),
-        dir.path(),
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    );
-    pending.runtime_log_writer =
-        crate::log::BufferedLogWriter::with_flush_every(dir.path().join("runtime.jsonl"), 1);
-    pending.runtime_log_writer.set_fail_after_bytes(Some(0));
-
-    let result = crate::query::provider::emit_runtime_log(
-        &mut pending,
-        crate::log::LogLevel::Info,
-        "runtime.test",
-        "test log",
-        None,
-    );
-
-    assert!(result.is_ok());
-    let Some(UiEvent::Log { record }) = pending.pending_events.pop_front() else {
-        panic!("expected host-visible log event before persistence failure");
-    };
-    assert_eq!(record.kind, "runtime.test");
+        ProviderChunk::ServerError {
+            code: "rate_limit_error".into(),
+            message: "slow down".into(),
+        },
+    ]);
+    assert!(matches!(
+        fixture.drive().await,
+        Err(DriveFailure::PartialReply(Error::Provider { kind, .. }, reply))
+            if reply.text == "unfinished" && !reply.truncated && kind.as_event_kind() == "rate_limited"
+    ));
+    let events = fixture.events();
+    assert!(events.iter().any(|event| matches!(
+        &event.payload, EventPayload::ModelError { kind, .. } if kind == "rate_limited"
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        event.payload,
+        EventPayload::ModelResponse { .. } | EventPayload::TurnInterrupted { .. }
+    )));
 }
 
 #[tokio::test]
-async fn runtime_log_persists_only_after_host_consumes_log_event() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let log_path = dir.path().join("runtime.jsonl");
-    let mut pending = make_test_pending(
-        events_path,
-        dir.path(),
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    );
-    pending.runtime_log_writer = crate::log::BufferedLogWriter::with_flush_every(&log_path, 1);
-    crate::query::provider::emit_runtime_log(
-        &mut pending,
-        crate::log::LogLevel::Warn,
-        "runtime.warn",
-        "warn log",
-        None,
-    )
-    .unwrap();
-
-    assert!(
-        !log_path.exists(),
-        "disk write happened before host delivery"
-    );
-
-    let (slot_event_tx, slot_event_rx) = tokio::sync::mpsc::channel(16);
-    let mut run = Run {
-        agent: crate::conversation::address::ConversationAddress::MAIN,
-        cleanup_context: None,
-        session_id: "test".to_string(),
-        state: RunState::Pending(Box::new(pending)),
-        slots: std::collections::HashMap::new(),
-        slot_event_tx,
-        slot_event_rx,
-        cancel_token: std::sync::Arc::new(tokio::sync::Notify::new()),
-        lock_path: std::path::PathBuf::new(),
-        deferred_runtime_logs: std::collections::VecDeque::new(),
-    };
-
-    let event = run.next().await.unwrap().expect("log event");
-    assert!(matches!(event, UiEvent::Log { .. }));
-    assert!(
-        !log_path.exists(),
-        "disk write happened before host consumed log"
-    );
-
-    let _ = run.next().await;
-    assert!(
-        log_path.exists(),
-        "disk write should happen after host consumption"
-    );
+async fn log_progress_and_best_effort_persistence_are_independent_of_observation() {
+    for fail_write in [false, true] {
+        let mut fixture = Fixture::new().await;
+        let path = fixture.directory.path().join("runtime.jsonl");
+        let mut observer = fixture.session().observe_agent_with_activity(0, "main");
+        let pending = &mut fixture.run.work;
+        pending.runtime_log_writer = BufferedLogWriter::with_flush_every(&path, 1);
+        if fail_write {
+            pending.runtime_log_writer.set_fail_after_bytes(Some(0));
+        }
+        emit_runtime_log(pending, LogLevel::Warn, "runtime.test", "test log", None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).is_ok_and(|s| s.contains("runtime.test")),
+            !fail_write
+        );
+        let mut logged = false;
+        while let Some(observation) = observer.try_next().unwrap() {
+            if let crate::Observation::Live { event, .. } = observation {
+                logged |=
+                    matches!(*event, UiEvent::Log { record } if record.kind == "runtime.test");
+            }
+        }
+        assert!(logged);
+        drop(observer);
+        fixture.stream(reply());
+        assert!(matches!(
+            fixture.drive().await,
+            Ok(WorkerExit::Completed(_))
+        ));
+    }
 }
 
 #[tokio::test]
-async fn completion_flush_failure_does_not_block_done() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut pending = make_test_pending(
-        dir.path().join("events.jsonl"),
-        dir.path(),
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    );
-    pending.runtime_log_writer =
-        crate::log::BufferedLogWriter::with_flush_every(dir.path().join("runtime.jsonl"), 64);
+async fn completion_flush_failure_does_not_block_delivery() {
+    let mut fixture = Fixture::new().await;
+    let path = fixture.directory.path().join("runtime.jsonl");
+    let pending = &mut fixture.run.work;
+    pending.runtime_log_writer = BufferedLogWriter::with_flush_every(&path, 64);
     pending.runtime_log_writer.set_fail_after_bytes(Some(0));
-    crate::query::provider::emit_runtime_log(
-        &mut pending,
-        crate::log::LogLevel::Info,
-        "runtime.test",
-        "test log",
-        None,
-    )
-    .unwrap();
-
-    let state = StreamingChunkState {
-        model_permit: None,
-        pending,
-        conversation: crate::conversation::address::ConversationAddress::MAIN,
-        request_id: "req_1".to_string(),
-        stream: Box::pin(tokio_stream::empty()),
-        provider_attempt: 1,
-        stream_failure: None,
-        accounting: Default::default(),
-        accumulated_text: "complete".to_string(),
-        accumulated_thinking: String::new(),
-        model_phase: None,
-        provider_replay: Vec::new(),
-        stop_reason: Some(crate::event::ModelStopReason::EndTurn),
-        tool_calls: Vec::new(),
-        tool_arg_buffers: Vec::new(),
-        tool_call_completions: Vec::new(),
-        tool_stream_invalid: false,
-        terminal_stream_invalid: false,
-        stream_ended: false,
-        provider_request_id: None,
-        usage: None,
-        request_timing: None,
-        lead_events: Vec::new(),
-        handoff_detector: None,
-        thinking_start: None,
-        thinking_duration_ms: 0,
-    };
-
-    let step = crate::query::step::finish_streaming(state).await;
-
-    assert!(matches!(step, Ok(PendingStep::Done(output, _, 1)) if output.text == "complete"));
+    emit_runtime_log(pending, LogLevel::Info, "runtime.test", "test log", None).unwrap();
+    assert!(!path.exists());
+    fixture.stream(reply());
+    assert!(
+        matches!(fixture.drive().await, Ok(WorkerExit::Completed(output)) if output.text == "complete")
+    );
 }
 
 #[tokio::test]
 async fn completion_persists_runtime_model_usage_log() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let log_path = dir.path().join("runtime.jsonl");
-    let mut pending = make_test_pending(
-        events_path,
-        dir.path(),
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    );
-    pending.runtime_log_writer = crate::log::BufferedLogWriter::with_flush_every(&log_path, 1);
-
-    let state = StreamingChunkState {
-        model_permit: None,
-        pending,
-        conversation: crate::conversation::address::ConversationAddress::MAIN,
-        request_id: "req_7".to_string(),
-        stream: Box::pin(tokio_stream::empty()),
-        provider_attempt: 1,
-        stream_failure: None,
-        accounting: Default::default(),
-        accumulated_text: "complete".to_string(),
-        accumulated_thinking: String::new(),
-        model_phase: None,
-        provider_replay: Vec::new(),
-        stop_reason: Some(crate::event::ModelStopReason::EndTurn),
-        tool_calls: Vec::new(),
-        tool_arg_buffers: Vec::new(),
-        tool_call_completions: Vec::new(),
-        tool_stream_invalid: false,
-        terminal_stream_invalid: false,
-        stream_ended: false,
-        provider_request_id: None,
-        usage: Some(crate::provider::types::ProviderUsage {
+    let mut fixture = Fixture::new().await;
+    let log_path = fixture.directory.path().join("runtime.jsonl");
+    fixture.run.work.runtime_log_writer = BufferedLogWriter::with_flush_every(&log_path, 1);
+    let mut chunks = reply();
+    chunks.insert(
+        1,
+        ProviderChunk::StreamUsage {
             input_tokens: Some(120),
             output_tokens: Some(30),
             cache_read_input_tokens: Some(900),
             cache_creation_input_tokens: Some(0),
-        }),
-        request_timing: None,
-        lead_events: Vec::new(),
-        handoff_detector: None,
-        thinking_start: None,
-        thinking_duration_ms: 0,
-    };
-
-    let step = crate::query::step::finish_streaming(state).await;
-
-    assert!(matches!(step, Ok(PendingStep::Done(output, _, 1)) if output.text == "complete"));
-    let log = std::fs::read_to_string(&log_path).expect("runtime log should be written");
+        },
+    );
+    fixture.stream(chunks);
+    assert!(matches!(
+        fixture.drive().await,
+        Ok(WorkerExit::Completed(output)) if output.text == "complete" && output.usage.as_ref().and_then(|usage|usage.output_tokens) == Some(30)
+    ));
+    let log = std::fs::read_to_string(log_path).unwrap();
     assert!(log.contains("\"kind\":\"runtime.model_usage\""));
-    assert!(log.contains("\"request_id\":\"req_7\""));
+    assert!(log.contains("\"request_id\":\"req_tool_stream\""));
     assert!(log.contains("\"cache_read_input_tokens\":900"));
     assert!(log.contains("\"cache_hit_rate\":"));
 }
 
 #[tokio::test]
-async fn usage_overflow_persists_attempt_and_interrupts_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let mut pending = make_test_pending(
-        events_path.clone(),
-        dir.path(),
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    );
-    pending.cumulative.output_tokens = Some(u64::MAX);
-    let state = StreamingChunkState {
-        model_permit: None,
-        pending,
-        conversation: crate::conversation::address::ConversationAddress::MAIN,
-        request_id: "req_2".to_string(),
-        stream: Box::pin(tokio_stream::empty()),
-        provider_attempt: 1,
-        stream_failure: None,
-        accounting: Default::default(),
-        accumulated_text: "complete".to_string(),
-        accumulated_thinking: String::new(),
-        model_phase: None,
-        provider_replay: Vec::new(),
-        stop_reason: Some(crate::event::ModelStopReason::EndTurn),
-        tool_calls: Vec::new(),
-        tool_arg_buffers: Vec::new(),
-        tool_call_completions: Vec::new(),
-        tool_stream_invalid: false,
-        terminal_stream_invalid: false,
-        stream_ended: false,
-        provider_request_id: None,
-        usage: Some(crate::provider::types::ProviderUsage {
+async fn usage_overflow_persists_attempt_and_fails_execution() {
+    let mut fixture = Fixture::new().await;
+    fixture.run.work.cumulative.output_tokens = Some(u64::MAX);
+    let mut chunks = reply();
+    chunks.insert(
+        1,
+        ProviderChunk::StreamUsage {
             input_tokens: None,
             output_tokens: Some(1),
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
-        }),
-        request_timing: None,
-        lead_events: Vec::new(),
-        handoff_detector: None,
-        thinking_start: None,
-        thinking_duration_ms: 0,
-    };
-
-    let step = crate::query::step::finish_streaming(state).await.unwrap();
-
+        },
+    );
+    fixture.stream(chunks);
     assert!(matches!(
-        step,
-        PendingStep::Failed(crate::error::Error::InvalidEventStream(ref message))
-            if message == "model usage overflow"
+        fixture.drive().await,
+        Err(DriveFailure::Execution(Error::InvalidEventStream(message))) if message == "model usage overflow"
     ));
-    let events = EventStore::replay(&events_path).unwrap();
     assert_eq!(
         1,
-        events
+        fixture
+            .events()
             .iter()
             .filter(|event| matches!(event.payload, EventPayload::ModelResponse { .. }))
             .count()
     );
+}
+
+#[tokio::test]
+async fn async_error_completion_is_counted_exactly_once() {
+    let mut fixture = Fixture::new().await;
+    fixture.run.work.record_tool_call("run_command");
+    fixture.add_slot("tool_error", WorkspaceAccess::Independent);
+    fixture.finish_slot(
+        "tool_error",
+        ToolResultEnvelope::error("command timed out", "timeout output"),
+    );
+    fixture.advance().await;
+    fixture.stream(reply());
+    let WorkerExit::Completed(output) = fixture.drive().await.unwrap() else {
+        panic!("expected completed execution");
+    };
+    assert_eq!(1, output.tool_summary.total_calls);
+    assert_eq!(1, output.tool_summary.errors);
     assert_eq!(
         1,
-        events
+        fixture
+            .events()
             .iter()
             .filter(|event| matches!(
                 &event.payload,
-                EventPayload::TurnInterrupted { reason, .. } if reason == "usage_overflow"
+                EventPayload::ToolResult { tool_call_id, status, structured: Some(value), .. }
+                    if tool_call_id == "tool_error" && status == "error" && value["kind"] == "error"
             ))
             .count()
     );
 }
 
 #[tokio::test]
-async fn incomplete_handoff_marker_does_not_leak_to_final_output() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    let mut pending = make_test_pending(
-        events_path.clone(),
-        dir.path(),
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    );
-    pending.handoff_triggered = true;
-
-    let stream = fixture_stream(vec![
-        crate::provider::chunk::ProviderChunk::TextDelta {
-            text: "visible".to_string(),
+async fn length_stop_fails_without_completing_the_turn() {
+    let mut fixture = Fixture::new().await;
+    fixture.stream(vec![
+        ProviderChunk::TextDelta {
+            text: "partial output".into(),
         },
-        crate::provider::chunk::ProviderChunk::TextDelta {
-            text: "\n\n<kuku_handoff".to_string(),
+        ProviderChunk::StopReason {
+            reason: ModelStopReason::Length,
         },
-        crate::provider::chunk::ProviderChunk::StopReason {
-            reason: crate::event::ModelStopReason::EndTurn,
-        },
-        crate::provider::chunk::ProviderChunk::StreamEnd,
+        ProviderChunk::StreamEnd,
     ]);
-
-    let mut streaming = StreamingChunkState {
-        model_permit: None,
-        pending,
-        conversation: crate::conversation::address::ConversationAddress::MAIN,
-        request_id: "req_1".to_string(),
-        stream,
-        provider_attempt: 1,
-        stream_failure: None,
-        accounting: Default::default(),
-        accumulated_text: String::new(),
-        accumulated_thinking: String::new(),
-        model_phase: None,
-        provider_replay: Vec::new(),
-        stop_reason: None,
-        tool_calls: Vec::new(),
-        tool_arg_buffers: Vec::new(),
-        tool_call_completions: Vec::new(),
-        tool_stream_invalid: false,
-        terminal_stream_invalid: false,
-        stream_ended: false,
-        provider_request_id: None,
-        usage: None,
-        request_timing: None,
-        lead_events: Vec::new(),
-        handoff_detector: Some(crate::query::handoff::HandoffDetector::new()),
-        thinking_start: None,
-        thinking_duration_ms: 0,
-    };
-    let cancel_token = std::sync::Arc::new(tokio::sync::Notify::new());
-
-    loop {
-        match Run::poll_stream_chunk(&cancel_token, &mut streaming)
-            .await
-            .unwrap()
-        {
-            Some(UiEvent::TextDelta { text }) => assert_eq!(text, "visible"),
-            Some(_) => continue,
-            None => break,
-        }
-    }
-    let step = crate::query::step::finish_streaming(streaming)
-        .await
-        .unwrap();
-
-    let PendingStep::Done(output, _, _) = step else {
-        panic!("expected done step");
-    };
-    assert_eq!(output.text, "visible");
-
-    let events = EventStore::replay(&events_path).unwrap();
-    let response = events
-        .iter()
-        .find_map(|event| match &event.payload {
-            EventPayload::ModelResponse { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .expect("model.response event");
-    assert_eq!(response, "visible");
-}
-
-#[tokio::test]
-async fn cancel_during_streaming_aborts_stream() {
-    let dir = tempfile::tempdir().unwrap();
-    let events_path = dir.path().join("events.jsonl");
-    std::fs::write(&events_path, "").unwrap();
-    let cancel_token = std::sync::Arc::new(tokio::sync::Notify::new());
-
-    let token_clone = cancel_token.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        token_clone.notify_waiters();
-    });
-
-    let pending = make_test_pending(events_path.clone(), dir.path(), cancel_token.clone());
-
-    let mut streaming = StreamingChunkState {
-        model_permit: None,
-        pending,
-        conversation: crate::conversation::address::ConversationAddress::MAIN,
-        request_id: "req_1".to_string(),
-        stream: Box::pin(tokio_stream::pending()),
-        provider_attempt: 1,
-        stream_failure: None,
-        accounting: Default::default(),
-        accumulated_text: "partial".to_string(),
-        accumulated_thinking: String::new(),
-        model_phase: None,
-        provider_replay: Vec::new(),
-        stop_reason: None,
-        tool_calls: Vec::new(),
-        tool_arg_buffers: Vec::new(),
-        tool_call_completions: Vec::new(),
-        tool_stream_invalid: false,
-        terminal_stream_invalid: false,
-        stream_ended: false,
-        provider_request_id: None,
-        usage: None,
-        request_timing: None,
-        lead_events: Vec::new(),
-        handoff_detector: None,
-        thinking_start: None,
-        thinking_duration_ms: 0,
-    };
-
-    let (slot_event_tx, slot_event_rx) = tokio::sync::mpsc::channel(16);
-    let _run = Run {
-        agent: crate::conversation::address::ConversationAddress::MAIN,
-        cleanup_context: None,
-        session_id: "test".to_string(),
-        state: RunState::Pending(Box::new(make_test_pending(
-            events_path.clone(),
-            dir.path(),
-            cancel_token.clone(),
-        ))),
-        slots: std::collections::HashMap::new(),
-        slot_event_tx,
-        slot_event_rx,
-        cancel_token: cancel_token.clone(),
-        lock_path: std::path::PathBuf::new(),
-        deferred_runtime_logs: std::collections::VecDeque::new(),
-    };
-
-    let result = Run::poll_stream_chunk(&cancel_token, &mut streaming)
-        .await
-        .unwrap();
-    assert!(result.is_none());
-    assert_eq!(
-        Some(crate::event::ModelStopReason::Unknown(
-            "cancelled".to_string()
-        )),
-        streaming.stop_reason
-    );
+    assert!(matches!(
+        fixture.drive().await,
+        Err(DriveFailure::Execution(Error::Provider { .. }))
+    ));
+    fixture.assert_rejected_tool_response(ModelStopReason::Length);
 }

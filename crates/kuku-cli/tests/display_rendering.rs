@@ -29,25 +29,6 @@ fn tool_call_format() {
 }
 
 #[test]
-fn model_recovery_explains_discard_and_attempt() {
-    let d = Display::new(false, "medium");
-    let info = kuku::query::ModelRecoveryInfo {
-        conversation: kuku::conversation::address::ConversationAddress::MAIN,
-        turn: 1,
-        from_request_id: "req_1".to_string(),
-        to_request_id: "req_2".to_string(),
-        reason: kuku::event::ModelStopReason::Length,
-        attempt: 1,
-        max_attempts: 1,
-    };
-
-    let line = d.model_recovery(&info);
-    assert!(line.contains("output limit"));
-    assert!(line.contains("discarded"));
-    assert!(line.contains("1/1"));
-}
-
-#[test]
 fn permission_ask_format() {
     let d = Display::new(false, "medium");
     let line = d.permission_ask("run_command", "cargo build");
@@ -161,12 +142,16 @@ fn derive_final_output_defaults_to_main_conversation() {
     let events = vec![
         kuku::event::StoredEvent {
             id: 1,
-            payload: kuku::event::EventPayload::MessageAssistant {
+            payload: kuku::event::EventPayload::ModelResponse {
                 ts: "t0".into(),
                 conversation: "review".into(),
                 turn: 1,
-                message_id: "m_review".into(),
+                request_id: "req_review".into(),
                 text: "review answer".into(),
+                thinking: None,
+                input_tokens_total: None,
+                output_tokens_total: None,
+                stop_reason: kuku::event::ModelStopReason::EndTurn,
             },
         },
         kuku::event::StoredEvent {
@@ -180,30 +165,34 @@ fn derive_final_output_defaults_to_main_conversation() {
                 thinking: None,
                 input_tokens_total: None,
                 output_tokens_total: None,
-                stop_reason: None,
+                stop_reason: kuku::event::ModelStopReason::EndTurn,
             },
         },
         kuku::event::StoredEvent {
             id: 3,
-            payload: kuku::event::EventPayload::TurnCompleted {
-                ts: "t2".into(),
-                conversation: "review".into(),
-                turn: 1,
-            },
+            payload: kuku::event::EventPayload::Unknown(serde_json::json!({
+                "id":3,"ts":"t2","kind":"runtime.operation",
+                "record":{"operation":"turn_settled","address":"review","turn":1,
+                    "status":"idle","output":"review answer"}
+            })),
         },
         kuku::event::StoredEvent {
             id: 4,
-            payload: kuku::event::EventPayload::TurnCompleted {
-                conversation: "main".into(),
-                turn: 1,
-                ts: "t3".into(),
-            },
+            payload: kuku::event::EventPayload::Unknown(serde_json::json!({
+                "id":4,"ts":"t3","kind":"runtime.operation",
+                "record":{"operation":"turn_settled","address":"main","turn":1,
+                    "status":"idle","output":"main answer"}
+            })),
         },
     ];
 
     assert_eq!(
         kuku_cli::display::derive_final_output(&events),
         Some("main answer".into())
+    );
+    assert_eq!(
+        kuku_cli::display::derive_final_output_for_conversation(&events, "review"),
+        Some("review answer".into())
     );
 }
 
@@ -313,7 +302,12 @@ fn event_filter_excludes_main_facts_from_non_main_conversation() {
                 turn: 1,
                 text: "review message".into(),
                 source: kuku::InputSource::User,
-                delivery: None,
+                delivery: kuku::event::types::MessageDelivery {
+                    command_id: "input".into(),
+                    channel: None,
+                    steering: false,
+                    values: Vec::new(),
+                },
                 images: Vec::new(),
             },
         },
@@ -328,7 +322,7 @@ fn event_filter_excludes_main_facts_from_non_main_conversation() {
                 thinking: None,
                 input_tokens_total: None,
                 output_tokens_total: None,
-                stop_reason: None,
+                stop_reason: kuku::event::ModelStopReason::EndTurn,
             },
         },
     ];
@@ -346,25 +340,23 @@ fn event_filter_excludes_main_facts_from_non_main_conversation() {
 fn event_brief_renders_terminal_turn_states() {
     let cancelled = kuku::event::StoredEvent {
         id: 11,
-        payload: kuku::event::EventPayload::Unknown(serde_json::json!({
-            "id": 11,
-            "ts": "2026-06-09T00:00:10Z",
-            "kind": "turn.cancelled",
-            "conversation": "main",
-            "turn": 2,
-            "reason": "user_cancelled"
-        })),
+        payload: kuku::event::EventPayload::TurnCancelled {
+            ts: "2026-06-09T00:00:10Z".into(),
+            conversation: "main".into(),
+            turn: 2,
+            stop_source: kuku::StopSource::User,
+            stop_event_id: None,
+        },
     };
     let interrupted = kuku::event::StoredEvent {
         id: 12,
-        payload: kuku::event::EventPayload::Unknown(serde_json::json!({
-            "id": 12,
-            "ts": "2026-06-09T00:00:11Z",
-            "kind": "turn.interrupted",
-            "conversation": "main",
-            "turn": 3,
-            "reason": "approval_required"
-        })),
+        payload: kuku::event::EventPayload::TurnInterrupted {
+            ts: "2026-06-09T00:00:11Z".into(),
+            conversation: "main".into(),
+            turn: 3,
+            reason: "approval_required".into(),
+            partial_reply: None,
+        },
     };
 
     let cancelled_line = render_event_brief(&cancelled, true);
@@ -372,7 +364,7 @@ fn event_brief_renders_terminal_turn_states() {
 
     assert!(cancelled_line.contains("turn.cancelled"));
     assert!(cancelled_line.contains("turn=2"));
-    assert!(cancelled_line.contains("user_cancelled"));
+    assert!(cancelled_line.contains("stop_source=user"));
     assert!(interrupted_line.contains("turn.interrupted"));
     assert!(interrupted_line.contains("turn=3"));
     assert!(interrupted_line.contains("approval_required"));

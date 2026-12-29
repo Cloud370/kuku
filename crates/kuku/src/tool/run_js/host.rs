@@ -1,18 +1,19 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, OwnedSemaphorePermit};
+use tokio::sync::Notify;
 
-use crate::WorkspaceExecutionHost;
+use crate::execution::InstructionDirs;
 use crate::tool::builtin::common::ExecutorObservation;
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 
+use super::directories::{ScriptDirectories, file_access};
 use super::{
     ScriptOperation, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptLimits,
 };
@@ -21,20 +22,25 @@ const MAX_ACTION_FACT_BYTES: usize = 8192;
 const MAX_WRITTEN_PREVIEW_BYTES: usize = 1024;
 const MAX_ACTION_SUMMARY_BYTES: usize = 512;
 const MAX_SCRIPT_FACT_BYTES: usize = 640 * 1024;
-const MIN_ACTION_RECORD_BYTES: usize = 256;
+// Even the longest public MCP name (199 bytes) fits with identity and status.
+const MIN_ACTION_RECORD_BYTES: usize = 320;
 
 pub(crate) type ScriptFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptCall {
     pub(crate) id: String,
+    ordinal: usize,
     pub(crate) op: ScriptOperation,
     pub(crate) args: Value,
-    pub(crate) output_deadline: Option<tokio::time::Instant>,
 }
 
 pub(crate) trait ScriptHost: Send + Sync {
     fn methods(&self) -> Vec<ToolDefinition>;
+    /// Adapter schemas stay in the selected registry, outside the worker.
+    fn external_method_names(&self) -> Vec<&str> {
+        Vec::new()
+    }
     /// Called from the dedicated VM thread with a bounded console delta.
     fn console_write(&self, _text: String, _truncated: bool) -> crate::Result<()> {
         Ok(())
@@ -46,9 +52,6 @@ pub(crate) trait ScriptHost: Send + Sync {
         true
     }
     fn started(&self) {}
-    fn output_timeout(&self) -> Duration {
-        Duration::from_millis(crate::WorkspaceIoLimits::default().output_timeout_ms.get())
-    }
     fn retain_return(
         &self,
         _json: String,
@@ -59,7 +62,6 @@ pub(crate) trait ScriptHost: Send + Sync {
         &self,
         call: ScriptCall,
         execution: Arc<ScriptExecution>,
-        permit: OwnedSemaphorePermit,
     ) -> ScriptFuture<'_, ToolResultEnvelope>;
 }
 
@@ -70,8 +72,8 @@ pub(crate) struct ScriptExecution {
     pub(super) accepted: AtomicUsize,
     stopped: OnceLock<StopReason>,
     cancelling: Arc<Notify>,
-    host_capacity: WorkspaceExecutionHost,
     facts: Mutex<BTreeMap<usize, WorkspaceScriptActionFacts>>,
+    directories: Mutex<ScriptDirectories>,
     staged_observations: Mutex<BTreeMap<String, ExecutorObservation>>,
     observations: Mutex<Vec<ExecutorObservation>>,
     pub(super) outputs: super::outputs::DerivedOutputs,
@@ -106,10 +108,7 @@ impl ScriptExecution {
         }
     }
 
-    pub(crate) fn new(
-        limits: WorkspaceScriptLimits,
-        host_capacity: WorkspaceExecutionHost,
-    ) -> Self {
+    pub(crate) fn new(limits: WorkspaceScriptLimits) -> Self {
         Self {
             outputs: super::outputs::DerivedOutputs::new(limits.clone()),
             limits,
@@ -118,8 +117,8 @@ impl ScriptExecution {
             cleanup_incomplete: AtomicBool::new(false),
             accepted: AtomicUsize::new(0),
             cancelling: Arc::new(Notify::new()),
-            host_capacity,
             facts: Mutex::new(BTreeMap::new()),
+            directories: Mutex::default(),
             staged_observations: Mutex::new(BTreeMap::new()),
             observations: Mutex::new(Vec::new()),
         }
@@ -151,62 +150,95 @@ impl ScriptExecution {
         op: ScriptOperation,
         args: Value,
     ) -> ToolResultEnvelope {
-        let output_deadline = matches!(
-            op,
-            ScriptOperation::ReadOutput | ScriptOperation::SearchOutput
-        )
-        .then(|| tokio::time::Instant::now() + host.output_timeout());
-        let Some(permit) = (match output_deadline {
-            Some(deadline) => {
-                match tokio::time::timeout_at(deadline, self.operation_permit(op)).await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        return ToolResultEnvelope::error(
-                            "retained output lookup timed out",
-                            "No output page was returned before the read deadline.",
-                        );
-                    }
-                }
-            }
-            None => self.operation_permit(op).await,
-        }) else {
-            return not_dispatched();
-        };
+        use WorkspaceScriptActionStatus::{Blocked, Cancelled, Error, Ok, Unknown};
+
         if self.is_cancelled() {
             return not_dispatched();
         }
-        self.dispatch(
-            host,
+        let call = ScriptCall {
+            id: action_id(ordinal),
             ordinal,
-            ScriptCall {
-                id: action_id(ordinal),
-                op,
-                args,
-                output_deadline,
-            },
-            permit,
-        )
-        .await
+            op,
+            args,
+        };
+        let written = (call.op == ScriptOperation::WriteFile)
+            .then(|| call.args["content"].as_str())
+            .flatten()
+            .map(|text| {
+                (
+                    text.len(),
+                    cap_str(text, MAX_WRITTEN_PREVIEW_BYTES).to_owned(),
+                )
+            });
+        let mut fact = WorkspaceScriptActionFacts {
+            id: call.id.clone(),
+            tool: call.op.clone(),
+            status: Unknown,
+            summary: "host action outcome is unconfirmed".into(),
+            truncated: false,
+            result: Value::Null,
+        };
+        self.facts.lock().unwrap().insert(ordinal, fact.clone());
+        let result = host.dispatch(call, self.clone()).await;
+        let unconfirmed = result
+            .structured
+            .as_ref()
+            .is_some_and(|facts| facts["outcome_unknown"] == true);
+        fact.status = match result.status.as_str() {
+            _ if unconfirmed => Unknown,
+            "ok" => Ok,
+            "error" => Error,
+            "blocked" => Blocked,
+            "cancelled" => Cancelled,
+            _ => Unknown,
+        };
+        if let ScriptOperation::External(name) = &fact.tool {
+            fact.summary = format!(
+                "{name} · {}",
+                cap_str(&result.summary, MAX_ACTION_SUMMARY_BYTES)
+            );
+            fact.summary
+                .truncate(cap_str(&fact.summary, MAX_ACTION_SUMMARY_BYTES).len());
+        } else {
+            fact.summary = cap_str(&result.summary, MAX_ACTION_SUMMARY_BYTES).into();
+        }
+        fact.truncated = result.truncated;
+        fact.result = bounded_fact(result.structured.as_ref(), written);
+        self.facts.lock().unwrap().insert(ordinal, fact);
+        self.failed_persistence
+            .fetch_or(result.faults.output_persistence_failed, Ordering::AcqRel);
+        self.cleanup_incomplete
+            .fetch_or(result.faults.cleanup_incomplete, Ordering::AcqRel);
+        if result.faults.output_persistence_failed
+            || result.faults.cleanup_incomplete
+            || unconfirmed
+        {
+            self.stop();
+        }
+        result
     }
 
-    pub(crate) async fn operation_permit(
+    pub(crate) fn observe_file(
         &self,
-        op: ScriptOperation,
-    ) -> Option<OwnedSemaphorePermit> {
-        let permits = match op {
-            ScriptOperation::ReadOutput | ScriptOperation::SearchOutput => {
-                self.host_capacity.output_reads()
-            }
-            operation if crate::tool::dispatch::is_workspace_file(operation.name()) => {
-                self.host_capacity.workspace_io()
-            }
-            _ => self.host_capacity.operations(),
-        };
-        tokio::select! {
-            biased;
-            _ = self.cancelled() => None,
-            permit = permits.acquire_owned() => permit.ok(),
+        call: &ScriptCall,
+        result: &ToolResultEnvelope,
+        workspace: &Path,
+        prepared_target: Option<&str>,
+    ) {
+        if result.status == "ok"
+            && let Some(facts) = &result.structured
+            && let Some((directory, written)) =
+                file_access(&call.op, facts, workspace, prepared_target)
+        {
+            self.directories
+                .lock()
+                .unwrap()
+                .insert(workspace, call.ordinal, directory, written);
         }
+    }
+
+    pub(super) fn instruction_dirs(&self) -> InstructionDirs {
+        self.directories.lock().unwrap().snapshot()
     }
 
     pub(crate) fn remember_observation(&self, observation: ExecutorObservation) {
@@ -265,55 +297,6 @@ impl ScriptExecution {
         }
         (combined, counts)
     }
-
-    async fn dispatch(
-        self: &Arc<Self>,
-        host: &dyn ScriptHost,
-        ordinal: usize,
-        call: ScriptCall,
-        permit: OwnedSemaphorePermit,
-    ) -> ToolResultEnvelope {
-        use WorkspaceScriptActionStatus::{Blocked, Cancelled, Error, Ok, Unknown};
-
-        let written = (call.op == ScriptOperation::WriteFile)
-            .then(|| call.args["content"].as_str())
-            .flatten()
-            .map(|text| {
-                (
-                    text.len(),
-                    cap_str(text, MAX_WRITTEN_PREVIEW_BYTES).to_owned(),
-                )
-            });
-        let mut fact = WorkspaceScriptActionFacts {
-            id: call.id.clone(),
-            tool: call.op,
-            status: Unknown,
-            summary: "host action outcome is unconfirmed".into(),
-            truncated: false,
-            result: Value::Null,
-        };
-        self.facts.lock().unwrap().insert(ordinal, fact.clone());
-        let result = host.dispatch(call, self.clone(), permit).await;
-        fact.status = match result.status.as_str() {
-            "ok" => Ok,
-            "error" => Error,
-            "blocked" => Blocked,
-            "cancelled" => Cancelled,
-            _ => Unknown,
-        };
-        fact.summary = cap_str(&result.summary, MAX_ACTION_SUMMARY_BYTES).into();
-        fact.truncated = result.truncated;
-        fact.result = bounded_fact(result.structured.as_ref(), written);
-        self.facts.lock().unwrap().insert(ordinal, fact);
-        self.failed_persistence
-            .fetch_or(result.faults.output_persistence_failed, Ordering::AcqRel);
-        self.cleanup_incomplete
-            .fetch_or(result.faults.cleanup_incomplete, Ordering::AcqRel);
-        if result.faults.output_persistence_failed {
-            self.stop();
-        }
-        result
-    }
 }
 
 pub(super) fn bounded_json(value: &impl Serialize, limit: usize) -> serde_json::Result<Vec<u8>> {
@@ -369,6 +352,8 @@ fn bounded_fact(structured: Option<&Value>, written: Option<(usize, String)>) ->
                             | "inline_pipes"
                             | "content"
                             | "text"
+                            | "data"
+                            | "tools"
                     )
                 })
                 .map(|(key, value)| (key.as_str(), value))
@@ -395,12 +380,14 @@ fn selected_facts(structured: &Value) -> Value {
         "kind",
         "exit_code",
         "termination",
-        "started",
-        "signal",
         "capture_complete",
         "cleanup_incomplete",
+        "outcome_unknown",
+        "output_persistence_failed",
         "output_id",
         "output_ref",
+        "binding",
+        "quota_truncated",
         "name",
         "reference",
         "change",
@@ -416,6 +403,7 @@ fn selected_facts(structured: &Value) -> Value {
         "line_count",
         "offset",
         "next_offset",
+        "next_start_line",
         "pages",
         "complete",
         "capture_truncated",
@@ -447,10 +435,8 @@ fn selected_facts(structured: &Value) -> Value {
             facts["change"] = Value::Object(summary);
         }
     }
-    if structured["termination"].as_str().is_some() {
-        if let Some(program) = super::recovery::command_program(structured) {
-            facts["program"] = json!(program);
-        }
+    if structured["termination"].as_str().is_some() || structured["started"].is_boolean() {
+        super::recovery::add_process_observations(&mut facts, structured);
     }
     facts
 }
@@ -463,6 +449,7 @@ pub(super) fn bound_action_facts(actions: &mut [WorkspaceScriptActionFacts]) {
             action.summary = "action details exceeded script result budget".into();
             action.result = selected_facts(&action.result);
             bounded_json(action, limit).unwrap_or_else(|_| {
+                action.summary.clear();
                 action.result = json!({"details_omitted":true});
                 bounded_json(action, limit).expect("compact action fits its fixed budget")
             })
@@ -505,16 +492,34 @@ fn merge_output_read(
     ] {
         left.result[key] = right.result[key].clone();
     }
-    for key in ["lossy_utf8", "filtered"] {
-        left.result[key] = (left.result[key].as_bool().unwrap_or(false)
-            || right.result[key].as_bool().unwrap_or(false))
-        .into();
-    }
+    left.result["lossy_utf8"] =
+        (left.result["lossy_utf8"] == true || right.result["lossy_utf8"] == true).into();
     true
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_receipts_keep_long_external_names_at_the_script_action_limit() {
+        use super::{ScriptOperation, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus};
+        let name = format!("mcp__{}__{}", "s".repeat(64), "t".repeat(128));
+        let mut actions: Vec<_> = (1..=super::super::MAX_SCRIPT_ACTIONS)
+            .map(|n| WorkspaceScriptActionFacts {
+                id: super::action_id(n),
+                tool: ScriptOperation::External(name.clone()),
+                status: WorkspaceScriptActionStatus::Cancelled,
+                summary: "s".repeat(512),
+                truncated: false,
+                result: serde_json::json!({"output_id":"output"}),
+            })
+            .collect();
+        super::bound_action_facts(&mut actions);
+        assert!(actions.iter().all(|action| action.tool.tool_name() == name));
+        assert!(
+            super::bounded_json(&actions, super::MAX_SCRIPT_FACT_BYTES + actions.len() + 1).is_ok()
+        );
+    }
+
     #[test]
     fn reduced_action_facts_keep_the_first_changed_line() {
         let outline = super::selected_facts(&serde_json::json!({

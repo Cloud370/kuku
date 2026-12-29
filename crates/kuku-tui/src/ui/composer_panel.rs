@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -7,18 +8,15 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Modal, ThinkingPicker};
 use crate::keys::Shortcut;
-use crate::menu::{Choice, ChoiceKind, CommandMenu, Picker, PickerKind};
+use crate::menu::{Choice, ChoiceKind, Picker, PickerKind};
 use crate::text::{effort_label, shorten, with_suffix};
-use crate::theme::{ACCENT, ERROR, MUTED, compact_padding, emphasis, focused_row, surface};
+use crate::theme::{
+    ACCENT, ERROR, MUTED, WARNING, compact_padding, emphasis, focused_row, surface,
+};
 
-use super::{picker_line, popup, render_editor, render_popup};
+use super::render_editor;
 
 const MAX_WIDTH: u16 = 76;
-const MAX_ITEMS: u16 = 7;
-const COMMAND_HELP: &str = "↑↓ Move · Tab Complete · Enter Run · Esc Close";
-const THINKING_HELP: &str = "↑↓ Move · Enter Apply · Esc Close";
-const SAVE_HELP: &str = "↑↓ Move · Enter Apply · D Save default · Esc Close";
-const MODEL_HELP: &str = "↑↓ Move · Enter Select · Esc Close";
 
 pub(super) fn render(
     frame: &mut Frame<'_>,
@@ -28,36 +26,47 @@ pub(super) fn render(
 ) -> Option<Rect> {
     let modal = app.modal.as_mut()?;
     let height = match modal {
+        Modal::Language(_) => 8,
         Modal::ExitConfirmation => 1,
         Modal::SendRouteConfirmation(review) if review.shows_connections() => 4,
         Modal::SendRouteConfirmation(_) => 3,
         Modal::Picker(picker) => match &picker.thinking {
             Some(thinking) if thinking.confirm.is_some() => 3,
             thinking => {
-                let items = picker
-                    .visible_choices()
-                    .len()
-                    .clamp(1, usize::from(MAX_ITEMS)) as u16;
+                let items = picker.visible_choices().len().clamp(
+                    1,
+                    usize::from((editor.y.saturating_mul(2) / 3).clamp(4, 24)),
+                ) as u16;
                 let extra = u16::from(
                     thinking
                         .as_ref()
                         .is_some_and(|thinking| thinking.declared.is_some()),
                 ) + picker.header.lines().count().min(3) as u16;
-                items + 4 + extra
+                items
+                    + 4
+                    + extra
+                    + u16::from(
+                        picker.kind == PickerKind::Models && !app.remote && editor.width < 82,
+                    )
             }
         },
         _ => unreachable!("the modal is anchored to the composer"),
     };
-    let height = height.min(editor.y.saturating_sub(frame.area().y));
+    let available = editor.y.saturating_sub(frame.area().y);
+    // Keep the same inset for short confirmations and long lists. Give up
+    // decoration before clipping choices or hiding the conversation.
+    let padded = available >= height + 4;
+    let height = (height + 2 * u16::from(padded)).min(available);
     let area = Rect::new(editor.x, editor.y - height, editor.width, height);
     let max_width = match modal {
         Modal::Picker(picker) if picker.kind == PickerKind::Models => area.width,
         _ => MAX_WIDTH,
     };
-    let inner = render_panel(frame, area, text_x, max_width);
+    let inner = render_panel(frame, area, text_x, max_width, padded);
     match modal {
+        Modal::Language(picker) => picker.render(frame, inner),
         Modal::ExitConfirmation => {
-            let line = Line::styled("Exit kuku? Enter exit · Esc edit", emphasis(ACCENT));
+            let line = Line::styled(ui().confirm_exit(), emphasis(ACCENT));
             frame.render_widget(Paragraph::new(line), inner);
         }
         Modal::SendRouteConfirmation(review) => {
@@ -100,7 +109,7 @@ pub(super) fn render(
                 render_confirmation(frame, inner, thinking, effort);
                 picker.set_rows(Rect::ZERO, 0..0, 1);
             } else {
-                let (page, width) = render_choices(frame, inner, picker, app.remote);
+                let (page, width) = render_choices(frame, inner, area.x, picker, app.remote);
                 app.modal_page = page;
                 app.modal_editor_width = width;
             }
@@ -127,61 +136,15 @@ pub(super) fn render_alias_hint(
     frame.render_widget(Paragraph::new(text).style(Style::new().fg(MUTED)), area);
 }
 
-pub(super) fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
-    let area = popup(area, 55, 22);
-    let inner = render_popup(frame, area, "Help and shortcuts");
-    let ask = if inner.width >= 24 {
-        "Ask “How do I use kuku?”"
-    } else {
-        "Ask about kuku"
-    };
-    let discover = if inner.width >= 48 {
-        "/ menu      Choose kuku-docs and type a question"
-    } else {
-        "kuku-docs in /"
-    };
-    let mut lines = vec![
-        Line::raw(ask),
-        Line::raw(discover),
-        Line::raw("Enter       Send"),
-        Line::raw("Alt+Enter   Send on the next turn"),
-        Line::raw("Esc         Back, or interrupt active work"),
-        Line::raw("↑ / ↓       Move in draft or recall input"),
-        Line::raw(format!(
-            "{:<12}Queue · E edit, Delete remove",
-            Shortcut::QUEUE.label
-        )),
-        Line::raw("Panels      ↑↓ / Tab select, Enter apply"),
-        Line::raw("F2          Review tool approvals or reply"),
-        Line::raw("F3          Change workspace permissions"),
-        Line::raw(format!(
-            "{:<12}Cycle thinking",
-            Shortcut::CYCLE_THINKING.label
-        )),
-        Line::raw("Ctrl+P/F1   Show this help"),
-        Line::raw("Esc Esc     Edit a past message"),
-        Line::raw("Messages    Edit messages or browse branches"),
-        Line::raw("Ctrl+V / Ctrl+Shift+V  Paste when forwarded"),
-        Line::raw("/           Search actions and Skills"),
-        Line::default(),
-    ];
-    let commands = CommandMenu::ALL
-        .iter()
-        .filter(|command| command.listed())
-        .map(|command| format!("/{}", command.name()))
-        .collect::<Vec<_>>();
-    lines.extend(
-        commands
-            .chunks(4)
-            .map(|labels| Line::raw(labels.join("  "))),
-    );
-    frame.render_widget(Paragraph::new(lines).style(Style::new().fg(MUTED)), inner);
-    inner
-}
-
-fn render_panel(frame: &mut Frame<'_>, area: Rect, text_x: u16, max_width: u16) -> Rect {
+pub(super) fn render_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    text_x: u16,
+    max_width: u16,
+    padded: bool,
+) -> Rect {
     let indent = text_x.saturating_sub(area.x).min(area.width);
-    let mut padding = compact_padding(2, area.height >= 5);
+    let mut padding = compact_padding(2, padded);
     let mut block = Block::new().style(surface());
     let border = area.width >= 4 && indent > 0;
     if border {
@@ -203,14 +166,14 @@ fn render_confirmation(frame: &mut Frame<'_>, area: Rect, thinking: &ThinkingPic
     let level = effort_label(Some(effort));
     let lines = vec![
         Line::styled(
-            shorten(&format!("Save {level} as model default?"), width),
+            shorten(&ui().shell_save_reason(level), width),
             emphasis(ACCENT),
         ),
         Line::raw(crate::text::shorten_middle(
             &crate::text::single_line(&thinking.route.model),
             width,
         )),
-        Line::styled("Enter Save · Esc Back", Style::new().fg(MUTED)),
+        Line::styled(ui().hint_save(), Style::new().fg(MUTED)),
     ];
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -218,13 +181,19 @@ fn render_confirmation(frame: &mut Frame<'_>, area: Rect, thinking: &ThinkingPic
 fn render_choices(
     frame: &mut Frame<'_>,
     area: Rect,
+    panel_x: u16,
     picker: &mut Picker,
     remote: bool,
 ) -> (usize, usize) {
     let commands = picker.kind == PickerKind::Commands;
     let rows = area.height;
     let header_rows = u16::from(rows >= 2);
-    let footer_rows = u16::from(rows > header_rows + 1);
+    let model_tools = picker.kind == PickerKind::Models && !remote;
+    let footer_rows = if model_tools && area.width < 76 && rows >= 4 {
+        2
+    } else {
+        u16::from(rows > header_rows + 1)
+    };
     let declared = picker
         .thinking
         .as_ref()
@@ -242,21 +211,27 @@ fn render_choices(
     let width = usize::from(area.width);
     let title_line = match &picker.thinking {
         Some(thinking) => {
-            let model = format!(
-                "Thinking · {}",
-                crate::text::single_line(&thinking.route.model)
-            );
+            let model = ui().shell_effort(crate::text::single_line(&thinking.route.model));
             let scope = if thinking.pending {
-                "Next request"
+                ui().label_next_request()
             } else {
-                "Current"
+                ui().label_current()
             };
             if let Some(level) = &thinking.unlisted_current {
                 with_suffix(&model, &format!("{scope} · {level}"), width)
             } else if thinking.pending {
                 with_suffix(&model, scope, width)
             } else {
-                shorten(&model, width)
+                let hint = if thinking.remember {
+                    ui().app_effort_scope()
+                } else {
+                    ui().app_effort_local()
+                };
+                if model.width() + hint.width() + 3 <= width {
+                    format!("{model} · {hint}")
+                } else {
+                    shorten(&model, width)
+                }
             }
         }
         None => picker.kind.title().into(),
@@ -277,8 +252,28 @@ fn render_choices(
         information,
     );
     let field_width = render_header(frame, header, &title_line, picker);
+    // An unavailable catalog shouldn't cover the independent Add action.
+    let mut list = list;
+    if model_tools
+        && let Some(problem) = &picker.problem
+        && list.height > 0
+    {
+        list.height -= 1;
+        frame.render_widget(
+            Line::styled(
+                shorten(&crate::text::single_line(problem), width),
+                emphasis(ERROR),
+            ),
+            Rect::new(list.x, list.bottom(), list.width, 1),
+        );
+    }
+    let visible = picker.visible_choices().len();
+    if usize::from(list.height) >= visible.max(1) + 2 {
+        list.y += 1;
+        list.height -= 2;
+    }
     let count = usize::from(list.height).max(1);
-    let range = picker.composer_rows(count, picker.visible_choices().len());
+    let range = picker.composer_rows(count, visible);
     if list.height >= 2
         && let Some(countdown) = &mut picker.image_auto_send
     {
@@ -295,73 +290,109 @@ fn render_choices(
     } else {
         None
     };
+    // Align the cursor with the heading. Include the highlighted inset in mouse hits.
+    let gutter = u16::from(list.x.saturating_sub(panel_x) > 1);
+    let rows = Rect::new(list.x - gutter, list.y, list.width + gutter, list.height);
     let mut lines = Vec::new();
     for (index, choice) in choices.iter().enumerate().take(range.end).skip(range.start) {
-        let active = index == picker.selected;
-        lines.push(choice_line(picker, choice, width, active, model_column));
-        if active && list.x > 0 {
-            let cursor = Rect::new(list.x - 1, list.y + (index - range.start) as u16, 1, 1);
-            frame.render_widget(
-                Paragraph::new("›").style(focused_row().patch(emphasis(ACCENT))),
-                cursor,
-            );
-        }
+        let content = choice_line(picker, choice, width.saturating_sub(3), model_column);
+        lines.push(option_row(content, width, index == picker.selected, true));
     }
-    if choices.is_empty() {
+    if choices.is_empty() && picker.problem.is_none() {
         let status = if picker.loading {
-            "Loading…"
+            ui().label_loading()
         } else {
-            "No matching entries"
+            ui().label_no_matches()
         };
         lines.push(Line::styled(status, Style::new().fg(MUTED)));
     }
-    frame.render_widget(Paragraph::new(lines), list);
-    let marker = u16::from(list.x > 0);
-    let hit_rows = Rect::new(list.x - marker, list.y, list.width + marker, list.height);
-    picker.set_rows(hit_rows, range, 1);
+    if gutter != 0 {
+        for line in &mut lines {
+            line.spans.insert(0, Span::raw(" "));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), rows);
+    picker.set_rows(rows, range, 1);
+    if model_tools {
+        model_actions(frame, footer, picker);
+        return (count, field_width);
+    }
     let help = if commands {
-        COMMAND_HELP
+        ui().hint_command()
     } else if picker
         .thinking
         .as_ref()
         .is_some_and(|thinking| thinking.save.is_some())
     {
-        SAVE_HELP
+        ui().hint_default()
     } else if matches!(picker.kind, PickerKind::Thinking | PickerKind::CustomSpeed) {
-        THINKING_HELP
+        ui().hint_apply()
     } else if picker.kind == PickerKind::Images {
-        "Tab / ↑↓ Choose · Enter Send · Esc Keep draft"
+        ui().hint_send_route()
     } else if picker.kind == PickerKind::Speed {
-        "↑↓ Move · Tab Complete · Enter Apply · Type to add"
+        ui().hint_add()
     } else if picker.kind == PickerKind::Models {
-        if remote {
-            "Enter Switch · Esc Close"
-        } else if width >= 53 {
-            "Enter Switch · Alt+D Default · Alt+E Edit · Esc Close"
-        } else {
-            "Alt+D Default · Alt+E Edit · Enter · Esc"
-        }
+        ui().hint_switch()
     } else {
-        MODEL_HELP
+        ui().hint_choose()
     };
     let countdown = picker
         .image_auto_send
         .as_ref()
         .and_then(|countdown| countdown.seconds(std::time::Instant::now()))
-        .map(|seconds| {
-            format!("Auto in {seconds}s · Tab / ↑↓ Choose · Enter Send · Esc Keep draft")
-        });
-    let (hint, color) = picker
-        .problem
-        .as_ref()
-        .map_or((countdown.as_deref().unwrap_or(help), MUTED), |error| {
-            (error.as_str(), ERROR)
-        });
-    frame.render_widget(
-        Paragraph::new(shorten(hint, width)).style(Style::new().fg(color)),
-        footer,
-    );
+        .map(|seconds| ui().shell_auto(seconds));
+    let hint = if let Some(error) = &picker.problem {
+        Line::styled(shorten(error, width), emphasis(ERROR))
+    } else {
+        option_hint(countdown.as_deref().unwrap_or(help), width)
+    };
+    frame.render_widget(hint, footer);
     (count, field_width)
+}
+
+fn model_actions(frame: &mut Frame<'_>, area: Rect, picker: &mut Picker) {
+    let t = ui();
+    picker.shortcuts.clear();
+    let mut x = area.x;
+    let mut y = area.y;
+    let selected = matches!(
+        picker.selected_choice(),
+        Some(ChoiceKind::ModelRoute { .. })
+    );
+    for (i, (key, label)) in [
+        (Shortcut::MODEL_ADD, t.models_add()),
+        (Shortcut::MODEL_REMOVE, t.models_delete()),
+        (Shortcut::MODEL_EDIT, t.models_edit()),
+        (Shortcut::MODEL_DEFAULT, t.models_default()),
+        (Shortcut::ENTER, t.models_switch()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i != 0 && !selected {
+            break;
+        }
+        let text = format!("{} {label}", key.label);
+        let width = text.width() as u16;
+        if x + width > area.right() {
+            y += 1;
+            x = area.x;
+        }
+        if y >= area.bottom() {
+            break;
+        }
+        let hit = Rect::new(x, y, width.min(area.right().saturating_sub(x)), 1);
+        let color = if i == 0 {
+            ACCENT
+        } else if i == 1 {
+            WARNING
+        } else {
+            MUTED
+        };
+        frame.render_widget(Line::styled(text, Style::new().fg(color)), hit);
+        picker.shortcuts.push((hit, key));
+        x = hit.right() + 3;
+    }
 }
 
 fn render_header(frame: &mut Frame<'_>, area: Rect, title: &str, picker: &mut Picker) -> usize {
@@ -391,9 +422,9 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, title: &str, picker: &mut Pi
     frame.render_widget(Paragraph::new(Span::styled("/ ", emphasis(ACCENT))), marker);
     if searchable && !field.is_empty() {
         let placeholder = if picker.kind == PickerKind::Speed {
-            "Tier name…"
+            ui().hint_tier()
         } else {
-            "Search models…"
+            ui().hint_model()
         };
         render_editor(frame, field, &mut picker.query, true, placeholder);
     }
@@ -404,7 +435,6 @@ fn choice_line(
     picker: &Picker,
     choice: &Choice,
     width: usize,
-    active: bool,
     model_column: Option<usize>,
 ) -> Line<'static> {
     let model_column =
@@ -423,19 +453,18 @@ fn choice_line(
         }
         if effort.is_none() {
             let setting = thinking.inherited.as_deref().unwrap_or(if picker.loading {
-                "Loading…"
+                ui().label_loading()
             } else {
-                "Unavailable"
+                ui().label_unavailable()
             });
-            inherited = format!("Model default · {setting}");
+            inherited = ui().shell_default_setting(setting);
             detail = &inherited;
         } else if *effort == thinking.current {
-            detail = "Agent override";
+            detail = ui().label_override();
         }
     }
-    let style = if active { focused_row() } else { surface() };
     if detail.is_empty() || label.width() + 3 >= width {
-        return picker_line(&label, width, active, style);
+        return Line::raw(shorten(&label, width));
     }
     let separator = if let Some(column) = model_column {
         format!("{} · ", " ".repeat(column.saturating_sub(label.width())))
@@ -446,10 +475,31 @@ fn choice_line(
     };
     let info = format!("{separator}{}", crate::text::single_line(detail));
     let info = shorten(&info, width - label.width());
-    let padding = " ".repeat(width - label.width() - info.width());
     Line::from(vec![
-        Span::styled(label, style),
-        Span::styled(info, style.fg(MUTED)),
-        Span::styled(padding, style),
+        Span::raw(label),
+        Span::styled(info, Style::new().fg(MUTED)),
     ])
+}
+
+/// Selection belongs to the whole option, including wrapped continuation rows.
+/// A recommendation or saved setting is part of the content, never the cursor.
+pub(super) fn option_row(
+    mut content: Line<'static>,
+    width: usize,
+    selected: bool,
+    first: bool,
+) -> Line<'static> {
+    let marker = if selected && first { "› " } else { "  " };
+    content
+        .spans
+        .insert(0, Span::styled(marker, emphasis(ACCENT)));
+    if selected {
+        content.style = focused_row();
+        content.push_span(" ".repeat(width.saturating_sub(content.width())));
+    }
+    content
+}
+
+pub(super) fn option_hint(text: &str, width: usize) -> Line<'static> {
+    Line::styled(shorten(text, width), Style::new().fg(MUTED))
 }

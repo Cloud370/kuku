@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rquickjs::function::{Opt, Rest};
+use rquickjs::object::Accessor;
 use rquickjs::{
-    CString as JsCString, Context, Ctx, Error, Exception, Function, Object, Promise, Runtime,
-    String as JsString, TypedArray, Value as JsValue,
+    Array, CString as JsCString, Context, Ctx, Error, Exception, Function, Object, Persistent,
+    Promise, Runtime, String as JsString, TypedArray, Value as JsValue,
 };
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
@@ -22,13 +23,17 @@ use crate::tool::ToolDefinition;
 use crate::tool::builtin::common::ExecutorObservation;
 use crate::tool::builtin::run_command::encoding::display_text;
 
-use super::host::{bounded_json, cap_str};
+use super::host::cap_str;
 use super::{ScriptExecution, ScriptOperation};
 
 const MAX_EXCEPTION_BYTES: usize = 2048;
+const MAX_SAVED_REJECTIONS: usize = 1024;
+const MICROTASKS_PER_HOST_POLL: usize = 64;
 const MAX_METHOD_HINT_NAME_BYTES: usize = 80;
-const MAX_METHOD_DEFINITION_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_LINE_BYTES: usize = 128 * 1024;
+// serde_json rejects the 128th container. Leave room for the event, Job record,
+// tool result, script facts and a response wrapper even before Job promotion.
+const MAX_INLINE_RETURN_DEPTH: usize = 122;
 // NOTE: QuickJS's AsyncFunction constructor adds two lines before the strict-mode directive.
 const SCRIPT_WRAPPER_LINES: usize = 3;
 const SCRIPT_LINE_ENDS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
@@ -39,6 +44,7 @@ pub(super) struct Request {
     pub(super) ordinal: usize,
     pub(super) op: ScriptOperation,
     pub(super) json: Vec<u8>,
+    pub(super) expected_version: Option<String>,
 }
 
 pub(super) struct Reply {
@@ -55,7 +61,7 @@ pub(super) struct BufferedResponse {
 #[derive(Debug)]
 pub(super) enum Failure {
     Error(String),
-    OversizedReturn(String),
+    RetainReturn(String),
     TimedOut,
     Stopped,
 }
@@ -140,12 +146,23 @@ pub(super) fn run(
     runtime.set_interrupt_handler(Some(Box::new(move || {
         control.is_cancelled() || interrupt_budget.expired(Instant::now())
     })));
+    let rejections = Rc::new(RefCell::new(Rejections::default()));
+    // The runtime owns the callback. Only the worker may keep JS values alive.
+    let tracker = Rc::downgrade(&rejections);
+    runtime.set_host_promise_rejection_tracker(Some(Box::new(
+        move |ctx, promise, reason, handled| {
+            if let Some(tracker) = tracker.upgrade() {
+                tracker.borrow_mut().observe(&ctx, promise, reason, handled);
+            }
+        },
+    )));
     let context = Context::full(&runtime).map_err(runtime_error)?;
     context.with(|ctx| {
         Worker {
             ctx,
             execution,
             budget,
+            rejections,
             pending: Rc::new(RefCell::new(Pending::default())),
             requests,
             replies,
@@ -153,6 +170,54 @@ pub(super) fn run(
         }
         .run(&source, methods)
     })
+}
+
+type SavedValue = Persistent<JsValue<'static>>;
+
+#[derive(Default)]
+struct Rejections {
+    saved: HashMap<SavedValue, (u64, SavedValue)>,
+    sequence: u64,
+    unhandled: u64,
+    overflow_since: Option<u64>,
+}
+
+impl Rejections {
+    fn observe<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        promise: JsValue<'js>,
+        reason: JsValue<'js>,
+        handled: bool,
+    ) {
+        // QuickJS reports each rejection once and its first handler once.
+        // Count all of them, but bound the Rust storage for diagnostics.
+        if handled {
+            self.unhandled -= 1;
+            self.saved.remove(&Persistent::save(ctx, promise));
+            if self.unhandled == self.saved.len() as u64 {
+                self.overflow_since = None;
+            }
+            return;
+        }
+        self.unhandled += 1;
+        self.sequence += 1;
+        if self.saved.len() < MAX_SAVED_REJECTIONS {
+            self.saved.insert(
+                Persistent::save(ctx, promise),
+                (self.sequence, Persistent::save(ctx, reason)),
+            );
+        } else {
+            self.overflow_since.get_or_insert(self.sequence);
+        }
+    }
+
+    fn waiting_for_handlers(&self, through: u64) -> bool {
+        // Unsaved promises have no individual IDs. Keep them together until
+        // all have handlers, so a new handler cannot mask an older rejection.
+        self.overflow_since.is_some_and(|first| first <= through)
+            || self.saved.values().any(|(order, _)| *order <= through)
+    }
 }
 
 #[derive(Default)]
@@ -186,6 +251,7 @@ struct Worker<'js> {
     ctx: Ctx<'js>,
     execution: Arc<ScriptExecution>,
     budget: Arc<JavaScriptBudget>,
+    rejections: Rc<RefCell<Rejections>>,
     pending: Rc<RefCell<Pending<'js>>>,
     requests: mpsc::Sender<Request>,
     replies: Receiver<Reply>,
@@ -271,46 +337,60 @@ impl<'js> Worker<'js> {
         let body = format!("\"use strict\";\n{}", script.source);
         let code: Function = constructor
             .call(("tools", body))
-            .map_err(|error| self.describe_at(error, Some(script)))?;
+            .map_err(|error| self.describe_at(error, script))?;
         code.call((script.tools.clone(),))
-            .map_err(|error| self.describe_at(error, Some(script)))
+            .map_err(|error| self.describe_at(error, script))
     }
 
     fn tools(&self, definitions: Vec<ToolDefinition>) -> rquickjs::Result<Object<'js>> {
         let tools = Object::new(self.ctx.clone())?;
         tools.set_prototype(None)?;
-        let mut available = Vec::new();
-        for op in ScriptOperation::ALL {
-            let Some(definition) = definitions
-                .iter()
-                .find(|definition| definition.name == op.name())
-            else {
-                continue;
-            };
+        let methods = Array::new(self.ctx.clone())?;
+        let native = definitions.into_iter().map(|definition| {
+            (
+                ScriptOperation::from(definition.name),
+                Some(definition.input_schema),
+            )
+        });
+        let external = self
+            .host
+            .external_method_names()
+            .into_iter()
+            .map(|name| (ScriptOperation::External(name.to_owned()), None));
+        for (index, (op, schema)) in native.chain(external).enumerate() {
+            if tools.contains_key(op.tool_name())? {
+                return Err(Exception::throw_type(&self.ctx, "duplicate script method"));
+            }
+            let method = Object::new(self.ctx.clone())?;
+            method.set("name", op.tool_name())?;
+            if let Some(schema) = schema {
+                // Only materialize a built-in schema when the script or an
+                // installed reader actually inspects it.
+                method.prop(
+                    "input_schema",
+                    Accessor::from(move |ctx: Ctx<'js>| {
+                        ctx.json_parse(serde_json::to_vec(&schema).expect("JSON schema"))
+                    })
+                    .enumerable(),
+                )?;
+            }
+            methods.set(index, method)?;
             let bridge = Bridge {
-                op,
+                op: op.clone(),
                 execution: self.execution.clone(),
                 budget: self.budget.clone(),
                 pending: Rc::downgrade(&self.pending),
                 requests: self.requests.clone(),
             };
             let call = Function::new(self.ctx.clone(), move |ctx, args| bridge.send(ctx, args))?;
-            tools.set(op.name(), call)?;
-            available.push(definition);
+            tools.set(op.tool_name(), call)?;
         }
-        let definitions = bounded_json(&available, MAX_METHOD_DEFINITION_BYTES).map_err(|_| {
-            Exception::throw_range(
-                &self.ctx,
-                "tools method definitions exceed their byte limit",
-            )
-        })?;
-        let definitions = self.ctx.json_parse(definitions)?;
         let encode = Function::new(self.ctx.clone(), encode_text)?;
         let decode = Function::new(self.ctx.clone(), decode_line)?;
         let install: Function = self.ctx.eval(TOOLS_INSTALLER)?;
         install.call((
             tools,
-            definitions,
+            methods,
             encode,
             decode,
             MAX_OUTPUT_LINE_BYTES,
@@ -323,30 +403,52 @@ impl<'js> Worker<'js> {
         promise: Promise<'js>,
         script: &Script<'js, '_>,
     ) -> Result<JsValue<'js>, Failure> {
+        let mut jobs_left = MICROTASKS_PER_HOST_POLL;
+        let mut deferred_through = None;
         loop {
             self.check_running()?;
             if let Some(result) = promise.result() {
                 self.pending.borrow_mut().closed = true;
-                let value = result.map_err(|error| self.describe_at(error, Some(script)))?;
+                let value = result.map_err(|error| self.describe_at(error, script))?;
                 if !self.pending.borrow().requests.is_empty() {
                     return Err(Failure::Error(
                         "script returned with pending host operations; await every host call"
                             .into(),
                     ));
                 }
+                // A handler can still be attached in a queued microtask. Stop
+                // before starting a new timer or dispatching another host call.
+                self.finish_microtasks(script)?;
                 return Ok(value);
             }
-            let received = match self.replies.try_recv() {
+            let poll_busy_queue = jobs_left == 0;
+            if poll_busy_queue {
+                // Give queued handlers priority over host replies. Freeze the
+                // cutoff so a stream of new, short-lived rejections cannot keep
+                // postponing the same poll after those handlers have run.
+                let tracked = self.rejections.borrow();
+                let through = *deferred_through.get_or_insert(tracked.sequence);
+                if tracked.waiting_for_handlers(through) {
+                    jobs_left = MICROTASKS_PER_HOST_POLL;
+                    continue;
+                }
+            } else {
+                if self.run_microtask(script)? {
+                    jobs_left -= 1;
+                    continue;
+                }
+                self.check_rejections(script)?;
+            }
+            deferred_through = None;
+            jobs_left = MICROTASKS_PER_HOST_POLL;
+            match self.replies.try_recv() {
                 Ok(reply) => {
                     self.resume(reply).map_err(|error| self.describe(error))?;
-                    true
+                    continue;
                 }
-                Err(TryRecvError::Empty) => false,
+                Err(TryRecvError::Empty) if poll_busy_queue => continue,
+                Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Err(Failure::Stopped),
-            };
-            let ran_job = self.ctx.execute_pending_job();
-            if received || ran_job {
-                continue;
             }
             let (host_pending, due) = {
                 let pending = self.pending.borrow();
@@ -365,7 +467,7 @@ impl<'js> Worker<'js> {
                 timer
                     .callback
                     .call::<_, ()>((timer.args,))
-                    .map_err(|error| self.describe_at(error, Some(script)))?;
+                    .map_err(|error| self.describe_at(error, script))?;
                 continue;
             }
             if !host_pending && due.is_none() {
@@ -382,6 +484,50 @@ impl<'js> Worker<'js> {
                 self.resume(reply).map_err(|error| self.describe(error))?;
             }
         }
+    }
+
+    fn run_microtask(&self, script: &Script<'js, '_>) -> Result<bool, Failure> {
+        // Ctx::execute_pending_job drains a throwing job's exception. Keep it
+        // so all jobs (including promise reactions) report their actual error.
+        let ctx = self.ctx.as_raw().as_ptr();
+        let mut owner = std::ptr::null_mut();
+        // SAFETY: run() creates exactly one context per runtime. Context::with
+        // holds the runtime lock and keeps ctx alive throughout this call.
+        // owner is writable and no pointer escapes the locked scope.
+        let status = unsafe {
+            rquickjs::qjs::JS_ExecutePendingJob(rquickjs::qjs::JS_GetRuntime(ctx), &mut owner)
+        };
+        if status < 0 {
+            debug_assert_eq!(owner, ctx);
+            return Err(self.describe_at(Error::Exception, script));
+        }
+        Ok(status != 0)
+    }
+
+    fn finish_microtasks(&self, script: &Script<'js, '_>) -> Result<(), Failure> {
+        while self.run_microtask(script)? {
+            self.check_running()?;
+        }
+        self.check_rejections(script)
+    }
+
+    fn check_rejections(&self, script: &Script<'js, '_>) -> Result<(), Failure> {
+        let tracked = self.rejections.borrow();
+        if tracked.unhandled == 0 {
+            return Ok(());
+        }
+        let Some((_, reason)) = tracked.saved.values().min_by_key(|(order, _)| order) else {
+            return Err(Failure::Error(
+                "Unhandled promise rejection (saved reason limit exceeded)".into(),
+            ));
+        };
+        let reason = reason.clone().restore(&self.ctx).map_err(runtime_error)?;
+        drop(tracked);
+        Err(self.describe_error(
+            self.ctx.throw(reason),
+            Some(script),
+            "Unhandled promise rejection: ",
+        ))
     }
 
     fn resume(&self, reply: Reply) -> rquickjs::Result<()> {
@@ -417,14 +563,19 @@ impl<'js> Worker<'js> {
         if value.is_undefined() {
             return Ok(Value::Null);
         }
-        let json =
-            json_bytes(&self.ctx, value).map_err(|error| self.describe_at(error, Some(script)))?;
-        let max_bytes = self.execution.limits.result_bytes;
-        if json.len() > max_bytes {
-            return Err(Failure::OversizedReturn(json.to_string()));
+        let json = json_bytes(&self.ctx, value).map_err(|error| self.describe_at(error, script))?;
+        // Getters and toJSON can enqueue more work during serialization.
+        self.finish_microtasks(script)?;
+        if json.len() <= self.execution.limits.result_bytes
+            && let Ok(value) = serde_json::from_str(json.as_str())
+            && (json.len() <= 2 * MAX_INLINE_RETURN_DEPTH
+                || fits_inline_depth(&value, MAX_INLINE_RETURN_DEPTH))
+        {
+            return Ok(value);
         }
-        serde_json::from_str(json.as_str())
-            .map_err(|_| Failure::Error("script result cannot be represented as JSON".into()))
+        // QuickJS already serialized the complete return. Keep those bytes even
+        // when the JSON reader cannot materialize it as an inline Value.
+        Err(Failure::RetainReturn(json.to_string()))
     }
 
     fn check_running(&self) -> Result<(), Failure> {
@@ -438,10 +589,19 @@ impl<'js> Worker<'js> {
     }
 
     fn describe(&self, error: Error) -> Failure {
-        self.describe_at(error, None)
+        self.describe_error(error, None, "")
     }
 
-    fn describe_at(&self, error: Error, script: Option<&Script<'js, '_>>) -> Failure {
+    fn describe_at(&self, error: Error, script: &Script<'js, '_>) -> Failure {
+        self.describe_error(error, Some(script), "")
+    }
+
+    fn describe_error(
+        &self,
+        error: Error,
+        script: Option<&Script<'js, '_>>,
+        prefix: &str,
+    ) -> Failure {
         self.pending.borrow_mut().closed = true;
         if let Err(stopped) = self.check_running() {
             return stopped;
@@ -454,7 +614,8 @@ impl<'js> Worker<'js> {
             .zip(exception.as_exception())
             .and_then(|(script, error)| script_location(script.source, error));
         let location_text = location.map(ScriptLocation::render);
-        let message_budget = MAX_EXCEPTION_BYTES - location_text.as_ref().map_or(0, String::len);
+        let message_budget =
+            MAX_EXCEPTION_BYTES - prefix.len() - location_text.as_ref().map_or(0, String::len);
         let message = if let Some(error) = exception.as_exception() {
             error.as_object().get("message").ok()
         } else {
@@ -467,7 +628,10 @@ impl<'js> Worker<'js> {
                 if json.len() > message_budget {
                     format!(
                         "{}…",
-                        cap_str(json.as_str().trim_start_matches('"'), message_budget)
+                        cap_str(
+                            json.as_str().trim_start_matches('"'),
+                            message_budget - '…'.len_utf8(),
+                        )
                     )
                 } else {
                     serde_json::from_str(json.as_str())
@@ -484,6 +648,7 @@ impl<'js> Worker<'js> {
             None
         };
         let unsupported = needs_api_hint(&message, location);
+        message.insert_str(0, prefix);
         if let Some(text) = location_text {
             message.push_str(&text);
         }
@@ -615,6 +780,27 @@ impl<'js> Bridge<'js> {
                 "workspace methods require an object argument",
             ));
         }
+        // JSON.stringify can drop undefined or non-enumerable properties, or
+        // replace the object through toJSON. Never turn a guarded edit into a blind one.
+        let expected_version = if matches!(
+            self.op,
+            ScriptOperation::EditFile | ScriptOperation::WriteFile | ScriptOperation::RemoveFile
+        ) && let Some(object) = args.as_object()
+            && object.contains_key("expected_version")?
+        {
+            let version = object.get::<_, String>("expected_version").map_err(|_| {
+                Exception::throw_type(&ctx, "Pass the file's content_hash as expected_version. Omit the field only if no version check is intended.")
+            })?;
+            if version.is_empty() || version.len() > 128 {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "Use the content_hash from a full read_file snapshot as expected_version.",
+                ));
+            }
+            Some(version)
+        } else {
+            None
+        };
         let json = json_bytes(&ctx, args)?;
         let mut pending = state.borrow_mut();
         self.check_admission(&ctx, &pending)?;
@@ -649,8 +835,9 @@ impl<'js> Bridge<'js> {
         self.execution.accepted.store(ordinal, Ordering::Release);
         permit.send(Request {
             ordinal,
-            op: self.op,
+            op: self.op.clone(),
             json: json.as_str().as_bytes().to_vec(),
+            expected_version,
         });
         Ok(promise)
     }
@@ -676,6 +863,24 @@ fn json_bytes<'js>(ctx: &Ctx<'js>, value: JsValue<'js>) -> rquickjs::Result<JsCS
     ctx.json_stringify(value)?
         .ok_or_else(|| Exception::throw_type(ctx, "run_js return value is not JSON-serializable"))?
         .to_cstring()
+}
+
+fn fits_inline_depth(value: &Value, remaining: usize) -> bool {
+    match value {
+        Value::Array(values) => {
+            remaining > 0
+                && values
+                    .iter()
+                    .all(|value| fits_inline_depth(value, remaining - 1))
+        }
+        Value::Object(fields) => {
+            remaining > 0
+                && fields
+                    .values()
+                    .all(|value| fits_inline_depth(value, remaining - 1))
+        }
+        _ => true,
+    }
 }
 
 fn runtime_error(error: Error) -> Failure {

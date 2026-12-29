@@ -1,9 +1,13 @@
 use std::io::{self, Write};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::ser::{CompactFormatter, Formatter};
+use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_stream::StreamExt;
 
 use crate::adapter::{RegisteredTool, ToolCancellation, ToolOutput, ToolStatus};
@@ -12,14 +16,54 @@ use crate::provider::chunk::ReceivedChunk;
 use crate::provider::types::{
     PreparedProviderRequest, ProviderFailure, ProviderFailureKind, ResolvedProvider,
 };
+use crate::tool::builtin::run_command::ModelOutputAccess;
 use crate::tool::builtin::run_command::output::{
-    MAX_FRAME_BYTES, OutputRead, OutputStream, OutputWriter, read_output,
+    MAX_FRAME_BYTES, OutputLimits, OutputRead, OutputStream, OutputWriter, read_output,
 };
+use crate::tool::run_js::MAX_SAFE_INTEGER;
 use crate::tool::{ToolFaults, ToolResultEnvelope};
 use crate::{ModelRequest, Result};
 
 use super::slots::RetainedOutputSpec;
-use super::types::{ExecSlot, PendingRun, SlotEvent, ToolKind, WorkspaceAccess};
+use super::types::{ExecSlot, SlotEvent, ToolKind, TurnState, WorkspaceAccess};
+
+const CANCELLED_BEFORE_EXECUTION: &str = "host tool cancelled before execution";
+const STRUCTURED_HEADER: &[u8] = b"\n\nStructured result:\n";
+const INTEGER_HINT: &str = "A JSON number exceeds JavaScript's safe integer range. If capture_complete, read the output_ref byte range as text. JSON.parse and .json() can round the value.";
+
+pub(super) fn binding_matches(registered: &RegisteredTool) -> bool {
+    if let Some(registration) = &registered.mcp {
+        return registration.matches(&registered.spec);
+    }
+    registered.adapter.definition() == *registered.spec
+}
+
+pub(super) fn reserve_output(
+    session: &crate::Session,
+    agent: &str,
+    turn: u64,
+    id: &str,
+    access: ModelOutputAccess,
+) -> Result<RetainedOutputSpec> {
+    let retention = session.reserve_output(agent, turn, id)?;
+    let limits = &session.inner.options.limits;
+    Ok(RetainedOutputSpec {
+        dir: session
+            .events_path()
+            .parent()
+            .expect("session events has a parent")
+            .join("outputs"),
+        id: retention.id().into(),
+        limits: OutputLimits {
+            max_output_bytes: retention.max_bytes(),
+            max_preview_bytes: limits.max_preview_bytes,
+        },
+        access,
+        max_command_seconds: limits.max_command_seconds,
+        max_command_memory_bytes: limits.max_command_memory_bytes,
+        retention,
+    })
+}
 
 pub(super) fn workspace_access(access: crate::ToolAccess) -> WorkspaceAccess {
     match access {
@@ -28,15 +72,28 @@ pub(super) fn workspace_access(access: crate::ToolAccess) -> WorkspaceAccess {
     }
 }
 
-pub(super) async fn model_stream(
-    pending: &mut PendingRun,
+// Poll only after the Session has recorded the dispatch.
+type ModelDispatch<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = std::result::Result<crate::provider::ProviderChunkStream, ProviderFailure>,
+            > + Send
+            + 'a,
+    >,
+>;
+
+/// Resolve the default HTTP transport only after the final request has been
+/// selected. Host adapters own their credentials and bypass HTTP entirely.
+pub(super) async fn prepare_model_dispatch<'a>(
+    pending: &mut TurnState,
     request_id: &str,
-    resolved: &ResolvedProvider,
-    prepared: &PreparedProviderRequest,
+    resolved: &'a ResolvedProvider,
+    prepared: &'a PreparedProviderRequest,
     trace: Option<crate::provider::trace::ProviderTraceMetadata>,
-) -> std::result::Result<crate::provider::ProviderChunkStream, ProviderFailure> {
-    let Some(adapter) = &pending.query.model_adapter else {
-        return crate::provider::stream_prepared_provider(resolved, prepared, trace).await;
+) -> std::result::Result<ModelDispatch<'a>, ProviderFailure> {
+    let Some(adapter) = &pending.session.inner.options.model_adapter else {
+        let request = crate::provider::transport::prepare(resolved, prepared, trace, false).await?;
+        return Ok(Box::pin(request.stream()));
     };
     let request = ModelRequest {
         session_id: pending.session_id.clone(),
@@ -51,15 +108,19 @@ pub(super) async fn model_stream(
         settings: prepared.settings.clone(),
         correlation_id: prepared.correlation_id.clone(),
     };
-    let stream = adapter.stream(request).await.map_err(model_failure)?;
-    Ok(Box::pin(stream.map(|result| {
-        result
-            .map(|chunk| ReceivedChunk {
-                chunk,
-                received_at: Instant::now(),
-            })
-            .map_err(model_failure)
-    })))
+    let adapter = Arc::clone(adapter);
+    Ok(Box::pin(async move {
+        let stream = adapter.stream(request).await.map_err(model_failure)?;
+        let chunks: crate::provider::ProviderChunkStream = Box::pin(stream.map(|result| {
+            result
+                .map(|chunk| ReceivedChunk {
+                    chunk,
+                    received_at: Instant::now(),
+                })
+                .map_err(model_failure)
+        }));
+        Ok(chunks)
+    }))
 }
 
 fn model_failure(error: crate::Error) -> ProviderFailure {
@@ -100,108 +161,240 @@ pub(super) fn spawn_tool(
             permit = host.operations().acquire_owned() => permit.ok(),
         };
         let result = if let Some(_permit) = permit {
-            execute_tool(registered, action, output, limits, slot_cancel)
-                .await
-                .unwrap_or_else(|error| {
-                    ToolResultEnvelope::error("host tool failed", error.to_string())
-                })
+            match PreparedAdapter::new(&registered, output, limits).await {
+                Ok(prepared) => {
+                    prepared
+                        .execute(action, slot_cancel.notified(), View::Model)
+                        .await
+                }
+                Err(error) => ToolResultEnvelope::error("host tool failed", error.to_string()),
+            }
         } else {
-            ToolResultEnvelope::cancelled("host tool cancelled before execution")
+            ToolResultEnvelope::cancelled(CANCELLED_BEFORE_EXECUTION)
         };
         let _ = event_tx.send((tool_call_id, SlotEvent::Done(result))).await;
     });
     ExecSlot {
         tool_call_id: slot_tool_call_id,
-        conversation: Some(conversation),
+        conversation,
         kind: ToolKind::Simple,
         workspace_access,
         label,
         cancel,
+        stop_source: None,
         job: None,
     }
 }
 
-async fn execute_tool(
-    registered: RegisteredTool,
-    action: ToolAuthorization,
-    mut output: RetainedOutputSpec,
-    mut limits: crate::RuntimeLimits,
-    cancel: Arc<Notify>,
-) -> Result<ToolResultEnvelope> {
-    output.limits.max_preview_bytes = output
-        .limits
-        .max_preview_bytes
-        .min(registered.spec.max_result_bytes);
-    limits.max_preview_bytes = output.limits.max_preview_bytes;
-    limits.max_output_bytes = output.limits.max_output_bytes;
-    let writer = OutputWriter::create(&output.dir, &output.id, output.limits).await?;
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let adapter = registered.adapter.clone();
-    let mut execute = tokio::spawn(async move {
-        adapter
-            .execute_with_limits(action, ToolCancellation(cancel_rx), limits)
-            .await
-    });
-    let (result, cancelled) = tokio::select! {
-        biased;
-        _ = cancel.notified() => {
-            let _ = cancel_tx.send(true);
-            (execute.await, true)
-        }
-        result = &mut execute => (result, false),
-    };
-    let mut result = match result {
-        Ok(result) => result.unwrap_or_else(|error| ToolOutput {
-            status: ToolStatus::Error,
-            summary: "host tool failed".into(),
-            content: error.to_string(),
-            data: None,
-            cleanup_incomplete: false,
-        }),
-        Err(error) => ToolOutput {
-            status: ToolStatus::Error,
-            summary: "host tool task failed".into(),
-            content: error.to_string(),
-            data: None,
-            cleanup_incomplete: true,
-        },
-    };
-    if cancelled {
-        result.status = ToolStatus::Cancelled;
+#[derive(Clone, Copy)]
+pub(super) enum View {
+    Model,
+    Script { inline_bytes: usize },
+}
+
+/// Open the capture before the script's final, synchronous dispatch check.
+pub(super) struct PreparedAdapter<'a> {
+    registered: &'a RegisteredTool,
+    writer: OutputWriter,
+    output: RetainedOutputSpec,
+    limits: crate::RuntimeLimits,
+}
+
+impl<'a> PreparedAdapter<'a> {
+    pub(super) async fn new(
+        registered: &'a RegisteredTool,
+        mut output: RetainedOutputSpec,
+        mut limits: crate::RuntimeLimits,
+    ) -> Result<Self> {
+        output.limits.max_preview_bytes = output
+            .limits
+            .max_preview_bytes
+            .min(registered.spec.max_result_bytes);
+        limits.max_preview_bytes = output.limits.max_preview_bytes;
+        limits.max_output_bytes = output.limits.max_output_bytes;
+        let writer = OutputWriter::create(&output.dir, &output.id, output.limits).await?;
+        Ok(Self {
+            registered,
+            writer,
+            output,
+            limits,
+        })
     }
-    let cleanup_incomplete = result.cleanup_incomplete;
-    Ok(capture_tool_result(registered, result, writer, output)
-        .await
-        .unwrap_or_else(|error| {
-            ToolResultEnvelope::output_failure(
-                "host tool output failed",
-                error.to_string(),
-                "host_tool_result",
-                cleanup_incomplete,
-            )
-        }))
+
+    pub(super) async fn execute(
+        self,
+        action: ToolAuthorization,
+        stopped: impl Future<Output = ()>,
+        view: View,
+    ) -> ToolResultEnvelope {
+        let Self {
+            registered,
+            writer,
+            output,
+            limits,
+        } = self;
+        if action.binding != registered.spec.binding
+            || action.tool.name != registered.spec.name
+            || !binding_matches(registered)
+        {
+            writer.close().await;
+            return ToolResultEnvelope::blocked(
+                "host tool binding changed",
+                "The registered tool or its account changed before execution.",
+            );
+        }
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let adapter = registered.adapter.clone();
+        // If the enclosing script exhausts its cleanup allowance, dropping the
+        // set aborts the adapter task instead of detaching it from its permit.
+        let execute = async move {
+            let mut task = JoinSet::new();
+            task.spawn(async move {
+                let cancellation = ToolCancellation(cancel_rx);
+                if cancellation.is_cancelled() {
+                    return None;
+                }
+                Some(
+                    adapter
+                        .execute_with_limits(action, cancellation, limits)
+                        .await,
+                )
+            });
+            task.join_next().await.expect("one host tool task")
+        };
+        tokio::pin!(execute);
+        // Once started, the adapter owns its outcome. A stop request by itself
+        // doesn't say whether an external effect happened.
+        let result = tokio::select! {
+            biased;
+            _ = stopped => {
+                let _ = cancel_tx.send(true);
+                execute.await
+            }
+            result = &mut execute => result,
+        };
+        let result = match result {
+            Ok(None) => {
+                writer.close().await;
+                return ToolResultEnvelope::cancelled(CANCELLED_BEFORE_EXECUTION);
+            }
+            Ok(Some(result)) => result.unwrap_or_else(|error| ToolOutput {
+                status: ToolStatus::Error,
+                summary: "host tool failed".into(),
+                content: error.to_string(),
+                data: None,
+                cleanup_incomplete: false,
+                outcome_unknown: false,
+            }),
+            Err(error) => ToolOutput {
+                status: ToolStatus::Error,
+                summary: "host tool task failed".into(),
+                content: error.to_string(),
+                data: None,
+                cleanup_incomplete: true,
+                outcome_unknown: true,
+            },
+        };
+        let cleanup_incomplete = result.cleanup_incomplete;
+        let unconfirmed = result.outcome_unknown;
+        let mut result = capture_tool_result(registered, result, writer, output, view)
+            .await
+            .unwrap_or_else(|error| {
+                ToolResultEnvelope::output_failure(
+                    "host tool output failed",
+                    error.to_string(),
+                    "host_tool_result",
+                    cleanup_incomplete,
+                )
+            });
+        if unconfirmed && let Some(facts) = &mut result.structured {
+            facts["outcome_unknown"] = true.into();
+        }
+        result
+    }
 }
 
 async fn capture_tool_result(
-    registered: RegisteredTool,
+    registered: &RegisteredTool,
     mut result: ToolOutput,
     mut writer: OutputWriter,
     mut output: RetainedOutputSpec,
+    view: View,
 ) -> Result<ToolResultEnvelope> {
+    let has_data = result.data.is_some();
+    let has_text = !result.content.is_empty();
+    let script = matches!(view, View::Script { .. });
+    let inline_bytes = match view {
+        View::Model => output.limits.max_preview_bytes / 2,
+        View::Script { inline_bytes } => inline_bytes,
+    };
     write_bytes(&mut writer, result.content.as_bytes()).await?;
-    let data = match result.data.take() {
-        Some(data) => capture_json(data, &mut writer, output.limits.max_preview_bytes / 2).await?,
-        None => None,
+    let captured = match result.data.take() {
+        Some(data) => capture_json(data, &mut writer, inline_bytes, has_text, script).await?,
+        None => JsonCapture::default(),
     };
     let metadata = writer.finish(result.cleanup_incomplete).await?;
     output.retention.keep();
+    truncate(&mut result.summary, 1024);
+    let complete = !metadata.quota_truncated && !metadata.cleanup_incomplete;
+    let mut facts = json!({
+        "kind":"host_tool_result", "tool":registered.spec.name, "output_id":output.id,
+        "output_ref":{"id":output.id, "offset":0, "bytes":metadata.stored_bytes},
+        "capture_complete":complete, "quota_truncated":metadata.quota_truncated,
+        "cleanup_incomplete":metadata.cleanup_incomplete,
+    });
+    if let Some(binding) = &registered.spec.binding {
+        facts["binding"] = json!(binding);
+    }
+    let faults = ToolFaults {
+        cleanup_incomplete: metadata.cleanup_incomplete,
+        ..Default::default()
+    };
+    if script {
+        let error = if result.status == ToolStatus::Ok {
+            String::new()
+        } else {
+            result.content[..result.content.floor_char_boundary(2048)].to_owned()
+        };
+        let text_bytes = result.content.len();
+        let data = captured.inline.or_else(|| {
+            (!has_data
+                && text_bytes <= inline_bytes
+                && crate::util::json::write_bounded_json(&result.content, inline_bytes, io::sink())
+                    .is_ok())
+            .then_some(Value::String(result.content))
+        });
+        let truncated = !complete || data.is_none();
+        if captured.unsafe_integer {
+            facts["hint"] = INTEGER_HINT.into();
+        }
+        if let Some(data) = data {
+            facts["data"] = data;
+        } else if has_data && has_text {
+            // Keep the whole capture for the receipt. Only streamed JSON after
+            // a text prefix needs a separate byte range for the script.
+            let offset =
+                (text_bytes as u64 + STRUCTURED_HEADER.len() as u64).min(metadata.stored_bytes);
+            facts["data_ref"] = json!({
+                "id":output.id, "offset":offset, "bytes":metadata.stored_bytes - offset,
+            });
+        }
+        return Ok(ToolResultEnvelope {
+            status: result.status.as_str().into(),
+            summary: result.summary,
+            model_content: error,
+            truncated,
+            faults,
+            supplied_full_write: false,
+            structured: Some(facts),
+        });
+    }
     let chunk = read_output(
         &output.dir,
         &output.id,
         OutputRead {
             offset: 0,
             limit: output.limits.max_preview_bytes,
-            search: None,
         },
     )?;
     let mut content = chunk
@@ -215,34 +408,44 @@ async fn capture_tool_result(
         metadata.stored_bytes,
         metadata.quota_truncated || metadata.cleanup_incomplete
     );
-    let preview_truncated = chunk.has_more
-        || content.len() + reference_prefix.len() + 5 > output.limits.max_preview_bytes;
-    let reference = format!("{reference_prefix}{preview_truncated}");
-    let truncated = preview_truncated || metadata.quota_truncated || metadata.cleanup_incomplete;
-    truncate(
-        &mut content,
+    // Chat and Responses deliver the text alone. Reserve space for the host's
+    // status even if the entire untrusted preview needs to be omitted.
+    let mut notice = match result.status {
+        ToolStatus::Ok => String::new(),
+        status => format!("Host tool status={}. ", status.as_str()),
+    };
+    if result.outcome_unknown {
+        notice.push_str("External outcome unknown. ");
+    }
+    if !notice.is_empty() {
+        notice.push_str("Verify effects before retrying.\n");
+    }
+    // A stop can still race capture. Only non-success results get a stop note.
+    let limit = if result.status != ToolStatus::Ok {
         output
             .limits
             .max_preview_bytes
-            .saturating_sub(reference.len()),
-    );
+            .saturating_sub(ToolResultEnvelope::STOP_NOTE_BYTES)
+    } else {
+        output.limits.max_preview_bytes
+    }
+    .saturating_sub(notice.len());
+    let preview_truncated = chunk.has_more || content.len() + reference_prefix.len() + 5 > limit;
+    let reference = format!("{reference_prefix}{preview_truncated}");
+    let truncated = preview_truncated || metadata.quota_truncated || metadata.cleanup_incomplete;
+    truncate(&mut content, limit.saturating_sub(reference.len()));
+    content.insert_str(0, &notice);
     content.push_str(&reference);
-    truncate(&mut result.summary, 1024);
+    facts["data"] = captured.inline.unwrap_or(Value::Null);
+    facts["preview_truncated"] = preview_truncated.into();
     Ok(ToolResultEnvelope {
         status: result.status.as_str().into(),
         summary: result.summary,
         model_content: content,
         truncated,
-        faults: ToolFaults {
-            cleanup_incomplete: metadata.cleanup_incomplete,
-            ..Default::default()
-        },
+        faults,
         supplied_full_write: false,
-        structured: Some(
-            serde_json::json!({"kind":"host_tool_result","tool":registered.spec.name,"data":data,"output_id":output.id,
-            "output_ref":{"id":output.id,"offset":0,"bytes":metadata.stored_bytes},"capture_complete":!metadata.quota_truncated && !metadata.cleanup_incomplete,
-            "quota_truncated":metadata.quota_truncated,"cleanup_incomplete":metadata.cleanup_incomplete,"preview_truncated":preview_truncated}),
-        ),
+        structured: Some(facts),
     })
 }
 
@@ -256,32 +459,70 @@ async fn write_bytes(writer: &mut OutputWriter, bytes: &[u8]) -> io::Result<()> 
     Ok(())
 }
 
+#[derive(Default)]
+struct JsonCapture {
+    inline: Option<Value>,
+    unsafe_integer: bool,
+}
+
+// Observe numeric tokens during the existing streaming encode. Keep the
+// original JSON bytes even when the VM cannot safely receive a Number.
+struct CheckIntegers<'a>(&'a mut bool);
+
+impl Formatter for CheckIntegers<'_> {
+    fn write_i64<W: ?Sized + Write>(&mut self, writer: &mut W, value: i64) -> io::Result<()> {
+        *self.0 |= value.unsigned_abs() > MAX_SAFE_INTEGER;
+        CompactFormatter.write_i64(writer, value)
+    }
+
+    fn write_u64<W: ?Sized + Write>(&mut self, writer: &mut W, value: u64) -> io::Result<()> {
+        *self.0 |= value > MAX_SAFE_INTEGER;
+        CompactFormatter.write_u64(writer, value)
+    }
+
+    fn write_f64<W: ?Sized + Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
+        *self.0 |= value.abs() > MAX_SAFE_INTEGER as f64;
+        CompactFormatter.write_f64(writer, value)
+    }
+}
+
 async fn capture_json(
     data: Value,
     writer: &mut OutputWriter,
     inline_bytes: usize,
-) -> Result<Option<Value>> {
+    has_text: bool,
+    script: bool,
+) -> Result<JsonCapture> {
     let (sender, mut receiver) = mpsc::channel(1);
-    let encode = tokio::task::spawn_blocking(move || -> Result<Option<Value>> {
+    let encode = tokio::task::spawn_blocking(move || -> Result<JsonCapture> {
         let mut frames = JsonFrames {
             sender,
             pending: Vec::new(),
             frame_bytes: MAX_FRAME_BYTES.max(inline_bytes + 1),
             streamed: false,
         };
-        serde_json::to_writer(&mut frames, &data)?;
-        if frames.streamed || frames.pending.len() > inline_bytes {
+        let mut unsafe_integer = false;
+        data.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut frames,
+            CheckIntegers(&mut unsafe_integer),
+        ))?;
+        let inline =
+            !(script && unsafe_integer) && !frames.streamed && frames.pending.len() <= inline_bytes;
+        // With no text body the JSON is the output itself, including when
+        // small enough to deliver the original value alongside the reference.
+        if !has_text || !inline {
             frames.flush()?;
-            Ok(None)
-        } else {
-            Ok(Some(data))
         }
+        Ok(JsonCapture {
+            inline: inline.then_some(data),
+            unsafe_integer,
+        })
     });
-    let mut wrote_header = false;
+    let mut needs_header = has_text;
     while let Some(frame) = receiver.recv().await {
-        if !wrote_header {
-            write_bytes(writer, b"\n\nStructured result:\n").await?;
-            wrote_header = true;
+        if needs_header {
+            write_bytes(writer, STRUCTURED_HEADER).await?;
+            needs_header = false;
         }
         write_bytes(writer, &frame).await?;
         if writer.quota_truncated() {
@@ -295,12 +536,12 @@ async fn capture_json(
             if writer.quota_truncated()
                 && error.io_error_kind() == Some(io::ErrorKind::BrokenPipe) =>
         {
-            Ok(None)
+            Ok(JsonCapture::default())
         }
         Err(crate::Error::Io(error))
             if writer.quota_truncated() && error.kind() == io::ErrorKind::BrokenPipe =>
         {
-            Ok(None)
+            Ok(JsonCapture::default())
         }
         result => result,
     }

@@ -1,16 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::Path;
 
-use crate::context::revert::RewindVisibility;
-use crate::event::{EventPayload, EventStore, StoredEvent};
+use crate::event::history::hidden_range;
+use crate::event::tool::{ToolFact, ToolPhase};
+use crate::event::{EventPayload, EventStore};
 use crate::{Error, Result};
 
-use super::jobs::await_job_cleanup;
+use super::jobs::{JobControl, JobIndex, JobReplay, await_job_cleanup};
 use super::receipts::{validate_address, validate_key};
 use super::record::{
     AgentState, Command, InterruptedExecution, Record, State, StopMode, fingerprint, timestamp,
 };
 use super::{AgentStatus, InputStatus, Receipt, Session, Withdrawal, ensure_open};
+
+pub(super) struct RewindSelection {
+    pub(super) target_turn: u64,
+    pub(super) removed_receipt_ids: Vec<u64>,
+    pub(super) removed_result_request_ids: Vec<u64>,
+    pub(super) abandoned_turn: Option<u64>,
+}
 
 struct CancelledTurn {
     cancellable: Vec<(String, &'static str)>,
@@ -18,16 +27,52 @@ struct CancelledTurn {
     started: bool,
     terminal: bool,
     stop_event_id: Option<u64>,
+    stop_source: Option<crate::StopSource>,
 }
 
 impl CancelledTurn {
     fn check_blocked(&self, address: &str, turn: u64) -> Result<()> {
         if let Some((id, tool)) = &self.blocked {
             return Err(Error::InterruptedOpenTool(format!(
-                "agent '{address}' tool {tool} ({id}) from turn {turn} has no confirmed result after cancellation"
+                "agent '{address}' tool {tool} ({id}) from turn {turn} was dispatched without a confirmed result"
             )));
         }
         Ok(())
+    }
+
+    fn can_resume_batch(&self, agent: &AgentState, address: &str, turn: u64) -> Result<bool> {
+        self.check_blocked(address, turn)?;
+        if self.stop_source.is_some() || agent.stopped_at.is_some() {
+            return Ok(false);
+        }
+        if agent.has_resumable_batch() && agent.snapshot.turn == Some(turn) {
+            return Ok(true);
+        }
+        if let Some((id, _)) = self.cancellable.first() {
+            return Err(Error::InterruptedOpenTool(format!(
+                "agent '{address}' tool call {id} from turn {turn} has no Harness batch decision"
+            )));
+        }
+        Ok(false)
+    }
+}
+
+pub(super) struct ReopenPreview<'a> {
+    pub(super) scripts: &'a BTreeSet<(u64, String, String)>,
+    pub(super) jobs: &'a JobIndex,
+    pub(super) replay: &'a JobReplay,
+}
+
+impl ReopenPreview<'_> {
+    fn settles(&self, address: &str, turn: u64, id: &str, tool: &str) -> bool {
+        match tool {
+            "update_memory" | "ask_user" => true,
+            "run_js" => self.scripts.contains(&(turn, address.into(), id.into())),
+            _ => {
+                JobControl::for_tool(tool).is_some()
+                    && self.replay.can_settle_control(self.jobs, address, turn, id)
+            }
+        }
     }
 }
 
@@ -36,16 +81,14 @@ pub(super) fn refresh_cancelled_turn_blocker(
     address: &str,
     agent: &mut AgentState,
     through: u64,
-    recovering_scripts: Option<&BTreeSet<(u64, String, String)>>,
+    preview: Option<ReopenPreview<'_>>,
 ) -> Result<()> {
-    if agent.snapshot.status == AgentStatus::Interrupted && agent.permission_reply.is_none() {
+    if agent.snapshot.status == AgentStatus::Interrupted {
         let turn = EventStore::latest_agent_turn(events_path, address)?;
         let blocker = match turn.filter(|turn| *turn <= through) {
-            Some(turn) => {
-                Session::cancelled_turn(events_path, address, turn, through, recovering_scripts)?
-                    .check_blocked(address, turn)
-                    .err()
-            }
+            Some(turn) => Session::cancelled_turn(events_path, address, turn, through, preview)?
+                .can_resume_batch(agent, address, turn)
+                .err(),
             None => None,
         };
         if let Some(error) = blocker {
@@ -118,15 +161,7 @@ impl Session {
                             .unwrap_or_default(),
                     ));
                 }
-                let store = EventStore::open(self.events_path())?;
-                let (_, controls) = store.rewind_facts(address, target_event_id)?;
-                rewind_target(
-                    &store,
-                    address,
-                    target_event_id,
-                    expected_text,
-                    &RewindVisibility::new(&controls),
-                )?;
+                rewind_target(self.events_path(), address, target_event_id, expected_text)?;
                 let agent = state.agent(address)?;
                 agent.snapshot.execution_id.filter(|_| {
                     matches!(
@@ -177,18 +212,13 @@ impl Session {
                     .unwrap_or_default(),
             ));
         }
-        let store = EventStore::open(self.events_path())?;
-        let (after, controls) = store.rewind_facts(address, target_event_id)?;
-        let visibility = RewindVisibility::new(&controls);
-        let turn = rewind_target(&store, address, target_event_id, expected_text, &visibility)?;
-
-        let (removed_input_ids, abandoned_turn) =
-            self.validate_message_rewind(&state, address, after, target_event_id, &visibility)?;
+        let selection =
+            self.validate_message_rewind(&state, address, target_event_id, expected_text)?;
         if restore_files
             && (state.jobs.has_active()
                 || state.agents.iter().any(|(candidate, agent)| {
                     if candidate == address {
-                        rewind_blocked_except(agent, &removed_input_ids)
+                        rewind_blocked_except(agent, selection.removed_receipt_ids.len())
                     } else {
                         rewind_blocked(agent)
                     }
@@ -201,6 +231,7 @@ impl Session {
         let mut warnings = Vec::new();
         let mut file_revert = None;
         if restore_files {
+            let store = EventStore::open(self.events_path())?;
             let workspace = &self.inner.options.workspace;
             let files = crate::context::revert::plan_file_rewind(
                 self.events_path(),
@@ -233,10 +264,11 @@ impl Session {
                     command,
                     address: address.into(),
                     target_event_id,
-                    target_turn: turn,
+                    target_turn: selection.target_turn,
                     restore_files,
-                    removed_input_ids: removed_input_ids.into_iter().collect(),
-                    abandoned_turn,
+                    removed_receipt_ids: selection.removed_receipt_ids,
+                    removed_result_request_ids: selection.removed_result_request_ids,
+                    abandoned_turn: selection.abandoned_turn,
                     warnings: warnings.clone(),
                     replacement: None,
                 },
@@ -256,25 +288,12 @@ impl Session {
         &self,
         state: &State,
         address: &str,
-        after: u64,
         target_event_id: u64,
-        visibility: &RewindVisibility,
-    ) -> Result<(BTreeSet<String>, Option<u64>)> {
+        expected_text: Option<&str>,
+    ) -> Result<RewindSelection> {
+        let (target_turn, hidden) =
+            rewind_target(self.events_path(), address, target_event_id, expected_text)?;
         let agent = state.agent(address)?;
-        let mut inputs = RewindInputs::default();
-        if !agent.accepted.is_empty() {
-            EventStore::visit_after_path(self.events_path(), after, |event| {
-                inputs.observe(&event, address, target_event_id, visibility);
-                Ok(())
-            })?;
-        }
-        let removed_input_ids: BTreeSet<_> = agent
-            .accepted
-            .iter()
-            .map(|entry| &entry.input.command_id)
-            .filter(|id| inputs.removed.contains(*id))
-            .cloned()
-            .collect();
         if agent.active_epoch.is_some()
             || matches!(
                 agent.snapshot.status,
@@ -285,16 +304,64 @@ impl Session {
                 "cannot rewind while this Agent is executing or stopping".into(),
             ));
         }
+        // Between AgentResumed and the next admission, retries are back in
+        // the inbox alongside new deliveries that have never had a Turn.
+        let mut remaining: BTreeMap<_, _> = agent
+            .accepted
+            .iter()
+            .chain(
+                agent
+                    .inbox
+                    .iter()
+                    .filter(|entry| entry.accepted_turn.is_some()),
+            )
+            .map(|entry| (entry.input.command_id.as_str(), entry))
+            .collect();
+        let mut removed_receipt_ids = Vec::new();
+        let mut removed_result_request_ids = Vec::new();
+        if !remaining.is_empty() {
+            // A torn admission can include inputs with no committed message yet.
+            EventStore::visit_committed(
+                self.events_path(),
+                target_event_id.saturating_sub(1),
+                |event| {
+                    if let EventPayload::MessageUser {
+                        conversation,
+                        delivery,
+                        ..
+                    } = event.payload
+                        && conversation == address
+                        && hidden_range(&hidden, event.id).is_none()
+                        && let Some(entry) = remaining.remove(delivery.command_id.as_str())
+                    {
+                        removed_receipt_ids.push(entry.receipt.event_id);
+                        if let super::InputSource::Result { request, .. } = &entry.input.source {
+                            removed_result_request_ids
+                                .push(state.delegation_receipt(request)?.event_id);
+                        }
+                    }
+                    Ok(!remaining.is_empty())
+                },
+            )?;
+        }
+        // A partial rewind keeps the surviving inputs, including any messages
+        // missing from a torn batch. A saved approval belongs to the discarded
+        // work even if the process stopped before starting its next execution.
         let abandoned_turn = agent.snapshot.turn.filter(|_| {
-            agent.snapshot.status == AgentStatus::Interrupted
-                && !removed_input_ids.is_empty()
-                && agent.snapshot.permission.is_none()
-                && agent.permission_reply.is_none()
-                && agent.snapshot.question.is_none()
+            matches!(
+                agent.snapshot.status,
+                AgentStatus::Interrupted | AgentStatus::Idle
+            ) && !removed_receipt_ids.is_empty()
+                && remaining.is_empty()
                 && agent.stopped_at.is_none()
                 && !state.cleanup_failures.contains_key(address)
         });
-        Ok((removed_input_ids, abandoned_turn))
+        Ok(RewindSelection {
+            target_turn,
+            removed_receipt_ids,
+            removed_result_request_ids,
+            abandoned_turn,
+        })
     }
 
     /// Explicitly authorize advancement of pending or interrupted work.
@@ -311,7 +378,9 @@ impl Session {
 
     /// Stop the selected agent. Cancel its incoming assignments and retain ordinary queued inputs.
     pub async fn cancel(&self, address: &str) -> Result<()> {
-        self.stop(address, None, StopMode::Cancel).await.map(|_| ())
+        self.stop(address, None, StopMode::Cancel, crate::StopSource::Host)
+            .await
+            .map(|_| ())
     }
 
     /// Stop only the observed execution and await cleanup of its owned work.
@@ -320,17 +389,19 @@ impl Session {
         command_id: &str,
         address: &str,
         execution_id: u64,
+        requester: crate::StopRequester,
     ) -> Result<Receipt> {
         let command = command(
             command_id,
             address,
-            &("cancel_execution", address, execution_id),
+            &("cancel_execution", address, execution_id, requester),
         )?;
         let receipt = self
             .stop(
                 address,
                 Some((Some(command), execution_id)),
                 StopMode::Cancel,
+                requester.into(),
             )
             .await?;
         Ok(receipt.expect("execution cancellation commits its caller-selected command"))
@@ -346,17 +417,19 @@ impl Session {
         command_id: &str,
         address: &str,
         execution_id: u64,
+        requester: crate::StopRequester,
     ) -> Result<Receipt> {
         let command = command(
             command_id,
             address,
-            &("interrupt_execution", address, execution_id),
+            &("interrupt_execution", address, execution_id, requester),
         )?;
         let receipt = self
             .stop(
                 address,
                 Some((Some(command), execution_id)),
                 StopMode::Interrupt,
+                requester.into(),
             )
             .await?;
         Ok(receipt.expect("execution interruption commits its caller-selected command"))
@@ -415,7 +488,7 @@ impl Session {
     }
 
     /// Replace an unadmitted message from the trusted source in its original queue position.
-    /// The replacement is text-only. Use the marker-aware variant to retain selected images.
+    /// Use [`Self::replace_queued_input`] to specify a client or retain selected images.
     pub fn replace_queued(
         &self,
         command_id: &str,
@@ -424,21 +497,36 @@ impl Session {
         text: &str,
         source: &super::InputSource,
     ) -> Result<Receipt> {
-        self.replace_queued_with_images(command_id, address, input_command_id, text, source, &[])
+        self.replace_queued_input(
+            command_id,
+            address,
+            input_command_id,
+            super::QueuedEdit {
+                text,
+                source,
+                channel: None,
+                image_markers: &[],
+            },
+        )
     }
 
     /// Replace queued text and retain exactly the original images identified by the new markers.
     /// Repeating the same command returns its committed receipt without waking the agent.
-    pub fn replace_queued_with_images(
+    pub fn replace_queued_input(
         &self,
         command_id: &str,
         address: &str,
         input_command_id: &str,
-        text: &str,
-        source: &super::InputSource,
-        markers: &[crate::execution::ImageMarker],
+        edit: super::QueuedEdit<'_>,
     ) -> Result<Receipt> {
+        let super::QueuedEdit {
+            text,
+            source,
+            channel,
+            image_markers: markers,
+        } = edit;
         validate_key(input_command_id)?;
+        super::receipts::validate_input_channel(source, channel)?;
         let command = command(
             command_id,
             address,
@@ -448,6 +536,7 @@ impl Session {
                 input_command_id,
                 text,
                 source,
+                channel,
                 markers,
             ),
         )?;
@@ -522,6 +611,7 @@ impl Session {
                 address: address.into(),
                 input_command_id: input_command_id.into(),
                 text: text.into(),
+                channel: channel.map(str::to_owned),
                 images,
             },
         )?;
@@ -549,22 +639,30 @@ impl Session {
                 "agent '{address}' cleanup is still in progress"
             )));
         }
-        if paused && agent.permission_reply.is_none() {
+        if paused {
             let latest = EventStore::latest_agent_turn(self.events_path(), address)?;
-            let discarded = agent
+            let stopped = agent
                 .snapshot
                 .turn
-                .filter(|_| agent.discard_on_resume() && !agent.accepted.is_empty());
-            if let Some(turn) = discarded {
-                self.settle_cancelled_turn(address, turn)?;
+                .filter(|_| agent.stopped_at.is_some() && agent.continuing_turn());
+            if let Some(turn) = stopped {
+                // Cleanup may have ended between the stop and either terminal record.
+                // Resolve outstanding calls before closing the original Turn.
+                self.settle_cancelled_turn(state, address, turn, None)?;
+                if let Some(record) = self.terminal_settlement(state, state.agent(address)?) {
+                    self.append_record(state, record)?;
+                }
             }
-            if let Some(turn) = latest.filter(|turn| Some(*turn) != discarded) {
+            if let Some(turn) = latest.filter(|turn| Some(*turn) != stopped) {
                 // Check the same visible execution that query startup will use,
                 // before consuming an input or publishing an advance receipt.
                 let cancellation =
                     Self::cancelled_turn(self.events_path(), address, turn, u64::MAX, None)?;
-                cancellation.check_blocked(address, turn)?;
-                self.settle_cancelled_calls(address, turn, &cancellation)?;
+                // Only the interrupted, submitted batch keeps the original Turn.
+                // Its undispatched calls still need Runtime admission on advance.
+                if !cancellation.can_resume_batch(state.agent(address)?, address, turn)? {
+                    self.settle_cancelled_calls(state, address, turn, &cancellation)?;
+                }
             }
         }
         if paused || command.is_some() {
@@ -580,34 +678,53 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn settle_cancelled_turn(&self, address: &str, turn: u64) -> Result<()> {
-        let cancellation = Self::cancelled_turn(self.events_path(), address, turn, u64::MAX, None)?;
-        self.settle_cancelled_calls(address, turn, &cancellation)?;
+    pub(super) fn settle_cancelled_turn(
+        &self,
+        state: &mut State,
+        address: &str,
+        turn: u64,
+        fallback: Option<crate::StopSource>,
+    ) -> Result<()> {
+        let mut cancellation =
+            Self::cancelled_turn(self.events_path(), address, turn, u64::MAX, None)?;
+        cancellation.stop_source = cancellation.stop_source.or(fallback);
+        self.settle_cancelled_calls(state, address, turn, &cancellation)?;
         cancellation.check_blocked(address, turn)?;
         if cancellation.started && !cancellation.terminal {
-            EventStore::open(self.events_path())?.append(EventPayload::TurnCancelled {
-                turn,
-                ts: timestamp()?,
-                conversation: address.into(),
-                reason: "user_cancelled".into(),
-                stop_event_id: cancellation.stop_event_id,
-            })?;
+            self.append_execution_fact(
+                state,
+                EventPayload::TurnCancelled {
+                    turn,
+                    ts: timestamp()?,
+                    conversation: address.into(),
+                    stop_source: cancellation
+                        .stop_source
+                        .unwrap_or(crate::StopSource::Unknown),
+                    stop_event_id: cancellation.stop_event_id,
+                },
+            )?;
         }
         Ok(())
     }
 
     fn settle_cancelled_calls(
         &self,
+        state: &mut State,
         address: &str,
         turn: u64,
         cancellation: &CancelledTurn,
     ) -> Result<()> {
         if !cancellation.cancellable.is_empty() {
-            let mut writer = EventStore::open(self.events_path())?;
-            for (id, reason) in &cancellation.cancellable {
-                let result = crate::tool::ToolResultEnvelope::cancelled(*reason);
-                writer.append(cancelled_tool_result(address, turn, id, result)?)?;
-            }
+            self.append_execution_facts(state, |_| {
+                cancellation
+                    .cancellable
+                    .iter()
+                    .map(|(id, reason)| {
+                        let result = crate::tool::ToolResultEnvelope::cancelled(*reason);
+                        cancelled_tool_result(address, turn, id, result, cancellation.stop_source)
+                    })
+                    .collect()
+            })?;
         }
         Ok(())
     }
@@ -617,120 +734,102 @@ impl Session {
         address: &str,
         turn: u64,
         through: u64,
-        recovering_scripts: Option<&BTreeSet<(u64, String, String)>>,
+        preview: Option<ReopenPreview<'_>>,
     ) -> Result<CancelledTurn> {
-        let mut cursor = turn;
         let mut open = BTreeMap::new();
-        let mut dispatched = BTreeMap::<String, String>::new();
         let mut started = false;
         let mut terminal = false;
         let mut stop_event_id = None;
+        let mut stop_source = None;
         let hidden = EventStore::agent_rewind_ranges(events_path, address, through)?;
-        'scan: loop {
-            let page = EventStore::read_page(events_path, cursor, 128)?;
-            if page.is_empty() {
-                break;
+        // A closed plain journal has no sparse offsets. Keep one reader for
+        // the whole committed span, including interleaved Agents.
+        EventStore::visit_committed(events_path, turn, |event| {
+            if event.id > through {
+                return Ok(false);
             }
-            for event in page {
-                if event.id > through {
-                    break 'scan;
-                }
-                cursor = event.id;
-                if event.payload.is_explicit_stop(address, turn) {
-                    stop_event_id = Some(event.id);
-                }
-                match event.payload {
-                    EventPayload::ToolCall {
-                        turn: target,
-                        conversation,
-                        tool_call_id,
-                        tool,
-                        ..
-                    } if target == turn
-                        && crate::event::history::hidden_range(&hidden, event.id).is_none()
-                        && conversation.as_deref().is_none_or(|agent| agent == address) =>
-                    {
-                        let reason = match tool.as_str() {
-                            "list_agents" => {
-                                Some("read-only agent listing cancelled after dispatch")
-                            }
-                            "read_output" | "search_output" => {
-                                Some("retained output lookup cancelled after dispatch")
-                            }
-                            _ => None,
-                        };
-                        open.insert(tool_call_id, (tool, reason));
-                    }
-                    EventPayload::ToolResult {
-                        turn: target,
-                        conversation,
-                        tool_call_id,
-                        ..
-                    } if target == turn
-                        && conversation.as_deref().is_none_or(|agent| agent == address) =>
-                    {
-                        open.remove(&tool_call_id);
-                    }
-                    EventPayload::Unknown(value)
-                        if value["kind"] == "runtime.tool_dispatched"
-                            && value["turn"] == turn
-                            && value["agent"] == address =>
-                    {
-                        if let Some(id) = value["tool_call_id"].as_str() {
-                            let tool = value["tool"].as_str().unwrap_or_default();
-                            dispatched
-                                .entry(id.to_owned())
-                                .and_modify(|known| {
-                                    if known != tool {
-                                        known.clear();
-                                    }
-                                })
-                                .or_insert_with(|| tool.to_owned());
-                        }
-                    }
-                    EventPayload::TurnStarted {
-                        conversation,
-                        turn: target,
-                        ..
-                    } if conversation == address && target == turn => started = true,
-                    EventPayload::TurnCompleted {
-                        conversation,
-                        turn: target,
-                        ..
-                    }
-                    | EventPayload::TurnCancelled {
-                        conversation,
-                        turn: target,
-                        ..
-                    }
-                    | EventPayload::TurnInterrupted {
-                        conversation,
-                        turn: target,
-                        ..
-                    } if conversation == address && target == turn => terminal = true,
-                    _ => {}
-                }
+            if hidden_range(&hidden, event.id).is_some() {
+                return Ok(true);
             }
-        }
+            if let Some(source) = event.payload.explicit_stop(address, turn) {
+                stop_event_id.get_or_insert(event.id);
+                stop_source.get_or_insert(source);
+            }
+            if event.payload.terminal_turn() == Some((address, turn)) {
+                terminal = true;
+                return Ok(true);
+            }
+            match event.payload {
+                EventPayload::ToolCall {
+                    turn: target,
+                    conversation,
+                    tool_call_id,
+                    tool,
+                    args,
+                    ..
+                } if target == turn && conversation == address => {
+                    let (action, _) = crate::tool::registry::action(&tool, &args);
+                    open.entry(tool_call_id)
+                        .or_insert_with(|| (action.to_owned(), false));
+                }
+                EventPayload::ToolResult {
+                    turn: target,
+                    conversation,
+                    tool_call_id,
+                    ..
+                } if target == turn && conversation == address => {
+                    open.remove(&tool_call_id);
+                }
+                EventPayload::Unknown(ref value)
+                    if let Some(ToolFact {
+                        agent,
+                        turn: target,
+                        phase: ToolPhase::Dispatched { id, tool },
+                    }) = ToolFact::read(value)
+                        && target == turn
+                        && agent == address =>
+                {
+                    let Some((_, dispatched)) = open.get_mut(id).filter(|(name, _)| name == tool)
+                    else {
+                        return Err(Error::InvalidEventStream(format!(
+                            "dispatch does not match a pending tool call in turn {turn}: {id}"
+                        )));
+                    };
+                    *dispatched = true;
+                }
+                EventPayload::TurnStarted {
+                    conversation,
+                    turn: target,
+                    ..
+                } if conversation == address && target == turn => started = true,
+                _ => {}
+            }
+            Ok(event.id < through)
+        })?;
         let mut cancellable = Vec::new();
         let mut blocked = None;
-        for (id, (tool, harmless)) in open {
-            match dispatched.get(&id) {
-                None => cancellable.push((id, "pending action cancelled before dispatch")),
-                // A read-only view precedes writable reopen, which settles these scripts
-                // from durable action receipts before advance checks this turn again.
-                Some(dispatched)
-                    if tool == "run_js"
-                        && dispatched == &tool
-                        && recovering_scripts.is_some_and(|scripts| {
-                            scripts.contains(&(turn, address.to_owned(), id.clone()))
-                        }) => {}
-                Some(dispatched) => match harmless.filter(|_| dispatched == &tool) {
-                    Some(reason) => cancellable.push((id, reason)),
-                    None => {
-                        blocked.get_or_insert((id, tool));
-                    }
-                },
+        for (id, (tool, dispatched)) in open {
+            if !dispatched {
+                cancellable.push((id, "pending action cancelled before dispatch"));
+                continue;
+            }
+            // Writable reopen settles these calls before advance checks the Turn again.
+            if preview
+                .as_ref()
+                .is_some_and(|view| view.settles(address, turn, &id, &tool))
+            {
+                continue;
+            }
+            match (stop_source.is_some(), tool.as_str()) {
+                (true, "list_agents") => {
+                    cancellable.push((id, "read-only agent listing cancelled after dispatch"))
+                }
+                (true, "read_output" | "search_output") => {
+                    cancellable.push((id, "retained output lookup cancelled after dispatch"));
+                }
+                _ => {
+                    blocked.get_or_insert((id, tool));
+                }
             }
         }
         Ok(CancelledTurn {
@@ -739,6 +838,7 @@ impl Session {
             started,
             terminal,
             stop_event_id,
+            stop_source,
         })
     }
 
@@ -754,9 +854,18 @@ impl Session {
                 return Ok(Some(receipt));
             }
         }
+        if state.agent(address)?.external_harness
+            && !self.inner.options.harnesses.contains_key(address)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "agent '{address}' requires its external Harness"
+            )));
+        }
+        self.check_advance(&state, address)?;
         let key = command.as_ref().map(|command| command.command_id.clone());
         self.resume(&mut state, address, command)?;
-        self.schedule_locked(&mut state, address)?;
+        state.agent_mut(address)?.wake_on_result = true;
+        self.start_ready(&mut state, address, super::driver::Trigger::Advance)?;
         Ok(key.map(|key| state.commands[&key].1.clone()))
     }
 
@@ -765,6 +874,7 @@ impl Session {
         address: &str,
         expected: Option<(Option<Command>, u64)>,
         mode: StopMode,
+        stop_source: crate::StopSource,
     ) -> Result<Option<Receipt>> {
         let (done, jobs, failure, receipt) = {
             let mut state = self.inner.state.lock().unwrap();
@@ -787,10 +897,8 @@ impl Session {
             let epoch = agent.active_epoch;
             let waiting_turn = agent
                 .snapshot
-                .permission
-                .as_ref()
-                .filter(|_| epoch.is_none())
-                .map(|request| request.turn);
+                .turn
+                .filter(|_| epoch.is_none() && agent.snapshot.status == AgentStatus::Waiting);
             let interruption = agent
                 .snapshot
                 .execution_id
@@ -805,7 +913,7 @@ impl Session {
                         turn,
                         text: preview.map_or_else(String::new, |preview| preview.text.clone()),
                         truncated: preview.is_some_and(|preview| preview.truncated),
-                        usage: agent.pending_usage(),
+                        usage: agent.model_usage.stop_totals(turn),
                     }
                 });
             let stop_jobs = expected.is_none();
@@ -815,6 +923,7 @@ impl Session {
                 .commit(
                     &mut state,
                     Record::AgentStopped {
+                        stop_source,
                         address: address.into(),
                         command,
                         cleanup_pending: epoch.is_some(),
@@ -826,17 +935,19 @@ impl Session {
             if stopped.is_some() {
                 state.agent_mut(address)?.snapshot.status = AgentStatus::Stopped;
             }
-            let failed_cleanup =
-                waiting_turn.and_then(|turn| self.settle_cancelled_turn(address, turn).err());
+            let failed_cleanup = waiting_turn.and_then(|turn| {
+                self.settle_cancelled_turn(&mut state, address, turn, Some(stop_source))
+                    .err()
+            });
             let failure = stopped.or(failed_cleanup);
             let jobs = if stop_jobs {
-                self.cancel_owned_jobs(address)
+                self.cancel_owned_jobs(&state.jobs, address, stop_source)
             } else {
-                Vec::new()
+                BTreeMap::new()
             };
             let workers = self.inner.workers.lock().unwrap();
             let done = epoch.and_then(|epoch| workers.get(&epoch)).map(|worker| {
-                let _ = worker.cancel.send(true);
+                worker.stop(stop_source);
                 worker.done.clone()
             });
             let receipt = key
@@ -845,13 +956,27 @@ impl Session {
             (done, jobs, failure, receipt)
         };
         let mut cleanup = self.await_cleanup(address, done).await;
-        for job in jobs {
-            cleanup = cleanup.and(await_job_cleanup(job).await);
+        for job in jobs.values() {
+            cleanup = cleanup.and(await_job_cleanup(job.clone()).await);
         }
         if let Some(error) = failure {
             return Err(error);
         }
         cleanup?;
+        // A successful worker notification confirms the journal write. The
+        // committed result can still require review of this stop's cleanup.
+        if !jobs.is_empty() {
+            let state = self.inner.state.lock().unwrap();
+            if let Some(id) = state
+                .agent(address)?
+                .snapshot
+                .job_cleanup_reviews
+                .iter()
+                .find(|id| jobs.contains_key(*id))
+            {
+                return Err(Error::JobCleanupReviewRequired(id.clone()));
+            }
+        }
         Ok(receipt)
     }
 
@@ -887,15 +1012,13 @@ impl Session {
     }
 }
 
-pub(super) fn rewind_target(
-    store: &EventStore,
+fn rewind_target(
+    path: &Path,
     address: &str,
     target_event_id: u64,
     expected_text: Option<&str>,
-    visibility: &RewindVisibility,
-) -> Result<u64> {
-    let target = store
-        .read_after(target_event_id.saturating_sub(1), 1)?
+) -> Result<(u64, Vec<Range<u64>>)> {
+    let target = EventStore::read_page(path, target_event_id.saturating_sub(1), 1)?
         .into_iter()
         .find(|event| event.id == target_event_id)
         .ok_or_else(|| Error::InvalidArgument("rewind target is no longer available".into()))?;
@@ -911,87 +1034,31 @@ pub(super) fn rewind_target(
             "rewind target is not a committed user message".into(),
         ));
     };
+    let hidden = EventStore::agent_rewind_ranges(path, address, u64::MAX)?;
     if conversation != address
         || expected_text.is_some_and(|expected| text != expected)
-        || !visibility.includes(&target, Some(address))
+        || hidden_range(&hidden, target.id).is_some()
     {
         return Err(Error::InvalidArgument(
             "rewind target belongs to another Agent or is no longer visible".into(),
         ));
     }
-    Ok(*turn)
+    Ok((*turn, hidden))
 }
 
 pub(super) fn rewind_blocked(agent: &AgentState) -> bool {
-    rewind_blocked_except(agent, &BTreeSet::new())
+    rewind_blocked_except(agent, 0)
 }
 
-#[derive(Default)]
-struct RewindInputs {
-    last_accepted: BTreeSet<String>,
-    removed: BTreeSet<String>,
-}
-
-impl RewindInputs {
-    fn observe(
-        &mut self,
-        event: &StoredEvent,
-        address: &str,
-        target: u64,
-        visibility: &RewindVisibility,
-    ) {
-        match &event.payload {
-            EventPayload::MessageUser {
-                conversation,
-                delivery,
-                ..
-            } if conversation == address => {
-                let visible = event.id >= target && visibility.includes(event, Some(address));
-                if let Some(delivery) = delivery {
-                    self.last_accepted.remove(&delivery.command_id);
-                    if visible {
-                        self.removed.insert(delivery.command_id.clone());
-                    }
-                } else if visible {
-                    self.removed.append(&mut self.last_accepted);
-                } else {
-                    self.last_accepted.clear();
-                }
-            }
-            EventPayload::Unknown(value) => {
-                let record = &value["record"];
-                if value["kind"] == "runtime.operation"
-                    && record["operation"] == "inputs_accepted"
-                    && record["address"] == address
-                {
-                    self.last_accepted = record["message_input_ids"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|id| id.as_str().map(str::to_owned))
-                        .collect();
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn rewind_blocked_except(agent: &AgentState, allowed_input_ids: &BTreeSet<String>) -> bool {
+fn rewind_blocked_except(agent: &AgentState, removed: usize) -> bool {
     agent.active_epoch.is_some()
         || matches!(
             agent.snapshot.status,
             AgentStatus::Running | AgentStatus::Waiting
         )
         || (agent.snapshot.pending_inputs > 0 && agent.inbox.is_empty())
-        || agent
-            .inbox
-            .iter()
-            .any(|delivery| !allowed_input_ids.contains(&delivery.input.command_id))
-        || agent
-            .accepted
-            .iter()
-            .any(|delivery| !allowed_input_ids.contains(&delivery.input.command_id))
+        // Each removed entry was matched once against this Agent's live queue.
+        || agent.accepted.len() + agent.inbox.len() != removed
 }
 
 pub(super) fn commit_with_file_revert<T>(
@@ -1017,21 +1084,19 @@ pub(super) fn cancelled_tool_result(
     address: &str,
     turn: u64,
     id: &str,
-    result: crate::tool::ToolResultEnvelope,
+    mut result: crate::tool::ToolResultEnvelope,
+    source: Option<crate::StopSource>,
 ) -> Result<EventPayload> {
+    result.record_stop(source);
     Ok(EventPayload::ToolResult {
         turn,
         ts: timestamp()?,
-        conversation: Some(address.into()),
+        conversation: address.into(),
         tool_call_id: id.into(),
         status: result.status,
         summary: result.summary,
         model_content: result.model_content,
         truncated: result.truncated,
-        files_read: Vec::new(),
-        files_changed: Vec::new(),
-        commands_run: Vec::new(),
-        memory_changed: None,
         structured: result.structured,
     })
 }
@@ -1052,7 +1117,6 @@ pub(super) fn command(
 #[cfg(test)]
 mod rewind_guard_tests {
     use super::*;
-    use crate::session::runtime::record::QueuedDelivery;
 
     fn idle_agent() -> AgentState {
         let mut state = State::default();
@@ -1060,7 +1124,9 @@ mod rewind_guard_tests {
             .reduce(
                 1,
                 Record::AgentCreated {
+                    external_harness: false,
                     task: None,
+                    title: None,
                     command_id: "create".into(),
                     fingerprint: "fingerprint".into(),
                     address: "main".into(),
@@ -1069,6 +1135,53 @@ mod rewind_guard_tests {
             )
             .unwrap();
         state.agents.remove("main").unwrap()
+    }
+
+    #[test]
+    fn closed_turn_scan_respects_the_cursor_across_interleaved_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("events.jsonl");
+        let mut writer = EventStore::open(&path).unwrap();
+        let call = |owner: &str, turn| EventPayload::ToolCall {
+            turn,
+            conversation: owner.into(),
+            ts: String::new(),
+            request_id: "request".into(),
+            tool_call_id: "call".into(),
+            index: 0,
+            tool: "write_file".into(),
+            args: serde_json::json!({}),
+        };
+        writer
+            .append(EventPayload::TurnStarted {
+                turn: 1,
+                conversation: "main".into(),
+                ts: String::new(),
+            })
+            .unwrap();
+        writer.append(call("main", 1)).unwrap();
+        writer
+            .append_batch(|_| Ok((3..300).map(|turn| call("other", turn)).collect()))
+            .unwrap();
+        let through = writer.last_id();
+        writer
+            .append(
+                cancelled_tool_result(
+                    "main",
+                    1,
+                    "call",
+                    crate::tool::ToolResultEnvelope::cancelled("cancelled"),
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        drop(writer);
+        let before = Session::cancelled_turn(&path, "main", 1, through, None).unwrap();
+        assert_eq!(before.cancellable.len(), 1);
+        assert_eq!(before.cancellable[0].0, "call");
+        let after = Session::cancelled_turn(&path, "main", 1, u64::MAX, None).unwrap();
+        assert!(after.cancellable.is_empty());
     }
 
     #[test]
@@ -1123,192 +1236,5 @@ mod rewind_guard_tests {
         .unwrap();
         commit_with_file_revert(Some(transaction), || Ok(())).unwrap();
         assert_eq!("before", std::fs::read_to_string(path).unwrap());
-    }
-
-    #[test]
-    fn interrupted_resume_rewind_removes_only_affected_input() {
-        let mut state = State::default();
-        state
-            .reduce(
-                1,
-                Record::AgentCreated {
-                    task: None,
-                    command_id: "create".into(),
-                    fingerprint: "fp".into(),
-                    address: "main".into(),
-                    config: crate::AgentConfig::default(),
-                },
-            )
-            .unwrap();
-        let make_delivery = |id: &str, text: &str, accepted_turn: Option<u64>| QueuedDelivery {
-            queued_at: 1,
-            received_ms: None,
-            receipt: Receipt {
-                command_id: id.into(),
-                event_id: 1,
-                agent: "main".into(),
-            },
-            input: crate::session::runtime::Input::new(id, "main", text),
-            values: Vec::new(),
-            accepted_turn,
-        };
-        state.agents.get_mut("main").unwrap().accepted = vec![
-            make_delivery("rewound", "rewound prompt", Some(1)),
-            make_delivery("unrelated", "keep this input", Some(1)),
-        ];
-        state
-            .reduce(
-                2,
-                Record::AgentResumed {
-                    address: "main".into(),
-                    command: None,
-                    restore: true,
-                },
-            )
-            .unwrap();
-        let rewind = Record::MessageRewind {
-            command: Command {
-                command_id: "rewind".into(),
-                fingerprint: "fp".into(),
-            },
-            address: "main".into(),
-            target_event_id: 1,
-            target_turn: 1,
-            restore_files: false,
-            removed_input_ids: vec!["rewound".into()],
-            abandoned_turn: None,
-            warnings: Vec::new(),
-            replacement: None,
-        };
-        let rewind = Record::from_event(&StoredEvent {
-            id: 3,
-            payload: rewind.payload().unwrap(),
-        })
-        .unwrap()
-        .unwrap();
-        state.reduce(3, rewind).unwrap();
-
-        let agent = state.agent("main").unwrap();
-        assert_eq!(
-            vec!["unrelated"],
-            agent
-                .inbox
-                .iter()
-                .map(|d| d.input.command_id.as_str())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(InputStatus::Withdrawn, state.deliveries["rewound"]);
-        state
-            .agents
-            .get_mut("main")
-            .unwrap()
-            .inbox
-            .push_back(make_delivery("new", "new prompt", None));
-        state
-            .reduce(
-                4,
-                Record::InputsAccepted {
-                    address: "main".into(),
-                    input_ids: vec!["new".into()],
-                    message_input_ids: Vec::new(),
-                    turn: Some(2),
-                },
-            )
-            .unwrap();
-        assert!(
-            state
-                .agent("main")
-                .unwrap()
-                .accepted
-                .iter()
-                .any(|d| d.input.command_id == "new")
-        );
-    }
-
-    #[test]
-    fn rewind_does_not_withdraw_an_earlier_input_readmitted_with_new_text() {
-        let batch = Record::InputsAccepted {
-            address: "main".into(),
-            input_ids: vec!["earlier".into(), "new".into()],
-            message_input_ids: vec!["new".into()],
-            turn: Some(2),
-        };
-        let events = [
-            StoredEvent {
-                id: 2,
-                payload: batch.payload().unwrap(),
-            },
-            StoredEvent {
-                id: 3,
-                payload: EventPayload::MessageUser {
-                    ts: "now".into(),
-                    conversation: "main".into(),
-                    turn: 2,
-                    text: "new text, earlier input is already in the journal".into(),
-                    source: crate::InputSource::User,
-                    images: Vec::new(),
-                    delivery: None,
-                },
-            },
-        ];
-        let visibility = RewindVisibility::new(&events);
-        let mut inputs = RewindInputs::default();
-        for event in &events {
-            inputs.observe(event, "main", 3, &visibility);
-        }
-        assert_eq!(BTreeSet::from(["new".into()]), inputs.removed);
-    }
-
-    #[test]
-    fn rewind_does_not_remove_an_unaccepted_duplicate_prompt() {
-        let accepted = Record::InputsAccepted {
-            address: "main".into(),
-            input_ids: vec!["rewound".into()],
-            message_input_ids: vec!["rewound".into()],
-            turn: Some(1),
-        };
-        let events = vec![
-            StoredEvent {
-                id: 1,
-                payload: accepted.payload().unwrap(),
-            },
-            StoredEvent {
-                id: 2,
-                payload: EventPayload::MessageUser {
-                    ts: "now".into(),
-                    conversation: "main".into(),
-                    turn: 1,
-                    text: "same prompt".into(),
-                    source: crate::InputSource::User,
-                    delivery: None,
-                    images: Vec::new(),
-                },
-            },
-        ];
-        let mut inputs = RewindInputs::default();
-        let visibility = RewindVisibility::new(&events);
-        for event in &events {
-            inputs.observe(event, "main", 2, &visibility);
-        }
-        let removed = inputs.removed;
-        assert_eq!(BTreeSet::from(["rewound".into()]), removed);
-
-        let make_delivery = |id: &str, accepted_turn: Option<u64>| QueuedDelivery {
-            queued_at: 3,
-            received_ms: None,
-            receipt: Receipt {
-                command_id: id.into(),
-                event_id: 3,
-                agent: "main".into(),
-            },
-            input: crate::session::runtime::Input::new(id, "main", "same prompt"),
-            values: Vec::new(),
-            accepted_turn,
-        };
-        let mut agent = idle_agent();
-        agent.accepted.push(make_delivery("rewound", Some(1)));
-        agent.inbox.push_back(make_delivery("unrelated", None));
-        assert!(rewind_blocked_except(&agent, &removed));
-        assert_eq!("unrelated", agent.inbox.front().unwrap().input.command_id);
     }
 }

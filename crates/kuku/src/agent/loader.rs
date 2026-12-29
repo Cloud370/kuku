@@ -1,251 +1,154 @@
+use std::io;
 use std::path::Path;
 
+use crate::error::{Error, Result};
+use crate::prompt::is_project_instruction;
 use crate::util::yaml::split_yaml_frontmatter;
 
-use super::definition::{AgentDefinition, DefinitionSource, ToolProfile};
+use super::definition::{AgentDefinition, DefinitionSource};
 
-pub(crate) fn load_from_dir(
+// An omitted list on a preset must never inherit all Session or host tools.
+const DEFAULT_TOOLS: &[&str] = &[
+    "run_js",
+    "list_jobs",
+    "list_models",
+    "wait_job",
+    "cancel_job",
+    "stat_file",
+    "find_files",
+    "read_file",
+    "read_output",
+    "list_values",
+    "search_text",
+    "fetch_url",
+];
+
+pub(super) fn agent_entries(
     dir: &Path,
     source: DefinitionSource,
-) -> crate::error::Result<Vec<AgentDefinition>> {
-    let mut defs = Vec::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(defs),
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "md") {
-            continue;
+) -> io::Result<impl Iterator<Item = Result<AgentDefinition>>> {
+    let mut files = std::fs::read_dir(dir)?
+        .map(|entry| entry.map(|item| item.path()))
+        .filter(|entry| match entry {
+            Err(_) => true,
+            Ok(path) => {
+                path.extension().is_some_and(|ext| ext == "md") && !is_project_instruction(path)
+            }
+        })
+        .collect::<Vec<_>>();
+    // Two different files can declare the same name in their frontmatter.
+    files.sort_unstable_by(|a, b| a.as_ref().ok().cmp(&b.as_ref().ok()));
+    Ok(files.into_iter().map(move |entry| {
+        let path = entry?;
+        if !path.metadata()?.is_file() {
+            return Err(Error::InvalidArgument(format!(
+                "expected a preset file at {}",
+                path.display()
+            )));
         }
-        let content = std::fs::read_to_string(&path)?;
-        if let Some(def) = parse_definition(&content, source, &path) {
-            defs.push(def);
-        }
-    }
-    Ok(defs)
+        let content = std::fs::read_to_string(&path).map_err(|error| {
+            Error::InvalidArgument(format!(
+                "cannot read Agent preset '{}': {error}",
+                path.display()
+            ))
+        })?;
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        parse_definition(name, &content, source, &path.display().to_string())
+    }))
 }
 
-fn parse_definition(
+pub(super) fn parse_definition(
+    default_name: &str,
     content: &str,
     source: DefinitionSource,
-    path: &Path,
-) -> Option<AgentDefinition> {
-    let (mapping, body) = split_yaml_frontmatter(content);
-    let body = body.trim();
-
-    let (name, description, tools, max_turns, connection, model, tool_profile, metadata) =
-        if let Some(ref m) = mapping {
-            let name = extract_str(m, "name")
-                .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(String::from))
-                .unwrap_or_default();
-            let description = extract_str(m, "description").unwrap_or_default();
-            let connection = extract_str(m, "connection");
-            let model = extract_str(m, "model");
-            let tools =
-                extract_str_list(m, "tools").or_else(|| extract_str_list(m, "allowedTools"));
-            let max_turns = extract_u32(m, "max_turns")
-                .or_else(|| extract_u32(m, "maxTurns"))
-                .unwrap_or(10);
-            let tool_profile =
-                extract_tool_profile(m).unwrap_or_else(|| infer_profile_from_tools(&tools));
-            let metadata = collect_unknown_metadata(
-                m,
-                &[
-                    "name",
-                    "description",
-                    "connection",
-                    "model",
-                    "tools",
-                    "allowedTools",
-                    "max_turns",
-                    "maxTurns",
-                    "tool_profile",
-                    "mode",
-                ],
-            );
-            (
-                name,
-                description,
-                tools,
-                max_turns,
-                connection,
-                model,
-                tool_profile,
-                metadata,
-            )
-        } else {
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            (
-                name,
-                String::new(),
-                None,
-                10_u32,
-                None,
-                None,
-                ToolProfile::Read,
-                serde_json::Value::Null,
-            )
-        };
-
-    if name.is_empty() {
-        return None;
+    path: &str,
+) -> Result<AgentDefinition> {
+    let invalid =
+        |reason: &str| Error::InvalidArgument(format!("invalid Agent preset '{path}': {reason}"));
+    let (frontmatter, body) = split_yaml_frontmatter(content);
+    if frontmatter.is_none() && content.trim_start().starts_with("---") {
+        return Err(invalid("expected valid YAML frontmatter"));
     }
-
-    let instructions = body.to_string();
-    let source_path = Some(path.display().to_string());
-
+    let body = body.trim();
+    let describe_from_body = frontmatter.is_none() && source == DefinitionSource::Builtin;
+    let mut fields = frontmatter.unwrap_or_default();
+    for key in ["tool_profile", "allowedTools"] {
+        if fields.contains_key(key) {
+            return Err(invalid(&format!(
+                "'{key}' has been removed. Use 'tools' with exact names or 'tools: []' to disable tools."
+            )));
+        }
+    }
+    let tools = match fields.remove("tools") {
+        Some(value) => value
+            .as_sequence()
+            .and_then(|tools| {
+                tools
+                    .iter()
+                    .map(|name| name.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| invalid("'tools' must be a list of tool names"))?,
+        None => DEFAULT_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+    };
+    let name = take_string(&mut fields, "name").unwrap_or_else(|| default_name.to_owned());
+    if name.trim().is_empty() {
+        return Err(invalid("missing preset name"));
+    }
+    let description = if describe_from_body {
+        body.lines().next().unwrap_or_default().to_owned()
+    } else {
+        take_string(&mut fields, "description").unwrap_or_default()
+    };
+    let (connection, model) = match (fields.remove("connection"), fields.remove("model")) {
+        (None, None) => (None, None),
+        (Some(serde_yaml::Value::String(connection)), Some(serde_yaml::Value::String(model)))
+            if !connection.trim().is_empty() && !model.trim().is_empty() =>
+        {
+            (Some(connection), Some(model))
+        }
+        _ => {
+            return Err(invalid(
+                "set both 'connection' and 'model' to nonempty strings or omit both",
+            ));
+        }
+    };
+    super::definition::validate_selection(
+        Some(body),
+        &[Some(&name), connection.as_deref(), model.as_deref()],
+        &tools,
+    )
+    .map_err(invalid)?;
+    let metadata = if fields.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::to_value(fields)?
+    };
     let mut def = AgentDefinition {
         name,
         description,
-        instructions,
+        instructions: body.to_owned(),
         connection,
         model,
-        tool_profile,
         tools,
-        max_turns,
         source,
         hash: String::new(),
-        source_path,
+        source_path: (source != DefinitionSource::Builtin).then(|| path.to_owned()),
         metadata,
     };
     def.hash = def.compute_hash();
-    Some(def)
+    Ok(def)
 }
 
-fn extract_str(mapping: &serde_yaml::Mapping, key: &str) -> Option<String> {
-    mapping
-        .get(serde_yaml::Value::String(key.to_string()))
-        .and_then(|v| v.as_str().map(String::from))
-}
-
-fn extract_u32(mapping: &serde_yaml::Mapping, key: &str) -> Option<u32> {
-    mapping
-        .get(serde_yaml::Value::String(key.to_string()))
-        .and_then(|v| v.as_u64().map(|n| n as u32))
-}
-
-fn extract_str_list(mapping: &serde_yaml::Mapping, key: &str) -> Option<Vec<String>> {
-    mapping
-        .get(serde_yaml::Value::String(key.to_string()))
-        .and_then(|v| v.as_sequence())
-        .map(|seq| {
-            seq.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-}
-
-fn parse_tool_profile_str(s: &str) -> Option<ToolProfile> {
-    match s {
-        "read" | "Read" => Some(ToolProfile::Read),
-        "read_write" | "readwrite" | "ReadWrite" | "write" | "Write" => {
-            Some(ToolProfile::ReadWrite)
-        }
-        "none" | "None" => Some(ToolProfile::None),
+fn take_string(mapping: &mut serde_yaml::Mapping, key: &str) -> Option<String> {
+    match mapping.remove(key)? {
+        serde_yaml::Value::String(text) => Some(text),
         _ => None,
     }
-}
-
-fn extract_tool_profile(mapping: &serde_yaml::Mapping) -> Option<ToolProfile> {
-    extract_str(mapping, "tool_profile").and_then(|s| parse_tool_profile_str(&s))
-}
-
-const WRITE_TOOLS: &[&str] = &[
-    "Edit",
-    "Write",
-    "Bash",
-    "edit_file",
-    "write_file",
-    "remove_file",
-    "run_command",
-    "remember_memory",
-    "forget_memory",
-];
-
-fn infer_profile_from_tools(tools: &Option<Vec<String>>) -> ToolProfile {
-    let Some(tools) = tools else {
-        return ToolProfile::Read;
-    };
-    if tools.is_empty() {
-        return ToolProfile::None;
-    }
-    let has_write = tools.iter().any(|t| WRITE_TOOLS.contains(&t.as_str()));
-    if has_write {
-        ToolProfile::ReadWrite
-    } else {
-        ToolProfile::Read
-    }
-}
-
-fn collect_unknown_metadata(mapping: &serde_yaml::Mapping, known: &[&str]) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for (k, v) in mapping {
-        if let Some(key) = k.as_str() {
-            if !known.contains(&key) {
-                if let Ok(json_val) = serde_json::to_value(v) {
-                    map.insert(key.to_string(), json_val);
-                }
-            }
-        }
-    }
-    if map.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::Value::Object(map)
-    }
-}
-
-/// Split YAML frontmatter (between --- markers) from the body.
-/// Returns (Some(frontmatter_str), body_str) or (None, full_text).
-pub fn split_frontmatter(text: &str) -> (Option<String>, String) {
-    let text = text.trim();
-    if let Some(rest) = text.strip_prefix("---") {
-        if let Some(end) = rest.find("\n---") {
-            let fm = rest[..end].trim().to_string();
-            let body = rest[end + 4..].trim().to_string();
-            return (Some(fm), body);
-        }
-    }
-    (None, text.to_string())
-}
-
-/// Parse agent definition from YAML frontmatter and body.
-pub fn parse_agent_frontmatter(name: &str, fm: &str, body: &str) -> Option<AgentDefinition> {
-    let parsed: serde_yaml::Value = serde_yaml::from_str(fm).ok()?;
-    let map = parsed.as_mapping()?;
-    Some(AgentDefinition {
-        name: map
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(name)
-            .to_string(),
-        description: map
-            .get("description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        instructions: body.to_string(),
-        connection: extract_str(map, "connection"),
-        model: extract_str(map, "model"),
-        tool_profile: map
-            .get("tool_profile")
-            .and_then(|v| v.as_str())
-            .and_then(parse_tool_profile_str)
-            .unwrap_or(ToolProfile::Read),
-        tools: map.get("tools").and_then(|v| v.as_sequence()).map(|seq| {
-            seq.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        }),
-        max_turns: map.get("max_turns").and_then(|v| v.as_u64()).unwrap_or(10) as u32,
-        source: DefinitionSource::Builtin,
-        hash: String::new(),
-        source_path: None,
-        metadata: serde_json::Value::Null,
-    })
 }

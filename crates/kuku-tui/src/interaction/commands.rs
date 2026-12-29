@@ -1,4 +1,6 @@
+use crate::i18n::ui;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use kuku::util::search::Rank;
 use kuku_client::Timing;
 
 use crate::app::{App, Modal, Notice};
@@ -27,34 +29,34 @@ impl Invocation {
             {
                 return Ok(Self::Permission(mode));
             }
-            return Err("Use /permissions [full | ask | read-only]".into());
+            return Err(ui().usage_permissions().into());
         }
         if command == CommandMenu::Speed {
             return if words.next().is_none() && crate::setup::service_tier::valid_tier(operation) {
                 Ok(Self::Speed(operation.into()))
             } else {
-                Err("Use /speed or /speed <tier>".into())
+                Err(ui().usage_speed().into())
             };
         }
         if command == CommandMenu::Compact {
             return match (operation, words.next()) {
                 ("undo", None) => Ok(Self::RestoreContext),
                 ("retry", None) => Ok(Self::Command(CommandMenu::Compact)),
-                _ => Err("Use /compact, /compact retry, or /compact undo".into()),
+                _ => Err(ui().usage_compact().into()),
             };
         }
         if command != CommandMenu::Jobs {
-            return Err(format!("Use /{}", command.name()));
+            return Err(ui().actions_use(command.name()));
         }
         match (operation, words.next(), words.next()) {
             ("cancel", Some(id), None) => Ok(Self::CancelJob(id.into())),
-            _ => Err("Use /jobs or /jobs cancel <id>".into()),
+            _ => Err(ui().usage_jobs().into()),
         }
     }
 }
 
 impl App {
-    pub(super) fn command_menu(&mut self) {
+    pub(crate) fn command_menu(&mut self) {
         self.picker(PickerKind::Commands, Choice::commands())
             .query
             .set_text("/".into());
@@ -123,6 +125,12 @@ impl App {
         let Some(Modal::Picker(picker)) = &mut self.modal else {
             return;
         };
+        if command == CommandMenu::Quit && !picker.quit_selected(Rank::Exact) {
+            if !picker.loading && picker.problem.is_none() {
+                picker.problem = Some(ui().actions_use(command.name()));
+            }
+            return;
+        }
         let input = CommandInput::query(picker.query.text());
         match Invocation::parse(command, input.arguments_for(command)) {
             Ok(invocation) => {
@@ -138,6 +146,14 @@ impl App {
         let Some(Modal::Picker(picker)) = &mut self.modal else {
             return;
         };
+        // Keep immediate /qui completion without expanding a weak match
+        // while an exact Skill may still be missing.
+        if command == CommandMenu::Quit
+            && (picker.loading || picker.problem.is_some())
+            && !picker.quit_selected(Rank::Prefix)
+        {
+            return;
+        }
         let completed = CommandInput::query(picker.query.text()).complete(command);
         if insert_in_draft {
             self.pane_mut().draft.set_text(completed);
@@ -155,12 +171,12 @@ impl App {
             Invocation::Command(command) => command,
             Invocation::Speed(tier) => return self.open_speed(Some(tier)),
             Invocation::Permission(mode) => return self.set_permission_mode(mode),
-            Invocation::CancelJob(id) => return self.cancel_background_job(id),
+            Invocation::CancelJob(id) => return self.request_job_cancel(id),
             Invocation::RestoreContext => {
                 if self.pane().exists {
                     self.issue(self.active.clone(), kuku_client::Action::RestoreContext);
                 } else {
-                    self.problem("Open a conversation before restoring context");
+                    self.problem(ui().restore_needs_session());
                 }
                 return;
             }
@@ -179,12 +195,15 @@ impl App {
             CommandMenu::Rewind => self.browse_message_edits(None),
             CommandMenu::Tree => self.open_history_jump(),
             CommandMenu::Agents => self.open_agents(),
+            CommandMenu::Previous => self.select_previous_agent(),
+            CommandMenu::Rename => self.rename_agent(),
+            CommandMenu::Sidebar => self.toggle_sidebar(),
             CommandMenu::Jobs => self.open_jobs(),
             CommandMenu::Compact => {
                 if self.pane().exists {
                     self.issue(self.active.clone(), kuku_client::Action::Compact);
                 } else {
-                    self.problem("Open a conversation before compacting context");
+                    self.problem(ui().compact_needs_session());
                 }
             }
             CommandMenu::Model => self.open_models(),
@@ -193,8 +212,10 @@ impl App {
             CommandMenu::Fast => self.open_speed(Some("fast".into())),
             CommandMenu::Ultrafast => self.open_speed(Some("ultrafast".into())),
             CommandMenu::StatusLine => self.open_statusline(),
+            CommandMenu::Language => self.open_language(false),
             CommandMenu::Notifications => self.open_notifications(),
             CommandMenu::Permissions => self.open_permissions(),
+            CommandMenu::Memory => self.open_memory(),
             CommandMenu::Save => self.open_value_save(),
             CommandMenu::Values => self.open_values(),
             CommandMenu::Server => self.open_server(),

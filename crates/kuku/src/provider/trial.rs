@@ -212,8 +212,7 @@ async fn trial_request(
         &config,
         &url,
         &mut body,
-        super::request_fields::RequestPurpose::SingleRequest,
-        None,
+        super::request_fields::RequestPurpose::Trial,
         || None,
     )
     .map_err(trial_error)?;
@@ -585,6 +584,26 @@ mod tests {
         ProviderKind, RequestPricing, interpret_trial, recognized_colors,
         subscription_trial_receipt, tools,
     };
+
+    #[test]
+    fn responses_trial_only_sends_an_output_limit_for_api_keys() {
+        use crate::config::{SubscriptionAccount, SubscriptionChannel};
+
+        let mut config = super::ResolvedProvider {
+            kind: ProviderKind::OpenAiResponses,
+            ..Default::default()
+        };
+        let body = super::trial_body(&config, None);
+        assert_eq!(body["max_output_tokens"], super::TRIAL_OUTPUT_TOKENS);
+
+        let home = tempfile::tempdir().unwrap();
+        config.options.subscription = Some(
+            SubscriptionAccount::new(home.path(), SubscriptionChannel::ChatGpt, "fixture").unwrap(),
+        );
+        let body = super::trial_body(&config, None);
+        assert!(body.get("max_output_tokens").is_none());
+        assert!(body.get("max_tokens").is_none());
+    }
 
     #[test]
     fn subscription_trial_continues_the_streamed_tool_call() {

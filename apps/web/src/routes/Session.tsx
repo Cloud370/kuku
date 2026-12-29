@@ -9,7 +9,7 @@ import { ConversationTimeline } from "@/components/chat/ConversationTimeline";
 import { ErrorNotice } from "@/components/chat/ErrorNotice";
 import { ModelControl } from "@/components/chat/ModelControl";
 import { PendingQuestion } from "@/components/chat/PendingQuestion";
-import { PermissionDock } from "@/components/chat/PermissionDock";
+import { ApprovalDock } from "@/components/chat/PermissionDock";
 import { LeftSidebar } from "@/components/layout/LeftSidebar";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { SessionBrowser } from "@/components/layout/SessionBrowser";
@@ -24,7 +24,7 @@ import { visibleOutput } from "@/lib/output";
 import { useConversation } from "@/queries/conversation";
 import { useAgents } from "@/queries/sessions";
 import { useCommands } from "@/stores/commands";
-import { targetKey, useDrafts } from "@/stores/drafts";
+import { answerKey, targetKey, useDrafts } from "@/stores/drafts";
 import { sessionHref, workspaceHref } from "./navigation";
 
 const statusLabels: Record<AgentStatus, string> = {
@@ -68,14 +68,21 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
     () => (session ? { workspace, session, agent } : undefined),
     [workspace, session, agent],
   );
-  const { view, loadOlder, refresh, reconnect } = useConversation(observationTarget);
+  const { view, loadOlder, refresh, refreshApprovals, reconnect } = useConversation(observationTarget);
   const fallback = useAgents(target, !view.snapshot && view.errorCode === "agent_not_found");
   const snapshot = view.snapshot;
   const agents = snapshot?.agents ?? fallback.data?.agents ?? [];
   const status = snapshot?.agent.status;
   const execution = agents.find(({ address }) => address === agent)?.execution_id;
-  const question = snapshot?.agent.question;
-  const permission = snapshot?.agent.permission;
+  const questions = agents
+    .flatMap((item) => item.questions)
+    .sort((a, b) => Number(b.required) - Number(a.required));
+  const answers = useDrafts((state) => state.answers);
+  const closedDrafts = Object.values(answers).filter(({ target: owner, request }) =>
+    owner.session === session && owner.workspace === workspace &&
+    !questions.some((item) => item.agent === owner.agent && item.id === request.id),
+  );
+  const queued = snapshot?.pending.filter(({ input }) => input.source.kind !== "question_reply");
   const busy = status === "running" || status === "waiting";
   const cleaning = snapshot?.cleaning_up === true;
   const enabled = !!snapshot && view.connection === "connected";
@@ -93,12 +100,12 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
       intent.command.create !== undefined,
   );
 
-  function pendingAction(type: Command["type"], requestId?: string) {
+  function pendingAction(type: Command["type"], requestId?: string, owner = agent) {
     return pending.some(
       ({ intent }) =>
         intent.session === session &&
         intent.workspace === workspace &&
-        intent.agent === agent &&
+        intent.agent === owner &&
         intent.command.type === type &&
         (requestId === undefined ||
           ("request_id" in intent.command && intent.command.request_id === requestId)),
@@ -123,6 +130,8 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
       refresh();
     } catch (error) {
       setError(errorMessage(error));
+    } finally {
+      if (command.type === "reply_permission") refreshApprovals();
     }
   }
 
@@ -250,7 +259,7 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
               variant="danger"
               disabled={!enabled || pendingAction("cancel")}
               onClick={() => {
-                void dispatch({ type: "cancel", execution_id: execution });
+                void dispatch({ type: "cancel", execution_id: execution, requester: "user" });
               }}
             >
               Stop
@@ -258,7 +267,7 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
           )}
           {(status === "stopped" ||
             status === "interrupted" ||
-            (status === "idle" && !!snapshot?.pending.length)) && (
+            (status === "idle" && !!queued?.length)) && (
             <Button
               size="sm"
               variant="secondary"
@@ -354,11 +363,11 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
             <ErrorNotice type="server" message={executionError} />
           )}
         </div>
-        {!!snapshot?.pending.length && (
+        {!!queued?.length && (
           <div className="max-h-32 overflow-auto shrink-0 border-t border-[var(--color-border)] px-4 py-2">
             <p className="text-xs font-medium">Queued for {agent}</p>
             <ul>
-              {snapshot.pending.map(({ receipt, input }) => (
+              {queued.map(({ receipt, input }) => (
                 <li
                   key={receipt.command_id}
                   className="flex items-center justify-between gap-2 text-sm"
@@ -386,36 +395,46 @@ export function Session({ target, workspacePanel }: { target: Target; workspaceP
             </ul>
           </div>
         )}
-        {question && (
-          <PendingQuestion
-            key={question.id}
-            request={question}
-            agent={agent}
-            disabled={!enabled || pendingAction("reply_question", question.id)}
-            onAnswer={(text) => {
-              void dispatch({ type: "reply_question", request_id: question.id, text });
-            }}
-          />
+        {snapshot && (questions.length > 0 || closedDrafts.length > 0) && (
+          <div className="max-h-[35vh] shrink-0 overflow-auto">
+            {questions.map((request) => {
+              const owner = { ...target, agent: request.agent };
+              return (
+                <PendingQuestion
+                  key={answerKey(owner, request.id)}
+                  target={owner}
+                  request={request}
+                  disabled={!enabled || pendingAction("reply_question", request.id, request.agent)}
+                  onAnswer={(text) => {
+                    void dispatch({ type: "reply_question", request_id: request.id, text }, owner);
+                  }}
+                />
+              );
+            })}
+            {closedDrafts.map(({ target, request }) => (
+              <PendingQuestion key={answerKey(target, request.id)} target={target} request={request} disabled closed />
+            ))}
+          </div>
         )}
-        {permission && (
-          <PermissionDock
-            toolName={`${agent} · ${permission.tool}`}
-            riskLabel={permission.risk}
-            requestId={permission.id}
-            summary={permission.summary}
-            detail={
-              permission.candidate && permission.candidate !== permission.summary
-                ? visibleOutput(permission.candidate)
-                : undefined
-            }
-            disabled={!enabled || pendingAction("reply_permission", permission.id)}
-            onDeny={() => {
-              void dispatch({ type: "reply_permission", request_id: permission.id, allow: false });
-            }}
-            onAllowOnce={() => {
-              void dispatch({ type: "reply_permission", request_id: permission.id, allow: true });
-            }}
-          />
+        {view.approvalError && (
+          <div role="alert" className="px-4 py-2 flex items-center gap-3 text-xs">
+            <span className="text-red-400">{view.approvalError}</span>
+            <Button size="sm" variant="secondary" onClick={refreshApprovals}>Retry approvals</Button>
+          </div>
+        )}
+        {view.approvals.length > 0 && (
+          <div className="max-h-[35vh] shrink-0 overflow-auto">
+            {view.approvals.map((approval) => (
+              <ApprovalDock
+                key={approval.request.id}
+                approval={approval}
+                disabled={!enabled || pendingAction("reply_permission", approval.request.id, approval.request.conversation)}
+                onReply={(owner, request_id, allow) => {
+                  void dispatch({ type: "reply_permission", request_id, allow }, { ...target, agent: owner });
+                }}
+              />
+            ))}
+          </div>
         )}
         <Composer
           agent={agent}

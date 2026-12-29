@@ -19,6 +19,17 @@ const USER_MESSAGE_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const USER_MESSAGE_PAGE_LIMIT: usize = 256;
 
 impl Session {
+    /// Resolve the Agent of an admitted Turn without scanning the journal.
+    /// The number index retains the original admission even after a rewind.
+    pub fn turn_agent(&self, turn: u64) -> Option<String> {
+        let state = self.inner.state.lock().unwrap();
+        state
+            .agents
+            .keys()
+            .find(|address| state.turns.number(address, turn).is_some())
+            .cloned()
+    }
+
     /// Continue one Agent from a settled Turn on any retained branch of this Session.
     pub fn jump_history(
         &self,
@@ -82,7 +93,12 @@ impl Session {
             return Ok(());
         };
         match self
-            .stop(address, Some((None, execution)), StopMode::SwitchHistory)
+            .stop(
+                address,
+                Some((None, execution)),
+                StopMode::SwitchHistory,
+                crate::StopSource::Host,
+            )
             .await
         {
             // The old branch retains the unresolved tool and its evidence.
@@ -102,14 +118,10 @@ impl Session {
         let events = EventStore::read_page_before(events_path, target_event_id.checked_add(1), 1)?;
         if !events.first().is_some_and(|event| {
             event.id == target_event_id
-                && matches!(
-                    &event.payload, EventPayload::Unknown(value)
-                    if value["kind"] == "runtime.operation"
-                        && value["record"]["operation"] == "turn_settled"
-                        && value["record"]["status"] == "idle"
-                        && value["record"]["address"] == address
-                        && value["record"]["turn"].is_u64()
-                )
+                && event
+                    .payload
+                    .completed_turn()
+                    .is_some_and(|(agent, _)| agent == address)
         }) {
             return Err(Error::InvalidArgument(
                 "Select a finished Turn belonging to this Agent".into(),
@@ -275,12 +287,9 @@ impl SessionHistory {
             .find(|message| message.event_id <= through)
     }
 
-    /// Resolve the Agent shown in a transcript, including older events scoped through their Turn.
+    /// Resolve the transcript Agent, using the admitted Turn for permission events.
     pub fn agent<'a>(&'a self, event: &'a StoredEvent) -> &'a str {
-        event_owner_with(event, |turn| {
-            self.owners.get(&turn).map(|owner| owner.last.as_str())
-        })
-        .unwrap_or("main")
+        event_owner_with(event, |turn| self.owners.get(&turn).map(String::as_str)).unwrap_or("main")
     }
 
     /// Move an exclusive transcript cursor across a rewound range to its nearest group anchor.

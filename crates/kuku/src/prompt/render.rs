@@ -1,12 +1,9 @@
-use std::borrow::Cow;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use lru::LruCache;
 use minijinja::{Environment, UndefinedBehavior, Value, syntax::SyntaxConfig};
-
-use regex::Regex;
 
 use crate::error::{Error, Result};
 use crate::prompt::PromptCatalog;
@@ -21,22 +18,6 @@ impl PromptCatalog {
         self.render(
             "runtime/chat-tool-image-continuation.md",
             minijinja::context! {},
-        )
-    }
-
-    /// Render a handoff with the retained summary and the tools available to its recipient.
-    pub fn render_handoff(
-        &self,
-        summary: &str,
-        tools: &[crate::context::ToolSchema],
-    ) -> Result<String> {
-        let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
-        self.render(
-            "runtime/handoff-context.md",
-            minijinja::context! {
-                handoff_summary => summary,
-                tools => minijinja::value::Serde(&names),
-            },
         )
     }
 
@@ -59,8 +40,6 @@ impl PromptCatalog {
 
 impl PromptRenderer {
     fn new(catalog: PromptCatalog) -> Self {
-        static BUILTIN: LazyLock<PromptCatalog> =
-            LazyLock::new(crate::prompt::builtin_prompt_catalog);
         let mut environment = Environment::new();
         environment.set_undefined_behavior(UndefinedBehavior::Strict);
         environment.set_fuel(Some(1_000_000));
@@ -73,10 +52,7 @@ impl PromptRenderer {
                 .expect("default Prompt template syntax"),
         );
         environment.set_loader(move |name| {
-            Ok(catalog
-                .template_asset(name)
-                .or_else(|| BUILTIN.template_asset(name))
-                .map(|asset| template_source(name, &asset.text)))
+            Ok(catalog.template_asset(name).map(|asset| asset.text.clone()))
         });
         Self(Arc::new(environment))
     }
@@ -113,46 +89,6 @@ impl Write for PromptOutput {
     }
 }
 
-fn template_source(name: &str, text: &str) -> String {
-    match name {
-        "blocks/tool-guidance.md" => {
-            let mut source = String::new();
-            for line in text.split_inclusive('\n') {
-                if let Some(rest) = line.strip_prefix("<!-- tools: ") {
-                    let Some((names, body)) = rest.split_once(" -->") else {
-                        continue;
-                    };
-                    let condition = names
-                        .split_whitespace()
-                        .map(|name| format!("{} in tools", serde_json::json!(name)))
-                        .collect::<Vec<_>>()
-                        .join(" and ");
-                    if condition.is_empty() {
-                        source.push_str(body);
-                    } else {
-                        source.push_str(&format!("{{% if {condition} %}}{body}{{% endif %}}"));
-                    }
-                } else {
-                    source.push_str(line);
-                }
-            }
-            source
-        }
-        "blocks/delegation.md" if !text.contains("{%") => format!(
-            "{{% if \"delegate\" in tools and \"send_message\" in tools and \"list_agents\" in tools %}}{text}{{% endif %}}"
-        ),
-        "blocks/project-policy.md" if text.contains("{{models_rendered}}") => models_section()
-            .replace_all(text, |captures: &regex::Captures<'_>| {
-                format!(
-                    "{{% if models is not none %}}\n{}{{% endif %}}",
-                    &captures[0]
-                )
-            })
-            .into_owned(),
-        _ => text.to_owned(),
-    }
-}
-
 pub(crate) fn render_runtime_date(catalog: &PromptCatalog, current_date: &str) -> Result<String> {
     catalog.renderer().render(
         "runtime/current-date.md",
@@ -160,52 +96,33 @@ pub(crate) fn render_runtime_date(catalog: &PromptCatalog, current_date: &str) -
     )
 }
 
-pub(crate) fn project_policy_has_date(text: &str, template: &str, current_date: &str) -> bool {
-    if matches_project_policy_date(text, template, current_date) {
-        return true;
-    }
-    if let Cow::Owned(template) = without_models(template) {
-        return matches_project_policy_date(text, &template, current_date);
-    }
-    false
-}
-
-fn models_section() -> &'static Regex {
-    static MODEL_TIERS_SECTION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\r?\n<kuku_models>\r?\n\{\{models_rendered\}\}\r?\n</kuku_models>\r?\n")
-            .expect("model section pattern is valid")
-    });
-    &MODEL_TIERS_SECTION
-}
-
-fn without_models(template: &str) -> Cow<'_, str> {
-    models_section().replace_all(template, "")
-}
-
-fn matches_project_policy_date(text: &str, template: &str, current_date: &str) -> bool {
-    let mut pattern = String::from(r"\A");
-    let mut rest = template;
-    let mut date = false;
-    while let Some((literal, placeholder)) = rest.split_once("{{") {
-        pattern.push_str(&regex::escape(literal));
-        let Some((name, tail)) = placeholder.split_once("}}") else {
-            return false;
+impl PromptRenderer {
+    /// Capture the date when rendering the policy, before adding memory or
+    /// other prelude messages. A date quoted in project instructions is data.
+    pub(crate) fn project_policy(
+        &self,
+        facts: &Value,
+        date: &str,
+    ) -> Result<(String, Option<String>)> {
+        const NAME: &str = "blocks/project-policy.md";
+        let text = self.render(NAME, facts.clone())?;
+        let rendered_date = if !date.is_empty() && text.contains(date) {
+            // Let MiniJinja resolve conditions, filters and includes. A probe
+            // that cannot render must not invalidate the real policy.
+            // Keep truthiness and ISO date formatting intact for the probe.
+            let other = if date == "2000-01-01" {
+                "2000-01-02"
+            } else {
+                "2000-01-01"
+            };
+            let probe = minijinja::context! { current_date => other, ..facts.clone() };
+            self.render(NAME, probe)
+                .is_ok_and(|without| without.matches(date).count() < text.matches(date).count())
+        } else {
+            false
         };
-        match name.trim() {
-            "current_date" => {
-                date = true;
-                pattern.push_str(&regex::escape(current_date));
-            }
-            "workspace_root" | "platform" | "project_instructions_rendered" | "models_rendered" => {
-                pattern.push_str("(?s:.*?)");
-            }
-            _ => return false,
-        }
-        rest = tail;
+        Ok((text, rendered_date.then(|| date.to_owned())))
     }
-    pattern.push_str(&regex::escape(rest));
-    pattern.push_str(r"\z");
-    date && Regex::new(&pattern).is_ok_and(|pattern| pattern.is_match(text))
 }
 
 #[cfg(test)]
@@ -219,13 +136,15 @@ mod tests {
     }
 
     #[test]
-    fn chat_tool_image_continuation_renders_templates_and_falls_back_for_old_catalogs() {
+    fn chat_tool_image_continuation_uses_only_the_selected_catalog() {
         let name = "chat-tool-image-continuation";
         let mut catalog = crate::prompt::builtin_prompt_catalog();
         let original = catalog.runtime.remove(name).unwrap();
-        assert_eq!(
-            catalog.render_chat_tool_image_continuation().unwrap(),
-            original.text
+        let error = catalog.render_chat_tool_image_continuation().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("runtime/chat-tool-image-continuation.md")
         );
 
         let mut fragment = original.clone();
@@ -290,20 +209,18 @@ mod tests {
         assert!(ask.contains("may wait for approval at its"));
         assert!(full.contains("Current workspace permission mode: Full."));
         assert!(!full.contains("may wait for approval at its"));
+    }
 
-        for (tools, can_query) in [(vec!["query_session"], true), (vec![], false)] {
-            let handoff = renderer
-                .render(
-                    "runtime/handoff-context.md",
-                    minijinja::context! {
-                        handoff_summary => "Earlier user text: {{ literal }}",
-                        tools,
-                    },
-                )
-                .unwrap();
-            assert_eq!(handoff.contains("Use the `query_session` tool"), can_query);
-            assert!(handoff.contains("{{ literal }}"));
-        }
+    #[test]
+    fn compaction_preserves_checkpoint_content_as_data() {
+        let rendered = crate::prompt::builtin_prompt_catalog()
+            .render(
+                "runtime/compaction-context.md",
+                minijinja::context! { checkpoint => "Earlier user text: {{ literal }}" },
+            )
+            .unwrap();
+        assert!(rendered.contains("<kuku_checkpoint>"));
+        assert!(rendered.contains("Earlier user text: {{ literal }}"));
     }
 
     #[test]
@@ -375,67 +292,60 @@ mod tests {
     }
 
     #[test]
-    fn project_date_matches_policy_with_models_removed() {
-        let template = "Project policy\r\n- Date: {{current_date}}\r\n\r\n<kuku_models>\r\n{{models_rendered}}\r\n</kuku_models>\r\nEnd of policy";
-        let without_models = render_project(
+    fn custom_blocks_use_their_own_template_conditions() {
+        let mut catalog = crate::prompt::builtin_prompt_catalog();
+        catalog.blocks.get_mut("delegation").unwrap().text =
+            "Use the available messaging tools.".into();
+        let renderer = catalog.renderer();
+        let text = renderer
+            .render(
+                "blocks/delegation.md",
+                minijinja::context! { tools => vec!["send_message"] },
+            )
+            .unwrap();
+        assert_eq!(text, "Use the available messaging tools.");
+        let template =
+            "Date: {{ current_date }}{% if models %} ({{ models | join(', ') }}){% endif %}";
+        let date = render_project(
             template,
-            minijinja::context! { current_date => "2026-05-19", models => Option::<Vec<String>>::None },
-        ).unwrap();
-        assert_eq!(
-            without_models,
-            "Project policy\r\n- Date: 2026-05-19\r\nEnd of policy"
-        );
+            minijinja::context! { current_date => "2026-05-19", models => Vec::<String>::new() },
+        )
+        .unwrap();
+        assert_eq!(date, "Date: 2026-05-19");
         let with_models = render_project(
             template,
-            minijinja::context! { current_date => "2026-05-19", models => vec!["connection=work model=fixture"], models_rendered => "connection=work model=fixture" },
-        ).unwrap();
-        assert!(
-            with_models
-                .contains("<kuku_models>\r\nconnection=work model=fixture\r\n</kuku_models>")
-        );
-        for text in [without_models, with_models] {
-            assert!(project_policy_has_date(&text, template, "2026-05-19"));
-            assert!(!project_policy_has_date(&text, template, "2026-05-20"));
-        }
+            minijinja::context! { current_date => "2026-05-19", models => vec!["fixture"] },
+        )
+        .unwrap();
+        assert_eq!(with_models, "Date: 2026-05-19 (fixture)");
     }
 
     #[test]
-    fn project_date_matches_the_rendered_template_not_incidental_dates() {
-        let template =
-            "Project policy\n- Date: {{current_date}}\n{{project_instructions_rendered}}";
-        assert!(project_policy_has_date(
-            "Project policy\n- Date: 2026-05-19\nfirst note\nsecond note",
-            template,
-            "2026-05-19"
-        ));
-        for text in [
-            "Project policy\n- Date: 2026-05-18\nnotes dated 2026-05-19",
-            "memory recorded on 2026-05-19",
-            "Project policy\n- Date: 2026-05-19",
-            "- Date: 2026-05-19",
-            "",
-        ] {
-            assert!(!project_policy_has_date(text, template, "2026-05-19"));
+    fn project_date_uses_rendered_conditions_and_ignores_incidental_dates() {
+        let date = "2026-05-19";
+        let mut catalog = crate::prompt::builtin_prompt_catalog();
+        catalog.blocks.get_mut("project-policy").unwrap().text =
+            "Policy\r\n{% if show %}Date: {{ current_date | trim }}{% endif %}\r\n{{ notes }}"
+                .into();
+        for show in [false, true] {
+            let facts = minijinja::context! { current_date => date, show, notes => "notes dated 2026-05-19" };
+            let (policy, rendered) = catalog.renderer().project_policy(&facts, date).unwrap();
+            assert_eq!(rendered.as_deref(), show.then_some(date));
+            assert!(policy.contains("notes dated 2026-05-19"));
         }
-        assert!(!project_policy_has_date("2026-05-19", "", "2026-05-19"));
-        assert!(!project_policy_has_date(
-            "2026-05-19",
-            "{{broken {{current_date}}",
-            "2026-05-19"
-        ));
+    }
+
+    fn guidance(tools: &[&str], platform: &str) -> String {
+        crate::prompt::builtin_prompt_catalog()
+            .render(
+                "blocks/tool-guidance.md",
+                minijinja::context! { tools => minijinja::value::Serde(tools), platform },
+            )
+            .unwrap()
     }
 
     #[test]
-    fn tool_guidance_distinguishes_direct_file_calls_commands_and_scripts() {
-        let catalog = crate::prompt::builtin_prompt_catalog();
-        let render = |tools: &[&str], platform: &str| {
-            catalog
-                .render(
-                    "blocks/tool-guidance.md",
-                    minijinja::context! { tools => minijinja::value::Serde(tools), platform },
-                )
-                .unwrap()
-        };
+    fn file_guidance_distinguishes_counts_previews_and_original_evidence() {
         let files = [
             "find_files",
             "read_file",
@@ -443,42 +353,121 @@ mod tests {
             "edit_file",
             "write_file",
         ];
-        let guidance = render(&files, "linux");
+        let direct = guidance(&files, "linux");
         for name in files {
-            assert!(guidance.contains(&format!("Use `{name}` directly")));
+            assert!(direct.contains(&format!("Use `{name}` directly")));
         }
-        assert!(guidance.contains("tail:20"));
-        assert!(guidance.contains("several known replacements"));
-        assert!(!guidance.contains("run_js"));
-        let shell_guidance = "only for shell-specific features or an explicit request";
+        for phrase in [
+            r#"view:"count""#,
+            "incomplete scans and skipped files",
+            "final standalone `<kuku_page>`",
+            "trailing slash",
+            "`after`",
+            "short preview",
+            "start_line:41,limit:20",
+            "suggested `start_line`",
+            "tail:20",
+            "reread:true",
+            "several known replacements",
+            "quote the relevant original lines with a path and line number",
+        ] {
+            assert!(direct.contains(phrase), "{phrase}");
+        }
+        assert!(!direct.contains("run_js"));
+        assert!(!direct.contains("await tools."));
+        assert!(!direct.contains("next_start_line"));
+        assert!(guidance(&["read_file", "run_js"], "linux").contains("f.next_start_line"));
+    }
+
+    #[test]
+    fn command_guidance_matches_platform_and_output_access() {
+        let command = guidance(&["run_command"], "windows (x86_64)");
+        for phrase in [
+            "call `run_command` directly",
+            r#"{"program":"git","args":["diff","--","notes 1.txt"]}"#,
+            r#"{"program":"cargo","args":["test"]}"#,
+            "each literal argument separately in `args` without shell quoting",
+            "project's runtime and package manager",
+            r#"{"program":"node","args":["script.js"]}"#,
+            "project's virtual environment",
+            "inherits the host environment",
+            "only for shell-specific features or an explicit request",
+            "prefer `pwsh` when installed",
+            "$env:RUST_LOG='debug'; cargo test; exit $LASTEXITCODE",
+            r#"{"program":"cmd.exe","args":["/D","/C","npm.cmd","--version"]}"#,
+        ] {
+            assert!(command.contains(phrase), "{phrase}");
+        }
+        assert!(!command.contains("run_js"));
+        assert!(!command.contains("RUST_LOG=debug cargo test"));
         let tools = ["run_command", "run_js", "read_output"];
-        let linux = render(&tools, "linux (x86_64)");
-        assert!(linux.contains("call `run_command` directly"));
-        assert!(linux.contains("each literal argument separately in `args`"));
-        assert!(linux.contains("Reuse the output ID"));
-        assert!(linux.contains(shell_guidance));
-        assert!(!linux.contains("PowerShell"));
-        let windows = render(&tools, "windows (x86_64)");
-        assert!(windows.contains("Reserve PowerShell"));
-        assert!(windows.contains("npm.cmd"));
-        assert!(windows.contains(r#"program:"node""#));
-        assert!(render(&["run_command"], "windows").contains(shell_guidance));
-        let read_only = render(&["read_file"], "windows");
-        let script_only = render(&["run_js"], "windows");
+        for platform in ["linux (x86_64, ubuntu 24.04)", "macos (aarch64)"] {
+            let text = guidance(&tools, platform);
+            assert!(text.contains(r#"{"program":"sh","args":["-c","RUST_LOG=debug cargo test"]}"#));
+            assert!(text.contains("for await (const text of run.stdout.lines())"));
+            assert!(text.contains("run.capture_complete"));
+            assert!(text.contains("run.output_ref.id"));
+            for absent in ["PowerShell", "$env:", "cmd.exe", "tools.read_file"] {
+                assert!(!text.contains(absent), "{platform}: {absent}");
+            }
+        }
+        let limited = guidance(&["run_command", "run_js"], "unknown");
+        for absent in ["run.stdout", "read_output", "PowerShell", "RUST_LOG"] {
+            assert!(!limited.contains(absent), "{absent}");
+        }
+    }
+
+    #[test]
+    fn script_examples_require_the_corresponding_reader() {
+        let read_only = guidance(&["read_file"], "windows");
+        let script_only = guidance(&["run_js"], "windows");
         assert!(read_only.contains("Use `read_file` directly"));
+        assert!(!read_only.contains("offset"));
         assert!(script_only.contains("Use `run_js` for computation"));
-        assert!(!script_only.contains("tools.output_"));
-        assert!(!linux.contains("tools.read_file"));
-        assert!(linux.contains("JSON.parse(await tools.output_text({id}))"));
-        assert!(linux.contains("for await (const line of tools.output_lines"));
-        assert!(linux.contains("for await (const text of r.stdout.lines())"));
-        let saved_only = render(&["read_output", "run_js"], "linux");
-        assert!(saved_only.contains("line.text"));
-        assert!(!saved_only.contains("r.stdout"));
-        let file_script = render(&["read_file", "run_js"], "linux");
-        assert!(file_script.contains("JSON.parse(f.result.raw_text)"));
-        assert!(!file_script.contains("tools.output_"));
+        assert!(script_only.contains("no Node.js APIs"));
+        assert!(!script_only.contains("combine scriptable calls"));
+        assert!(!script_only.contains("out.chunks()"));
+        let saved_only = guidance(&["read_output", "run_js"], "linux");
+        let file_script = guidance(&["read_file", "run_js"], "linux");
+        for phrase in [
+            "Reuse the output ID",
+            "await (await tools.read_output({id})).json()",
+            "const out = await tools.read_output({id})",
+            "for await (const text of out.lines())",
+            r#"for await (const line of out.line_records("stderr"))"#,
+            "line.text",
+            "line.offset",
+            "out.chunks()",
+            "capture_truncated",
+            "cleanup_incomplete",
+        ] {
+            assert!(saved_only.contains(phrase), "{phrase}");
+        }
+        for phrase in [
+            "const f = await tools.read_file({path})",
+            "f.raw_text",
+            "await f.json()",
+        ] {
+            assert!(file_script.contains(phrase), "{phrase}");
+        }
+        assert!(!saved_only.contains("tools.search_output"));
+        assert!(
+            guidance(&["read_output", "search_output", "run_js"], "linux")
+                .contains("tools.search_output")
+        );
+        assert!(!saved_only.contains("run.stdout"));
+        assert!(!saved_only.contains("tools.read_file"));
+        assert!(file_script.contains("combine scriptable calls"));
+        assert!(file_script.contains("start with one `run_js`"));
+        assert!(file_script.contains("Pass the path straight to `tools.read_file`"));
+        let stream =
+            "for await (const line of (await tools.read_file({path,stream:true})).lines())";
+        assert!(file_script.contains(stream));
+        assert!(file_script.contains("return {count}"));
+        assert!(!file_script.contains("tools.read_output"));
+        assert!(!file_script.contains("out.line_records("));
         assert!(!read_only.contains("run_js"));
+        assert!(!read_only.contains("stream:true"));
         assert!(!script_only.contains("read_file"));
         for name in [
             "find_files",
@@ -491,6 +480,100 @@ mod tests {
         ] {
             assert!(!read_only.contains(name));
             assert!(!script_only.contains(name));
+        }
+    }
+
+    #[test]
+    fn script_guidance_separates_scan_coverage_from_paging_and_version_checks() {
+        let listing = guidance(&["run_js", "find_files"], "linux");
+        for phrase in [
+            "Use `entry_count` for the total",
+            "await tools.find_files(query)",
+            "page.paths",
+            "if (!page.scan_complete) return {partial:true, count}",
+            "if (!page.has_more) return {count}",
+            "query.after = page.next_after",
+        ] {
+            assert!(listing.contains(phrase), "{phrase}");
+        }
+        assert!(!listing.contains("expected_version"));
+        assert!(!listing.contains("tools.read_file"));
+        for write in ["edit_file", "write_file", "remove_file"] {
+            let script = guidance(&["run_js", write], "linux");
+            assert!(script.contains("expected_version"));
+            assert!(script.contains("Never retry an uncertain write"));
+            assert!(!script.contains("tools.find_files"));
+            assert!(!script.contains("tools.read_file"));
+        }
+        for (write, absent) in [("write_file", "edit_file"), ("edit_file", "write_file")] {
+            let script = guidance(&["run_js", "read_file", write], "linux");
+            assert!(script.contains("const file = await tools.read_file({path})"));
+            assert!(script.contains(&format!("await tools.{write}(")));
+            assert!(script.contains("expected_version:file.content_hash"));
+            assert!(script.contains("saved.content_hash_after"));
+            assert!(!script.contains(absent));
+        }
+        let search = guidance(&["run_js", "search_output"], "linux");
+        assert!(search.contains("await tools.search_output({id,text})"));
+        assert!(search.contains("even on empty pages"));
+        assert!(search.contains("capture_complete"));
+        assert!(!search.contains("tools.read_output"));
+    }
+
+    #[test]
+    fn script_description_explains_the_runtime_without_assuming_host_tools() {
+        let description = crate::prompt::builtin_prompt_catalog()
+            .render(
+                "tools/run-js.md",
+                minijinja::context! { tools => vec!["run_js"] },
+            )
+            .unwrap();
+        assert!(description.contains("standard JavaScript async function body"));
+        assert!(description.contains("No import, require, Node.js globals or browser APIs"));
+        assert!(description.contains("await tools[name](args)"));
+        assert!(description.contains("return fields directly"));
+        assert!(description.contains("throw an Error with status, tool, message"));
+        assert!(description.contains("commit_state"));
+        for name in [
+            "tools.read_",
+            "run_command",
+            "tool_search",
+            "call_tool",
+            "mcp__",
+        ] {
+            assert!(!description.contains(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn deferred_guidance_separates_discovery_top_level_calls_and_script_methods() {
+        let direct = guidance(&["tool_search", "call_tool"], "linux");
+        assert!(direct.contains("tool_search({query})"));
+        assert!(direct.contains("tool_search({names:[name]})"));
+        assert!(direct.contains("tool_search({source})"));
+        assert!(direct.contains("input_schema"));
+        assert!(direct.contains("call_tool({name,arguments})"));
+        assert!(!direct.contains("tools.tool_search"));
+        assert!(!direct.contains("run_js"));
+        let script = guidance(&["tool_search", "run_js"], "linux");
+        assert!(script.contains("await tools.tool_search({query})"));
+        assert!(script.contains("found.tools"));
+        assert!(script.contains("scriptable:true"));
+        assert!(script.contains("await tools[name](args)"));
+        assert!(script.contains(r#""data" in reply"#));
+        assert!(script.contains("reply.data"));
+        assert!(!script.contains("read_output"));
+        assert!(!script.contains("mcp__"));
+        let retained = guidance(&["tool_search", "run_js", "read_output"], "linux");
+        assert!(retained.contains("reply.capture_complete"));
+        assert!(retained.contains("reply.output_ref"));
+        assert!(retained.contains("offset + bytes"));
+        assert!(!script.contains("call_tool"));
+        let all = guidance(&["tool_search", "call_tool", "run_js"], "linux");
+        assert!(!all.contains("tools.call_tool"));
+        let ordinary = guidance(&["run_js", "read_file", "read_output"], "linux");
+        for name in ["tool_search", "call_tool", "mcp__", "github", "deferred"] {
+            assert!(!ordinary.contains(name), "{name}");
         }
     }
 }

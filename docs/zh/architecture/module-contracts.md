@@ -10,34 +10,42 @@
 
 | Module | Owns | May depend on | Must not |
 |---|---|---|---|
-| `query/` | 单条执行链、turn 执行、slot 生命周期 | 所有其他模块 | — |
+| `session/runtime/` | Agent 地址、回执、接纳、激活、Turn 结算、日志写入与清理 | Step 和批次执行、`event/`、`permission/`、`config/` | 通过进度流推断完成状态 |
+| `session/runtime/harness.rs` | 限定作用域的 Turn 视图、下一步动作、批次审查和默认策略 | 本轮的只读事实与提议 | 派发动作或授予权限 |
+| `query/` | 内部 Step 准备、模型请求尝试、工具批次调度和结果配对 | Session 操作、`context/`、`provider/`、`permission/`、`tool/` | 接纳新 Turn 或选择 Agent 的工作算法 |
 | `conversation/` | conversation address、binding、reducer、conversation 作用域状态 | `event/`, `context/` | provider 逻辑、host 传输 |
-| `agent/` | agent 定义、catalog、registry、委派运行准备 | `conversation/`, `tool/`, `query/`, `session/` | 不相关的 host 关注点 |
+| `agent/` | Agent 预设的定义、加载与注册 | `config/`、`prompt/`、发现机制 | 调度委派工作 |
 | `context/` | message replay、provenance、rollback 规划 | `event/`, `conversation/`, `prompt/`, `config/` | provider 调用、权限决策 |
 | `provider/` | 模型 API 协议转换 | canonical messages、tool schemas、config | session 状态、event store、permissions |
+| `kuku-acp`（宿主） | ACP v1 会话、stdio 消息边界、客户端回调与对端进程生命周期 | 公开 SDK、宿主配置 | 接管 Turn 调度、根据客户端名称推定权限、转交本地授权 |
+| `mcp` | 按需建立 stdio 连接、发现和调用工具 | SDK 工具适配器与进程清理 | 为 Agent 选工具、批准或重放动作 |
 | `tool/` | 定义、registry、dispatch、built-ins | `event/`, `conversation/`, 共享 context 类型 | provider 协议、slot 调度策略 |
 | `permission/` | 运行时 gate 决策 | `event/`, `conversation/` | tool 执行、provider 逻辑、session 归属 |
-| `session/` | 运行归属、Agent 投递／调度、路径、查询、清理 | `query/`, `event/`, `permission/`, `config/` | provider 逻辑、prompt 归属 |
+| `session/` | Session 文件、列表和公开运行时入口 | `session/runtime/`、`event/`、`config/` | provider 逻辑、Prompt 措辞 |
 | `event/` | 事件类型与 `events.jsonl` 存储 | — | provider、tools、permissions |
 | `prompt/` | prompt 资源与渲染 | — | 运行时决策、session 状态 |
 | `config/` | 配置解析、校验、默认值、patch | — | provider 逻辑、tool 执行 |
-| `skill/` | skill 定义、loader、registry、loaded-skill 恢复 | `prompt/`, `event/` | provider 逻辑、host 传输 |
-| `plugin/` | package 发现、manifest、hook 执行、registry | `event/`, `config/`, `skill/` | provider 逻辑、permission 逻辑 |
-| `notice/` | Skill 和上下文漂移通知 | `event/`, `conversation/`, `prompt/`, `skill/`, `agent/` | provider 逻辑 |
+| `skill/` | 发现 Skill、校验包清单、处理优先级、建立和恢复 Skill 目录 | 发现机制、文件系统、`prompt/`、`event/` | 执行包内代码、授予权限、处理 Provider 请求或宿主传输 |
 
 ## Important Boundaries
 
-### `query/`
+### ACP 传输
 
-`session/runtime/` 拥有公开 Session 操作、唯一 writer、Agent inbox、每 Agent 唯一活动执行代次、观察和异步清理。它调度已有 `query/` 状态机作为唯一执行器，观察者不推进执行。`query/` 推进单条链，拥有准备好的模型 Step 与工具 slot。模型／工具 I/O 不持有 Session 提交锁。
+[ACP 宿主](../reference/acp.md)在解析前限制单条消息大小，复用进程树清理逻辑。两个方向都要用独立的对端验证。核心 SDK 不依赖 ACP 协议库。引入会改变 JSON 对象键顺序的库之前，先核对独立构建和嵌入式构建的冻结工具定义字节与请求指纹。
+
+### Session 与 Harness
+
+`Session` 是 SDK 的执行入口。它在[接纳边界](../../../crates/kuku/src/session/runtime/boundary.rs)确定 Turn，在 Harness 首次决策前记录已接纳的输入。[执行驱动](../../../crates/kuku/src/session/runtime/driver.rs)区分已提交的暂停、完成、失败和取消。恢复时沿用原 Turn，分配新的执行 ID。Session 在接受写入前检查执行归属。
+
+[默认 Harness 与应用提供的 Harness](../../../crates/kuku/src/session/runtime/harness.rs) 使用相同的借用式 Turn 视图。决策、模型和工具 I/O 都在 Session 提交锁外进行。Session 串行提交等待和收件箱的变更，避免遗漏决策期间到达的回复。[输入结果](../../../crates/kuku/src/session/runtime/receipts.rs)跟踪接纳该输入的 Turn，独立于执行任务和观察者的生命周期。
+
+### Step 与批次
+
+一个 Step 负责准备好的请求及其技术性重试。审查前先记录模型提议，只有已提交的批次进入调度。运行时负责准备、授权、按序派发、结果配对和取消未完成的调用。Job 可以接管正在运行的操作。见[工作区执行](workspace-execution.md#宿主事实与模型证据)与[恢复规则](../how-it-works/permissions.md#恢复与副作用)。
 
 ### `conversation/`
 
-`conversation/` 保留事件 codec 与历史归约表示。公开 Session Agent 身份由 `session/runtime/` 校验并拥有，使用扁平地址；旧斜杠 conversation 语法不创建隐藏 Agent 身份。
-
-### `agent/`
-
-`agent/` 负责联系人卡片发现和委派运行准备，但不拥有账本本身。
+`conversation/` 保留事件编解码与历史归约表示。Session 对外使用扁平的 Agent 地址，由 `session/runtime/` 校验并管理。
 
 ### `event/`
 
@@ -49,7 +57,7 @@
 
 Session 写入器在同一遍流式恢复中重建事件偏移和已提交的上下文段定位点。上下文 cursor 读取最新的已提交段及其后续记录。Session 保留有界的文件快照和近期执行元数据视图，并按新日志记录增量更新。Agent 历史和文件回退数据来自日志。原始 Prompt 资源与已渲染的静态材料在模型派发前随段提交，因此重开不依赖今天的模板、指令或记忆文件。新选中的输入与精确工具结果视图只接纳一次，每个 Step 仅记录段／消息边界、源事实水位、有效限额和线路哈希。未确认的段不决定冻结资源，接纳后缀仅由源事实水位与连续序号边界均匹配的已准备 Step 确认；重试可以替换未确认候选。Handoff 与不兼容路由变化通过后继段选择完整 Turn；跨连接、协议、模型或端点时移除供应商原生重放状态。
 
-已接纳的工具结果视图保留调用 ID、精确的 `model_content`（包括空字符串）以及供 Messages `is_error` 使用的状态；`structured` 数据和文件／命令／记忆诊断信息保留在持久结果中而不进入上下文，因为内置适配器既不编码这些字段，也不把它们作为正文回退来源。
+接纳工具结果时，保留调用 ID、状态和准确的 `model_content`，包括空字符串。上下文只保留展示图片或再次缩短预览所需的少量结构化信息，例如输出引用和下一页偏移。完整诊断留在 `tool.result`。供应商适配器不会用元数据填补空正文。Messages 协议根据状态设置 `is_error`。
 
 ### `provider/`
 

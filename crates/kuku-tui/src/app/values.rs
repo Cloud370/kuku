@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::{
     Error, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, NamedValue, NamedValueSource, OutputReference,
 };
@@ -17,8 +18,8 @@ impl App {
         if self.pane().draft.text().is_empty() {
             self.prompt(
                 PromptKind::SavePaste,
-                "Save pasted text",
-                "Paste text and press Enter to name it. The text stays in this Session.",
+                ui().app_paste(),
+                ui().app_paste_hint(),
             );
         } else {
             self.prompt_value_name(None);
@@ -40,16 +41,14 @@ impl App {
                 output_id,
                 previous_output,
             },
-            "Name saved value",
-            "Enter a name, or NAME --replace to update an existing value.",
+            ui().app_name(),
+            ui().app_name_hint(),
         );
     }
 
     pub(crate) fn save_value(&mut self, input: &str, output_id: Option<String>) -> bool {
         let Some((name, replace)) = value_name(input) else {
-            self.problem(format!(
-                "Use up to {MAX_VALUE_NAME_BYTES} letters, digits, underscores, or hyphens. Start with a letter."
-            ));
+            self.problem(ui().app_naming(MAX_VALUE_NAME_BYTES.to_string()));
             return false;
         };
         if !self.require_service() {
@@ -57,14 +56,23 @@ impl App {
         }
         let pane = self.pane();
         if pane.sending || pane.value_saving {
-            self.problem("Wait for the current submission or save");
+            self.problem(ui().app_wait());
             return false;
         }
+        if !pane.exists && self.has_pending_send() {
+            self.problem(ui().app_check_send());
+            return false;
+        }
+        let Ok(create) = self.session_creation_config() else {
+            return false;
+        };
+        if create.is_some() && self.pane().creation_rejected {
+            self.renew_draft_identity();
+        }
         let source = output_id.map_or_else(
-            || NamedValueSource::Text(pane.draft.text().to_owned()),
+            || NamedValueSource::Text(self.pane().draft.text().to_owned()),
             NamedValueSource::Output,
         );
-        let create = (!pane.exists).then(|| pane.initial_config.clone());
         self.pane_mut().value_saving = true;
         self.effects.push(Job::SaveValue(
             self.selection(),
@@ -75,7 +83,7 @@ impl App {
                 create,
             }),
         ));
-        self.message("Saving value…");
+        self.message(ui().app_saving());
         true
     }
 
@@ -100,7 +108,7 @@ impl App {
                     if initial {
                         self.begin_observing();
                     }
-                    self.confirmation(format!("Saved {} · /values", value.name));
+                    self.confirmation(ui().app_saved(value.name));
                 }
                 if self.quit_after_save {
                     self.exit();
@@ -109,7 +117,7 @@ impl App {
             Err(error) => {
                 self.quit_after_save = false;
                 if active {
-                    self.problem(format!("Save value · {error}"));
+                    self.problem(ui().app_value_error(crate::feedback::message(&error)));
                 }
             }
         }
@@ -121,16 +129,12 @@ impl App {
         }
         let mut choices = Vec::new();
         if !self.pane().value_attachments.is_empty() {
-            choices.push(Choice::new(
-                "Clear draft attachments",
-                "",
-                ChoiceKind::ClearValues,
-            ));
+            choices.push(Choice::new(ui().app_clear(), "", ChoiceKind::ClearValues));
         }
         let exists = self.pane().exists;
         let picker = self.picker(PickerKind::Values, choices);
         if !exists {
-            picker.header = "Use /save to name text or paste into this draft.".into();
+            picker.header = ui().app_save_hint().into();
             return;
         }
         let ticket = picker.begin_search();
@@ -143,11 +147,11 @@ impl App {
     pub(crate) fn open_value(&mut self, value: NamedValue) {
         let choices = vec![
             Choice::new(
-                "Attach to draft",
-                "Send this exact version with your next input",
+                ui().app_attach(),
+                ui().app_exact(),
                 ChoiceKind::AttachValue(value.clone()),
             ),
-            Choice::new("Read saved value", "", ChoiceKind::ReadValue(value.clone())),
+            Choice::new(ui().app_read(), "", ChoiceKind::ReadValue(value.clone())),
         ];
         self.picker(PickerKind::ValueActions, choices).header = value.name;
     }
@@ -166,11 +170,9 @@ impl App {
             .iter()
             .any(|(_, reference)| reference == &value.reference)
         {
-            self.confirmation(format!("{} is already attached", value.name));
+            self.confirmation(ui().app_duplicate(value.name));
         } else if attachments.len() >= MAX_INPUT_VALUES {
-            self.problem(format!(
-                "Attach up to {MAX_INPUT_VALUES} saved values · /values"
-            ));
+            self.problem(ui().app_attachment_limit(MAX_INPUT_VALUES.to_string()));
         } else {
             attachments.push((value.name, value.reference));
             self.focus_composer();
@@ -179,7 +181,7 @@ impl App {
 
     pub(crate) fn clear_values(&mut self) {
         self.pane_mut().value_attachments.clear();
-        self.confirmation("Draft attachments cleared");
+        self.confirmation(ui().app_cleared());
     }
 }
 

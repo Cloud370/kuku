@@ -37,16 +37,49 @@ fn command_invocations_display_literal_arguments_and_an_explicit_interpreter() {
         ),
     );
     assert_eq!(
-        "cmd · echo first & echo second",
-        super::command::invocation(&json!({"shell":"cmd","command":"echo first & echo second"})),
+        r#"cmd.exe ["/D","/C","echo first & echo second"]"#,
+        super::command::invocation(
+            &json!({"program":"cmd.exe","args":["/D","/C","echo first & echo second"]})
+        ),
     );
+}
+
+#[test]
+fn loaded_skill_keeps_its_instructions_out_of_the_transcript() {
+    let call = serde_json::from_value(json!({
+        "id":1,"agent":"main","turn":1,"type":"tool_call","tool":"use_skill",
+        "tool_call_id":"docs","args":{"skill_name":"kuku-docs"}
+    }))
+    .unwrap();
+    let mut tool = Tool::from_entry(&call);
+    let instructions = "<!-- loaded: sample/SKILL.md -->\nCheck the version first.";
+    tool.merge(Tool::from_entry(&serde_json::from_value(json!({
+        "id":2,"agent":"main","turn":1,"type":"tool_result","tool":"use_skill",
+        "tool_call_id":"docs","status":"ok","summary":"Loaded kuku-docs","model_content":instructions
+    })).unwrap()));
+    let render = |mode| {
+        tool.render_body(96, mode, false, None, None)
+            .iter()
+            .map(|row| row.line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let ordinary = render(super::ToolDetails::Expanded);
+    assert!(
+        ordinary.contains("kuku-docs")
+            && !ordinary.contains("SKILL.md")
+            && !ordinary.contains("skill_name"),
+        "{ordinary}"
+    );
+    assert!(render(super::ToolDetails::Inspection).contains("Check the version first."));
 }
 
 #[test]
 fn detached_command_keeps_receipt_and_parameters_out_of_ordinary_reading() {
     let marker = "distinct-long-argument";
     let command = format!("poll {marker} {}", "long-parameter ".repeat(30));
-    let args = json!({"shell":"bash","command":command,"title":"Poll status","cwd":"/workspace"});
+    let args =
+        json!({"program":"bash","args":["-c",command],"title":"Poll status","cwd":"/workspace"});
     let call = serde_json::from_value(json!({
         "id":1,"agent":"main","turn":1,"type":"tool_call","tool":"run_command",
         "tool_call_id":"poll","args":args,
@@ -114,7 +147,7 @@ fn mixed_workspace_activity_preserves_detached_job_identity_and_elapsed() {
             "structured":{"kind":"file_content","path":"notes.txt","start_line":1,
                           "line_count":1,"total_lines":1}}),
         json!({"type":"tool_call","tool":"run_command","tool_call_id":"poll",
-            "args":{"shell":"bash","command":"poll status","title":"Poll status"}}),
+            "args":{"program":"bash","args":["-c","poll status"],"title":"Poll status"}}),
         json!({"type":"tool_result","tool":"run_command","tool_call_id":"poll","status":"ok",
             "summary":"job-23 running: Poll status","model_content":"raw job receipt",
             "structured":{"kind":"job","job_id":"job-23","status":"running","tool":"run_command",
@@ -250,14 +283,14 @@ fn grouped_unlabelled_commands_keep_distinct_invocations_and_readable_diagnostic
     .enumerate()
     {
         let mut facts = command_facts("bash", id, preview.len() as u64, preview);
-        facts["invocation"] = json!({"mode":"shell","shell":"bash","command":command});
+        facts["invocation"] = json!({"program":"bash","args":["-c",command]});
         facts["exit_code"] = json!(exit);
         facts["duration_ms"] = json!(161877);
-        let summary = format!("shell exited {exit} in 161877ms, stdout 1 lines, stderr 0 lines");
+        let summary = format!("process exited {exit} in 161877ms, stdout 1 lines, stderr 0 lines");
         let model_content = format!("{summary}\n\nstdout:\n{preview}");
         for (offset, mut event) in [
             json!({"type":"tool_call","tool":"run_command","tool_call_id":id,
-                "args":{"shell":"bash","command":command}}),
+                "args":{"program":"bash","args":["-c",command]}}),
             json!({"type":"tool_result","tool_call_id":id,"status":"ok",
                 "summary":summary,"model_content":model_content,"structured":facts}),
         ]
@@ -278,8 +311,8 @@ fn grouped_unlabelled_commands_keep_distinct_invocations_and_readable_diagnostic
         .collect::<Vec<_>>()
         .join("\n");
     for expected in [
-        "bash · echo first",
-        "bash · echo second",
+        r#"bash ["-c","echo first"]"#,
+        r#"bash ["-c","echo second"]"#,
         "missing input",
         "2m 42s",
     ] {
@@ -288,13 +321,13 @@ fn grouped_unlabelled_commands_keep_distinct_invocations_and_readable_diagnostic
             "{expected} missing\n{rendered}"
         );
     }
-    for raw in ["161877ms", "stdout 1 lines", "shell exited 7"] {
+    for raw in ["161877ms", "stdout 1 lines", "process exited 7"] {
         assert!(!rendered.contains(raw), "{rendered}");
     }
     let second = view
         .lines
         .iter()
-        .position(|line| line.to_string().contains("bash · echo second"))
+        .position(|line| line.to_string().contains(r#"bash ["-c","echo second"]"#))
         .unwrap();
     let detail = transcript.detail_at(second).unwrap().clone();
     assert!(transcript.toggle_detail(&detail));
@@ -306,7 +339,7 @@ fn grouped_unlabelled_commands_keep_distinct_invocations_and_readable_diagnostic
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(
-        inspected.matches("bash · echo second").count(),
+        inspected.matches(r#"bash ["-c","echo second"]"#).count(),
         1,
         "{inspected}"
     );
@@ -324,6 +357,7 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
             "structured":{
                 "kind":"workspace_script_result",
                 "value":{"verified":true,"agentsAndSkills":"Line one\nLine two","cliFiles":["main.rs","lib.rs"]},
+                "console_output_ref":{"id":"saved-log","offset":0,"bytes":9},
                 "timed_out":false,"cleanup_incomplete":true,"not_dispatched":1,
                 "actions":[
                     {"id":"write","tool":"write_file","status":"ok","summary":"written","truncated":false,
@@ -360,9 +394,9 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
         .collect::<Vec<_>>()
         .join("\n");
     for evidence in [
-        "│   │ Status · partial",
+        "    Status · partial",
         "Actions · 9/11 completed",
-        "│   │   │ Find crates/kuku-cli/src · **/*.rs · 2 entries",
+        "      Find crates/kuku-cli/src · **/*.rs · 2 entries",
         "Output · 3 fields",
         "verified · true",
         "agentsAndSkills · Text · 2 lines",
@@ -380,15 +414,15 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
         .find(|line| line.to_string().contains("docs/en/reference/tools.md"))
         .unwrap();
     for (field, color) in [
-        ("Read ", Some(crate::theme::ACCENT)),
+        ("Read ", Some(crate::theme::SURFACE_TEXT)),
         (
             "docs/en/reference/tools.md",
             Some(crate::theme::SURFACE_TEXT),
         ),
         ("lines ", Some(crate::theme::MUTED)),
-        ("1–200", Some(crate::theme::USAGE)),
+        ("1–200", Some(crate::theme::MUTED)),
         (" of ", Some(crate::theme::MUTED)),
-        ("231", Some(crate::theme::USAGE)),
+        ("231", Some(crate::theme::MUTED)),
     ] {
         assert!(
             read.spans
@@ -400,18 +434,18 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
         (
             "agentsAndSkills",
             [
-                ("agentsAndSkills", crate::theme::CODE_NAME),
-                ("Text", crate::theme::MODEL),
-                ("2", crate::theme::USAGE),
+                ("agentsAndSkills", crate::theme::SURFACE_TEXT),
+                ("Text", crate::theme::MUTED),
+                ("2", crate::theme::MUTED),
                 (" lines", crate::theme::MUTED),
             ],
         ),
         (
             "cliFiles",
             [
-                ("cliFiles", crate::theme::CODE_NAME),
+                ("cliFiles", crate::theme::SURFACE_TEXT),
                 (" · ", crate::theme::MUTED),
-                ("2", crate::theme::USAGE),
+                ("2", crate::theme::MUTED),
                 (" items", crate::theme::MUTED),
             ],
         ),
@@ -440,7 +474,8 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
             "main",
         )
         .unwrap();
-    assert_eq!(4, message.outputs.len());
+    assert_eq!(5, message.outputs.len());
+    assert_eq!(Some("saved-log"), message.outputs[4].output_id.as_deref());
     assert_eq!(
         Some("retained-report"),
         message.outputs[2].output_id.as_deref()
@@ -542,7 +577,7 @@ fn script_details_show_source_inside_the_tool_card() {
     );
     let heading = view.lines[index].clone();
     for (text, color) in [
-        ("Script", crate::theme::MODEL),
+        ("Script", crate::theme::EXECUTE),
         ("Save the report", crate::theme::SURFACE_TEXT),
     ] {
         assert!(
@@ -559,19 +594,27 @@ fn script_details_show_source_inside_the_tool_card() {
     assert!(
         view.lines[index + 1]
             .to_string()
-            .contains("│   │ Status · ok")
+            .contains("    Status · ok")
     );
     let source = view
         .lines
         .iter()
-        .position(|line| line.to_string().contains("Input · JavaScript"))
+        .position(|line| line.to_string().contains("▸ Input · JavaScript"))
         .unwrap();
     assert_eq!(source, index + 2);
+    assert!(
+        !view.lines[source]
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    );
+    assert!(!view.lines[source].to_string().contains('│'));
     assert!(view.lines[source].to_string().contains("4 lines"));
     assert!(
-        view.lines[source + 1]
-            .to_string()
-            .contains("│   │   │ const marker")
+        !view
+            .lines
+            .iter()
+            .any(|line| line.to_string().contains("const marker"))
     );
     assert!(
         !view
@@ -586,11 +629,11 @@ fn script_details_show_source_inside_the_tool_card() {
     assert!(text[index].contains(label));
     let source = text
         .iter()
-        .position(|line| line.contains("│   │ Input · JavaScript"))
+        .position(|line| line.contains("    ▾ Input · JavaScript"))
         .unwrap();
     assert_eq!(source, index + 2);
     assert!(view.lines[source].to_string().contains("4 lines"));
-    assert!(text[source + 1].contains("│   │   │ const marker"));
+    assert!(text[source + 1].starts_with("        const marker"));
     assert!(transcript.detail_at(source + 1).is_none());
     assert_eq!(
         view.lines[index].spans[0].style.bg,
@@ -599,7 +642,7 @@ fn script_details_show_source_inside_the_tool_card() {
     assert_eq!(
         1,
         text.iter()
-            .filter(|line| line.contains("│   │ Input · JavaScript"))
+            .filter(|line| line.contains("    ▾ Input · JavaScript"))
             .count()
     );
     assert!(
@@ -806,6 +849,20 @@ fn reads_separated_by_a_turn_boundary_show_each_path_with_its_actual_line_range(
         }
     }
 
+    let focus = transcript.project(84, 24);
+    assert!(
+        focus
+            .lines
+            .iter()
+            .any(|line| line.to_string().contains("src/lib.rs"))
+    );
+    assert!(
+        !focus
+            .lines
+            .iter()
+            .any(|line| line.to_string().contains("gamma"))
+    );
+    assert!(transcript.toggle_details());
     let view = transcript.project(84, 24);
     let rendered = view
         .lines
@@ -975,9 +1032,9 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
         .unwrap();
     assert!(card_text(lines[heading]).ends_with("ok · exit 0 · 180ms"));
     for (text, tone) in [
-        ("ok", crate::theme::TranscriptTone::Success),
-        ("0", crate::theme::TranscriptTone::Success),
-        ("180", crate::theme::TranscriptTone::Value),
+        ("ok", crate::theme::TranscriptTone::Label),
+        ("0", crate::theme::TranscriptTone::Label),
+        ("180", crate::theme::TranscriptTone::Label),
         ("ms", crate::theme::TranscriptTone::Label),
     ] {
         assert!(
@@ -1024,9 +1081,9 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
     assert!(
         inspected
             .iter()
-            .any(|line| line.contains("│   │ Output · 1 line"))
+            .any(|line| line.contains("    │ Output · 1 line"))
     );
-    assert!(inspected.iter().any(|line| line.contains("│   │ 1 GONE")));
+    assert!(inspected.iter().any(|line| line.contains("    │ 1 GONE")));
     assert!(
         !inspected
             .iter()
@@ -1083,7 +1140,6 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
         complete: true,
         capture_truncated: false,
         cleanup_incomplete: false,
-        filtered: false,
         lossy_utf8: false,
     };
     transcript.apply_inline_output(1, Ok(page(0, first_page)));
@@ -1096,8 +1152,8 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
         .join("\n");
     assert!(first.contains("Hide arguments") && first.contains("Hide output"));
     assert!(
-        first.contains("│   │ 1 page one")
-            && first.contains("│   │ 2 partial ")
+        first.contains("    │ 1 page one")
+            && first.contains("    │ 2 partial ")
             && !first.contains("GONE")
     );
     transcript.show_latest();
@@ -1130,8 +1186,8 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        second.contains("│   │ 2 continued")
-            && second.contains("│   │ 3 page two")
+        second.contains("    │ 2 continued")
+            && second.contains("    │ 3 page two")
             && !second.contains("page one")
     );
     assert!(second.contains("Previous output page") && !second.contains("Next output page"));
@@ -1168,19 +1224,20 @@ fn short_command_results_show_stdout_without_capture_metadata_or_a_trailing_carr
 fn shell_card_distinguishes_stderr_from_the_outer_exit_status() {
     let mut transcript = Transcript::default();
     let mut facts = command_facts("sh", "saved", 0, "stderr:\ncheck failed");
-    facts["invocation"] = json!({"mode":"shell","shell":"sh","command":"check; echo done"});
+    facts["invocation"] = json!({"program":"sh","args":["-c","check; echo done"]});
     facts["duration_ms"] = json!(5_900);
     facts["stderr_bytes"] = json!(12);
     facts["stderr_lines"] = json!(1);
     transcript.apply(serde_json::from_value(json!({
         "id":1,"agent":"main","turn":1,"type":"tool_result","tool":"run_command","tool_call_id":"cmd",
-        "status":"ok","summary":"shell exited 0","model_content":"check failed","structured":facts
+        "status":"ok","summary":"process exited 0","model_content":"check failed","structured":facts
     })).unwrap(),None);
     let view = transcript.project(80, 16);
-    assert!(view.lines.iter().any(|line| {
-        line.to_string()
-            .contains("ok · shell exit 0 · stderr · 5.9s")
-    }));
+    assert!(
+        view.lines
+            .iter()
+            .any(|line| { line.to_string().contains("ok · exit 0 · stderr · 5.9s") })
+    );
 }
 
 #[test]
@@ -1237,7 +1294,7 @@ fn command_card_labels_selected_evidence_and_exposes_its_capture() {
 fn command_facts(program: &str, id: &str, bytes: u64, preview: &str) -> Value {
     json!({
         "kind":"command_result",
-        "invocation":{"mode":"program","program":program,"args":[]},
+        "invocation":{"program":program,"args":[]},
         "cwd":"/workspace",
         "stdin":"null",
         "termination":"exited",
@@ -1267,4 +1324,25 @@ fn command_facts(program: &str, id: &str, bytes: u64, preview: &str) -> Value {
         "output_preview":preview,
         "output_preview_truncated":false
     })
+}
+
+#[test]
+fn failed_script_console_is_listed_once_even_when_it_is_the_primary_output() {
+    let mut transcript = Transcript::default();
+    transcript.apply(
+        serde_json::from_value(json!({
+            "id":1, "agent":"main", "turn":1, "type":"tool_result",
+            "tool_call_id":"script", "output_id":"saved-log", "status":"error", "summary":"error",
+            "structured":{"kind":"workspace_script_result","value":null,"not_dispatched":0,
+            "console_output_ref":{"id":"saved-log","offset":0,"bytes":9},
+            "timed_out":false, "cleanup_incomplete":false,"actions":[]}
+        }))
+        .unwrap(),
+        None,
+    );
+    let id = transcript.message_entries("main").next().unwrap().id;
+    let info = transcript.message_info(&id, "main").unwrap();
+    assert_eq!(info.outputs.len(), 1, "{:?}", info.outputs);
+    assert_eq!(info.outputs[0].name, "console.log");
+    assert_eq!(info.outputs[0].output_id.as_deref(), Some("saved-log"));
 }

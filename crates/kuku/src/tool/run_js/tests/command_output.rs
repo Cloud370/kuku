@@ -4,9 +4,7 @@ use serde_json::{Value, json};
 
 use crate::OutputRead;
 use crate::tool::ToolResultEnvelope;
-use crate::tool::builtin::run_command::{
-    CommandCapture, CommandCwd, output::OutputLimits, run_command_to,
-};
+use crate::tool::builtin::run_command::{CommandCapture, output::OutputLimits, run_command_to};
 
 use super::{
     ScriptCall, ScriptExecution, ScriptOperation, TestHost, WorkspaceScriptLimits, facts, run,
@@ -22,21 +20,21 @@ async fn command_readers_use_the_authorized_short_capture_and_keep_its_reference
         const lines = [];
         for await (const line of run.stderr.lines()) lines.push(line);
         return {exit:run.exit_code, output:await run.stdout.json(), lines, id:run.output_ref.id,
-            stdout:run.stdout, stderr:run.stderr};
+            stdout:run.stdout, stderr:run.stderr, text:await run.stdout.text()};
         "#,
         TestHost {
             operations: vec![ScriptOperation::RunCommand],
             callback: move |_, execution: Arc<ScriptExecution>| {
                 let workspace = workspace.clone();
                 async move {
-                    let (shell, command) = if cfg!(windows) {
-                        ("powershell", r#"[Console]::Out.Write('{"value":7}'); [Console]::Error.Write("note`r`nlast"); exit 7"#)
+                    let (program, args) = if cfg!(windows) {
+                        ("powershell.exe", vec!["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", r#"[Console]::Out.Write('{"value":7}'); [Console]::Error.Write("note`r`nlast"); exit 7"#])
                     } else {
-                        ("sh", r#"printf '{"value":7}'; printf 'note\r\nlast' >&2; exit 7"#)
+                        ("sh", vec!["-c", r#"printf '{"value":7}'; printf 'note\r\nlast' >&2; exit 7"#])
                     };
                     run_command_to(
-                        &json!({"shell":shell, "command":command, "cwd":".", "timeout":5}),
-                        CommandCwd::unprepared(workspace.path()),
+                        &json!({"program":program, "args":args, "cwd":workspace.path().canonicalize().unwrap(), "timeout":10}),
+                        workspace.path(),
                         None,
                         Some(execution.cancellation()),
                         CommandCapture::script(
@@ -55,7 +53,9 @@ async fn command_readers_use_the_authorized_short_capture_and_keep_its_reference
     let facts = facts(&result);
     assert_eq!(
         json!({"exit":7, "output":{"value":7}, "lines":["note","last"], "id":"capture",
-                "stdout":"{\"value\":7}", "stderr":"note\r\nlast"}),
+            "stdout": {"stream":"stdout","bytes":11,"capture_complete":true,"output_ref":{"id":"capture","offset":0,"bytes":21}},
+            "stderr": {"stream":"stderr","bytes":10,"capture_complete":true,"output_ref":{"id":"capture","offset":0,"bytes":21}},
+            "text":"{\"value\":7}"}),
         facts.value
     );
     assert_eq!(1, facts.actions.len());
@@ -72,6 +72,43 @@ async fn command_readers_use_the_authorized_short_capture_and_keep_its_reference
     )
     .unwrap();
     assert_eq!(21, saved.total_bytes);
+}
+
+#[tokio::test]
+async fn returning_a_stream_does_not_depend_on_the_other_pipe_or_fetch_text() {
+    let result = run(
+        r#"
+        const small = await tools.run_command({program:'small'});
+        const large = await tools.run_command({program:'large'});
+        return [small.stdout, large.stdout, small.stdout.bytes, await small.stdout.text()];
+        "#,
+        TestHost {
+            operations: vec![ScriptOperation::RunCommand],
+            callback: |call: ScriptCall, _| async move {
+                match call.args["program"].as_str().unwrap() {
+                    "small" => command(2, 0, true, json!({"stdout":[111,107],"stderr":[]})),
+                    "large" => command(2, 65536, true, Value::Null),
+                    _ => panic!("unexpected action"),
+                }
+            },
+        },
+        WorkspaceScriptLimits::default(),
+    )
+    .await;
+    assert_eq!("ok", result.status, "{}", result.model_content);
+    let facts = facts(&result);
+    assert_eq!(2, facts.actions.len());
+    for (index, total) in [2, 65538].into_iter().enumerate() {
+        assert_eq!(
+            json!({
+                "stream":"stdout","bytes":2,"capture_complete":true,
+                "output_ref":{"id":"capture","offset":0,"bytes":total}
+            }),
+            facts.value[index]
+        );
+    }
+    assert_eq!(2, facts.value[2]);
+    assert_eq!("ok", facts.value[3]);
 }
 
 #[tokio::test]
@@ -122,7 +159,8 @@ async fn command_failures_throw_and_incomplete_or_invalid_captures_reject_reader
         r#"
         async function errorFor(action) {
             try { await action(); } catch (error) {
-                return {name:error.name, message:error.message, status:error.status, termination:error.termination, program:error.program, id:error.output_ref?.id};
+                return {name:error.name, message:error.message, tool:error.tool, status:error.status,
+                    termination:error.termination, program:error.program, id:error.output_ref?.id};
             }
             throw new Error("expected a rejection");
         }
@@ -167,6 +205,7 @@ async fn command_failures_throw_and_incomplete_or_invalid_captures_reject_reader
     ).await;
     assert_eq!("ok", result.status, "{}", result.model_content);
     let returned = facts(&result).value;
+    assert_eq!("run_command", returned[0]["tool"]);
     assert_eq!("error", returned[0]["status"]);
     assert_eq!("program_missing", returned[0]["termination"]);
     assert_eq!("missing", returned[0]["program"]);
@@ -222,7 +261,10 @@ async fn command_failures_throw_and_incomplete_or_invalid_captures_reject_reader
             returned[7][key]
         );
     }
-    assert_eq!("", returned[7]["empty"]);
+    assert_eq!(
+        json!({"stream":"stderr","bytes":0,"capture_complete":true,"output_ref":{"id":"capture","offset":0,"bytes":2500}}),
+        returned[7]["empty"]
+    );
     assert_eq!(6, facts(&result).actions.len());
 }
 
@@ -265,7 +307,7 @@ async fn uncaught_start_failure_keeps_its_program_after_compacting_host_facts() 
 #[tokio::test]
 async fn returned_inline_command_text_counts_against_the_script_result_budget() {
     let result = run(
-        r#"const run = await tools.run_command({}); return run.stdout;"#,
+        r#"const run = await tools.run_command({}); return await run.stdout.text();"#,
         TestHost {
             operations: vec![ScriptOperation::RunCommand],
             callback: |_, _| async {
@@ -342,7 +384,7 @@ async fn complete_readers_reject_oversized_text_and_lines() {
 #[test]
 fn nested_command_title_rejection_points_to_the_outer_tool_call() {
     let workspace = tempfile::tempdir().unwrap();
-    let direct = crate::tool::registry::run_command_definition(&[], true);
+    let direct = crate::tool::registry::run_command_definition();
     let methods = super::super::method_definitions(|op| {
         (op == ScriptOperation::RunCommand).then(|| direct.clone())
     });
@@ -370,34 +412,34 @@ fn nested_command_title_rejection_points_to_the_outer_tool_call() {
 
 #[test]
 fn model_definition_advertises_only_selected_script_methods() {
-    let mut tools = crate::tool::builtin_registry(false);
+    let mut tools = crate::tool::registry::session_registry(false);
     tools.retain(|tool| tool.name == "read_file");
     tools.push(super::super::definition());
-    super::super::describe_selected_tools(&mut tools, None, std::path::Path::new("."));
+    super::super::describe_selected_tools(&mut tools);
     let script = tools.iter().find(|tool| tool.name == "run_js").unwrap();
     for phrase in ["No import, require", "setTimeout", "clearTimeout", "tail:N"] {
         assert!(script.description.contains(phrase), "{phrase}");
     }
     assert!(!script.description.contains("QuickJS"));
-    assert!(
-        script
-            .description
-            .contains("read_file({path,offset?,limit?}) returns result.raw_text")
-    );
+    for field in [
+        "tools.read_file(",
+        "raw_text",
+        "content_hash",
+        "stream:true",
+    ] {
+        assert!(script.description.contains(field), "{field}");
+    }
     assert!(
         script
             .description
             .contains("If a single action has a matching direct tool")
     );
     assert!(!script.description.contains("Read example:"));
-    assert!(
-        script
-            .description
-            .contains("create_output({}) returns result.id")
-    );
+    assert!(script.description.contains("tools.create_output("));
+    assert!(!script.description.contains("result."));
     assert!(!script.description.contains("run_command"));
-    assert!(!script.description.contains("output_lines"));
-    assert!(!script.description.contains("output_text"));
+    assert!(!script.description.contains("tools.read_output("));
+    assert!(script.description.contains(".text()"));
     assert!(!script.description.contains("search_output"));
     assert!(!script.description.contains("write_file"));
     assert_eq!(
@@ -406,11 +448,20 @@ fn model_definition_advertises_only_selected_script_methods() {
     );
 
     let mut script_only = [super::super::definition()];
-    super::super::describe_selected_tools(&mut script_only, None, std::path::Path::new("."));
+    super::super::describe_selected_tools(&mut script_only);
     let description = &script_only[0].description;
     assert!(description.contains("If a single action has a matching direct tool"));
-    assert!(description.contains("create_output({}) returns result.id"));
+    assert!(description.contains("tools.create_output("));
     assert!(!description.contains("read_file("));
+}
+
+fn command_registry() -> Arc<[crate::tool::ToolDefinition]> {
+    let mut tools = vec![
+        crate::tool::registry::run_command_definition(),
+        super::super::definition(),
+    ];
+    super::super::describe_selected_tools(&mut tools);
+    tools.into()
 }
 
 #[test]
@@ -418,12 +469,13 @@ fn managed_cli_prefix_survives_direct_and_script_command_descriptions() {
     let root = tempfile::tempdir().unwrap();
     let data_dir = root.path().join("service data");
     let program = root.path().join("CLI path 空格").join("kuku");
-    let definitions = |cli| {
-        let mut tools = vec![
-            crate::tool::registry::run_command_definition(&[], true),
-            super::super::definition(),
-        ];
-        super::super::describe_selected_tools(&mut tools, cli, &data_dir);
+    let catalog = crate::builtin_prompt_catalog();
+    let definitions = |cli: Option<&std::path::Path>| {
+        let mut options =
+            crate::SessionOptions::new(root.path(), &data_dir, crate::config::test_config());
+        options.managed_cli = cli.map(std::path::Path::to_owned);
+        let mut tools = command_registry();
+        options.bind_config_cli(&mut tools, &catalog).unwrap();
         tools
     };
     let managed = definitions(Some(program.as_path()));
@@ -480,6 +532,81 @@ fn managed_cli_prefix_survives_direct_and_script_command_descriptions() {
     }
 }
 
+#[test]
+fn frozen_config_cli_guidance_is_shared_across_steps_jobs_and_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let mut options =
+        crate::SessionOptions::new(root.path(), root.path(), crate::config::test_config());
+    options.managed_cli = Some(root.path().join("{{ literal }}").join("kuku.exe"));
+    options.prompts_dir = Some(root.path().to_owned());
+    let tools_dir = root.path().join("tools");
+    std::fs::create_dir(&tools_dir).unwrap();
+    let template = tools_dir.join("config-cli.md");
+    std::fs::write(
+        &template,
+        "Host guidance\n\n{% if invocation %}Exact {{ invocation }}{% else %}Unavailable{% endif %}",
+    ).unwrap();
+    let catalog = crate::PromptCatalog::load_from_dir(root.path()).unwrap();
+    let mut registry = command_registry();
+    options.bind_config_cli(&mut registry, &catalog).unwrap();
+    let job = Arc::clone(&registry);
+    options.bind_config_cli(&mut registry, &catalog).unwrap();
+    assert!(Arc::ptr_eq(&registry, &job));
+    let methods = super::super::method_definitions(|op| {
+        registry.iter().find(|tool| tool.name == op.name()).cloned()
+    });
+    let command = methods
+        .iter()
+        .find(|tool| tool.name == "run_command")
+        .unwrap();
+    let program = &registry[0].input_schema["properties"]["program"];
+    assert_eq!(program, &command.input_schema["properties"]["program"]);
+    for text in [
+        program["description"].as_str().unwrap(),
+        registry[1].description.as_str(),
+        command.description.as_str(),
+    ] {
+        assert_eq!(1, text.matches("Host guidance").count());
+        assert!(text.contains("Exact {") && text.contains("{{ literal }}"));
+        assert!(!text.contains("Kuku config invocation prefix"));
+    }
+
+    let frozen = serde_json::to_value(&catalog).unwrap();
+    std::fs::write(template, "{{ undefined_after_reopen }}").unwrap();
+    let mut restored = command_registry();
+    let reopened = serde_json::from_value(frozen).unwrap();
+    options.bind_config_cli(&mut restored, &reopened).unwrap();
+    for (reviewed, resumed) in job.iter().zip(restored.iter()) {
+        assert_eq!(
+            crate::util::json::fingerprint(reviewed).unwrap(),
+            crate::util::json::fingerprint(resumed).unwrap(),
+        );
+    }
+    options.data_dir = "relative".into();
+    let mut unavailable = command_registry();
+    options.bind_config_cli(&mut unavailable, &catalog).unwrap();
+    assert!(unavailable[1].description.contains("Unavailable"));
+    assert!(!unavailable[1].description.contains("{{ literal }}"));
+    for (reviewed, changed) in job.iter().zip(unavailable.iter()) {
+        assert_ne!(
+            crate::util::json::fingerprint(reviewed).unwrap(),
+            crate::util::json::fingerprint(changed).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn config_cli_template_is_checked_only_when_run_command_is_selected() {
+    let options = crate::SessionOptions::new(".", ".", crate::config::test_config());
+    let mut catalog = crate::builtin_prompt_catalog();
+    catalog.tools.get_mut("config-cli").unwrap().text = "{{ unknown }}".into();
+    let mut script_only: Arc<[_]> = vec![super::super::definition()].into();
+    options.bind_config_cli(&mut script_only, &catalog).unwrap();
+    let mut direct: Arc<[_]> = vec![crate::tool::registry::run_command_definition()].into();
+    let error = options.bind_config_cli(&mut direct, &catalog).unwrap_err();
+    assert!(error.to_string().contains("tools/config-cli.md"));
+}
+
 #[tokio::test]
 async fn complete_retained_text_rejects_growing_lossy_and_oversized_captures() {
     for (case, expected) in [
@@ -488,7 +615,7 @@ async fn complete_retained_text_rejects_growing_lossy_and_oversized_captures() {
         ("oversized", "text exceeds 1048576 bytes"),
     ] {
         let result = run(
-            r#"return await tools.output_text({id:"capture"});"#,
+            r#"return await (await tools.read_output({id:"capture"})).text();"#,
             TestHost {
                 operations: vec![ScriptOperation::ReadOutput],
                 callback: move |_, _| async move {
@@ -504,7 +631,7 @@ async fn complete_retained_text_rejects_growing_lossy_and_oversized_captures() {
                             ToolResultEnvelope::ok("read retained output", "", json!({
                                 "output_id":"capture", "offset":0,"next_offset":bytes,"total_bytes":bytes,
                                 "complete":true,"has_more":false,
-                                "segments":[{"stream":"stdout","offset":0,"text":"x".repeat(bytes)}],
+                                "segments":[{"stream":"stdout","offset":0,"bytes":bytes,"text":"x".repeat(bytes)}],
                             }))
                         }
                     }
@@ -534,7 +661,7 @@ fn command(stdout: u64, stderr: u64, complete: bool, inline: Value) -> ToolResul
     )
 }
 
-fn output_page(offset: u64, total: u64, parts: &[(&str, &[u8])]) -> ToolResultEnvelope {
+pub(super) fn output_page(offset: u64, total: u64, parts: &[(&str, &[u8])]) -> ToolResultEnvelope {
     let mut next_offset = offset;
     let segments = parts.iter().map(|(stream, bytes)| {
         let raw = json!({"stream":stream, "offset":next_offset, "bytes":bytes.len(), "raw_bytes":bytes});
@@ -547,7 +674,7 @@ fn output_page(offset: u64, total: u64, parts: &[(&str, &[u8])]) -> ToolResultEn
         json!({
             "output_id":"capture", "offset":offset, "next_offset":next_offset,
             "total_bytes":total, "segments":segments, "has_more":next_offset<total,
-            "complete":true, "filtered":false, "capture_truncated":false, "cleanup_incomplete":false,
+            "complete":true, "capture_truncated":false, "cleanup_incomplete":false,
         }),
     )
 }

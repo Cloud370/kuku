@@ -1,7 +1,7 @@
 """Local, deterministic boundaries for testing an installed interactive client."""
 
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,9 +20,14 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 from urllib.parse import quote, urlencode, urlsplit
 
 from evidence import FailureSummary
+
+
+if not __debug__:
+    raise RuntimeError("Acceptance requires Python assertions. Remove -O and unset PYTHONOPTIMIZE.")
 
 
 CONFIG = Path(__file__).resolve().with_name("fixtures") / "config.toml"
@@ -35,8 +40,10 @@ TOOL_PROGRAM = f"./fixture-command{EXE}"
 
 
 def is_composer_heading(line):
-    activity = r"(?:[\u2800-\u28ff]{2}|[↑…◇↓↳])\s+\S"
-    return bool(re.match(r"^\s*[│┃]\s+" + activity, line))
+    # The composer has one or two cells of padding. Sidebar rows add a selection gutter.
+    activity = r"(?:[\u2800-\u28ff]{2}|[↑…◇↓✓]|↳(?!\s+@))\s+\S"
+    recipient = r"(?:(?:Send to|To) [^▾]+ ▾\s+)?"
+    return bool(re.match(r"^ *[│┃] {1,2}" + recipient + activity, line))
 
 
 def cleanup_path(path):
@@ -165,16 +172,6 @@ def page_up_after_rendered_resize(terminal, read_while, height, markers):
     return screen
 
 
-def has_standalone_assistant_rail(frame):
-    assistant_row = next(
-        (index for index, line in enumerate(frame)
-         if line.strip() == "Assistant" or line.lstrip().startswith("╭─ Assistant ")),
-        None,
-    )
-    start = assistant_row + 1 if assistant_row is not None else 0
-    return any(line.strip() in {"│", "┃"} for line in frame[start:])
-
-
 def json_response(value, status=200):
     return Response(status, json.dumps(value).encode("utf-8"))
 
@@ -271,9 +268,9 @@ def serve(handler):
 
 
 class ProviderCall:
-    def __init__(self, body, bridge, index):
+    def __init__(self, body, generate, index):
         self.request = json.loads(body)
-        self.bridge = bridge
+        self.generate = generate
         self.id = f"msg_fixture_{index}"
         self.response = queue.Queue(maxsize=1)
         self.completed_job = None
@@ -287,6 +284,13 @@ class ProviderCall:
     def user_texts(self):
         return [block["text"] for message in self.request["messages"] if message["role"] == "user"
                 for block in message["content"] if block["type"] == "text"]
+
+    def expect_prefix(self, previous):
+        for field in ("tools", "system"):
+            assert self.request.get(field) == previous.request.get(field), field
+        messages = previous.request["messages"]
+        assert self.request["messages"][:len(messages)] == messages, "Committed messages changed"
+        return self
 
     def tool_result(self, call_id, *, error=False):
         results = [
@@ -309,39 +313,20 @@ class ProviderCall:
         )
         return self
 
-    def reply(self, content, usage=None, *, pauses=(), chunk_size=None):
-        has_tool = any(block["type"] == "tool_use" for block in content)
-        message = {
-            "id": self.id, "type": "message", "role": "assistant", "content": content,
-            "stop_reason": "tool_use" if has_tool else "end_turn",
-            "usage": usage if usage is not None else {
-                "input_tokens": 8, "output_tokens": 5,
-                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
-            },
-        }
-        result = subprocess.run([self.bridge, "--anthropic-response"],
-                                input=json.dumps(message).encode("utf-8"),
-                                capture_output=True, timeout=TIMEOUT, check=True)
-        stream = result.stdout
+    def reply(self, blocks, usage=None, *, pauses=(), chunk_size=None):
+        fixture = {"match": {}, "response": {
+            "id": self.id, "blocks": blocks,
+            "usage": usage if usage is not None else {"input_tokens": 8, "output_tokens": 5},
+        }}
         if chunk_size:
-            records = []
-            for record in stream.split(b"\n\n"):
-                if record.startswith(b"event: content_block_delta\n"):
-                    _, data = record.split(b"\ndata: ", 1)
-                    event = json.loads(data)
-                    text = event["delta"]["text"]
-                    for offset in range(0, len(text), chunk_size):
-                        event["delta"]["text"] = text[offset:offset + chunk_size]
-                        records.append(b"event: content_block_delta\ndata: " + json.dumps(event).encode())
-                else:
-                    records.append(record)
-            stream = b"\n\n".join(records)
-        offsets = ()
+            fixture["chunkSize"] = chunk_size
+        response = self.generate(fixture)
         if pauses:
-            starts = list(re.finditer(rb"^event: content_block_start\n", stream, re.MULTILINE))
+            starts = list(re.finditer(rb"^event: content_block_start\n", response.body, re.MULTILINE))
             assert len(starts) == len(pauses) + 1, "Each streamed fixture segment needs an SSE content block"
             offsets = tuple((start.start(), pause) for start, pause in zip(starts[1:], pauses))
-        self.response.put_nowait(Response(200, stream, "text/event-stream", offsets))
+            response = replace(response, pauses=offsets)
+        self.response.put_nowait(response)
 
     @contextlib.contextmanager
     def streaming_text(self, *parts, usage=None, chunk_size=None):
@@ -358,7 +343,7 @@ class ProviderCall:
         self.reply([{"type": "text", "text": text}], usage)
 
     def tool(self, tool_name, call_id, **inputs):
-        self.reply([{"type": "tool_use", "id": call_id, "name": tool_name, "input": inputs}])
+        self.reply([{"type": "toolCall", "id": call_id, "name": tool_name, "arguments": inputs}])
 
     def fail(self):
         self.response.put_nowait(json_response({
@@ -392,8 +377,13 @@ def csv_review(client, workspace, call):
     return reply
 
 
-def delegate_reviewer(provider, prompt, instructions, task):
-    parent, child, request = provider.delegate(provider.next(prompt), "reviewer", task, instructions=instructions)
+def history(client, workspace, session, agent="main"):
+    params = urlencode({"workspace": workspace, "agent": agent, "limit": 128})
+    return client.request("GET", f"/sessions/{session}/history?{params}").as_json()["entries"]
+
+
+def delegate_reviewer(provider, prompt, instructions, task, **options):
+    parent, child, request = provider.delegate(provider.next(prompt), "reviewer", task, instructions=instructions, **options)
     assert prompt not in json.dumps(child.request["messages"], ensure_ascii=False), (
         "The reviewer must receive the delegated input in its own context"
     )
@@ -482,7 +472,7 @@ class DenseTranscript:
                 screen = f"Could not capture terminal screen: {screen_error}"
             raise AssertionError(f"{error}\nLast terminal screen:\n{screen}") from error
         for batch in (self.reads, self.other_tools):
-            call.reply([{"type": "tool_use", "id": identity, "name": tool, "input": args}
+            call.reply([{"type": "toolCall", "id": identity, "name": tool, "arguments": args}
                         for tool, identity, args in batch])
             call = provider.next(batch[-1][1])
         self.client.gated_tool(self.workspace, call, "dense-gate", executable=executable)
@@ -609,27 +599,69 @@ class MarkdownDocument:
 
 
 class Provider:
-    def __init__(self, bridge):
-        self.bridge = bridge
+    def __init__(self):
         self.calls = queue.Queue()
         self.sequence = count(1)
+        self.fixture_lock = threading.Lock()
 
-    def dispatch(self, method, path, _headers, body):
+    @contextlib.contextmanager
+    def config(self):
+        env = {name: os.environ[name] for name in ("PATH", "HOME", "SYSTEMROOT", "USERPROFILE") if name in os.environ}
+        with subprocess.Popen(["node", CONFIG.with_name("aimock.mjs")], env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+            try:
+                ready = queue.Queue()
+                threading.Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True).start()
+                try:
+                    port = ready.get(timeout=TIMEOUT)
+                except queue.Empty as error:
+                    raise AssertionError("Timed out starting aiMock") from error
+                assert port, "aiMock failed to start. Run npm ci --prefix scripts/acceptance"
+                self.gateway = f"http://127.0.0.1:{int(port)}"
+                with http_fixture(self.dispatch) as endpoint:
+                    yield CONFIG.read_text(encoding="utf-8").replace("MOCK_PORT", str(urlsplit(endpoint).port))
+            finally:
+                process.terminate()
+
+    def generate(self, body, headers, fixture, path="/v1/messages"):
+        # Only fixture registration and rendering are exclusive. Calls can be
+        # answered out of order and paused on the wire independently.
+        with self.fixture_lock:
+            try:
+                local_request(self.gateway, "POST", "/__aimock/fixtures",
+                              body=json.dumps({"fixtures": [fixture]}).encode(),
+                              headers={"Content-Type": "application/json"}).as_json()
+                response = local_request(self.gateway, "POST", path, body=body, headers=headers)
+                assert response.status == 200, f"aiMock rejected the request (HTTP {response.status})"
+                return response
+            finally:
+                local_request(self.gateway, "POST", "/__aimock/reset").as_json()
+
+    def dispatch(self, method, path, headers, body):
         if method != "POST" or path != "/v1/messages":
             return json_response({}, 404)
-        call = ProviderCall(body, self.bridge, next(self.sequence))
+        protocol = {name: headers[name] for name in ("Content-Type", "anthropic-version", "anthropic-beta")
+                    if name in headers}
+        call = ProviderCall(body, lambda fixture: self.generate(body, protocol, fixture), next(self.sequence))
         self.calls.put(call)
         try:
             return call.response.get(timeout=2 * TIMEOUT)
         except queue.Empty:
             return json_response({}, 503)
 
-    def next(self, expected=None):
+    def next(self, expected=None, *, timeout=TIMEOUT):
         try:
-            call = self.calls.get(timeout=TIMEOUT)
+            call = self.calls.get(timeout=timeout)
         except queue.Empty as error:
             raise AssertionError(f"No provider call for {expected!r}") from error
         return call if expected is None else call.expect(expected)
+
+    def ask(self, call, call_id, question, options, *, response="Waiting for your decision."):
+        call.tool("ask_user", call_id, question=question, options=options, required=True)
+        # The tool returns immediately. Only the following text response reaches the dependency.
+        pending = self.next(call_id).expect_tool_output(call_id, "pending")
+        pending.text(response)
+        return pending
 
     def after_dispatch(self, call_id):
         first, second = self.next(), self.next()
@@ -725,7 +757,10 @@ class Terminal:
     def click_text(self, screen, text, cell_offset=0):
         row, line = next((row, line) for row, line in enumerate(screen.splitlines(), 1) if text in line)
         prefix = line[:line.index(text)]
-        column = len(prefix) + 1 + cell_offset
+        # SGR mouse positions count terminal cells, including both cells of a CJK label.
+        width = sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1
+                    for c in prefix if not unicodedata.combining(c))
+        column = width + 1 + cell_offset
         self.press(f"\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m")
         return {"row": row, "column": column}
 
@@ -754,6 +789,11 @@ class Terminal:
                     and "› Full access" in screen and "· current" not in screen):
                 self.press("\r")
                 return None
+            # The Agent rail and setup probes also show activity labels.
+            if state in {"Ready", "Finished"} and not any(
+                    is_composer_heading(line) and state in re.split("[│┃]", line, maxsplit=2)[1]
+                    for line in screen.splitlines()):
+                return None
             if rows is not None and screen.count("\n") + 1 != rows:
                 return None
             return viewport if (all(item in screen for item in required)
@@ -765,8 +805,8 @@ class Terminal:
             raise AssertionError(f"{error}\nLast terminal screen:\n{viewport.get('screen', '')}") from error
 
     def expect_first_model_settings(self):
-        self.expect("Set up a model", also=("Find and test models", "Edit config file"),
-                    absent=("kuku service offline", "F2 Reconnect"))
+        self.expect("Set up a model", also=("Find and test models", "Edit config file", "Ctrl+P  Configuration guide"),
+                    absent=("kuku service offline", "Reconnect"))
 
     def exit_cleanly(self, keys="/quit\r"):
         self.press(keys)
@@ -806,9 +846,10 @@ class InstalledClient:
                 raise ValueError(f"No saved acceptance Session data in {directory}")
         else:
             self.home.mkdir(parents=True)
+            (self.home / "tui.toml").write_text('language = "en"\n', encoding="utf-8")
         self.discovery = self.home / "service" / "connection.json"
         self.tool_workspaces = []
-        self.provider = Provider(bridge)
+        self.provider = Provider()
         self.env = {key: value for key, value in os.environ.items()
                     if not key.upper().startswith("KUKU_") and not key.upper().endswith("_PROXY")}
         self.env.update(KUKU_HOME=str(self.home), NO_PROXY="127.0.0.1,localhost",
@@ -816,8 +857,7 @@ class InstalledClient:
 
     def __enter__(self):
         with contextlib.ExitStack() as startup:
-            endpoint = startup.enter_context(http_fixture(self.provider.dispatch))
-            config = CONFIG.read_text(encoding="utf-8").replace("MOCK_PORT", str(urlsplit(endpoint).port))
+            config = startup.enter_context(self.provider.config())
             (self.home / "config.toml").write_text(config, encoding="utf-8")
             self.fixture = startup.pop_all()
         return self
@@ -835,12 +875,12 @@ class InstalledClient:
         path = self.home / "tui.toml"
         fields = ["connection", "execution", "agent", "workspace", "model", "context",
                   "tokens_in", "tokens_out", "cache", "tps"]
-        assert not path.exists()
-        path.write_text("[statusline]\nfields = " + json.dumps(fields) + "\n", encoding="utf-8")
+        original = path.read_text(encoding="utf-8")
+        path.write_text(original + "[statusline]\nfields = " + json.dumps(fields) + "\n", encoding="utf-8")
         try:
             yield
         finally:
-            path.unlink()
+            path.write_text(original, encoding="utf-8")
 
     def workspace(self, name, *, permissions=None):
         workspace = self.directory / name

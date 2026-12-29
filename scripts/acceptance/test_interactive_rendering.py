@@ -6,35 +6,60 @@ from unittest.mock import MagicMock, Mock, patch
 
 from interactive import wait_restart_and_recover_crash
 from interactive_composer import choose_agent_entry
-from interactive_fixture import InstalledClient, ProviderCall, Terminal, TOOL_OUTPUT, run_cases
 from interactive_fixture import (
-    has_standalone_assistant_rail, page_up_after_rendered_resize, rendered_running_transcript,
-    wait_for_resized_transcript,
+    InstalledClient, Provider, ProviderCall, Response, Terminal, TOOL_OUTPUT, json_response,
+    page_up_after_rendered_resize, rendered_running_transcript, run_cases, wait_for_resized_transcript,
 )
 from interactive_intent import assistant_lines
 from interactive_rendering import (
     click_queued_input,
     has_selected_queued_input,
+    open_writer_card,
     queued_input_click_context,
     queued_input_click_position,
     select_message_action,
 )
+from interactive_review import replay_release_review
 
 
 class AcceptanceCaseTests(unittest.TestCase):
+    def test_subagent_on_sidebar_does_not_start_the_composer(self):
+        from interactive_fixture import is_composer_heading
+        self.assertFalse(is_composer_heading(" " * 97 + "│   ↳ @reviewer"))
+        self.assertFalse(is_composer_heading(" " * 97 + "│    ✓ 代码审查         @reviewer"))
+        self.assertTrue(is_composer_heading(" " * 32 + "│  Send to writer ▾  ✓  Finished"))
+        self.assertTrue(is_composer_heading("   │ ↳  Reading"))
+        self.assertTrue(is_composer_heading("   │ Send to reviewer ▾  ✓  Finished"))
+        self.assertTrue(is_composer_heading(" │ To audit ▾  ◇  Thinking"))
+
     def test_intent_reads_only_the_last_assistant_card(self):
-        screen = """   ╭─ Assistant ──────────╮
-   │ Reviewing.          │
-   ╰─────────────────────╯
-   ╭─ Agent reviewer · Result · completed · request-1 ─╮
-   │ Child answer                                      │
-   ╰───────────────────────────────────────────────────╯
-   ╭─ Assistant   View thinking › ─╮
-   │ Final answer                  │
-   ╰─ Turn 1   3s · 1 tool ────────╯
+        screen = """   ✦ Reviewing.
+   ▸ Agent reviewer · Result · completed · request-1
+     Child answer
+   ▸ Assistant   View thinking ›
+   ✦ Final answer                               │ Agent  Jobs
+
+     One last point.                            │ @main
+     Turn 1   3s · 1 tool
    │  ⢎⡱ Finished"""
-        self.assertEqual(["Final answer"], assistant_lines(screen))
-        self.assertEqual([], assistant_lines("╭─ Agent reviewer ─╮\n│ Child answer │\n╰──────╯"))
+        self.assertEqual(["Final answer", "One last point."], assistant_lines(screen))
+        self.assertEqual([], assistant_lines("▸ Agent reviewer\n  Child answer"))
+        self.assertEqual(["OK"], assistant_lines("✦ OK\n  Turn 2"))
+
+    def test_release_review_requires_a_nonempty_assistant_reply_in_the_transcript(self):
+        client = MagicMock()
+        terminal = client.terminal.return_value.__enter__.return_value
+
+        def replay(row):
+            screen = "\n".join(["kuku", "", row, "  ▸ Edited test.py"] + [""] * 46)
+            terminal.request.return_value = {"screen": screen, "styled": ""}
+            with patch("interactive_review.eventually", side_effect=AssertionError("No earlier page")):
+                return replay_release_review(client, markers=("Assistant", "Edited"))
+
+        self.assertEqual({"174", "76"}, set(replay("  ✦ 结算导出修复       │ Agent  Jobs")))
+        for row in ("  ▸ Assistant   View thinking", "  ▎ ✦ Quoted text", "  ✦     │ Agent", "        │ ✦ Sidebar"):
+            with self.subTest(row=row), self.assertRaisesRegex(AssertionError, "missing .*Assistant"):
+                replay(row)
 
     def test_agent_picker_ignores_activity_repaint_until_selection_moves(self):
         terminal = Mock()
@@ -100,6 +125,36 @@ class AcceptanceCaseTests(unittest.TestCase):
 
 
 class ProviderToolResultTests(unittest.TestCase):
+    def test_gateway_gets_the_original_body_and_only_protocol_headers(self):
+        provider = Provider()
+        provider.gateway = "http://127.0.0.1:1234"
+        body = b'{"messages": [], "stream":true}'
+        protocol = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+        headers = {**protocol, "Authorization": "Bearer secret", "x-api-key": "secret"}
+        generated = Response(200, b"unaltered stream", "text/event-stream")
+        with (
+            patch.object(provider.calls, "put", lambda call: call.tool("read_file", "read", path="seed")),
+            patch("interactive_fixture.local_request", side_effect=[json_response({}), generated, json_response({})]) as send,
+        ):
+            self.assertIs(provider.dispatch("POST", "/v1/messages", headers, body), generated)
+        register, request, reset = send.call_args_list
+        fixture, = json.loads(register.kwargs["body"])["fixtures"]
+        self.assertEqual(fixture["response"]["blocks"], [
+            {"type": "toolCall", "name": "read_file", "id": "read", "arguments": {"path": "seed"}},
+        ])
+        self.assertEqual(request.args, (provider.gateway, "POST", "/v1/messages"))
+        self.assertEqual(request.kwargs, {"body": body, "headers": protocol})
+        self.assertEqual(reset.args, (provider.gateway, "POST", "/__aimock/reset"))
+
+    def test_gateway_failure_resets_the_fixture_and_propagates(self):
+        provider = Provider()
+        provider.gateway = "http://127.0.0.1:1234"
+        with patch("interactive_fixture.local_request",
+                   side_effect=[json_response({}), ConnectionError, json_response({})]) as send:
+            with self.assertRaises(ConnectionError):
+                provider.generate(b"{}", {}, {})
+        self.assertEqual(send.call_args.args, (provider.gateway, "POST", "/__aimock/reset"))
+
     def call(self, result):
         body = json.dumps({"messages": [{"role": "user", "content": [result]}]})
         return ProviderCall(body, None, 1)
@@ -150,10 +205,10 @@ class ProviderToolResultTests(unittest.TestCase):
 class PendingQuestionRestartTests(unittest.TestCase):
     def test_visible_question_waits_for_settlement_before_restart(self):
         client = MagicMock()
-        question = {"id": "pending-question", "text": "Which durable answer should I use?"}
+        question = {"id": "pending-question", "text": "Which durable answer should I use?", "required": True}
         client.snapshot.side_effect = [
-            {"status": "running", "question": question},
-            {"status": "waiting", "question": question},
+            {"status": "running", "questions": [question]},
+            {"status": "waiting", "questions": [question]},
         ]
 
         class RestartObserved(Exception):
@@ -172,7 +227,7 @@ class PendingQuestionRestartTests(unittest.TestCase):
 
     def test_unsettled_question_times_out_without_restarting_or_resubmitting(self):
         client = MagicMock()
-        client.snapshot.return_value = {"status": "running", "question": None}
+        client.snapshot.return_value = {"status": "running", "questions": []}
         with (
             patch("interactive_fixture.time.monotonic", side_effect=[0, 31]),
             self.assertRaisesRegex(AssertionError, "pending question to settle"),
@@ -181,28 +236,6 @@ class PendingQuestionRestartTests(unittest.TestCase):
 
         client.cli.assert_not_called()
         client.provider.next.assert_called_once_with("persist a pending question")
-
-
-class MixedTableScrollTests(unittest.TestCase):
-    def test_ignores_user_card_gutter_above_assistant(self):
-        frame = [" │", "", " Assistant", " Before table 00", " After table 00"]
-
-        self.assertFalse(has_standalone_assistant_rail(frame))
-
-    def test_detects_orphan_rail_in_assistant_body(self):
-        frame = ["", " Assistant", " Before table 00", " │", " After table 00"]
-
-        self.assertTrue(has_standalone_assistant_rail(frame))
-
-    def test_scans_table_frame_without_assistant_heading(self):
-        frame = [" Before table 00", " After table 00"]
-
-        self.assertFalse(has_standalone_assistant_rail(frame))
-
-    def test_detects_orphan_rail_without_assistant_heading(self):
-        frame = [" Before table 00", " │", " After table 00"]
-
-        self.assertTrue(has_standalone_assistant_rail(frame))
 
 
 class QueuedInputFocusTests(unittest.TestCase):
@@ -365,6 +398,24 @@ class TranscriptResizeSynchronizationTests(unittest.TestCase):
             if predicate(screen):
                 return screen
         raise AssertionError(description)
+
+    def test_agent_click_uses_the_redrawn_frame_when_only_width_changes(self):
+        def frame(left, right, divider):
+            rows = [" "] * 48
+            action = "Open agent →"
+            card = (" " * left + "▸ Agent writer").ljust(right + 1 - len(action)) + action
+            rows[6] = card.ljust(divider) + "│"
+            rows[20] = (" " * (left + 2) + "╭─ python").ljust(right, "─") + "╮"
+            rows[42] = "│  Send to main ▾  ✓  Finished"
+            return "\n".join(rows)
+
+        # Both frames are internally aligned. Only the latter spans the new viewport.
+        stale, redrawn = frame(1, 66, 70), frame(10, 121, 134)
+        terminal = Mock()
+        terminal.request.side_effect = [{"screen": stale}, {"screen": redrawn}]
+        with patch("interactive_fixture.time.sleep"):
+            open_writer_card(terminal, 174)
+        terminal.click_text.assert_called_once_with(redrawn, "Open agent →")
 
     def test_clock_history_waits_for_app_redraw_after_parser_resize(self):
         markers = ("Clock check complete.", "22:37:18", "22:37:19")

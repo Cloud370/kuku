@@ -28,6 +28,12 @@
 
 ## 依赖
 
+先明确依赖要解决的具体问题，检查现有模块、标准库和所属 crate 已用的库。如果自行实现正确的行为或跨平台支持需要大量额外代码，优先采用持续维护的实现。说明收益和满足需求的最小功能集。
+
 多个工作区成员直接使用同一个库时，在 `[workspace.dependencies]` 共享版本，各 crate 明确自己所需的 features。一起审查 manifest 和锁文件的变化。
 
-改动依赖时，用 `cargo tree --locked --workspace --target all --duplicates` 找多版本，用 `cargo tree --locked --target all --invert NAME@VERSION` 追查特定版本。在评估发布构建时，用 `cargo tree --locked -p kuku-app --edges normal --duplicates` 看应用的普通依赖图。上游或测试专用的多版本可以共存，并作为审查依据。更换拥有配置或平台行为的库时，验证对应行为。
+对比改动前后受影响的依赖图。即使某个库已在锁文件里，启用 feature 或把构建、测试依赖改为普通依赖，也可能首次把它带入 SDK 运行时。
+
+- 用 `cargo tree --locked -p kuku --edges normal` 检查 SDK，用 `cargo tree --locked -p kuku-app --edges normal` 检查应用。按需单独检查构建、测试和特定平台的依赖。
+- 用 `cargo tree --locked --workspace --target all --duplicates` 找多版本，用 `cargo tree --locked --target all --invert NAME@VERSION` 追查来源。消除可避免的重复，保留上游约束所需的不同版本。
+- 说明传递依赖、原生环境要求、构建耗时、二进制体积或运行时占用的明显变化。验证受影响的平台行为。开发工具和可选集成应与无关的运行路径隔离。

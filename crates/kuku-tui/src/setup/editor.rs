@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use kuku::config::{ModelRef, ThinkLevel};
 use kuku::session::AgentConfig;
@@ -6,6 +7,7 @@ use kuku_client::{Connection, ConnectionOptions};
 use ratatui::{Frame, layout::Rect};
 
 use crate::editor::Editor;
+use crate::keys::Shortcut;
 use crate::local_settings::{active_service, ensure_same_service, wait_for_config};
 
 use super::config::{self, Settings};
@@ -25,6 +27,7 @@ pub(crate) struct ModelEditor {
 
 pub(crate) enum ModelEditorAction {
     None,
+    OpenGuide(String),
     Cancel,
     Save,
 }
@@ -37,7 +40,7 @@ pub(crate) struct ThinkingSetting {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ThinkingSaveTarget {
-    route: ModelRef,
+    pub(crate) route: ModelRef,
     service: ServiceIdentity,
 }
 
@@ -59,11 +62,11 @@ impl ModelEditor {
             let settings = Settings::load_for_first_run(options.clone())
                 .await
                 .map_err(|error| error.to_string())?
-                .ok_or("Local service or configuration changed. Use Ctrl+R to reconnect.")?;
+                .ok_or(ui().setup_reconnect())?;
             (None, settings)
         };
         if matches!(&intent, SetupIntent::Edit(route) if settings.model(route).is_none()) {
-            return Err("The configured model changed. Reopen /model.".into());
+            return Err(ui().setup_missing().into());
         }
         let state = SetupState::for_intent(&settings, intent);
         Ok(Self {
@@ -93,21 +96,16 @@ impl ModelEditor {
 
     pub(crate) fn handle(&mut self, event: Event) -> ModelEditorAction {
         let mode = self.mode();
-        if matches!(
-            event,
-            Event::Key(KeyEvent {
-                code: KeyCode::F(1),
-                kind: KeyEventKind::Press,
-                ..
-            })
-        ) && mode == SetupMode::FirstRun
+        if mode == SetupMode::FirstRun
+            && let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+            && Shortcut::ACTIONS.matches(key)
         {
-            self.state.problem = configuration_guide_url()
-                .ok_or_else(|| {
-                    "This build has no source revision for the configuration guide.".to_owned()
-                })
-                .and_then(|url| crate::open_browser(&url).map_err(|error| error.to_string()))
-                .err();
+            if let Some(url) = configuration_guide_url() {
+                self.state.problem = None;
+                return ModelEditorAction::OpenGuide(url);
+            }
+            self.state.problem = Some(ui().setup_guide_missing().to_owned());
             return ModelEditorAction::None;
         }
         if let Event::Resize(width, height) = event {
@@ -142,6 +140,10 @@ impl ModelEditor {
         super::ui::authorization_link(&self.state, area)
     }
 
+    pub(crate) async fn wait_for_callback(&mut self) {
+        self.state.wait_for_callback().await;
+    }
+
     pub(crate) fn probe_deadline(&self) -> Option<std::time::Instant> {
         self.state
             .probe_deadline()
@@ -167,7 +169,7 @@ impl ModelEditor {
     ) -> Result<bool, String> {
         let Some(service) = &self.service else {
             if !super::first_run_service_is_idle(options).await {
-                return Err("Local service changed. Use Ctrl+R to reconnect.".into());
+                return Err(ui().setup_changed().into());
             }
             config::save(&self.settings, &self.state).map_err(|error| error.to_string())?;
             return Ok(true);
@@ -215,9 +217,7 @@ pub(crate) async fn save_setting(
     ensure_same_service(&change.target.service, &current)?;
     let route = &change.target.route;
     if settings.model(route).is_none() {
-        return Err(
-            "Choose a configured model in /model before saving its thinking setting.".into(),
-        );
+        return Err(ui().setup_select_first().into());
     }
     let mut document = settings.document.clone();
     let key = config::model_config_key(&document, route, &|name| std::env::var(name));
@@ -248,24 +248,30 @@ pub(super) async fn active_settings(
 fn configuration_guide_url() -> Option<String> {
     let revision = kuku::BUILD_REVISION;
     (!revision.is_empty()).then(|| {
-        format!("https://github.com/Cloud370/kuku/blob/{revision}/docs/en/start/configuration.md")
+        let lang = match ui() {
+            crate::i18n::Locale::En => "en",
+            crate::i18n::Locale::Zh => "zh",
+        };
+        format!(
+            "https://github.com/Cloud370/kuku/blob/{revision}/docs/{lang}/start/configuration.md"
+        )
     })
 }
 
 pub(super) fn valid_model_id(input: &str) -> Result<String, String> {
     let model = input.trim();
     if model.is_empty() {
-        return Err("Enter a model ID.".into());
+        return Err(ui().setup_id_empty().into());
     }
     if model.len() > MAX_MODEL_BYTES
         || model
             .chars()
             .any(|character| character.is_whitespace() || character.is_control())
     {
-        return Err("Model IDs must be a single line of at most 256 bytes.".into());
+        return Err(ui().setup_id_long().into());
     }
     if model.starts_with('$') {
-        return Err("Enter the exact model ID. Use config.toml for environment references.".into());
+        return Err(ui().setup_id_variable().into());
     }
     Ok(model.to_owned())
 }
@@ -278,21 +284,21 @@ pub(super) fn valid_env_name(input: &str) -> Result<String, String> {
         .is_some_and(|character| character == '_' || character.is_ascii_alphabetic())
         || !characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
     {
-        return Err("Enter your environment-variable name, for example MY_GATEWAY_KEY.".into());
+        return Err(ui().setup_variable().into());
     }
     Ok(name.to_owned())
 }
 
 pub(super) fn valid_stored_key(input: &str) -> Result<String, String> {
     if input.chars().any(char::is_control) {
-        return Err("Keys must be a single line of at most 4096 bytes.".into());
+        return Err(ui().setup_key_long().into());
     }
     let key = input.trim();
     if key.is_empty() {
-        return Err("Enter a key or leave blank to keep the saved key.".into());
+        return Err(ui().setup_key_empty().into());
     }
     if key.len() > MAX_KEY_BYTES {
-        return Err("Keys must be a single line of at most 4096 bytes.".into());
+        return Err(ui().setup_key_long().into());
     }
     Ok(key.to_owned())
 }

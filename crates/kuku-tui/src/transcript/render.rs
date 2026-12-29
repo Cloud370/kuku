@@ -3,14 +3,20 @@ use crate::theme::{ACCENT, CardFrame, emphasis, focused_row};
 use ratatui::text::{Line, Span};
 
 use super::details::{DetailRecord, VisibleDetail};
-use super::timing::connector_column;
 use super::window::BlockGap;
-use super::{
-    Block, Key, Layout, ToolDetails, Transcript, TranscriptView, TurnSurface, message, preview,
-};
+use super::{Block, Key, Layout, Row, ToolDetails, Transcript, TranscriptView, message, preview};
 
 impl Transcript {
     pub(crate) fn project(&mut self, width: usize, height: usize) -> TranscriptView {
+        self.project_with_panel(width, height, None)
+    }
+
+    pub(crate) fn project_with_panel(
+        &mut self,
+        width: usize,
+        height: usize,
+        question: Option<&kuku_client::QuestionRequest>,
+    ) -> TranscriptView {
         self.link_recent_agent_cards();
         if let Some(notes) = &mut self.notes {
             notes.fit(width);
@@ -25,18 +31,28 @@ impl Transcript {
             notes: self.notes.as_ref(),
         };
         let selected_edit = self.selected_edit().map(Key::Event);
-        let (blocks, start, following) = if let Some(reading) = &mut self.reading {
+        let (blocks, start, following, edges) = if let Some(reading) = &mut self.reading {
+            let more = [
+                reading.window.older.is_some(),
+                reading.forward_cursor(&self.recent).is_some(),
+            ];
             let blocks = reading.window.blocks(layout);
             if std::mem::take(&mut reading.rebase_after_page) {
                 Block::rebase_anchor(&blocks, &mut reading.anchor);
             }
             let start = Block::position_of(&blocks, &reading.anchor);
-            reading.visible_through = super::history::last_visible_card(&blocks, start, height);
-            (blocks, start, false)
+            let mut view = super::history::viewport(&blocks, start, height);
+            for (edge, more) in view.edges.iter_mut().zip(more) {
+                if let Some(edge) = edge {
+                    edge.label_action(&blocks, start, height, more);
+                }
+            }
+            reading.visible_through = view.through;
+            (blocks, start, false, view.edges)
         } else {
-            let blocks = self.recent.blocks(layout);
+            let blocks = self.recent.visible_blocks(layout, question);
             let start = Block::row_count(&blocks).saturating_sub(height);
-            (blocks, start, true)
+            (blocks, start, true, [None; 2])
         };
         let reply_top =
             if following && self.reply_position.is_none() && self.current_execution.is_some() {
@@ -46,11 +62,7 @@ impl Transcript {
             };
         let limit = height;
         let group_frame = CardFrame::timeline(width);
-        let mut turn_surface = TurnSurface {
-            connector_column: connector_column(&group_frame),
-            rows: Vec::new(),
-            connectors: Vec::new(),
-        };
+        let mut turn_rows = Vec::new();
         let mut lines = Vec::with_capacity(limit);
         let mut visible_turn_summaries = Vec::new();
         let mut row_insets = Vec::with_capacity(height);
@@ -102,7 +114,7 @@ impl Transcript {
                 skip = skip.saturating_sub(1);
                 if lines.len() == limit {
                     if turn_start < lines.len() {
-                        turn_surface.rows.push(turn_start..lines.len());
+                        turn_rows.push(turn_start..lines.len());
                     }
                     break;
                 }
@@ -188,7 +200,8 @@ impl Transcript {
                 };
                 lines.push(line);
             }
-            let placeholder = 1 + block.note_height();
+            // The changing thinking line is immediately before the trailing gap.
+            let placeholder = block.rows.len().saturating_sub(2) + block.note_height();
             if following
                 && block.thinking
                 && skip <= placeholder
@@ -242,24 +255,18 @@ impl Transcript {
                 let mut end = lines.len();
                 if end == block_end && lines[end - 1].spans.is_empty() {
                     let next = blocks.as_slice().iter().find(|next| next.height() != 0);
-                    let column = turn_surface.connector_column;
-                    let inset = column.map_or(1, |column| column + 2);
-                    let metric = next.and_then(|_| block.timing.line(width, inset));
-                    if next.is_some_and(|next| next.turn == Some(turn)) {
-                        if let Some(column) = column {
-                            turn_surface.connectors.push(end - 1);
-                            row_insets[end - 1].left = (column + 1) as u16;
-                        }
-                    } else if metric.is_none() {
+                    if self.details == ToolDetails::Expanded
+                        && let Some(metric) = block.timing.line(group_frame.title_width())
+                    {
+                        let row = Row::plain(metric).framed_footer(&group_frame);
+                        row_insets[end - 1] = row.text_insets();
+                        lines[end - 1] = row.line;
+                    } else if !next.is_some_and(|next| next.turn == Some(turn)) {
                         end -= 1;
-                    }
-                    if let Some(metric) = metric {
-                        lines[end - 1] = metric;
-                        row_insets[end - 1].left = inset as u16;
                     }
                 }
                 if turn_start < end {
-                    turn_surface.rows.push(turn_start..end);
+                    turn_rows.push(turn_start..end);
                 }
             }
             skip = 0;
@@ -278,17 +285,18 @@ impl Transcript {
                 return Shortcut::DETAILS.label.to_owned();
             }
             let action = if self.details_can_expand() {
-                "show"
+                crate::i18n::ui().history_open_tools()
             } else {
-                "hide"
+                crate::i18n::ui().history_close_tools()
             };
             format!("{} {action}", Shortcut::DETAILS.label)
         });
         TranscriptView {
+            edges,
             thinking_row,
             lines,
             row_insets,
-            turn_surface,
+            turn_rows,
             following,
             tool_hint,
             visible_turn_summaries,
@@ -296,7 +304,7 @@ impl Transcript {
     }
 
     pub(super) fn details_can_expand(&self) -> bool {
-        self.details == ToolDetails::Collapsed
+        self.details != ToolDetails::Expanded
             || self.detail_items.has_collapsed_detail()
             || self
                 .detail_items
@@ -313,11 +321,11 @@ fn mark_selected_message(mut line: Line<'static>, title: bool, frame: &CardFrame
     };
     if title {
         if frame.bordered() {
-            line.spans[0].content = "╭▸ ".into();
+            line.spans[0].content = "❯ ".into();
         } else if frame.content_inset() != 0 {
-            line.spans[0].content = "▸".into();
+            line.spans[0].content = "❯".into();
         } else {
-            line.spans.insert(0, Span::raw("▸ "));
+            line.spans.insert(0, Span::raw("❯ "));
         }
     }
     for span in &mut line.spans {

@@ -1,6 +1,8 @@
 mod common;
 #[path = "session_interactive/message_rewind_tests.rs"]
 mod message_rewind_tests;
+#[path = "session_interactive/questions.rs"]
+mod questions;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,6 +113,12 @@ impl ModelAdapter for Model {
                     });
                 }
             }
+            events.push(ModelEvent::StreamUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                cache_read_input_tokens: Some(30),
+                cache_creation_input_tokens: Some(5),
+            });
             events.push(ModelEvent::StreamEnd);
             Ok(Box::pin(tokio_stream::iter(events.into_iter().map(Ok))) as ModelStream)
         })
@@ -143,6 +151,9 @@ impl ToolAdapter for HoldTool {
             input_schema: serde_json::json!({"type":"object"}),
             access: ToolAccess::Read,
             max_result_bytes: 2048,
+            deferred: false,
+            scriptable: false,
+            binding: None,
         }
     }
 
@@ -160,7 +171,14 @@ impl ToolAdapter for HoldTool {
                         self.cleanup_started.notify_one();
                         self.cleanup_finished.notified().await;
                     }
-                    Ok(ToolOutput::success("held tool cleaned up"))
+                    Ok(ToolOutput {
+                        status: kuku::ToolStatus::Cancelled,
+                        summary: "held tool cancelled".into(),
+                        content: "held tool cleaned up".into(),
+                        data: None,
+                        outcome_unknown: false,
+                        cleanup_incomplete: false,
+                    })
                 },
             }
         })
@@ -633,6 +651,9 @@ async fn an_edited_input_preserves_its_order_and_admitted_text_when_retried() {
 
     session.advance("main").unwrap();
     let attempt = next_call(&mut calls).await;
+    let admission = session.events(attempt.request.turn - 1, 1).unwrap();
+    assert!(matches!(&admission[0].payload, EventPayload::Unknown(data)
+        if data["record"]["receipt_ids"] == serde_json::json!([replacement.event_id])));
     let body = attempt.request.body.to_string();
     assert!(body.contains("edited first input"));
     assert!(!body.contains("subsequent input"));
@@ -766,7 +787,7 @@ async fn steering_waits_for_tools_and_skips_an_earlier_next_turn_receipt() {
     let execution = session.agent("main").unwrap().execution_id.unwrap();
     assert!(execution > first_execution);
     assert!(
-        matches!(session.cancel_execution("stale", "main", first_execution).await, Err(Error::ExecutionNotActive(id)) if id == first_execution)
+        matches!(session.cancel_execution("stale", "main", first_execution, kuku::StopRequester::User).await, Err(Error::ExecutionNotActive(id)) if id == first_execution)
     );
     assert_eq!(Some(execution), session.agent("main").unwrap().execution_id);
     next.response
@@ -794,13 +815,14 @@ async fn stopped_execution_retains_pending_inputs_and_deduplicates_cancel_and_ad
         .send(Input::new("start", "main", "start blocking model"))
         .unwrap();
     let first = next_call(&mut calls).await;
+    let prefix = first.request.body["messages"].as_array().unwrap().clone();
     let dispatched = session.agent("main").unwrap().last_model_route.unwrap();
     assert_eq!(dispatched.model, first.request.model);
     let execution = session.agent("main").unwrap().execution_id.unwrap();
     let input = next_turn("queued", "retain this work");
     let delivery = session.send(input.clone()).unwrap();
     let stopped = session
-        .cancel_execution("stop", "main", execution)
+        .cancel_execution("stop", "main", execution, kuku::StopRequester::User)
         .await
         .unwrap();
     assert!(first.response.send(Reply::Text("cancelled")).is_err());
@@ -811,6 +833,12 @@ async fn stopped_execution_retains_pending_inputs_and_deduplicates_cancel_and_ad
     );
     let replayed = Session::read_view(session.events_path(), "main").unwrap();
     assert_eq!(replayed.snapshot.last_model_route, Some(dispatched));
+    assert!(
+        session
+            .cancel_execution("stop", "main", execution, kuku::StopRequester::Host)
+            .await
+            .is_err()
+    );
     assert_eq!(delivery, session.send(input).unwrap());
     assert_eq!(AgentStatus::Stopped, session.agent("main").unwrap().status);
     assert!(calls.try_recv().is_err());
@@ -825,7 +853,7 @@ async fn stopped_execution_retains_pending_inputs_and_deduplicates_cancel_and_ad
     assert_eq!(
         stopped,
         session
-            .cancel_execution("stop", "main", execution)
+            .cancel_execution("stop", "main", execution, kuku::StopRequester::User)
             .await
             .unwrap()
     );
@@ -833,10 +861,63 @@ async fn stopped_execution_retains_pending_inputs_and_deduplicates_cancel_and_ad
         advanced,
         session.advance_command("continue", "main").unwrap()
     );
-    assert!(next.request.body.to_string().contains("retain this work"));
+    let messages = next.request.body["messages"].as_array().unwrap();
+    assert!(messages.starts_with(&prefix));
+    let suffix = serde_json::to_string(&messages[prefix.len()..]).unwrap();
+    assert_eq!(
+        suffix.matches("Turn cancelled. Stop source: user.").count(),
+        1
+    );
+    assert!(suffix.contains("retain this work"));
     next.response.send(Reply::Text("continued")).unwrap();
     ready(&session, AgentStatus::Idle).await;
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupt_before_retry_admission_advances_only_new_work() {
+    for queued in [false, true] {
+        let (_root, session, mut calls, _) = open_model().await;
+        let original = session
+            .send(Input::new("first", "main", "Retry me."))
+            .unwrap();
+        let attempt = next_call(&mut calls).await;
+        let later = queued.then(|| session.send(next_turn("later", "Separate task.")).unwrap());
+        attempt
+            .response
+            .send(Reply::TemporaryFailure(ProviderFailureKind::InvalidRequest))
+            .unwrap();
+        ready(&session, AgentStatus::Interrupted).await;
+        let failure = session.input_outcome(&original).unwrap();
+        assert!(matches!(failure, kuku::InputOutcome::Interrupted { .. }));
+
+        // On the current thread, stop the new execution before it can readmit
+        // the failed input that advance just returned to the inbox.
+        session.advance("main").unwrap();
+        let execution = session.agent("main").unwrap().execution_id.unwrap();
+        session
+            .interrupt_execution("escape", "main", execution, kuku::StopRequester::User)
+            .await
+            .unwrap();
+        if let Some(later) = later {
+            let fresh = next_call(&mut calls).await;
+            assert_eq!(
+                session.input_outcome(&later).unwrap(),
+                kuku::InputOutcome::Accepted {
+                    turn: fresh.request.turn
+                }
+            );
+            fresh.response.send(Reply::Text("Done.")).unwrap();
+            ready(&session, AgentStatus::Idle).await;
+        } else {
+            assert_eq!(session.agent("main").unwrap().status, AgentStatus::Stopped);
+            assert!(session.active_executions().is_empty());
+        }
+        assert_eq!(session.input_outcome(&original).unwrap(), failure);
+        assert_eq!(session.agent("main").unwrap().pending_inputs, 0);
+        assert!(calls.try_recv().is_err());
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -866,7 +947,7 @@ async fn interrupted_execution_advances_existing_queue_only_after_cleanup_once()
         let session = session.clone();
         tokio::spawn(async move {
             session
-                .interrupt_execution("escape", "main", execution)
+                .interrupt_execution("escape", "main", execution, kuku::StopRequester::User)
                 .await
         })
     };
@@ -887,7 +968,7 @@ async fn interrupted_execution_advances_existing_queue_only_after_cleanup_once()
     assert!(calls.try_recv().is_err());
     assert!(!interruption.is_finished());
     let replay = session
-        .interrupt_execution("escape", "main", execution)
+        .interrupt_execution("escape", "main", execution, kuku::StopRequester::User)
         .await
         .unwrap();
     tool.cleanup_finished.notify_one();
@@ -896,17 +977,22 @@ async fn interrupted_execution_advances_existing_queue_only_after_cleanup_once()
     let replacement = next_call(&mut calls).await;
     assert!(replacement.request.turn > first_turn);
     let body = replacement.request.body.to_string();
+    assert_eq!(
+        1,
+        body.matches("Turn cancelled. Stop source: user.").count()
+    );
+    assert!(body.find("Turn cancelled.").unwrap() < body.find("first queued input").unwrap());
     assert!(body.find("first queued input").unwrap() < body.find("second queued input").unwrap());
     let replacement_id = session.agent("main").unwrap().execution_id.unwrap();
     assert!(replacement_id > execution);
     assert!(matches!(
-        session.interrupt_execution("stale", "main", execution).await,
+        session.interrupt_execution("stale", "main", execution, kuku::StopRequester::User).await,
         Err(Error::ExecutionNotActive(id)) if id == execution
     ));
     assert_eq!(
         replay,
         session
-            .interrupt_execution("escape", "main", execution)
+            .interrupt_execution("escape", "main", execution, kuku::StopRequester::User)
             .await
             .unwrap()
     );
@@ -965,7 +1051,7 @@ async fn explicit_stop_during_interrupt_cleanup_retains_queue_for_original_recei
         let session = session.clone();
         tokio::spawn(async move {
             session
-                .interrupt_execution("escape", "main", execution)
+                .interrupt_execution("escape", "main", execution, kuku::StopRequester::User)
                 .await
         })
     };
@@ -1011,7 +1097,7 @@ async fn explicit_stop_during_interrupt_cleanup_retains_queue_for_original_recei
     assert_eq!(
         interrupted,
         session
-            .interrupt_execution("escape", "main", execution)
+            .interrupt_execution("escape", "main", execution, kuku::StopRequester::User)
             .await
             .unwrap()
     );
@@ -1065,7 +1151,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
         session
             .create_agent("create", "main", AgentConfig::default())
             .unwrap();
-        session
+        let first = session
             .send(Input {
                 activation: Activation::Enqueue,
                 ..Input::new("first", "main", "old interrupted input")
@@ -1101,8 +1187,8 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
         let turn = operation(
             &mut writer,
             serde_json::json!({
-                "operation":"inputs_accepted","address":"main","input_ids":["first"],
-                "message_input_ids":["first"],"turn":null,
+                "operation":"inputs_accepted","address":"main","receipt_ids":[first.event_id],
+                "message_indices":[0],"turn":null,
             }),
         );
         writer
@@ -1119,7 +1205,12 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
                 turn,
                 text: "old interrupted input".into(),
                 source: kuku::InputSource::User,
-                delivery: None,
+                delivery: kuku::event::types::MessageDelivery {
+                    command_id: first.command_id.clone(),
+                    channel: None,
+                    steering: false,
+                    values: Vec::new(),
+                },
                 images: vec![],
             })
             .unwrap();
@@ -1127,13 +1218,26 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
             .append(EventPayload::ToolCall {
                 turn,
                 ts: ts.into(),
-                conversation: Some("main".into()),
+                conversation: "main".into(),
                 tool_call_id: "old-tool".into(),
                 request_id: "old-request".into(),
                 index: 0,
                 tool: tool.into(),
                 args: serde_json::json!({}),
             })
+            .unwrap();
+        writer
+            .append(EventPayload::Unknown(serde_json::json!({
+                "kind":"runtime.tool_batch_submitted","ts":ts,"agent":"main","turn":turn,
+                "request_id":"old-request","origin":"model","tool_call_ids":["old-tool"],
+                "definitions":{(tool):"reviewed"},
+            })))
+            .unwrap();
+        writer
+            .append(EventPayload::Unknown(serde_json::json!({
+                "kind":"runtime.tool_prepared","ts":ts,"agent":"main","turn":turn,
+                "tool_call_id":"old-tool","source_fingerprint":kuku::util::fingerprint(&[InputSource::User]).unwrap(),"workspace":root.path(),"args":{},
+            })))
             .unwrap();
         writer
             .append(EventPayload::PermissionRequested {
@@ -1150,6 +1254,15 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
             .unwrap();
         if let Some(tool) = dispatch {
             writer
+                .append(EventPayload::PermissionAllow {
+                    turn,
+                    ts: ts.into(),
+                    tool_call_id: "old-tool".into(),
+                    tool: tool.into(),
+                    source: "host".into(),
+                })
+                .unwrap();
+            writer
                 .append(EventPayload::Unknown(serde_json::json!({
                     "kind":"runtime.tool_dispatched","ts":ts,"agent":"main",
                     "turn":turn,"tool_call_id":"old-tool","tool":tool,
@@ -1159,7 +1272,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
         let stopped = operation(
             &mut writer,
             serde_json::json!({
-                "operation":"agent_stopped","address":"main","cleanup_pending":true,
+                "operation":"agent_stopped","address":"main","cleanup_pending":true,"stop_source":"user",
                 "mode":"interrupt",
                 "command":{"command_id":"escape","fingerprint":"fixture"},
                 "interruption":{"execution_id":execution,"turn":turn,"usage":kuku::UsageTotals::default()},
@@ -1169,7 +1282,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
             operation(
                 &mut writer,
                 serde_json::json!({
-                    "operation":"agent_stopped","address":"main","cleanup_pending":true,
+                    "operation":"agent_stopped","address":"main","cleanup_pending":true,"stop_source":"user",
                     "mode":"cancel",
                 }),
             );
@@ -1218,6 +1331,14 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
             if let Some(original) = original {
                 let next = next_call(&mut calls).await;
                 assert!(next.request.turn > turn);
+                assert_eq!(
+                    next.request
+                        .body
+                        .to_string()
+                        .matches("Turn cancelled. Stop source: user.")
+                        .count(),
+                    1
+                );
                 assert!(
                     next.request
                         .body
@@ -1235,7 +1356,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
             assert!(reopened.pending_inputs("main").unwrap().is_empty());
             let journal = reopened.events(0, 256).unwrap();
             assert!(journal.iter().any(|event| matches!(&event.payload,
-                EventPayload::TurnCancelled { turn: cancelled, stop_event_id: Some(stop), .. }
+                EventPayload::TurnCancelled { turn: cancelled, stop_event_id: Some(stop), stop_source: kuku::StopSource::User, .. }
                     if *cancelled == turn && *stop == stopped)));
             assert!(journal.iter().any(|event| matches!(&event.payload,
                 EventPayload::ToolResult { tool_call_id, status, .. }
@@ -1255,8 +1376,8 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
                     .filter(
                         |event| matches!(&event.payload, EventPayload::Unknown(value)
                         if value["record"]["operation"] == "inputs_accepted"
-                            && value["record"]["input_ids"].as_array().is_some_and(|inputs|
-                                inputs.iter().any(|input| input == "first")))
+                            && value["record"]["receipt_ids"].as_array().is_some_and(|inputs|
+                                inputs.iter().any(|input| input == first.event_id)))
                     )
                     .count(),
                 "the cancelled original input must never be admitted again"
@@ -1334,14 +1455,21 @@ async fn queue_second_review(
         .response
         .send(Reply::Tool(
             "ask_user",
-            serde_json::json!({"question":"Which report?"}),
+            serde_json::json!({"question":"Which report?","options":["First","Second"],"required":true}),
         ))
+        .unwrap();
+    next_call(calls)
+        .await
+        .response
+        .send(Reply::Text("waiting for the choice"))
         .unwrap();
     let question = session
         .wait_for_agent("reviewer")
         .await
         .unwrap()
-        .question
+        .questions
+        .into_iter()
+        .next()
         .unwrap();
 
     // A second sender queues a task for the same recipient while it awaits a reply.
@@ -1367,6 +1495,25 @@ async fn queue_second_review(
         .unwrap();
     let other = next_call(calls).await;
     let other_turn = other.request.turn;
+    // Delivery can queue behind an older assignment. Report both requests separately.
+    let events = session.events(0, 512).unwrap();
+    let receipt = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::ToolResult {
+                turn,
+                structured: Some(data),
+                ..
+            } if *turn == other_turn => Some(data),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(receipt["task_preview"], "second independent review");
+    assert_eq!(receipt["status"], "waiting");
+    assert_eq!(receipt["needs_reply"], true);
+    assert_eq!(receipt["assignment_task"], "read the report");
+    assert_eq!(receipt["assignment"]["sender"], "worker");
+    assert_ne!(receipt["assignment"]["request"], receipt["request"]);
     other
         .response
         .send(Reply::Text("waiting for second report"))
@@ -1447,7 +1594,7 @@ async fn nested_delegation_keeps_question_and_long_result_with_the_requester() {
                 conversation,
                 text,
                 source: InputSource::Result { agent, .. },
-                delivery: Some(delivery),
+                delivery,
                 ..
             } if conversation == "worker" && agent == "reviewer" => Some((text, delivery)),
             _ => None,
@@ -1502,8 +1649,16 @@ async fn reopen_in_flight(
     session: Session,
 ) -> (Session, mpsc::UnboundedReceiver<Call>) {
     // Keep exactly the committed journal before shutdown, while the model is in flight.
-    let path = session.events_path().to_owned();
     let lines = session.events(0, 512).unwrap().len();
+    reopen_through(root, session, lines).await
+}
+
+async fn reopen_through(
+    root: &tempfile::TempDir,
+    session: Session,
+    lines: usize,
+) -> (Session, mpsc::UnboundedReceiver<Call>) {
+    let path = session.events_path().to_owned();
     let mut options =
         SessionOptions::new(root.path(), root.path().join("data"), common::test_config());
     options.session_id = Some(session.id().into());
@@ -1602,7 +1757,8 @@ async fn recovery_resumes_the_admitted_reply_ahead_of_an_earlier_queued_assignme
     session.advance("reviewer").unwrap();
     let first = next_call(&mut calls).await;
     let body = first.request.body.to_string();
-    assert!(body.contains("use the first report") && !body.contains("second independent review"));
+    assert_eq!(body.matches("use the first report").count(), 1);
+    assert!(!body.contains("second independent review"));
     first.response.send(Reply::Text("first recovered")).unwrap();
     let second = next_call(&mut calls).await;
     assert!(
@@ -1680,6 +1836,13 @@ async fn withdrawing_a_queued_assignment_and_ending_the_active_one_notify_each_s
         assert_eq!(parent.request.turn, final_call.request.turn);
         let expected = if failed { "failed" } else { "cancelled" };
         let body = final_call.request.body.to_string();
+        if !failed {
+            assert_eq!(
+                body.matches("Execution cancelled. Stop source: host.")
+                    .count(),
+                1
+            );
+        }
         assert!(
             body.contains(&format!("status=\\\"{expected}\\\"")),
             "{expected}"
@@ -1771,7 +1934,7 @@ async fn cancelling_a_tool_batch_settles_undispatched_calls_and_new_send_restart
         .unwrap();
     let execution = session.agent("main").unwrap().execution_id.unwrap();
     session
-        .cancel_execution("cancel-batch", "main", execution)
+        .cancel_execution("cancel-batch", "main", execution, kuku::StopRequester::User)
         .await
         .unwrap();
     assert_eq!(AgentStatus::Stopped, session.agent("main").unwrap().status);

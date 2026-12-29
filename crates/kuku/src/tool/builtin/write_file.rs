@@ -92,7 +92,7 @@ fn write_file_with_evidence(
         return result;
     }
     if let Some(current_hash) = &before {
-        let snapshot = match evidence.find(&resolved.path, true, None, current_hash) {
+        let snapshot = match evidence.find(&resolved.path, true, current_hash) {
             WriteSnapshotLookup::Found(snapshot) => snapshot,
             WriteSnapshotLookup::Rejected(reason) => {
                 return ToolResultEnvelope::error_with_reason(
@@ -385,9 +385,9 @@ mod tests {
         let dir = workspace();
         let path = dir.path().join("README.md");
         std::fs::write(&path, "first\nsecond\nthird\n").unwrap();
-        let read = |offset, limit| {
+        let read = |start_line, limit| {
             crate::tool::builtin::read_file_for_executor(
-                &serde_json::json!({"path":"README.md","offset":offset,"limit":limit}),
+                &serde_json::json!({"path":"README.md","start_line":start_line,"limit":limit}),
                 FileScope::Unprepared(dir.path()),
                 80,
                 u64::MAX,

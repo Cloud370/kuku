@@ -1,576 +1,460 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 
-use crate::context::revert::filter_rolled_back_events;
+use serde_json::Value;
+
 use crate::conversation::address::ConversationAddress;
-use crate::event::{EventPayload, StoredEvent};
-use crate::provider::types::ProviderToolCall;
+use crate::event::tool::{ToolFact, ToolPhase};
+use crate::event::{EventPayload, EventStore, StoredEvent};
+use crate::{Error, Result};
 
-use super::types::PermissionRequest;
+use super::helpers::display_summary;
+use super::types::{PermissionRequest, QueuedToolCall, ToolCall, ToolPreparation};
 
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct LifecycleState {
-    pub(super) open_tools: Vec<OpenToolLifecycle>,
-    pub(super) pending_permissions: Vec<PendingPermissionLifecycle>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage<'a> {
+    Proposed,
+    Submitted,
+    Allowed,
+    Denied,
+    Dispatched,
+    Completed { status: &'a str, event_id: u64 },
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct PendingPermissionLifecycle {
-    pub(super) tool_call: ProviderToolCall,
-    pub(super) request: PermissionRequest,
-    pub(super) turn: u64,
+// Borrow the bounded startup projection. Only unresolved calls copy arguments
+// or definitions, and no individual approval requires another journal scan.
+struct Call<'a> {
+    wrapped: bool,
+    origin: super::batch::Origin,
+    id: &'a str,
+    request_id: &'a str,
+    index: u64,
+    tool: &'a str,
+    args: &'a Value,
+    reviewed_definition: Option<&'a str>,
+    preparation: Option<&'a Value>,
+    permission: Option<&'a EventPayload>,
+    stage: Stage<'a>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct OpenToolLifecycle {
-    pub(super) conversation: ConversationAddress,
-    pub(super) tool_call: ProviderToolCall,
-    pub(super) kind: OpenToolKind,
-    pub(super) turn: u64,
+#[derive(Default)]
+pub(super) struct RecordedBatch<'a> {
+    calls: Vec<Call<'a>>,
+    by_id: HashMap<&'a str, usize>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OpenToolKind {
-    AllowedWithoutResult,
-    DeniedWithoutResult,
-    Interrupted,
+pub(crate) fn last_completed_batch<'a>(
+    events: &[StoredEvent],
+    path: &Path,
+    turn: &'a crate::Turn<'_>,
+) -> Result<Vec<crate::CompletedCall<'a>>> {
+    // While reviewing a proposal, skip its calls before building any lookup.
+    let Some(result) = events
+        .iter()
+        .rposition(|event| matches!(event.payload, EventPayload::ToolResult { .. }))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut events = &events[..=result];
+    let hidden = EventStore::agent_rewind_ranges(path, turn.agent, u64::MAX)?;
+    // A proposal is appended as one contiguous run of calls. Skip a hidden or
+    // partially paired batch as a unit, preserving the original proposal order.
+    while let Some(last) = events
+        .iter()
+        .rposition(|event| matches!(event.payload, EventPayload::ToolCall { .. }))
+    {
+        let start = events[..last]
+            .iter()
+            .rposition(|event| !matches!(event.payload, EventPayload::ToolCall { .. }))
+            .map_or(0, |index| index + 1);
+        let batch = RecordedBatch::from_events(&events[start..], &hidden, turn.agent, turn.id)?;
+        if !batch.calls.is_empty() && !batch.has_open_calls() {
+            return Ok(batch
+                .calls
+                .into_iter()
+                .map(|call| {
+                    let Stage::Completed { status, event_id } = call.stage else {
+                        unreachable!("the batch has a result for every call")
+                    };
+                    crate::CompletedCall::new(turn, call.id, call.tool, status, event_id)
+                })
+                .collect());
+        }
+        events = &events[..start];
+    }
+    Ok(Vec::new())
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct ToolLifecycle {
-    conversation: Option<String>,
-    tool_call: ProviderToolCall,
-    turn: u64,
-    permission_request: Option<PermissionRequest>,
-    permission_allowed: bool,
-    permission_denied: bool,
-    was_dispatched: bool,
-    has_result: bool,
+fn invalid_submission() -> Error {
+    Error::InvalidEventStream("submission does not match the tool batch".into())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ToolKey {
-    turn: u64,
-    conversation: Option<String>,
-    tool_call_id: String,
+// Both the Session's resume decision and queue reconstruction require the
+// entire proposal in model order. A submission grants no authority by itself.
+pub(crate) fn validate_submission<'a>(
+    value: &Value,
+    request: &str,
+    calls: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+) -> Result<super::batch::Origin> {
+    let ids = value["tool_call_ids"]
+        .as_array()
+        .ok_or_else(invalid_submission)?;
+    if ids.is_empty() || ids.len() != calls.len() || value["request_id"] != request {
+        return Err(invalid_submission());
+    }
+    for ((id, tool), recorded) in calls.zip(ids) {
+        if recorded != id
+            || !matches!(
+                value["definitions"].get(tool),
+                Some(Value::Null | Value::String(_))
+            )
+        {
+            return Err(invalid_submission());
+        }
+    }
+    serde_json::from_value(value["origin"].clone()).map_err(|_| invalid_submission())
 }
 
-pub(super) fn reduce_lifecycle(events: &[StoredEvent]) -> LifecycleState {
-    reduce_lifecycle_events(filter_rolled_back_events(events))
-}
+impl<'a> RecordedBatch<'a> {
+    pub(super) fn read(
+        events: &'a [StoredEvent],
+        events_path: &Path,
+        conversation: &ConversationAddress,
+        turn: u64,
+    ) -> Result<Self> {
+        let hidden = EventStore::agent_rewind_ranges(events_path, conversation.as_str(), u64::MAX)?;
+        Self::from_events(events, &hidden, conversation.as_str(), turn)
+    }
 
-pub(super) fn reduce_lifecycle_events<'a>(
-    events: impl IntoIterator<Item = &'a StoredEvent>,
-) -> LifecycleState {
-    let mut tools = HashMap::<ToolKey, ToolLifecycle>::new();
+    fn from_events(
+        events: &'a [StoredEvent],
+        hidden: &[std::ops::Range<u64>],
+        agent: &str,
+        turn: u64,
+    ) -> Result<Self> {
+        let mut batch = Self::default();
+        for event in events {
+            if crate::event::history::hidden_range(hidden, event.id).is_none() {
+                batch.record(event.id, &event.payload, agent, turn)?;
+            }
+        }
+        Ok(batch)
+    }
 
-    for event in events {
-        match &event.payload {
+    pub(super) fn has_open_calls(&self) -> bool {
+        self.calls
+            .iter()
+            .any(|call| !matches!(call.stage, Stage::Completed { .. }))
+    }
+
+    fn get(&mut self, id: &str) -> Option<&mut Call<'a>> {
+        self.calls.get_mut(*self.by_id.get(id)?)
+    }
+
+    #[cfg(test)]
+    fn observe(&mut self, event: &'a EventPayload, agent: &str, turn: u64) -> Result<()> {
+        self.record(0, event, agent, turn)
+    }
+
+    fn record(
+        &mut self,
+        event_id: u64,
+        event: &'a EventPayload,
+        agent: &str,
+        turn: u64,
+    ) -> Result<()> {
+        match event {
             EventPayload::ToolCall {
-                turn,
-                conversation,
+                turn: current,
+                conversation: owner,
                 tool_call_id,
+                request_id,
                 index,
                 tool,
                 args,
                 ..
-            } => {
-                let key = ToolKey {
-                    turn: *turn,
-                    conversation: conversation.clone(),
-                    tool_call_id: tool_call_id.clone(),
-                };
-                tools.entry(key).or_insert_with(|| ToolLifecycle {
-                    conversation: conversation.clone(),
-                    tool_call: ProviderToolCall {
-                        id: tool_call_id.clone(),
-                        name: tool.clone(),
-                        args: args.clone(),
-                        index: *index,
-                    },
-                    turn: *turn,
-                    permission_request: None,
-                    permission_allowed: false,
-                    permission_denied: false,
-                    was_dispatched: false,
-                    has_result: false,
+            } if *current == turn && owner == agent => {
+                let (target, args) = crate::tool::registry::action(tool, args);
+                let wrapped = target != tool;
+                if let Some(call) = self.get(tool_call_id) {
+                    if call.request_id != request_id
+                        || call.wrapped != wrapped
+                        || call.tool != target
+                        || call.args != args
+                    {
+                        return Err(Error::InvalidEventStream(format!(
+                            "conflicting tool call {tool_call_id} in turn {turn}"
+                        )));
+                    }
+                    return Ok(());
+                }
+                self.by_id.insert(tool_call_id, self.calls.len());
+                self.calls.push(Call {
+                    origin: Default::default(),
+                    id: tool_call_id,
+                    request_id,
+                    index: *index,
+                    wrapped,
+                    tool: target,
+                    args,
+                    reviewed_definition: None,
+                    preparation: None,
+                    permission: None,
+                    stage: Stage::Proposed,
                 });
             }
+            EventPayload::ToolResult {
+                turn: current,
+                conversation: owner,
+                tool_call_id,
+                status,
+                ..
+            } if *current == turn && owner == agent => {
+                if let Some(call) = self.get(tool_call_id) {
+                    call.stage = Stage::Completed { status, event_id };
+                }
+            }
+            EventPayload::Unknown(value) => {
+                let Some(fact) =
+                    ToolFact::read(value).filter(|fact| fact.agent == agent && fact.turn == turn)
+                else {
+                    return Ok(());
+                };
+                let Some(id) = fact.call_id() else {
+                    return self.submit(value);
+                };
+                let Some(call) = self.get(id) else {
+                    return Err(Error::InvalidEventStream(
+                        "tool action has no matching proposal".into(),
+                    ));
+                };
+                if matches!(call.stage, Stage::Completed { .. }) {
+                    return Ok(());
+                }
+                if let ToolPhase::Dispatched { tool, .. } = fact.phase {
+                    if call.tool != tool {
+                        return Err(Error::InvalidEventStream(format!(
+                            "dispatch does not match tool call {id}"
+                        )));
+                    }
+                    call.stage = Stage::Dispatched;
+                } else if call.stage != Stage::Submitted || call.preparation.is_some() {
+                    return Err(Error::InvalidEventStream(format!(
+                        "unexpected preparation for tool call {id}"
+                    )));
+                } else {
+                    call.preparation = Some(value);
+                }
+            }
             EventPayload::PermissionRequested {
-                turn,
+                turn: current,
                 tool_call_id,
                 tool,
-                risk,
-                summary,
-                candidate,
-                source,
-                workspace,
                 ..
-            } => {
-                if let Some(lifecycle) = matching_tool_mut(&mut tools, tool_call_id, Some(*turn)) {
-                    let conversation = lifecycle
-                        .conversation
-                        .as_deref()
-                        .map(|value| {
-                            ConversationAddress::parse(value).unwrap_or(ConversationAddress::MAIN)
-                        })
-                        .unwrap_or(ConversationAddress::MAIN);
-                    lifecycle.permission_request = Some(PermissionRequest {
-                        id: tool_call_id.clone(),
-                        conversation,
-                        turn: *turn,
-                        tool_call_id: tool_call_id.clone(),
-                        tool: tool.clone(),
-                        risk: risk.clone(),
-                        summary: summary.clone(),
-                        candidate: candidate.clone(),
-                        source: source.clone(),
-                        workspace: workspace.clone(),
-                        arguments: None,
-                    });
-                    lifecycle.turn = *turn;
-                }
             }
-            EventPayload::PermissionAllow {
-                tool_call_id, turn, ..
-            } => {
-                if let Some(lifecycle) = matching_tool_mut(&mut tools, tool_call_id, Some(*turn)) {
-                    lifecycle.permission_allowed = true;
-                }
+            | EventPayload::PermissionAllow {
+                turn: current,
+                tool_call_id,
+                tool,
+                ..
             }
-            EventPayload::PermissionDeny {
-                tool_call_id, turn, ..
-            } => {
-                if let Some(lifecycle) = matching_tool_mut(&mut tools, tool_call_id, Some(*turn)) {
-                    lifecycle.permission_denied = true;
-                }
-            }
-            EventPayload::ToolResult {
-                tool_call_id, turn, ..
-            } => {
-                if let Some(lifecycle) = matching_tool_mut(&mut tools, tool_call_id, Some(*turn)) {
-                    lifecycle.has_result = true;
-                }
-            }
-            EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched" => {
-                if let (Some(id), Some(turn)) =
-                    (value["tool_call_id"].as_str(), value["turn"].as_u64())
+            | EventPayload::PermissionDeny {
+                turn: current,
+                tool_call_id,
+                tool,
+                ..
+            } if *current == turn => {
+                if let Some(call) = self.get(tool_call_id)
+                    && matches!(call.stage, Stage::Submitted | Stage::Allowed)
                 {
-                    if let Some(lifecycle) = matching_tool_mut(&mut tools, id, Some(turn)) {
-                        lifecycle.was_dispatched = true;
+                    if call.tool != tool {
+                        return Err(Error::InvalidEventStream(format!(
+                            "permission does not match tool call {tool_call_id}"
+                        )));
+                    }
+                    match event {
+                        EventPayload::PermissionRequested { .. } => call.permission = Some(event),
+                        EventPayload::PermissionAllow { .. } => call.stage = Stage::Allowed,
+                        EventPayload::PermissionDeny { .. } => call.stage = Stage::Denied,
+                        _ => unreachable!("matched a permission event"),
                     }
                 }
             }
-            EventPayload::SessionCreated { .. }
-            | EventPayload::ContextSources { .. }
-            | EventPayload::ContextSkills { .. }
-            | EventPayload::PromptSnapshot { .. }
-            | EventPayload::TurnStarted { .. }
-            | EventPayload::MessageUser { .. }
-            | EventPayload::MessageAssistant { .. }
-            | EventPayload::ModelResponse { .. }
-            | EventPayload::ModelError { .. }
-            | EventPayload::ModelRecovery { .. }
-            | EventPayload::Handoff { .. }
-            | EventPayload::TurnCompleted { .. }
-            | EventPayload::TurnCancelled { .. }
-            | EventPayload::TurnInterrupted { .. }
-            | EventPayload::Unknown(_) => {}
+            _ => {}
         }
+        Ok(())
     }
 
-    let mut lifecycles = tools.into_values().collect::<Vec<_>>();
-    lifecycles.sort_by(|left, right| {
-        (
-            left.turn,
-            left.conversation
-                .as_deref()
-                .unwrap_or(ConversationAddress::MAIN.as_str()),
-            left.tool_call.index,
-            left.tool_call.id.as_str(),
-        )
-            .cmp(&(
-                right.turn,
-                right
-                    .conversation
-                    .as_deref()
-                    .unwrap_or(ConversationAddress::MAIN.as_str()),
-                right.tool_call.index,
-                right.tool_call.id.as_str(),
-            ))
-    });
-
-    let mut open_tools = Vec::new();
-    let mut pending_permissions = Vec::new();
-
-    for lifecycle in lifecycles {
-        if lifecycle.has_result {
-            continue;
+    fn submit(&mut self, value: &'a Value) -> Result<()> {
+        let request = self.calls.last().ok_or_else(invalid_submission)?.request_id;
+        let start = self
+            .calls
+            .iter()
+            .rposition(|call| call.request_id != request)
+            .map_or(0, |i| i + 1);
+        let proposal = &mut self.calls[start..];
+        if proposal.iter().any(|call| call.stage != Stage::Proposed) {
+            return Err(invalid_submission());
         }
-
-        if lifecycle.permission_denied {
-            open_tools.push(OpenToolLifecycle {
-                conversation: lifecycle
-                    .conversation
-                    .as_deref()
-                    .map(|value| {
-                        ConversationAddress::parse(value).unwrap_or(ConversationAddress::MAIN)
-                    })
-                    .unwrap_or(ConversationAddress::MAIN),
-                tool_call: lifecycle.tool_call,
-                kind: OpenToolKind::DeniedWithoutResult,
-                turn: lifecycle.turn,
-            });
-        } else if lifecycle.permission_allowed || lifecycle.was_dispatched {
-            open_tools.push(OpenToolLifecycle {
-                conversation: lifecycle
-                    .conversation
-                    .as_deref()
-                    .map(|value| {
-                        ConversationAddress::parse(value).unwrap_or(ConversationAddress::MAIN)
-                    })
-                    .unwrap_or(ConversationAddress::MAIN),
-                tool_call: lifecycle.tool_call,
-                kind: OpenToolKind::AllowedWithoutResult,
-                turn: lifecycle.turn,
-            });
-        } else if let Some(request) = lifecycle.permission_request {
-            pending_permissions.push(PendingPermissionLifecycle {
-                tool_call: lifecycle.tool_call,
-                request,
-                turn: lifecycle.turn,
-            });
-        } else {
-            open_tools.push(OpenToolLifecycle {
-                conversation: lifecycle
-                    .conversation
-                    .as_deref()
-                    .map(|value| {
-                        ConversationAddress::parse(value).unwrap_or(ConversationAddress::MAIN)
-                    })
-                    .unwrap_or(ConversationAddress::MAIN),
-                tool_call: lifecycle.tool_call,
-                kind: OpenToolKind::Interrupted,
-                turn: lifecycle.turn,
-            });
+        let origin = validate_submission(
+            value,
+            request,
+            proposal.iter().map(|call| (call.id, call.tool)),
+        )?;
+        for call in proposal {
+            call.reviewed_definition = value["definitions"][call.tool].as_str();
+            call.origin = origin;
+            call.stage = Stage::Submitted;
         }
+        Ok(())
     }
 
-    LifecycleState {
-        open_tools,
-        pending_permissions,
+    pub(super) fn resume(
+        self,
+        conversation: &ConversationAddress,
+        turn: u64,
+    ) -> Result<VecDeque<QueuedToolCall>> {
+        let mut queue = VecDeque::<QueuedToolCall>::new();
+        for call in self.calls {
+            let blocked = match call.stage {
+                Stage::Completed { status, .. } => {
+                    // A crash may separate a direct action's result from Turn
+                    // settlement. Do not ask a fresh Harness to issue it again.
+                    if call.origin.interrupts(status) {
+                        return Err(Error::InvalidArgument(format!(
+                            "{} failed before restart ({}): {status}",
+                            call.tool, call.id
+                        )));
+                    }
+                    continue;
+                }
+                Stage::Proposed => Some("awaits a Harness batch decision"),
+                Stage::Dispatched => Some("was dispatched with no confirmed result"),
+                Stage::Denied => Some("was denied with no paired result"),
+                Stage::Submitted | Stage::Allowed => None,
+            };
+            if let Some(reason) = blocked {
+                return Err(Error::InterruptedOpenTool(format!(
+                    "agent '{}' tool {} ({}) from turn {turn} {reason}",
+                    conversation.as_str(),
+                    call.tool,
+                    call.id
+                )));
+            }
+            let mut queued = call.queued()?;
+            queued.approval = call.request(conversation, turn, &queued)?.map(Box::new);
+            queue.push_back(queued);
+        }
+        // Resume the exact outstanding approval first. Its siblings retain their order.
+        if let Some(index) = queue.iter().position(|call| call.approval.is_some()) {
+            let first = queue.remove(index).expect("position in this queue");
+            queue.push_front(first);
+        }
+        Ok(queue)
     }
 }
 
-fn matching_tool_mut<'a>(
-    tools: &'a mut HashMap<ToolKey, ToolLifecycle>,
-    tool_call_id: &str,
-    turn: Option<u64>,
-) -> Option<&'a mut ToolLifecycle> {
-    let key = tools
-        .iter()
-        .filter(|(key, lifecycle)| {
-            key.tool_call_id == tool_call_id && turn.is_none_or(|turn| lifecycle.turn == turn)
+impl PermissionRequest {
+    pub(crate) fn matches_tool_request(&self, agent: &str) -> bool {
+        self.conversation.as_str() == agent
+            && self.id == Self::tool_request_id(agent, self.turn, &self.tool_call_id)
+    }
+}
+
+impl Call<'_> {
+    fn queued(&self) -> Result<QueuedToolCall> {
+        let invalid = || {
+            Error::InvalidEventStream(format!(
+                "missing or invalid prepared action for tool call {}",
+                self.id
+            ))
+        };
+        // A paired proposal in the startup projection only carries its identity.
+        // Hiding its result must never turn that marker into a runnable action.
+        if !self.args.is_object() {
+            return Err(invalid());
+        }
+        let preparation = if let Some(data) = self.preparation {
+            if !data["args"].is_object() {
+                return Err(invalid());
+            }
+            Some(ToolPreparation {
+                source_fingerprint: data["source_fingerprint"]
+                    .as_str()
+                    .ok_or_else(invalid)?
+                    .to_owned(),
+                workspace: serde_json::from_value(data["workspace"].clone())
+                    .map_err(|_| invalid())?,
+                args: data["args"].clone(),
+            })
+        } else if self.stage == Stage::Allowed || self.permission.is_some() {
+            return Err(invalid());
+        } else {
+            None
+        };
+        let args = preparation
+            .as_ref()
+            .map_or(self.args, |prepared| &prepared.args);
+        Ok(QueuedToolCall {
+            wrapped: self.wrapped,
+            origin: self.origin,
+            reviewed_definition: self.reviewed_definition.map(str::to_owned),
+            approval: None,
+            tool_call: ToolCall {
+                id: self.id.into(),
+                name: self.tool.into(),
+                index: self.index,
+                args: args.clone(),
+            },
+            display_summary: display_summary(self.tool, args, None),
+            preparation,
         })
-        .map(|(key, _)| key.clone())
-        .last()?;
-    tools.get_mut(&key)
+    }
+
+    fn request(
+        &self,
+        conversation: &ConversationAddress,
+        turn: u64,
+        queued: &QueuedToolCall,
+    ) -> Result<Option<PermissionRequest>> {
+        let Some(EventPayload::PermissionRequested {
+            risk,
+            summary,
+            candidate,
+            source,
+            workspace,
+            ..
+        }) = self.permission
+        else {
+            return Ok(None);
+        };
+        if workspace.as_ref() != queued.preparation.as_ref().map(|action| &action.workspace) {
+            return Err(Error::InvalidEventStream(format!(
+                "permission target does not match tool call {}",
+                self.id
+            )));
+        }
+        Ok(Some(PermissionRequest {
+            id: PermissionRequest::tool_request_id(conversation.as_str(), turn, self.id),
+            conversation: conversation.clone(),
+            turn,
+            tool_call_id: self.id.into(),
+            tool: self.tool.into(),
+            binding: self
+                .preparation
+                .and_then(|data| data.get("binding"))
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()?
+                .flatten(),
+            risk: risk.clone(),
+            summary: summary.clone(),
+            candidate: candidate.clone(),
+            source: source.clone(),
+            workspace: workspace.clone(),
+            arguments: Some(queued.tool_call.args.clone()),
+        }))
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::{OpenToolKind, reduce_lifecycle};
-    use crate::event::{EventPayload, StoredEvent};
-
-    fn event(id: u64, payload: EventPayload) -> StoredEvent {
-        StoredEvent { id, payload }
-    }
-
-    fn turn_start(id: u64, turn: u64) -> StoredEvent {
-        event(
-            id,
-            EventPayload::TurnStarted {
-                turn,
-                ts: "ts".to_string(),
-                conversation: "main".to_string(),
-            },
-        )
-    }
-
-    fn tool_call(id: u64, turn: u64, tool_call_id: &str, index: u64) -> StoredEvent {
-        event(
-            id,
-            EventPayload::ToolCall {
-                turn,
-                ts: "ts".to_string(),
-                conversation: None,
-                tool_call_id: tool_call_id.to_string(),
-                request_id: format!("req_{turn}"),
-                index,
-                tool: "write".to_string(),
-                args: json!({ "path": tool_call_id }),
-            },
-        )
-    }
-
-    fn conversation_tool_call(
-        id: u64,
-        conversation: &str,
-        turn: u64,
-        tool_call_id: &str,
-        index: u64,
-    ) -> StoredEvent {
-        event(
-            id,
-            EventPayload::ToolCall {
-                turn,
-                ts: "ts".to_string(),
-                conversation: Some(conversation.to_string()),
-                tool_call_id: tool_call_id.to_string(),
-                request_id: format!("req_{conversation}_{turn}"),
-                index,
-                tool: "write".to_string(),
-                args: json!({ "path": tool_call_id }),
-            },
-        )
-    }
-
-    fn permission_requested(id: u64, turn: u64, tool_call_id: &str) -> StoredEvent {
-        event(
-            id,
-            EventPayload::PermissionRequested {
-                turn,
-                ts: "ts".to_string(),
-                tool_call_id: tool_call_id.to_string(),
-                tool: "write".to_string(),
-                risk: "modifies_files".to_string(),
-                summary: format!("request {tool_call_id}"),
-                candidate: format!("candidate {tool_call_id}"),
-                source: "tool_policy".to_string(),
-                workspace: None,
-            },
-        )
-    }
-
-    fn permission_allow(id: u64, turn: u64, tool_call_id: &str) -> StoredEvent {
-        event(
-            id,
-            EventPayload::PermissionAllow {
-                turn,
-                ts: "ts".to_string(),
-                tool_call_id: tool_call_id.to_string(),
-                tool: "write".to_string(),
-                scope: "once".to_string(),
-                matcher: "write".to_string(),
-                source: "host".to_string(),
-            },
-        )
-    }
-
-    fn permission_deny(id: u64, turn: u64, tool_call_id: &str) -> StoredEvent {
-        event(
-            id,
-            EventPayload::PermissionDeny {
-                turn,
-                ts: "ts".to_string(),
-                tool_call_id: tool_call_id.to_string(),
-                tool: "write".to_string(),
-                reason: "no".to_string(),
-                source: "host".to_string(),
-            },
-        )
-    }
-
-    fn tool_result(id: u64, turn: u64, tool_call_id: &str) -> StoredEvent {
-        event(
-            id,
-            EventPayload::ToolResult {
-                turn,
-                ts: "ts".to_string(),
-                conversation: None,
-                tool_call_id: tool_call_id.to_string(),
-                status: "ok".to_string(),
-                summary: "done".to_string(),
-                model_content: "done".to_string(),
-                truncated: false,
-                files_read: Vec::new(),
-                files_changed: Vec::new(),
-                commands_run: Vec::new(),
-                memory_changed: None,
-                structured: None,
-            },
-        )
-    }
-
-    #[test]
-    fn pending_permission_keeps_tool_call_and_request_fields() {
-        let state = reduce_lifecycle(&[
-            turn_start(1, 1),
-            tool_call(2, 1, "tc_1", 7),
-            permission_requested(3, 1, "tc_1"),
-        ]);
-
-        assert_eq!(state.open_tools.len(), 0);
-        assert_eq!(state.pending_permissions.len(), 1);
-        let pending = &state.pending_permissions[0];
-        assert_eq!(pending.turn, 1);
-        assert_eq!(pending.tool_call.id, "tc_1");
-        assert_eq!(pending.tool_call.name, "write");
-        assert_eq!(pending.tool_call.args, json!({ "path": "tc_1" }));
-        assert_eq!(pending.tool_call.index, 7);
-        assert_eq!(pending.request.id, "tc_1");
-        assert_eq!(pending.request.tool_call_id, "tc_1");
-        assert_eq!(pending.request.tool, "write");
-        assert_eq!(pending.request.risk, "modifies_files");
-        assert_eq!(pending.request.summary, "request tc_1");
-        assert_eq!(pending.request.candidate, "candidate tc_1");
-        assert_eq!(pending.request.source, "tool_policy");
-    }
-
-    #[test]
-    fn closed_tool_is_not_returned() {
-        let state = reduce_lifecycle(&[
-            turn_start(1, 1),
-            tool_call(2, 1, "tc_1", 0),
-            permission_requested(3, 1, "tc_1"),
-            permission_allow(4, 1, "tc_1"),
-            tool_result(5, 1, "tc_1"),
-        ]);
-
-        assert!(state.open_tools.is_empty());
-        assert!(state.pending_permissions.is_empty());
-    }
-
-    #[test]
-    fn denied_without_result_is_open_denied() {
-        let state = reduce_lifecycle(&[
-            turn_start(1, 1),
-            tool_call(2, 1, "tc_1", 0),
-            permission_requested(3, 1, "tc_1"),
-            permission_deny(4, 1, "tc_1"),
-        ]);
-
-        assert_eq!(state.pending_permissions.len(), 0);
-        assert_eq!(state.open_tools.len(), 1);
-        assert_eq!(state.open_tools[0].kind, OpenToolKind::DeniedWithoutResult);
-        assert_eq!(state.open_tools[0].tool_call.id, "tc_1");
-    }
-
-    #[test]
-    fn allowed_without_result_is_open_allowed() {
-        let state = reduce_lifecycle(&[
-            turn_start(1, 1),
-            tool_call(2, 1, "tc_1", 0),
-            permission_requested(3, 1, "tc_1"),
-            permission_allow(4, 1, "tc_1"),
-        ]);
-
-        assert_eq!(state.pending_permissions.len(), 0);
-        assert_eq!(state.open_tools.len(), 1);
-        assert_eq!(state.open_tools[0].kind, OpenToolKind::AllowedWithoutResult);
-        assert_eq!(state.open_tools[0].tool_call.id, "tc_1");
-    }
-
-    #[test]
-    fn multiple_pending_permissions_are_sorted_by_tool_call_index() {
-        let state = reduce_lifecycle(&[
-            turn_start(1, 1),
-            tool_call(2, 1, "second", 2),
-            tool_call(3, 1, "first", 1),
-            permission_requested(4, 1, "second"),
-            permission_requested(5, 1, "first"),
-        ]);
-
-        let ids = state
-            .pending_permissions
-            .iter()
-            .map(|pending| pending.tool_call.id.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(ids, vec!["first", "second"]);
-    }
-
-    #[test]
-    fn tool_without_result_is_open_interrupted() {
-        let state = reduce_lifecycle(&[turn_start(1, 1), tool_call(2, 1, "tc_1", 0)]);
-
-        assert_eq!(state.pending_permissions.len(), 0);
-        assert_eq!(state.open_tools.len(), 1);
-        assert_eq!(state.open_tools[0].kind, OpenToolKind::Interrupted);
-        assert_eq!(state.open_tools[0].tool_call.id, "tc_1");
-    }
-
-    #[test]
-    fn duplicate_tool_call_does_not_resurrect_closed_tool() {
-        let state = reduce_lifecycle(&[
-            turn_start(1, 1),
-            tool_call(2, 1, "tc_1", 0),
-            tool_result(3, 1, "tc_1"),
-            tool_call(4, 1, "tc_1", 0),
-        ]);
-
-        assert!(state.open_tools.is_empty());
-        assert!(state.pending_permissions.is_empty());
-    }
-
-    #[test]
-    fn duplicate_tool_call_does_not_drop_pending_permission() {
-        let state = reduce_lifecycle(&[
-            turn_start(1, 1),
-            tool_call(2, 1, "tc_1", 0),
-            permission_requested(3, 1, "tc_1"),
-            tool_call(4, 1, "tc_1", 9),
-        ]);
-
-        assert_eq!(state.open_tools.len(), 0);
-        assert_eq!(state.pending_permissions.len(), 1);
-        assert_eq!(state.pending_permissions[0].tool_call.id, "tc_1");
-        assert_eq!(state.pending_permissions[0].tool_call.index, 0);
-        assert_eq!(state.pending_permissions[0].request.summary, "request tc_1");
-    }
-
-    #[test]
-    fn repeated_indices_are_ordered_by_turn_then_index_then_id() {
-        let state = reduce_lifecycle(&[
-            turn_start(1, 2),
-            tool_call(2, 2, "b", 0),
-            tool_call(3, 2, "a", 0),
-            turn_start(4, 1),
-            tool_call(5, 1, "c", 0),
-            permission_requested(6, 2, "b"),
-            permission_requested(7, 2, "a"),
-            permission_requested(8, 1, "c"),
-        ]);
-
-        let pending_ids = state
-            .pending_permissions
-            .iter()
-            .map(|pending| pending.tool_call.id.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(pending_ids, vec!["c", "a", "b"]);
-    }
-
-    #[test]
-    fn overlapping_conversations_keep_distinct_tool_state() {
-        let state = reduce_lifecycle(&[
-            conversation_tool_call(1, "review", 1, "shared", 0),
-            permission_requested(2, 1, "shared"),
-            conversation_tool_call(3, "explore", 1, "explore-only", 0),
-            permission_requested(4, 1, "explore-only"),
-            tool_result(5, 1, "shared"),
-        ]);
-
-        assert!(
-            state
-                .pending_permissions
-                .iter()
-                .any(|pending| pending.tool_call.id == "explore-only")
-        );
-        assert!(
-            !state
-                .pending_permissions
-                .iter()
-                .any(|pending| pending.tool_call.id == "shared")
-        );
-    }
-}
+mod tests;

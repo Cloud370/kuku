@@ -8,6 +8,12 @@ kuku — a Rust SDK for file-native agent execution. SDK (`crates/kuku/`), CLI (
 
 The Rust TUI is the primary interactive client. Prioritize terminal workflows and native terminal tests. The Web client remains a development preview and follows the shared contract.
 
+## Protect performance, cache reuse and a small footprint
+
+- **Preserve each Agent's reusable request prefix across Steps, Turns and reopens.** Append changing information. Never start a new context segment just to refresh memory, instructions or catalogs. Explain and test any unavoidable reset. [Cache continuity](docs/en/architecture/core-direction.md#durable-facts-and-cache-continuity)
+- **Keep the foreground fast and idle work cheap.** Bound CPU, memory, disk I/O, concurrency and model calls. Avoid polling, full-history scans and copies on hot paths. Check the affected path under a representative load, including the next Turn after background work. [Performance and cache checks](docs/en/contributing/testing.md#performance-and-cache-checks)
+- **Keep dependencies small.** Check existing code and the standard library first. Justify additions and feature expansions against their cost to SDK users and the shipped app. Keep optional tooling out of the default runtime. [Dependency review](docs/en/contributing/code-style.md#dependencies)
+
 ## Keep only the current implementation
 
 **Do not preserve backward compatibility with older kuku versions.** Replace old interfaces, formats and behavior directly. Do not add or keep legacy aliases, wrappers, fallback readers, dual writes or migrations for previous versions. See [Delivery and engineering choices](docs/en/architecture/core-direction.md#delivery-and-engineering-choices).
@@ -49,7 +55,8 @@ Use the default glibc target for Linux development and tests. See [Release](docs
 - **`cargo check` is fine mid-edit.** It validates without modifying files. Never `cargo fix`.
 - **Pipe long output through `head` or `tail`.** `cargo test | tail -30` shows failures without burning context on passing tests. Same for `grep -rn` in large repos.
 - **Verify the changed behavior.** Follow [Testing](docs/en/contributing/testing.md) for required Rust integration checks, explicit feature/live-test selection, and documentation-only checks. Reuse valid results instead of rerunning solely for commit or push.
-- **For collaborative TUI debugging, consider tmux.** See [Watch a TUI run together](docs/en/contributing/testing-advanced.md#watch-a-tui-run-together-optional) for an optional workflow to reproduce, edit, rebuild, and compare with a developer.
+- **For transcript and theme iteration**, use the regular TUI. Compare the same [recorded Session events](docs/en/contributing/testing-advanced.md#tui-recording-and-replay) at the same terminal size when checking dynamic output. Keep recordings private.
+- **For collaborative TUI debugging, consider tmux.** See [Watch a TUI run together](docs/en/contributing/testing-advanced.md#watch-a-tui-run-together-optional) for setup. For color reviews, clear inherited `NO_COLOR` on the dedicated preview server before opening windows and verify color escapes with `capture-pane -e`.
 
 ## Workflow
 

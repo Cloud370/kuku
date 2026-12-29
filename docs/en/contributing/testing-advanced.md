@@ -2,6 +2,29 @@
 
 Use [Testing](testing.md) to select the routine checks. Run the recipes below only when the change needs that evidence. Use the checkout under test and a unique `--run-id` for each paid attempt. The [selector](../../../scripts/acceptance/run.py) provides `--help` for each subcommand.
 
+## TUI recording and replay
+
+Open `kuku` in the workspace and use `/resume` to inspect a running Session or read a previous one. The normal TUI follows new output. Opening a Session sends no model request. Saved history preserves completed results, but transient text and progress updates disappear.
+
+To check the same stream after a UI edit, build the optional developer feature and record a short interaction. Use a new file for each capture.
+
+```bash
+cargo build --locked -p kuku-app --features ui-lab --bin kuku
+target/debug/kuku lab --record target/session.jsonl
+target/debug/kuku lab --replay target/session.jsonl
+```
+
+Recording opens the real TUI with its usual [connection options](../reference/cli.md#connection-and-workspace-options). Use `/resume` or send a test prompt, then exit normally to finish the file. Real submissions can incur charges or run tools. The recording contains observed snapshots, recent conversation history and timed updates, including streamed output and tool results. The recorder omits note contents and edit history from the Memory snapshot. Conversations and tool results can still quote notes or other private data. Switching Sessions or Agents can include their data too. Keep recordings private. Do not commit or share them without reviewing their contents.
+
+Replay runs offline in the same TUI at the current terminal size. Press **Space** to pause or continue, **R** to start over and **Esc** to exit. The final frame stays visible. Replay shows Session events. It cannot reconstruct unsent drafts, key presses or local menus. Check these directly in the interactive client. Use the same recording and terminal dimensions across revisions, then repeat at a narrow width to check wrapping.
+
+The default build excludes recording and replay. Only explicit recording starts a writer. If the writer cannot keep up, recording stops and the live client continues. Use the installed test for a controlled local service, streamed response and offline replay.
+
+```bash
+cargo test --locked -p kuku-tui --features ui-lab --lib recording
+python3 scripts/acceptance/run.py interactive --cases ui-lab
+```
+
 ## Installed client recipes
 
 When you supply neither `--binary` nor `--archive`, the [installed-client selector](testing.md#installed-client-acceptance) builds the debug client and PTY helper together. Only browser scenarios need the repository's Node version and embedded Web assets. The selector uses a separate installation, service data directory, and workspace outside the checkout. Use `--scratch-base` to choose that location. The run record includes the binary hash, terminal type, and selected cases.
@@ -36,6 +59,8 @@ cargo test --release -p kuku-tui stream_layout_profile -- --ignored --nocapture
 
 ### Paid installed runs
 
+Use `--expected-revision` to pin the Git commit (required for `--intent`) and `--expected-version` to pin a release version. Both paid modes check the installed binary against the supplied values before reserving budget.
+
 Use an authorized [ledger and credential file](#credentials-and-run-artifacts). The live release handoff checks a real edit and test result, client replacement during a tool, and handoff among terminal, browser, and script clients. Read `live-result.json`. [Live scenario](../../../scripts/acceptance/interactive_live.py)
 
 ```bash
@@ -49,7 +74,7 @@ Use `--intent deepseek` or `--intent openrouter` to verify native reply, edit, a
 python3 scripts/acceptance/run.py --run-id INTENT_RUN_ID interactive \
   --intent openrouter --intent-case delegation --binary PATH_TO_BINARY \
   --intent-model MODEL --intent-effort EFFORT --intent-upstream UPSTREAM \
-  --revision EXPECTED_GIT_COMMIT --scratch-base PATH_OUTSIDE_CHECKOUT \
+  --expected-revision EXPECTED_GIT_COMMIT --scratch-base PATH_OUTSIDE_CHECKOUT \
   --secrets CREDENTIAL_FILE --ledger AUTHORIZED_LEDGER
 ```
 
@@ -92,12 +117,25 @@ review_dir="$(mktemp -d "$PWD/target/kuku-review.XXXXXX")"
 ln "$PWD/target/debug/kuku" "$review_dir/kuku"
 tmux -L kuku-review -f /dev/null new-session -d -s kuku-review -c "$PWD"
 tmux -L kuku-review set-option -g default-terminal tmux-256color
+tmux -L kuku-review set-environment -gu NO_COLOR
 tmux -L kuku-review set-option -t kuku-review mouse on
 tmux -L kuku-review set-option -s escape-time 10
 tmux -L kuku-review set-option -s set-clipboard on
+```
+
+Set colors on the dedicated server so new windows inherit them too. For a true-color client reporting `xterm-256color`, also run the following before starting the client inside tmux.
+
+```sh
+tmux -L kuku-review set-option -as terminal-features ',xterm-256color:RGB'
+tmux -L kuku-review set-environment -g COLORTERM truecolor
+```
+
+Launch the preview and inspect the color codes before attaching.
+
+```sh
 tmux -L kuku-review respawn-pane -k -t kuku-review \
-  env -u NO_COLOR "$review_dir/kuku" --workspace "$PWD"
-tmux -L kuku-review capture-pane -p -t kuku-review
+  "$review_dir/kuku" --workspace "$PWD"
+tmux -L kuku-review capture-pane -pe -t kuku-review
 tmux -L kuku-review attach -t kuku-review
 ```
 

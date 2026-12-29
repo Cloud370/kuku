@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use serde::Deserialize;
@@ -16,13 +17,10 @@ impl super::AgentCard<'_> {
     pub(super) fn model_label(&self, width: usize) -> Option<Line<'static>> {
         let label = match (self.model, self.preset) {
             (Some(model), _) => match &model.preset {
-                Some(preset) => format!("Preset · {}", single_line(preset)),
-                None => format!(
-                    "Thinking · {}",
-                    effort_label(model.reasoning_effort.as_deref())
-                ),
+                Some(preset) => ui().history_preset(single_line(preset)),
+                None => ui().history_effort(effort_label(model.reasoning_effort.as_deref())),
             },
-            (None, Some(preset)) => format!("Preset requested · {}", single_line(preset)),
+            (None, Some(preset)) => ui().history_requested_preset(single_line(preset)),
             (None, None) => return None,
         };
         let label = if let Some(tier) = self

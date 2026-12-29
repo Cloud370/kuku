@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 
-use super::reader::EventReader;
+use super::reader::{EventReader, EventRecord};
 use super::{MAX_PAGE_BYTES, MAX_PAGE_RECORDS, MAX_RECORD_BYTES, StoredEvent};
 
 const READ_CHUNK_BYTES: usize = 8192;
@@ -107,7 +107,8 @@ pub(super) fn visit_before(
         if before.is_some_and(|id| event.id >= id) {
             continue;
         }
-        if !visit(event, line.len() + 1)? {
+        let record = EventRecord::new(event, offset, line.len() + 1);
+        if !visit(record.event, record.bytes)? {
             break;
         }
     }

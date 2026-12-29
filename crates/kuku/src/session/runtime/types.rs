@@ -3,13 +3,67 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::config::{Config, ProviderFormat};
-use crate::execution::{CommandExecutionFacts, CommandTermination};
+use crate::execution::{CommandExecutionFacts, CommandTermination, OutputReference};
 use crate::permission::{PermissionMode, ToolAuthorizer, TrustedLocal};
 use crate::tool::ToolResultEnvelope;
 use crate::{Error, Result};
+
+/// Origin declared by an authorized host. This never grants authority.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopRequester {
+    /// The host is acting for a user who explicitly stopped this work.
+    User,
+    /// Automation or an unattributed host request.
+    #[default]
+    Host,
+}
+
+/// First known request to stop work, independent of its eventual outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopSource {
+    /// An explicit user action reported by the host.
+    User,
+    /// The owning Agent used its cancellation tool.
+    Agent,
+    /// The embedding host stopped the work.
+    Host,
+    /// A new message stopped the script at an action boundary.
+    NewInput,
+    /// An execution deadline expired.
+    Timeout,
+    /// The Session shut down while the work was still active.
+    SessionClosed,
+    /// Work was interrupted without a confirmed source.
+    Unknown,
+}
+
+impl From<StopRequester> for StopSource {
+    fn from(value: StopRequester) -> Self {
+        match value {
+            StopRequester::User => Self::User,
+            StopRequester::Host => Self::Host,
+        }
+    }
+}
+
+impl StopSource {
+    /// Stable machine-readable value used in runtime feedback.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Agent => "agent",
+            Self::Host => "host",
+            Self::NewInput => "new_input",
+            Self::Timeout => "timeout",
+            Self::SessionClosed => "session_closed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
 
 /// Durable status of a command or workspace script transferred to a Session Job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +121,9 @@ impl JobStatus {
 /// Observed terminal facts for the original execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobResult {
+    /// Attribution of a stop request or unconfirmed interruption, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_source: Option<StopSource>,
     /// Final tool result status.
     pub status: String,
     /// Short result summary.
@@ -82,6 +139,27 @@ pub struct JobResult {
 }
 
 impl JobResult {
+    pub(crate) fn take_instruction_dirs(&mut self) -> Option<crate::execution::InstructionDirs> {
+        let facts = self.structured.as_mut()?;
+        if facts["kind"] != "workspace_script_result" {
+            return None;
+        }
+        crate::execution::InstructionDirs::deserialize(facts.get_mut("instruction_dirs")?.take())
+            .ok()
+    }
+
+    pub(crate) fn output_references(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, OutputReference)> {
+        ["output_ref", "console_output_ref"]
+            .into_iter()
+            .filter_map(|key| {
+                let reference =
+                    OutputReference::deserialize(self.structured.as_ref()?.get(key)?).ok()?;
+                (reference.bytes != 0).then_some((key, reference))
+            })
+    }
+
     pub(super) fn output_id(&self) -> Option<&str> {
         self.structured.as_ref().and_then(|value| {
             value["output_ref"]["id"]
@@ -89,6 +167,15 @@ impl JobResult {
                 .or_else(|| value["console_output_ref"]["id"].as_str())
         })
     }
+}
+
+/// Bounded host view of the Session's background executions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobPage {
+    /// Active Jobs on the first page, then settled Jobs from newest to oldest.
+    pub jobs: Vec<JobSnapshot>,
+    /// Exclusive registration cursor for the next page of settled Jobs.
+    pub next_before: Option<u64>,
 }
 
 /// Session-scoped handle and status for an execution's background lifetime.
@@ -109,6 +196,9 @@ pub struct JobSnapshot {
     /// Display title captured when the execution moved into the background.
     #[serde(default)]
     pub title: String,
+    /// Original invocation for the host, absent for scripts or large inputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<crate::execution::CommandInvocation>,
     /// Monotonic time since dispatch when queried live, or measured time through settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
@@ -150,10 +240,16 @@ pub struct SessionOptions {
     pub managed_cli: Option<PathBuf>,
     /// Optional external prompt asset directory.
     pub prompts_dir: Option<PathBuf>,
+    /// Short host-specific interaction guidance for this open. Supplied to the model and
+    /// recorded in the journal. Never include credentials or untrusted client messages.
+    pub host_guidance: Option<String>,
     /// Session resource limits.
     pub limits: RuntimeLimits,
     /// Capacity shared by disposable script workers on this host.
     pub workspace_host: crate::WorkspaceExecutionHost,
+    /// Allow the main Agent to propose and save memory through an authorized tool.
+    /// Defaults to false. Direct human decisions remain available independently.
+    pub allow_memory_writes: bool,
     /// Host authority consulted before every tool dispatch.
     pub authorizer: Arc<dyn ToolAuthorizer>,
     /// Initial mode applied to the tools of every Agent in this Session.
@@ -164,9 +260,35 @@ pub struct SessionOptions {
     pub provider_trace: crate::ProviderTraceMode,
     /// Additional finite tool definitions captured when this runtime opens.
     pub tools: Vec<Arc<dyn crate::ToolAdapter>>,
+    /// Trusted, already connected MCP servers. Each Turn sees a fixed catalog.
+    pub mcp_servers: Vec<crate::mcp::Server>,
+    /// Host-supplied behavior for specific Agent addresses on this open.
+    pub harnesses: std::collections::BTreeMap<String, Arc<dyn crate::Harness>>,
+    /// Whether ordinary messages from another Agent may start a worker directly.
+    /// Defaults to [`Activation::Wake`]. Hosts using [`Activation::Enqueue`] admit
+    /// requested wakes through `Session::pending_wakes` and `Session::wake_input`.
+    /// An active Agent can still accept a message at its next Step.
+    pub message_activation: Activation,
+    /// Whether Job completions and matching delegation results may start a worker.
+    /// Defaults to [`Activation::Wake`]. Hosts using [`Activation::Enqueue`] reserve
+    /// capacity for `Session::pending_wakes` before calling `Session::wake_input`.
+    /// An active worker can still consume these results at its next boundary.
+    pub background_activation: Activation,
 }
 
 impl SessionOptions {
+    /// Bind an external Harness when creating an Agent or reopening its Session.
+    /// Work requiring this Harness remains inactive when the binding is absent.
+    #[must_use]
+    pub fn with_harness(
+        mut self,
+        address: impl Into<String>,
+        harness: Arc<dyn crate::Harness>,
+    ) -> Self {
+        self.harnesses.insert(address.into(), harness);
+        self
+    }
+
     pub(crate) fn model_config(&self) -> std::borrow::Cow<'_, Config> {
         let Some(updates) = &self.model_config_updates else {
             return std::borrow::Cow::Borrowed(&self.config);
@@ -190,13 +312,19 @@ impl SessionOptions {
             model_config_updates: None,
             managed_cli: None,
             prompts_dir: None,
+            host_guidance: None,
             limits: RuntimeLimits::default(),
             workspace_host: crate::WorkspaceExecutionHost::default(),
+            allow_memory_writes: false,
             authorizer: Arc::new(TrustedLocal),
             permission_mode: PermissionMode::Full,
             model_adapter: None,
             provider_trace: crate::ProviderTraceMode::Auto,
             tools: Vec::new(),
+            mcp_servers: Vec::new(),
+            harnesses: Default::default(),
+            message_activation: Activation::Wake,
+            background_activation: Activation::Wake,
         }
     }
 }
@@ -255,7 +383,9 @@ pub struct RuntimeLimits {
     pub workspace_io: WorkspaceIoLimits,
     /// Maximum agents retained by this session.
     pub max_agents: usize,
-    /// Maximum queued submissions per Agent, excluding a matching answer and runtime outcomes.
+    /// Per-Agent limit applied separately to queued submissions, open required questions
+    /// and open optional questions. Question replies and other runtime outcomes
+    /// do not consume submission slots.
     pub max_pending_inputs: usize,
     /// Maximum UTF-8 bytes in one input.
     pub max_input_bytes: usize,
@@ -303,6 +433,10 @@ pub struct RuntimeLimits {
     pub max_read_file_bytes: usize,
     /// Maximum bytes in a search page or first retained-output preview.
     pub max_preview_bytes: usize,
+    /// Shared UTF-8 text budget for new tool, Job and delegation results at first admission.
+    /// Required receipts and references may exceed this target. Request limits still apply.
+    #[serde(default = "default_batch_evidence_bytes")]
+    pub max_batch_evidence_bytes: usize,
     /// Maximum transient observations retained for slow subscribers.
     pub observation_capacity: usize,
 }
@@ -339,6 +473,11 @@ impl RuntimeLimits {
         if !(1024..=65_536).contains(&self.max_read_file_bytes) {
             return Err(Error::InvalidArgument(
                 "direct file read byte limit must be 1024..=65536".into(),
+            ));
+        }
+        if !(1024..=16 * 1024 * 1024).contains(&self.max_batch_evidence_bytes) {
+            return Err(Error::InvalidArgument(
+                "batch evidence byte limit must be 1024..=16777216".into(),
             ));
         }
         if self.max_agents == 0
@@ -397,6 +536,7 @@ impl Default for RuntimeLimits {
             max_named_values: default_named_values(),
             max_read_file_bytes: default_read_file_bytes(),
             max_preview_bytes: 8 * 1024,
+            max_batch_evidence_bytes: default_batch_evidence_bytes(),
             observation_capacity: 128,
         }
     }
@@ -404,6 +544,10 @@ impl Default for RuntimeLimits {
 
 fn default_read_file_bytes() -> usize {
     32 * 1024
+}
+
+fn default_batch_evidence_bytes() -> usize {
+    64 * 1024
 }
 
 fn default_provider_retry() -> bool {
@@ -455,7 +599,8 @@ pub struct AgentConfig {
     pub max_output_tokens: Option<u32>,
     /// Behavior instructions for this agent only.
     pub instructions: Option<String>,
-    /// Optional working directory overriding the session default.
+    /// Optional working directory overriding the session default. The Session
+    /// stores its canonical absolute path when accepting the configuration.
     pub workspace: Option<PathBuf>,
     /// Disable native skill discovery and loading for this agent.
     pub no_skills: bool,
@@ -498,6 +643,17 @@ impl std::fmt::Display for DelegationStatus {
 pub enum InputSource {
     /// A person using an interactive client.
     User,
+    /// A user's answer to a specific question, possibly from an earlier Turn.
+    QuestionReply {
+        /// Whether the original task required this answer before delivery.
+        required: bool,
+        /// Stable identity of the question.
+        request: String,
+        /// Turn that asked the question.
+        turn: u64,
+        /// Original wording, retained across context compaction.
+        question: String,
+    },
     /// Input submitted by the embedding host.
     Host(String),
     /// Input submitted by a host's external event adapter.
@@ -525,7 +681,7 @@ pub enum InputSource {
 }
 
 impl InputSource {
-    /// Whether the origin is a person.
+    /// Whether this is a standalone user message.
     pub fn is_user(&self) -> bool {
         matches!(self, Self::User)
     }
@@ -536,7 +692,10 @@ impl InputSource {
     }
 
     pub(super) fn is_outcome(&self) -> bool {
-        matches!(self, Self::Job(_) | Self::Result { .. })
+        matches!(
+            self,
+            Self::QuestionReply { .. } | Self::Job(_) | Self::Result { .. }
+        )
     }
 
     /// Address of the agent that sent the message or produced the result.
@@ -545,7 +704,11 @@ impl InputSource {
             Self::Agent(agent) | Self::Delegation { agent, .. } | Self::Result { agent, .. } => {
                 Some(agent)
             }
-            Self::User | Self::Host(_) | Self::External(_) | Self::Job(_) => None,
+            Self::User
+            | Self::Host(_)
+            | Self::External(_)
+            | Self::Job(_)
+            | Self::QuestionReply { .. } => None,
         }
     }
 }
@@ -585,6 +748,14 @@ pub struct Input {
     pub command_id: String,
     /// Trusted origin supplied by the caller boundary.
     pub source: InputSource,
+    /// Client name for this user input or question reply. Never grants permissions.
+    /// Leave absent when unknown. See [`Self::validate_channel`] for accepted names.
+    #[serde(
+        default,
+        deserialize_with = "Input::deserialize_channel",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub channel: Option<String>,
     /// Flat, stable agent address.
     pub target: String,
     /// Material selected for this recipient's independent context.
@@ -614,6 +785,7 @@ impl Input {
         Self {
             command_id: command_id.into(),
             source: InputSource::User,
+            channel: None,
             target: target.into(),
             text: text.into(),
             images: Vec::new(),
@@ -622,6 +794,33 @@ impl Input {
             timing: InputTiming::NextStep,
             bootstrap_skill: None,
         }
+    }
+
+    /// Check a client name before submitting it. Names have at most 64 UTF-8 bytes,
+    /// contain a letter or number and may include internal spaces and `.-_+`.
+    pub fn validate_channel(name: &str) -> Result<()> {
+        if name.len() > 64
+            || name.trim() != name
+            || !name.chars().any(char::is_alphanumeric)
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '+'))
+        {
+            return Err(Error::InvalidArgument(
+                "input channel must be a client name of up to 64 bytes using letters, numbers, internal spaces or .-_+".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deserialize_channel<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<String>, D::Error> {
+        let channel = Option::<String>::deserialize(deserializer)?;
+        if let Some(name) = &channel {
+            Self::validate_channel(name).map_err(serde::de::Error::custom)?;
+        }
+        Ok(channel)
     }
 }
 
@@ -655,6 +854,19 @@ pub struct PendingInput {
     pub receipt: Receipt,
     /// Original input and requested timing.
     pub input: Input,
+}
+
+/// Replacement content for an unaccepted message at its existing queue position.
+#[derive(Debug, Clone, Copy)]
+pub struct QueuedEdit<'a> {
+    /// Must match the trusted author of the original input.
+    pub source: &'a InputSource,
+    /// Client submitting this edit, if known. Independent of the original client.
+    pub channel: Option<&'a str>,
+    /// Replacement message body.
+    pub text: &'a str,
+    /// Original images to retain at the indicated positions in the replacement.
+    pub image_markers: &'a [crate::execution::ImageMarker],
 }
 
 /// The durable outcome of attempting to withdraw one delivered input.
@@ -718,12 +930,12 @@ pub struct UsageTotals {
     /// Total microseconds spent on the requests counted in measured output tokens.
     #[serde(default)]
     pub measured_elapsed_us: u64,
-    /// Provider-reported output tokens from completed requests with observed generation time.
+    /// Sum of observed waits for first output, in microseconds.
     #[serde(default)]
-    pub generation_output_tokens: u64,
-    /// Observed generation time in microseconds for those same requests.
+    pub ttft_total_us: u64,
+    /// Completed requests with a measured first output, even if token usage is unknown.
     #[serde(default)]
-    pub generation_elapsed_us: u64,
+    pub ttft_requests: u64,
     /// Provider measurement for the most recently prepared request, once available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_request: Option<ModelUsageSample>,
@@ -783,7 +995,10 @@ impl UsageTotals {
     pub fn cache_hit_percent(&self) -> Option<f64> {
         let input = self.cache_measured_input_tokens;
         let read = self.cache_measured_read_tokens;
-        (input > 0 && read <= input).then(|| read as f64 / input as f64 * 100.0)
+        if input == 0 || read > input {
+            return None;
+        }
+        Some(read as f64 / input as f64 * 100.0)
     }
 
     /// Return the latest provider output tokens per second from dispatch to stream completion.
@@ -792,14 +1007,18 @@ impl UsageTotals {
         output_rate(latest.output_tokens?, latest.elapsed_us?)
     }
 
-    /// Return total measured output tokens divided by total measured request duration.
+    /// Effective output speed, including the wait for first output. Divide the
+    /// total reported tokens by the total duration of those same requests.
     pub fn average_output_tokens_per_second(&self) -> Option<f64> {
         output_rate(self.measured_output_tokens, self.measured_elapsed_us)
     }
 
-    /// Return provider-reported output tokens per second of observed stream generation.
-    pub fn average_generation_tokens_per_second(&self) -> Option<f64> {
-        output_rate(self.generation_output_tokens, self.generation_elapsed_us)
+    /// Mean time from dispatch to the first observed output of a successful
+    /// model request. Requests without an observable first output are omitted.
+    pub fn average_ttft(&self) -> Option<std::time::Duration> {
+        self.ttft_total_us
+            .checked_div(self.ttft_requests)
+            .map(std::time::Duration::from_micros)
     }
 
     fn complete(&self, tokens: Option<u64>, reported: u64) -> bool {
@@ -810,7 +1029,10 @@ impl UsageTotals {
 }
 
 fn output_rate(output_tokens: u64, elapsed_us: u64) -> Option<f64> {
-    (elapsed_us > 0).then(|| output_tokens as f64 * 1_000_000.0 / elapsed_us as f64)
+    if elapsed_us == 0 {
+        return None;
+    }
+    Some(output_tokens as f64 * 1_000_000.0 / elapsed_us as f64)
 }
 
 /// Provider usage and timing bound to one prepared model request.
@@ -827,6 +1049,9 @@ pub struct ModelUsageSample {
     pub input_limit_tokens: Option<u32>,
     /// Microseconds from dispatch of the serving attempt to its terminal stream marker.
     pub elapsed_us: Option<u64>,
+    /// Microseconds to the first nonempty text, reasoning text or tool output fragment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_us: Option<u64>,
 }
 
 /// Statistics for one completed or interrupted Agent Turn.
@@ -889,11 +1114,14 @@ where
 impl ModelRequestRoute {
     /// Return the request route of an effective model selection when its endpoint is known.
     pub fn from_selection(selection: &crate::AgentSelection) -> Option<Self> {
-        Self::new(
+        if selection.request_url.is_empty() {
+            return None;
+        }
+        Self::from_endpoint_hash(
             &selection.connection,
             &selection.model,
             selection.protocol,
-            &selection.request_url,
+            crate::config::request_url_hash(&selection.request_url),
             Some(selection.settings.service_tier.as_deref()),
         )
     }
@@ -911,18 +1139,18 @@ impl ModelRequestRoute {
         self.service_tier.as_ref().map(|tier| tier.as_deref())
     }
 
-    pub(super) fn new(
+    pub(super) fn from_endpoint_hash(
         connection: &str,
         model: &str,
         protocol: ProviderFormat,
-        endpoint: &str,
+        endpoint_hash: String,
         service_tier: Option<Option<&str>>,
     ) -> Option<Self> {
-        (!connection.is_empty() && !model.is_empty() && !endpoint.is_empty()).then(|| Self {
+        (!connection.is_empty() && !model.is_empty() && !endpoint_hash.is_empty()).then(|| Self {
             connection: connection.into(),
             model: model.into(),
             protocol,
-            endpoint_hash: format!("{:x}", Sha256::digest(endpoint.as_bytes())),
+            endpoint_hash,
             service_tier: service_tier.map(|tier| tier.map(str::to_owned)),
         })
     }
@@ -942,6 +1170,9 @@ pub struct AgentAssignment {
 pub struct AgentSnapshot {
     /// Stable session-local address.
     pub address: String,
+    /// Optional conversation title, independent of the address and Agent configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// Durable journal event identity of the Agent's creation.
     pub creation_event_id: u64,
     /// The agent's current local configuration.
@@ -956,6 +1187,9 @@ pub struct AgentSnapshot {
     /// Incoming delegation being handled, including waits for a decision.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignment: Option<AgentAssignment>,
+    /// Bounded excerpt of the current assignment's original task, unchanged by steering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment_task: Option<String>,
     /// Outstanding request IDs and their recipients, until each result is admitted.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_delegations: std::collections::BTreeMap<String, String>,
@@ -997,8 +1231,12 @@ pub struct AgentSnapshot {
     pub job_cleanup_reviews: Vec<String>,
     /// Pending authorization requiring a matching reply.
     pub permission: Option<crate::query::PermissionRequest>,
-    /// Pending question requiring a matching host reply.
-    pub question: Option<QuestionRequest>,
+    /// Entries actually supplied and recent memory changes for this agent.
+    #[serde(default)]
+    pub memory: std::sync::Arc<crate::memory::MemorySnapshot>,
+    /// Unresolved questions in creation order, including optional questions from previous Turns.
+    #[serde(default)]
+    pub questions: Vec<QuestionRequest>,
     /// Cumulative reported usage.
     #[serde(default)]
     pub usage: UsageTotals,
@@ -1027,8 +1265,12 @@ pub struct AgentView {
     pub agents: Vec<AgentSnapshot>,
     /// Latest committed event covered by this view.
     pub cursor: u64,
-    /// Selected agent's retractable deliveries in receipt order.
+    /// Selected agent's queued deliveries in receipt order, including question replies.
     pub pending_inputs: Vec<PendingInput>,
+    /// Queued Agent messages, question replies, matching delegation results and Job completions.
+    /// Includes at most one receipt per Agent across this Session.
+    /// Offline views use the default input byte limit and have no external Harness bindings.
+    pub pending_wakes: Vec<Receipt>,
 }
 
 /// Monetary usage across all retained Agents at one Session snapshot cursor.
@@ -1059,7 +1301,7 @@ impl AgentView {
     }
 }
 
-/// Durable request for selected information at an agent's safe waiting boundary.
+/// A durable question addressed to the user, independent of the agent's current activity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionRequest {
     /// Exact identity required by a later reply.
@@ -1072,4 +1314,9 @@ pub struct QuestionRequest {
     pub tool_call_id: String,
     /// Question presented to the host.
     pub text: String,
+    /// One to four choices, recommended choice first. Free-form replies remain valid.
+    pub options: Vec<String>,
+    /// Whether delivery requires an answer. Independent work can continue while
+    /// waiting, and optional questions remain open after delivery.
+    pub required: bool,
 }

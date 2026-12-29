@@ -5,6 +5,7 @@ mod editor;
 mod models;
 mod probes;
 mod recovery;
+pub(crate) mod removal;
 mod repair;
 mod repair_backend;
 pub(crate) mod service_tier;
@@ -12,6 +13,7 @@ mod state;
 mod subscription;
 mod ui;
 
+use crate::i18n::ui;
 use std::io;
 
 use kuku::config::{ProviderFormat, ProviderProfile, SubscriptionChannel};
@@ -63,17 +65,17 @@ pub(crate) enum ProviderPreset {
 
 impl ProviderPreset {
     pub(crate) const ALL: [Self; 4] = [
-        Self::Anthropic,
-        Self::OpenAi,
         Self::DeepSeek,
         Self::OpenRouter,
+        Self::OpenAi,
+        Self::Anthropic,
     ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Anthropic => "Anthropic",
-            Self::OpenAi => "OpenAI",
-            Self::DeepSeek => "DeepSeek official",
+            Self::Anthropic => "Claude",
+            Self::OpenAi => ui().setup_openai(),
+            Self::DeepSeek => ui().setup_deepseek(),
             Self::OpenRouter => "OpenRouter",
         }
     }

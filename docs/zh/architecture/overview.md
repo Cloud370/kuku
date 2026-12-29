@@ -24,7 +24,6 @@ crates/kuku/src/
 |- event/
 |- prompt/
 |- skill/
-|- plugin/
 |- config/
 |- conversation/
 |- agent/

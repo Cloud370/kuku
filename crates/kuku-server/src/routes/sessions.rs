@@ -5,16 +5,18 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use kuku::ModelPhase;
 use kuku::adapter::inspect_model;
 use kuku::event::{EventPayload, EventStore};
-use kuku::query::ModelPhase;
-use kuku::session::{AgentSnapshot, AgentStatus, ReplyPreviews, Session};
-use serde::Deserialize;
+use kuku::memory::{MemoryDocument, MemoryMode};
+use kuku::session::{AgentSnapshot, AgentStatus, AgentView, ReplyPreviews, Session};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::Params;
 use super::workspaces::resolve_workspace;
-use super::{SessionTarget, WorkspaceQuery, canonical_home, journal_task, manager};
+use super::{
+    AgentTarget, Params, SessionTarget, WorkspaceQuery, canonical_home, journal_task, manager,
+};
 use crate::AppState;
 use crate::error_mapping::{ApiError, Result};
 use crate::run_manager::RunManager;
@@ -37,6 +39,11 @@ pub(super) struct SnapshotQuery {
     progress: bool,
 }
 
+enum SnapshotSource {
+    Open(Session),
+    Closed(Box<AgentView>),
+}
+
 pub(super) async fn list(
     State(state): State<Arc<AppState>>,
     Params(query): Params<ListQuery>,
@@ -57,7 +64,7 @@ fn list_sessions(home: &FsPath, manager: &RunManager, query: ListQuery) -> Resul
         .map(resolve_workspace)
         .transpose()?;
     let home = canonical_home(home)?;
-    let search = query.search.unwrap_or_default().to_lowercase();
+    let search = kuku::util::search::Query::new(query.search.as_deref().unwrap_or_default());
     let mut sessions = Vec::new();
     for file in kuku::session::session_files(&home, workspace.as_deref())? {
         let open = manager.open_session(file.events_path());
@@ -70,24 +77,36 @@ fn list_sessions(home: &FsPath, manager: &RunManager, query: ListQuery) -> Resul
         };
         let summary = listing.summary;
         let title = summary.title.chars().take(TITLE_CHARS).collect::<String>();
-        if !search.is_empty()
-            && !title.to_lowercase().contains(&search)
-            && !summary.session_id.to_lowercase().contains(&search)
-        {
+        let Some(rank) = search
+            .rank(&title)
+            .into_iter()
+            .chain(search.rank(&summary.session_id))
+            .min()
+        else {
             continue;
-        }
-        sessions.push(json!({
-            "session_id":summary.session_id,
-            "workspace":summary.workspace,
-            "title":title,
-            "created_at":summary.created_at,
-            "turn_count":summary.turn_count,
-            "status":summary.status,
-            "mtime":summary.mtime,
-            "size":summary.size,
-            "waiting_agents":listing.waiting_agents,
-        }));
+        };
+        sessions.push((
+            rank,
+            json!({
+                "session_id":summary.session_id,
+                "workspace":summary.workspace,
+                "title":title,
+                "created_at":summary.created_at,
+                "turn_count":summary.turn_count,
+                "status":summary.status,
+                "mtime":summary.mtime,
+                "size":summary.size,
+                "waiting_agents":listing.waiting_agents,
+            }),
+        ));
     }
+    if !search.is_empty() {
+        sessions.sort_by_key(|(rank, _)| *rank);
+    }
+    let sessions = sessions
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect::<Vec<_>>();
     Ok(Json(json!({"ok":true,"sessions":sessions})))
 }
 
@@ -134,7 +153,65 @@ pub(super) async fn snapshot(
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
     let manager = manager(&state).await;
-    journal_task(move || session_snapshot(&state, &manager, &target, &id, query)).await
+    let source = if let Some(session) = manager.open_session(&target.path) {
+        SnapshotSource::Open(session)
+    } else {
+        let path = target.path.clone();
+        let agent = query.agent.clone();
+        let read = journal_task(move || {
+            Session::read_view(&path, agent.as_deref().unwrap_or("main"))
+                .map(Box::new)
+                .map_err(agent_error)
+        })
+        .await;
+        // A command may have opened the writer during the journal read.
+        if let Some(session) = manager.open_session(&target.path) {
+            SnapshotSource::Open(session)
+        } else {
+            let view = read?;
+            if !view.pending_wakes.is_empty() {
+                let options = super::session_options(&state, target.workspace.clone(), id.clone());
+                SnapshotSource::Open(manager.restore_session(&target.path, options).await?)
+            } else {
+                SnapshotSource::Closed(view)
+            }
+        }
+    };
+    journal_task(move || session_snapshot(&state, &target, &id, query, source)).await
+}
+
+#[derive(Serialize)]
+pub(super) struct MemoryDocuments {
+    ok: bool,
+    workspace: PathBuf,
+    documents: Vec<MemoryDocument>,
+}
+
+/// Read current editable documents only when requested. Never replace the
+/// version that the selected Agent actually received in its snapshot.
+pub(super) async fn memory_documents(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Params(query): Params<AgentTarget>,
+) -> Result<Json<MemoryDocuments>> {
+    let target = SessionTarget::new(&state, &query.workspace, &id)?;
+    target.require_exists()?;
+    let manager = manager(&state).await;
+    journal_task(move || {
+        let agent = match manager.open_session(&target.path) {
+            Some(session) => session.agent(&query.agent),
+            None => Session::read_view(&target.path, &query.agent).map(|view| view.snapshot),
+        }
+        .map_err(agent_error)?;
+        let documents =
+            Session::read_memory_documents(&state.kuku_home, &target.workspace, &agent)?;
+        Ok(Json(MemoryDocuments {
+            ok: true,
+            workspace: agent.config.workspace.unwrap_or(target.workspace),
+            documents,
+        }))
+    })
+    .await
 }
 
 pub(super) async fn permissions(
@@ -147,31 +224,20 @@ pub(super) async fn permissions(
     let manager = manager(&state).await;
     journal_task(move || {
         let session = manager.open_session(&target.path);
-        let requests = match &session {
-            Some(session) => session.pending_permissions(),
+        let approvals = match &session {
+            Some(session) => session.pending_approvals(),
+            // Script approvals need a live worker. Only top-level decisions can
+            // still be answered in a cold Session.
             None => Session::read_agents(&target.path)?
                 .into_iter()
                 .filter_map(|agent| agent.permission)
+                .map(|request| kuku::PendingApproval {
+                    request,
+                    job_id: None,
+                    blocks_turn: true,
+                })
                 .collect(),
         };
-        let mut approvals = Vec::with_capacity(requests.len());
-        for request in requests {
-            let address = request.conversation.as_str();
-            let job = if let Some(session) = session
-                .as_ref()
-                .filter(|_| request.id.starts_with("script:"))
-            {
-                session.jobs(address)?.into_iter().find(|job| {
-                    job.turn == request.turn && job.tool_call_id == request.tool_call_id
-                })
-            } else {
-                None
-            };
-            approvals.push(json!({
-                "request": request,
-                "job_id": job.map(|job| job.id),
-            }));
-        }
         Ok(Json(json!({"ok":true,"approvals":approvals})))
     })
     .await
@@ -179,32 +245,28 @@ pub(super) async fn permissions(
 
 fn session_snapshot(
     state: &AppState,
-    manager: &RunManager,
     target: &SessionTarget,
     id: &str,
     query: SnapshotQuery,
+    source: SnapshotSource,
 ) -> Result<Json<Value>> {
     let address = query.agent.as_deref().unwrap_or("main");
-    let mut open = manager.open_session(&target.path);
-    let read_open = |session: &Session| {
-        if query.progress {
-            session.agent_view_with_replies(address)
-        } else {
-            session
-                .agent_view(address)
-                .map(|view| (view, ReplyPreviews::default()))
+    let (open, view, mut replies) = match source {
+        SnapshotSource::Open(session) => {
+            let (view, replies) = if query.progress {
+                session
+                    .agent_view_with_replies(address)
+                    .map_err(agent_error)?
+            } else {
+                (
+                    session.agent_view(address).map_err(agent_error)?,
+                    ReplyPreviews::default(),
+                )
+            };
+            (Some(session), view, replies)
         }
+        SnapshotSource::Closed(view) => (None, *view, ReplyPreviews::default()),
     };
-    let (view, mut replies) = match &open {
-        Some(session) => read_open(session),
-        None => {
-            let read = Session::read_view(&target.path, address)
-                .map(|view| (view, ReplyPreviews::default()));
-            open = manager.open_session(&target.path);
-            open.as_ref().map_or(read, read_open)
-        }
-    }
-    .map_err(agent_error)?;
     let mut progress = if query.progress {
         execution_progress(&target.path, &view.agents, view.cursor)?
     } else {
@@ -267,6 +329,19 @@ fn session_snapshot(
         "pending":view.pending_inputs,
         "selection":null,
     });
+    // Refresh cross-Session policy at rest. Streaming snapshots reuse the
+    // current execution's view instead of reading policy files on progress.
+    if open.is_none() || view.snapshot.status != AgentStatus::Running {
+        let workspace = view
+            .snapshot
+            .config
+            .workspace
+            .as_deref()
+            .unwrap_or(&target.workspace);
+        let mode =
+            MemoryMode::for_workspace(&state.kuku_home, workspace).unwrap_or(MemoryMode::Off);
+        value["agent"]["memory"]["mode"] = json!(mode);
+    }
     if let Some(progress) = selected_progress {
         value["progress"] = progress;
     }
@@ -445,21 +520,13 @@ impl ProgressScan {
             }
             EventPayload::ModelError { .. } => self.complete = true,
             EventPayload::Unknown(record) if record["kind"] == "runtime.model_retry" => {
-                let retry = crate::wire::retry_metadata(payload);
+                let retry = crate::wire::retry_metadata(record);
                 if !self.terminal_error
                     || retry
                         .as_ref()
                         .is_some_and(|retry| retry["will_retry"] == false)
                 {
                     self.retry = retry;
-                }
-                self.running.clear();
-                self.prepared = false;
-                self.complete = true;
-            }
-            EventPayload::ModelRecovery { .. } => {
-                if !self.terminal_error {
-                    self.retry = crate::wire::retry_metadata(payload);
                 }
                 self.running.clear();
                 self.prepared = false;
@@ -548,7 +615,7 @@ mod retry_progress_tests {
             request_id: "request-3".into(),
             text: "done".into(),
             thinking: None,
-            stop_reason: None,
+            stop_reason: kuku::event::ModelStopReason::EndTurn,
             input_tokens_total: None,
             output_tokens_total: None,
         }
@@ -568,6 +635,7 @@ mod retry_progress_tests {
     fn interrupted_agent() -> AgentSnapshot {
         AgentSnapshot {
             address: "main".into(),
+            title: None,
             creation_event_id: 1,
             config: AgentConfig::default(),
             active_config: None,
@@ -575,6 +643,7 @@ mod retry_progress_tests {
             pending_inputs: 0,
             running_jobs: 0,
             assignment: None,
+            assignment_task: None,
             pending_delegations: Default::default(),
             admitted_task: None,
             queued_task: None,
@@ -588,16 +657,42 @@ mod retry_progress_tests {
             last_error: Some("connection failed".into()),
             resume_blocked: false,
             job_cleanup_reviews: Vec::new(),
+            memory: Default::default(),
             permission: None,
-            question: None,
+            questions: Vec::new(),
             usage: UsageTotals::default(),
         }
+    }
+
+    #[test]
+    fn agent_summary_uses_the_bound_model_until_configuration_takes_effect() {
+        let mut agent = interrupted_agent();
+        agent.admitted_task = Some("Latest user input".into());
+        agent.queued_task = Some("Next turn".into());
+        let summary = crate::wire::agent_summary(&agent);
+        for field in ["model", "title", "assignment_task"] {
+            assert_eq!(Some(&Value::Null), summary.get(field));
+        }
+
+        agent.config.model = Some("next".into());
+        agent.active_config = Some(AgentConfig {
+            model: Some("current".into()),
+            ..Default::default()
+        });
+        assert_eq!("current", crate::wire::agent_summary(&agent)["model"]);
+        agent.active_config = Some(AgentConfig::default());
+        assert!(crate::wire::agent_summary(&agent)["model"].is_null());
+        agent.active_config = None;
+        assert_eq!("next", crate::wire::agent_summary(&agent)["model"]);
     }
 
     #[test]
     fn agent_summaries_keep_distinct_requests_to_the_same_recipient() {
         let mut agent = interrupted_agent();
         agent.status = AgentStatus::Running;
+        agent.title = Some("Release review".into());
+        agent.assignment_task = Some("Review the plan".into());
+        agent.admitted_task = Some("Include tests".into());
         agent.assignment = Some(kuku::AgentAssignment {
             sender: "main".into(),
             request: "plan".into(),
@@ -610,7 +705,10 @@ mod retry_progress_tests {
             .insert("review-2".into(), "reviewer".into());
         let summary: kuku_client::AgentSummary =
             serde_json::from_value(crate::wire::agent_summary(&agent)).unwrap();
+        assert_eq!(summary.title, agent.title);
         assert_eq!(summary.assignment, agent.assignment);
+        assert_eq!(summary.assignment_task, agent.assignment_task);
+        assert_eq!(summary.admitted_task, agent.admitted_task);
         assert_eq!(summary.pending_delegations, agent.pending_delegations);
     }
 
@@ -626,7 +724,7 @@ mod retry_progress_tests {
             store
                 .append(EventPayload::Unknown(json!({
                     "kind":"runtime.operation","record":{
-                        "operation":"agent_stopped","address":"main",
+                        "operation":"agent_stopped","address":"main","stop_source":"user",
                         "interruption":{"turn":3}
                     }
                 })))
@@ -711,11 +809,7 @@ mod retry_progress_tests {
             model_content: String::new(),
             truncated: false,
             ts: "2025-01-01T00:00:00Z".into(),
-            conversation: Some("main".into()),
-            files_read: Vec::new(),
-            files_changed: Vec::new(),
-            commands_run: Vec::new(),
-            memory_changed: None,
+            conversation: "main".into(),
             structured: Some(
                 json!({"kind":"job","job_id":"job-139","blocks_next_step":blocks_next_step}),
             ),
@@ -816,18 +910,38 @@ mod retry_progress_tests {
     fn snapshot_route_does_not_restore_old_tool_progress_for_interrupted_agent() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("events.jsonl");
-        let cursor = EventStore::open(&path)
-            .unwrap()
+        let mut events = EventStore::open(&path).unwrap();
+        let ts = "2025-01-01T00:00:00Z";
+        events
+            .append(EventPayload::ToolCall {
+                ts: ts.into(),
+                conversation: "main".into(),
+                turn: 1,
+                tool_call_id: "old-tool".into(),
+                request_id: "request".into(),
+                index: 0,
+                tool: "read_file".into(),
+                args: json!({"path":"file.txt"}),
+            })
+            .unwrap();
+        let cursor = events
             .append(EventPayload::Unknown(json!({
-                "kind":"runtime.tool_dispatched","agent":"main","tool_call_id":"old-tool"
+                "kind":"runtime.tool_dispatched", "ts":ts, "agent":"main", "turn":1,
+                "tool_call_id":"old-tool", "tool":"read_file"
             })))
             .unwrap()
             .id;
-        let agents = [interrupted_agent()];
-
+        let mut agents = [interrupted_agent()];
+        agents[0].turn = Some(1);
+        assert!(
+            !execution_progress(&path, &agents, cursor)
+                .unwrap()
+                .contains_key("main")
+        );
+        agents[0].status = AgentStatus::Running;
+        agents[0].execution_id = Some(1);
         let progress = execution_progress(&path, &agents, cursor).unwrap();
-
-        assert!(!progress.contains_key("main"));
+        assert_eq!(progress["main"]["tool_call_ids"], json!(["old-tool"]));
     }
 
     #[test]

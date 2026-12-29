@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::OutputChunk;
 
 use crate::output::OutputViewer;
@@ -17,8 +18,8 @@ pub(in crate::transcript) enum OutputTarget {
 impl OutputTarget {
     pub(in crate::transcript) fn label(self) -> &'static str {
         match self {
-            Self::Script => "View script outputs",
-            Self::Tool | Self::ScriptAction(_) => "View output",
+            Self::Script => ui().details_script(),
+            Self::Tool | Self::ScriptAction(_) => ui().details_view(),
         }
     }
 }
@@ -77,12 +78,12 @@ pub(in crate::transcript) enum InlineOutputAction {
 impl InlineOutputAction {
     pub(in crate::transcript) fn label(self) -> &'static str {
         match self {
-            Self::Open => "View output",
-            Self::Close => "Hide output",
-            Self::Previous => "Previous output page",
-            Self::Next => "Next output page",
-            Self::Refresh => "Refresh output",
-            Self::Name => "Name output",
+            Self::Open => ui().details_view(),
+            Self::Close => ui().details_hide(),
+            Self::Previous => ui().details_prev(),
+            Self::Next => ui().details_next(),
+            Self::Refresh => ui().details_refresh(),
+            Self::Name => ui().details_name(),
         }
     }
 
@@ -139,7 +140,7 @@ impl InlineOutput {
                 .map(Row::plain),
         );
         if self.viewer.loading {
-            rows.push(Row::caption("Reading saved output…", "", MUTED, width));
+            rows.push(Row::caption(ui().service_read_output(), "", MUTED, width));
             return rows;
         }
         if let Some(problem) = &self.viewer.problem {

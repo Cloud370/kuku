@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
 
 use crate::adapter::{AgentSelection, RegisteredTool};
 use crate::provider::config::{ResolveConfigInput, resolve_config};
@@ -6,34 +8,37 @@ use crate::provider::types::ResolvedProvider;
 use crate::tool::ToolDefinition;
 use crate::{Error, PromptCatalog, Result};
 
-use super::{AgentConfig, Session, SessionOptions};
+use super::{AgentConfig, Record, Session, SessionOptions};
+
+fn selected(config: &AgentConfig, tool: &RegisteredTool) -> bool {
+    config
+        .tools
+        .as_ref()
+        .is_none_or(|names| names.contains(&tool.spec.name))
+}
+
+fn session_tools(skills_enabled: bool) -> impl Iterator<Item = ToolDefinition> {
+    crate::tool::registry::session_registry(skills_enabled)
+        .into_iter()
+        .chain(crate::query::runtime_tool_definitions())
+}
 
 pub(super) fn register_tools(options: &SessionOptions) -> Result<BTreeMap<String, RegisteredTool>> {
+    if options.tools.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     if options.tools.len() > 128 {
         return Err(Error::InvalidArgument(
             "at most 128 host tools are supported".into(),
         ));
     }
-    let reserved = crate::tool::builtin_registry(true)
-        .into_iter()
-        .chain(crate::query::runtime_tool_definitions())
+    let reserved = session_tools(true)
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
     let mut tools = BTreeMap::new();
     for adapter in &options.tools {
         let spec = adapter.definition();
-        if spec.name.is_empty()
-            || spec.name.len() > 128
-            || !spec
-                .name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-            || spec.description.len() > 16_384
-            || !spec.input_schema.is_object()
-            || crate::util::json::write_bounded_json(&spec.input_schema, 65_536, std::io::sink())
-                .is_err()
-            || !(1024..=65_536).contains(&spec.max_result_bytes)
-        {
+        if !spec.valid() {
             return Err(Error::InvalidArgument(format!(
                 "invalid host tool definition '{}'",
                 spec.name
@@ -48,8 +53,10 @@ pub(super) fn register_tools(options: &SessionOptions) -> Result<BTreeMap<String
         tools.insert(
             spec.name.clone(),
             RegisteredTool {
-                spec,
+                fingerprint: crate::util::json::fingerprint(&spec)?,
+                spec: Arc::new(spec),
                 adapter: adapter.clone(),
+                mcp: None,
             },
         );
     }
@@ -61,17 +68,18 @@ pub(crate) fn resolve_agent_model(
     config: &AgentConfig,
     max_output_tokens_per_request: Option<u32>,
 ) -> Result<ResolvedProvider> {
-    resolve_config(ResolveConfigInput {
-        connection: config.connection.clone(),
-        model: config.model.clone(),
-        reasoning_effort: config.reasoning_effort.clone(),
-        output: config.output,
-        service_tier: config.service_tier.clone(),
-        max_output_tokens: config.max_output_tokens,
-        max_output_tokens_per_request,
-        config: Some(host_config),
-        ..Default::default()
-    })
+    resolve_config(
+        host_config,
+        ResolveConfigInput {
+            connection: config.connection.clone(),
+            model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort.clone(),
+            output: config.output,
+            service_tier: config.service_tier.clone(),
+            max_output_tokens: config.max_output_tokens,
+            max_output_tokens_per_request,
+        },
+    )
 }
 
 pub(super) fn validate_initial_model(
@@ -91,7 +99,91 @@ pub(super) fn validate_initial_model(
     Ok(())
 }
 
+impl SessionOptions {
+    /// Bind the selected catalog before declaring or dispatching a command.
+    /// A running script Job can still own the same registry on later Steps.
+    pub(crate) fn bind_config_cli(
+        &self,
+        registry: &mut Arc<[ToolDefinition]>,
+        catalog: &PromptCatalog,
+    ) -> Result<()> {
+        use crate::tool::registry::COMMAND_PROGRAM_DESCRIPTION;
+
+        let Some(index) = registry.iter().position(|tool| tool.name == "run_command") else {
+            return Ok(());
+        };
+        let program = &registry[index].input_schema["properties"]["program"];
+        if program["description"] != COMMAND_PROGRAM_DESCRIPTION {
+            return Ok(());
+        }
+        let invocation = self
+            .managed_cli
+            .as_deref()
+            .filter(|path| path.is_absolute() && self.data_dir.is_absolute())
+            .and_then(Path::to_str)
+            .zip(self.data_dir.to_str())
+            .map(|(program, data_dir)| {
+                serde_json::json!({
+                    "program": program,
+                    "args": ["--require-build", crate::BUILD_VERSION, "--data-dir", data_dir]
+                })
+                .to_string()
+            });
+        let guidance = catalog.render("tools/config-cli.md", minijinja::context! { invocation })?;
+        let tools = Arc::make_mut(registry);
+        tools[index].input_schema["properties"]["program"]["description"] =
+            format!("{COMMAND_PROGRAM_DESCRIPTION}\n{}", guidance.trim()).into();
+        crate::tool::run_js::describe_selected_tools(tools);
+        Ok(())
+    }
+}
+
 impl Session {
+    pub(super) fn with_current_tools(&self) -> Self {
+        let mut session = self.clone();
+        if let Some(catalog) = &self.inner.mcp_catalog {
+            session.tool_adapters = catalog.current();
+        }
+        session
+    }
+
+    pub(super) fn with_turn_tools(
+        &self,
+        address: &str,
+        execution: u64,
+        turn: u64,
+        config: &AgentConfig,
+    ) -> Result<Self> {
+        let mut session = self.clone();
+        if let Some(catalog) = &self.inner.mcp_catalog {
+            let mut state = self.inner.state.lock().unwrap();
+            let agent = self.executing_turn(&state, address, execution, turn)?;
+            if let Some(tools) = &agent.turn_tools {
+                session.tool_adapters = Arc::clone(tools);
+                return Ok(session);
+            }
+            let tools = catalog.current();
+            let definitions: BTreeMap<_, _> = tools
+                .values()
+                .filter(|tool| tool.spec.binding.is_some() && selected(config, tool))
+                .map(|tool| (tool.spec.name.clone(), tool.fingerprint.clone()))
+                .collect();
+            if !definitions.is_empty() {
+                self.commit(
+                    &mut state,
+                    Record::McpToolsSelected {
+                        address: address.into(),
+                        turn,
+                        definitions,
+                    },
+                )?;
+            }
+            state.agent_mut(address)?.turn_tools = Some(Arc::clone(&tools));
+            session.tool_adapters = tools;
+        }
+        Ok(session)
+    }
+
     /// Inspect context settings for the next request using the current host limits.
     pub fn context_status(&self, view: &super::AgentView) -> Result<crate::adapter::ContextStatus> {
         let resolved = self.resolve_model(&view.snapshot.config)?;
@@ -111,8 +203,7 @@ impl Session {
 
     /// Inspect model settings available locally and final tools without dispatching work.
     pub fn agent_selection(&self, address: &str) -> Result<AgentSelection> {
-        let agent = self.agent(address)?;
-        self.selection_for_config(address, agent.active_config.unwrap_or(agent.config))
+        self.inspect_selection(address, None)
     }
 
     /// Inspect model settings available locally from an Agent snapshot without dispatching work.
@@ -121,9 +212,46 @@ impl Session {
         address: &str,
         config: AgentConfig,
     ) -> Result<AgentSelection> {
+        self.inspect_selection(address, Some(config))
+    }
+
+    fn inspect_selection(
+        &self,
+        address: &str,
+        requested: Option<AgentConfig>,
+    ) -> Result<AgentSelection> {
+        // Snapshot readers can ask about both the active and pending config.
+        // Only the active one is bound to the current Turn's catalog.
+        let (config, tools, already_configured) = {
+            let state = self.inner.state.lock().unwrap();
+            let agent = state.agents.get(address);
+            let active = agent.and_then(|agent| agent.snapshot.active_config.as_ref());
+            let config = match requested {
+                Some(config) => config,
+                None => active
+                    .unwrap_or(&state.agent(address)?.snapshot.config)
+                    .clone(),
+            };
+            let current = active == Some(&config);
+            let tools = agent
+                .filter(|_| current)
+                .and_then(|agent| agent.turn_tools.clone());
+            let configured = current || agent.is_some_and(|agent| agent.snapshot.config == config);
+            (config, tools, configured)
+        };
+        let session = match tools {
+            Some(tool_adapters) => Self {
+                inner: Arc::clone(&self.inner),
+                tool_adapters,
+            },
+            None => self.with_current_tools(),
+        };
         let config = self.resolve_defaults(address, config)?;
         let resolved = self.resolve_model(&config)?;
-        let tools = crate::tool::to_tool_schemas(&self.selected_tools(&config, &resolved)?);
+        let tools = crate::query::discovery::selection(
+            &session,
+            &session.selected_tools(address, &config, &resolved, already_configured)?,
+        );
         Ok(AgentSelection {
             request_url: crate::provider::prepare::request_url(&resolved)
                 .map_err(|failure| Error::InvalidArgument(failure.message))?,
@@ -169,22 +297,22 @@ impl Session {
 
     pub(super) fn selected_tools(
         &self,
+        address: &str,
         config: &AgentConfig,
         resolved: &ResolvedProvider,
+        already_configured: bool,
     ) -> Result<Vec<ToolDefinition>> {
         let disabled_collaboration_tool = |name: &str| {
             config.no_agents && matches!(name, "delegate" | "send_message" | "list_agents")
         };
-        let available = crate::tool::registry::session_registry(!config.no_skills)
-            .into_iter()
-            .chain(crate::query::runtime_tool_definitions())
+        let available = session_tools(!config.no_skills)
             .chain(
-                self.inner
-                    .tool_adapters
+                self.tool_adapters
                     .values()
+                    // Skip unselected external schemas before cloning their JSON trees.
+                    .filter(|tool| selected(config, tool))
                     .map(|tool| tool.spec.definition()),
             )
-            .filter(|tool| tool.name != "fetch_web")
             .filter(|tool| !disabled_collaboration_tool(tool.name.as_str()))
             .filter(|tool| {
                 crate::query::runtime_tool_supported(
@@ -194,6 +322,7 @@ impl Session {
                 )
             })
             .collect::<Vec<_>>();
+        let mut discovery = config.tools.is_none();
         let mut selected_tools = if let Some(selected) = &config.tools {
             for name in selected {
                 if disabled_collaboration_tool(name) {
@@ -202,6 +331,19 @@ impl Session {
                     )));
                 }
                 if !available.iter().any(|tool| tool.name == *name) {
+                    // A validated allowlist can outlive the entire connection on
+                    // reopen. Keep discovery without granting a missing tool.
+                    if (already_configured && name.starts_with("mcp__"))
+                        || self
+                            .inner
+                            .options
+                            .mcp_servers
+                            .iter()
+                            .any(|server| server.owns(name))
+                    {
+                        discovery = true;
+                        continue;
+                    }
                     return Err(Error::InvalidArgument(format!(
                         "selected tool '{name}' is not available"
                     )));
@@ -214,11 +356,13 @@ impl Session {
         } else {
             available
         };
-        crate::tool::run_js::describe_selected_tools(
-            &mut selected_tools,
-            self.inner.options.managed_cli.as_deref(),
-            &self.inner.options.data_dir,
-        );
+        // Presets can be shared by multiple Agents and reopened with a different
+        // host policy. They cannot grant access to a Session capability.
+        if address != "main" || !self.inner.options.allow_memory_writes {
+            selected_tools.retain(|tool| tool.name != "update_memory");
+        }
+        crate::query::discovery::install(self, &mut selected_tools, discovery);
+        crate::tool::run_js::describe_selected_tools(&mut selected_tools);
         Ok(selected_tools)
     }
 
@@ -234,45 +378,40 @@ impl Session {
         )
     }
 
-    pub(super) fn validate_config(&self, config: &AgentConfig) -> Result<()> {
-        if config
-            .instructions
-            .as_ref()
-            .is_some_and(|value| value.len() > 65_536)
-            || [
-                &config.preset,
-                &config.connection,
-                &config.model,
-                &config.reasoning_effort,
-                &config.service_tier,
-                &config.bootstrap_skill,
-            ]
-            .iter()
-            .any(|value| value.as_ref().is_some_and(|value| value.len() > 512))
-        {
-            return Err(Error::InvalidArgument(
-                "agent instructions or model selection exceeds its byte limit".into(),
-            ));
-        }
-        if config.tools.as_ref().is_some_and(|tools| {
-            tools.len() > 128 || tools.iter().any(|name| name.is_empty() || name.len() > 128)
-        }) {
-            return Err(Error::InvalidArgument(
-                "tool selection exceeds its supported bounds".into(),
-            ));
-        }
+    pub(super) fn validate_config(
+        &self,
+        address: &str,
+        mut config: AgentConfig,
+    ) -> Result<AgentConfig> {
+        crate::agent::definition::validate_selection(
+            config.instructions.as_deref(),
+            &[
+                config.preset.as_deref(),
+                config.connection.as_deref(),
+                config.model.as_deref(),
+                config.reasoning_effort.as_deref(),
+                config.service_tier.as_deref(),
+                config.bootstrap_skill.as_deref(),
+            ],
+            config.tools.as_deref().unwrap_or_default(),
+        )
+        .map_err(|message| Error::InvalidArgument(message.into()))?;
         if config.max_output_tokens == Some(0) {
             return Err(Error::InvalidArgument(
                 "max_output_tokens must be positive".into(),
             ));
         }
-        if let Some(workspace) = &config.workspace {
-            std::fs::canonicalize(workspace)
+        if let Some(workspace) = &mut config.workspace {
+            // Bind the same absolute directory for authorization, observation
+            // and later publication, even if an input alias is retargeted.
+            *workspace = workspace
+                .canonicalize()
                 .map_err(|_| Error::InvalidWorkspacePath(workspace.display().to_string()))?;
         }
-        let resolved = self.resolve_model(config)?;
-        self.selected_tools(config, &resolved)?;
-        Ok(())
+        let resolved = self.resolve_model(&config)?;
+        self.with_current_tools()
+            .selected_tools(address, &config, &resolved, false)?;
+        Ok(config)
     }
 }
 
@@ -293,8 +432,9 @@ fn resolve_defaults(
         },
     };
     let registry = crate::agent::registry::AgentRegistry::builder()
-        .builtins(&catalog)
+        .builtins(&catalog)?
         .build_with_discovery(
+            &options.data_dir,
             config.workspace.as_ref().unwrap_or(&options.workspace),
             &options.config.discovery,
         )?
@@ -321,22 +461,7 @@ fn resolve_defaults(
         config.model.clone_from(&definition.model);
     }
     bind_session_model(&mut config, options.config.default_model());
-    config.tools.get_or_insert_with(|| {
-        definition
-            .tools
-            .clone()
-            .unwrap_or_else(|| {
-                definition
-                    .tool_profile
-                    .allowed_tools()
-                    .iter()
-                    .map(|tool| (*tool).into())
-                    .collect()
-            })
-            .into_iter()
-            .filter(|name| name != "fetch_web")
-            .collect()
-    });
+    config.tools.get_or_insert_with(|| definition.tools.clone());
     if config.instructions.is_none() {
         let instructions = if definition.source
             == crate::agent::definition::DefinitionSource::Builtin
@@ -350,7 +475,10 @@ fn resolve_defaults(
                 configured_tools => minijinja::value::Serde(config.tools.as_deref()),
                 workspace_root => config.workspace.as_ref().unwrap_or(&options.workspace).to_string_lossy().as_ref(),
             })?;
-            crate::agent::loader::split_frontmatter(&rendered).1
+            crate::util::yaml::split_yaml_frontmatter(&rendered)
+                .1
+                .trim()
+                .to_owned()
         } else {
             definition.instructions.clone()
         };
@@ -363,5 +491,43 @@ fn bind_session_model(config: &mut AgentConfig, default: &crate::config::ModelRe
     if config.connection.is_none() && config.model.is_none() {
         config.connection = Some(default.connection.clone());
         config.model = Some(default.model.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_selected_preset_supplies_a_default_tool_list() {
+        let mut options = SessionOptions::new(".", ".", crate::config::test_config());
+        options.config.discovery.auto_discover = false;
+        let resolve = |preset: Option<&str>, tools| {
+            let config = AgentConfig {
+                preset: preset.map(str::to_owned),
+                tools,
+                ..Default::default()
+            };
+            resolve_defaults(&options, config, || Ok(None))
+                .unwrap()
+                .tools
+        };
+        // With no preset, main keeps the Session's dynamic capabilities and host tools.
+        assert_eq!(resolve(None, None), None);
+        assert_eq!(
+            resolve(Some("review"), None).unwrap(),
+            [
+                "find_files",
+                "read_file",
+                "search_text",
+                "fetch_url",
+                "read_output"
+            ]
+        );
+        assert!(resolve(Some("review"), Some(vec![])).unwrap().is_empty());
+        assert_eq!(
+            resolve(Some("review"), Some(vec!["ask_user".into()])).unwrap(),
+            ["ask_user"]
+        );
     }
 }

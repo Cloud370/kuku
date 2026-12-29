@@ -1,4 +1,7 @@
 mod command_output;
+mod instruction_dirs;
+mod js_file_stream;
+mod js_readers;
 mod timers;
 
 use std::future::Future;
@@ -32,14 +35,13 @@ where
         self.operations
             .iter()
             .map(|operation| ToolDefinition {
-                name: operation.name().into(),
+                name: operation.tool_name().into(),
                 description: "test operation".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {"limit": {"default": 65536}},
                 }),
                 read_only: true,
-                max_result_chars: 4096,
                 risk: "read".into(),
             })
             .collect()
@@ -49,34 +51,9 @@ where
         &self,
         call: ScriptCall,
         execution: Arc<ScriptExecution>,
-        permit: tokio::sync::OwnedSemaphorePermit,
     ) -> ScriptFuture<'_, ToolResultEnvelope> {
-        Box::pin(async move {
-            let _permit = permit;
-            (self.callback)(call, execution).await
-        })
+        Box::pin((self.callback)(call, execution))
     }
-}
-
-#[tokio::test]
-async fn script_reads_retained_output_while_command_capacity_is_occupied() {
-    let capacity = WorkspaceExecutionHost::new(1, 1).unwrap();
-    let _command = capacity.operations().acquire_owned().await.unwrap();
-    let script = execute(
-        r#"return (await tools.read_output({id:"capture"})).result;"#.to_owned(),
-        Arc::new(TestHost {
-            operations: vec![ScriptOperation::ReadOutput],
-            callback: |_, _| async { ToolResultEnvelope::ok("read", "", json!({"found":true})) },
-        }),
-        WorkspaceScriptLimits::default(),
-        capacity,
-        Arc::new(Notify::new()),
-    );
-    let output = tokio::time::timeout(Duration::from_secs(5), script)
-        .await
-        .expect("retained output has independent capacity");
-    assert_eq!("ok", output.status, "{}", output.model_content);
-    assert_eq!(1, facts(&output).actions.len());
 }
 
 #[tokio::test]
@@ -180,18 +157,23 @@ async fn script_runtime_errors_locate_submitted_code_and_preserve_awaited_action
             None,
         ),
         (
-            "const selector = {id:'capture',stream:'other'};\nreturn await tools.output_text(selector);",
-            "output_text requires id or name and an optional stdout or stderr stream",
+            "const out = await tools.read_output({id:'capture'});\nreturn await out.text('other');",
+            "expected stdout or stderr",
             "script line 2, column ",
-            0,
+            1,
             None,
         ),
     ] {
         let host = TestHost {
             operations: vec![ScriptOperation::ReadFile, ScriptOperation::ReadOutput],
             callback: |call: ScriptCall, _| async move {
-                assert_eq!(ScriptOperation::ReadFile, call.op);
-                ToolResultEnvelope::ok("read", "read", json!({"raw_text":"hello"}))
+                match call.op {
+                    ScriptOperation::ReadFile => {
+                        ToolResultEnvelope::ok("read", "read", json!({"raw_text":"hello"}))
+                    }
+                    ScriptOperation::ReadOutput => command_output::output_page(0, 0, &[]),
+                    _ => panic!("unexpected host call"),
+                }
             },
         };
         let output = run(code, host, WorkspaceScriptLimits::default()).await;
@@ -285,11 +267,11 @@ async fn script_exposes_only_the_named_methods_and_supports_standard_async_javas
         const read = await tools.read_file(args);
         return {
             names: tools.methods.map(({name}) => name),
-            text: read.result.raw_text,
+            text: read.raw_text,
             optional: tools.fetch_url?.() ?? null,
             available: [typeof tools.call, typeof tools.run_command, typeof require,
-                typeof process, typeof fetch, typeof tools.output_lines, typeof workspace],
-            reply_keys: Object.keys(read).sort(),
+                typeof process, typeof fetch, typeof workspace],
+            wrapped: "status" in read || "result" in read,
         };
         "#,
         host,
@@ -303,8 +285,8 @@ async fn script_exposes_only_the_named_methods_and_supports_standard_async_javas
             "names": ["read_file"],
             "text": "中文 🦉",
             "optional": null,
-            "available": ["undefined", "undefined", "undefined", "undefined", "undefined", "undefined", "undefined"],
-            "reply_keys": ["result", "status", "truncated"],
+            "available": ["undefined", "undefined", "undefined", "undefined", "undefined", "undefined"],
+            "wrapped": false,
         }),
         facts.value
     );
@@ -326,18 +308,16 @@ async fn named_value_methods_forward_direct_tool_arguments() {
         const defaultPage = await tools.list_values();
         return {
             methods: tools.methods.map(({name}) => name),
-            literal: literal.result,
-            output: output.result,
-            page: page.result,
-            defaultPage: defaultPage.result,
+            literal, output, page, defaultPage,
             sendMessage: typeof tools.send_message,
             askUser: typeof tools.ask_user,
+            updateMemory: typeof tools.update_memory,
         };
         "#,
         TestHost {
             operations: vec![ScriptOperation::SaveValue, ScriptOperation::ListValues],
             callback: |call: ScriptCall, _| async move {
-                ToolResultEnvelope::ok(call.op.name(), "", call.args)
+                ToolResultEnvelope::ok(call.op.tool_name(), "", call.args)
             },
         },
         WorkspaceScriptLimits::default(),
@@ -354,6 +334,7 @@ async fn named_value_methods_forward_direct_tool_arguments() {
             "defaultPage": {},
             "sendMessage": "undefined",
             "askUser": "undefined",
+            "updateMemory": "undefined",
         }),
         facts.value
     );
@@ -367,10 +348,127 @@ async fn named_value_methods_forward_direct_tool_arguments() {
         facts
             .actions
             .iter()
-            .map(|action| action.tool)
+            .map(|action| action.tool.clone())
             .collect::<Vec<_>>()
             .as_slice()
     );
+}
+
+#[tokio::test]
+async fn mutations_reject_versions_lost_in_serialization_but_allow_deliberate_omission() {
+    let result = run(
+        r#"
+        const file = await tools.read_file({path:"file"});
+        const changes = [
+            [tools.edit_file, {path:"file",old_text:"x",new_text:"y"}],
+            [tools.write_file, {path:"file",content:"y"}],
+            [tools.remove_file, {path:"file"}],
+        ];
+        const [edit,args] = changes[0];
+        let version = file.content_hash;
+        const rejected = await Promise.allSettled([
+            ...changes.map(([change,args]) => change({...args,expected_version:file.missing_hash})),
+            edit(Object.defineProperty({...args},"expected_version",{value:file.content_hash})),
+            edit({...args,expected_version:file.content_hash,toJSON:() => args}),
+            edit({...args,get expected_version() { const v = version; version = "changed"; return v; }}),
+        ]);
+        const edited = await edit({...args,expected_version:file.content_hash});
+        for (const [change,args] of changes) await change(args);
+        return [rejected.map(({reason}) =>
+            reason instanceof Error && reason.message.includes("expected_version")), edited.replacement_count];
+        "#,
+        TestHost {
+            operations: vec![
+                ScriptOperation::ReadFile,
+                ScriptOperation::EditFile,
+                ScriptOperation::WriteFile,
+                ScriptOperation::RemoveFile,
+            ],
+            callback: |call: ScriptCall, _| async move {
+                if call.op == ScriptOperation::ReadFile {
+                    return ToolResultEnvelope::ok("read", "", json!({"content_hash":"v1"}));
+                }
+                if let Some(version) = call.args.get("expected_version") {
+                    assert_eq!(Some("v1"), version.as_str());
+                    return ToolResultEnvelope::ok("edited", "", json!({"replacement_count":1}));
+                }
+                ToolResultEnvelope::ok("changed", "", json!({}))
+            },
+        },
+        WorkspaceScriptLimits::default(),
+    )
+    .await;
+    assert_eq!("ok", result.status, "{}", result.model_content);
+    let recorded = facts(&result);
+    assert_eq!(
+        json!([[true, true, true, true, true, true], 1]),
+        recorded.value
+    );
+    assert_eq!(5, recorded.actions.len());
+}
+
+#[tokio::test]
+async fn settled_tool_errors_serialize_the_message_and_confirmed_effects() {
+    let result = run(
+        r#"
+        const settled = await Promise.allSettled([
+            tools.stat_file({path:"missing"}),
+            tools.write_file({path:"data",content:"x"}),
+            tools.run_command({program:"missing"}),
+        ]);
+        return {settled, errors:settled.slice(1).every(({reason}) => reason instanceof Error)};
+        "#,
+        TestHost {
+            operations: vec![
+                ScriptOperation::StatFile,
+                ScriptOperation::WriteFile,
+                ScriptOperation::RunCommand,
+            ],
+            callback: |call: ScriptCall, _| async move {
+                let mut failure = ToolResultEnvelope::error("failed", "could not confirm");
+                failure.structured = Some(match call.op {
+                    ScriptOperation::StatFile => {
+                        return ToolResultEnvelope::ok("absent", "", json!({"exists":false}));
+                    }
+                    ScriptOperation::WriteFile => json!({"commit_state":"published_unconfirmed"}),
+                    ScriptOperation::RunCommand => json!({
+                        "termination":"program_missing","output_ref":{"id":"capture","offset":0,"bytes":0}
+                    }),
+                    _ => panic!("unexpected host call"),
+                });
+                failure
+            },
+        },
+        WorkspaceScriptLimits::default(),
+    )
+    .await;
+    assert_eq!("ok", result.status, "{}", result.model_content);
+    let recorded = facts(&result);
+    let settled = &recorded.value["settled"];
+    assert_eq!(true, recorded.value["errors"]);
+    assert_eq!("fulfilled", settled[0]["status"]);
+    assert_eq!(false, settled[0]["value"]["exists"]);
+    for (index, tool) in [(1, "write_file"), (2, "run_command")] {
+        assert_eq!("rejected", settled[index]["status"]);
+        let error = &settled[index]["reason"];
+        assert_eq!(tool, error["tool"]);
+        assert_eq!("error", error["status"]);
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not confirm")
+        );
+        assert_eq!(
+            WorkspaceScriptActionStatus::Error,
+            recorded.actions[index].status
+        );
+    }
+    assert_eq!(
+        "published_unconfirmed",
+        settled[1]["reason"]["commit_state"]
+    );
+    assert_eq!("capture", settled[2]["reason"]["output_ref"]["id"]);
 }
 
 #[tokio::test]
@@ -393,7 +491,7 @@ async fn independent_host_promises_run_concurrently_and_keep_request_order() {
             tools.read_file({path: "first"}),
             tools.read_file({path: "second"}),
         ]);
-        return results.map(({result}) => result.path);
+        return results.map(({path}) => path);
         "#,
         host,
         WorkspaceScriptLimits::default(),
@@ -415,7 +513,7 @@ async fn slow_host_replies_do_not_consume_the_javascript_budget() {
         r#"
         const slow = await tools.read_file({path: "slow"});
         const followUp = await tools.read_file({path: "follow-up"});
-        return [slow.result.path, followUp.result.path];
+        return [slow.path, followUp.path];
         "#,
         TestHost {
             operations: vec![ScriptOperation::ReadFile],
@@ -448,7 +546,7 @@ async fn ready_host_replies_progress_while_microtasks_are_queued() {
         Promise.resolve().then(again);
         const read = await tools.read_file({path: "loop"});
         finished = true;
-        return read.result.path;
+        return read.path;
         "#,
         TestHost {
             operations: vec![ScriptOperation::ReadFile],
@@ -503,7 +601,7 @@ async fn read_evidence_becomes_available_only_after_the_reply_reaches_javascript
         for (const size of [2048, 5]) {
             const [read] = await Promise.allSettled([tools.read_file({size})]);
             const write = await tools.write_file({path: "file.txt", content: "updated"});
-            reads.push([read.status, write.result.observed_reads]);
+            reads.push([read.status, write.observed_reads]);
         }
         return reads;
         "#,
@@ -572,7 +670,7 @@ async fn cancellation_waits_for_host_cleanup_and_keeps_the_observed_result() {
         let worker = tokio::spawn(execute(
             code.into(),
             Arc::new(host),
-            WorkspaceScriptLimits::default(),
+            Arc::new(ScriptExecution::new(WorkspaceScriptLimits::default())),
             capacity.clone(),
             cancel.clone(),
         ));
@@ -679,7 +777,7 @@ async fn waiting_for_worker_capacity_does_not_consume_the_javascript_budget() {
     let waiting = execute(
         "return 1;".into(),
         empty_host(),
-        limits,
+        Arc::new(ScriptExecution::new(limits)),
         capacity.clone(),
         Arc::new(Notify::new()),
     );
@@ -711,7 +809,7 @@ async fn the_javascript_budget_interrupts_busy_loops_and_unending_microtasks() {
             execute(
                 code.into(),
                 empty_host(),
-                limits.clone(),
+                Arc::new(ScriptExecution::new(limits.clone())),
                 capacity.clone(),
                 Arc::new(Notify::new()),
             ),
@@ -820,7 +918,7 @@ async fn bounds_heap_stack_results_and_exception_messages() {
         let output = execute(
             script.into(),
             empty_host(),
-            limits.clone(),
+            Arc::new(ScriptExecution::new(limits.clone())),
             capacity.clone(),
             Arc::new(Notify::new()),
         )
@@ -836,66 +934,6 @@ async fn bounds_heap_stack_results_and_exception_messages() {
     }
 }
 
-#[tokio::test]
-async fn output_lines_join_interleaved_utf8_and_pin_the_first_resolved_output() {
-    let result = run(
-        r#"
-        const lines = [];
-        for await (const item of tools.output_lines({name: "sample", limit: 6})) {
-            const {text, stream, offset, next_offset, bytes, lossy_utf8} = item;
-            lines.push({text, stream, offset, next_offset, bytes, lossy_utf8});
-        }
-        return lines;
-        "#,
-        TestHost {
-            operations: vec![ScriptOperation::ReadOutput],
-            callback: |call: ScriptCall, _| async move {
-                let offset = call.args["offset"].as_u64().unwrap();
-                let (next_offset, segments) = if offset == 0 {
-                    assert_eq!("sample", call.args["name"]);
-                    (
-                        6,
-                        json!([
-                            {"stream":"stdout","offset":0,"raw_bytes":[120,228]},
-                            {"stream":"stderr","offset":2,"text":"err\n"},
-                        ]),
-                    )
-                } else {
-                    assert_eq!("retained", call.args["id"]);
-                    (
-                        10,
-                        json!([{"stream":"stdout","offset":6,"raw_bytes":[184,173,13,10]}]),
-                    )
-                };
-                ToolResultEnvelope::ok(
-                    "read retained bytes",
-                    "",
-                    json!({
-                        "offset":offset,"next_offset":next_offset,"output_id":"retained",
-                        "total_bytes":10,"segments":segments,"has_more":next_offset<10,
-                        "complete":true,"capture_truncated":false,
-                    }),
-                )
-            },
-        },
-        WorkspaceScriptLimits::default(),
-    )
-    .await;
-    assert_eq!("ok", result.status, "{}", result.model_content);
-    let facts = facts(&result);
-    assert_eq!(
-        json!([
-            {"text":"err","stream":"stderr","offset":2,"next_offset":6,"bytes":4,"lossy_utf8":false},
-            {"text":"x中","stream":"stdout","offset":0,"next_offset":10,"bytes":6,"lossy_utf8":false},
-        ]),
-        facts.value
-    );
-    assert_eq!(1, facts.actions.len());
-    assert_eq!(2, facts.actions[0].result["pages"]);
-    assert_eq!(10, facts.actions[0].result["next_offset"]);
-    assert_eq!(0, facts.not_dispatched);
-}
-
 fn facts(result: &ToolResultEnvelope) -> WorkspaceScriptFacts {
     WorkspaceScriptFacts::from_structured(result.structured.as_ref().unwrap()).unwrap()
 }
@@ -905,8 +943,11 @@ async fn console_log_returns_text_after_host_actions() {
     let result = run(
         r#"
         const read = await tools.read_file({path: "input"});
-        console.log("rows", {found: read.result.count});
-        console.log("中文 🦉");
+        console.log("rows", {found: read.count});
+        console.info("中文 🦉");
+        console.debug(3);
+        console.warn("partial");
+        console.error("retry", false);
         "#,
         TestHost {
             operations: vec![ScriptOperation::ReadFile],
@@ -917,7 +958,10 @@ async fn console_log_returns_text_after_host_actions() {
     .await;
     assert_eq!("ok", result.status, "{}", result.model_content);
     let recorded = facts(&result);
-    assert_eq!("rows {\"found\":3}\n中文 🦉", recorded.value);
+    assert_eq!(
+        "rows {\"found\":3}\n[info] 中文 🦉\n[debug] 3\n[warn] partial\n[error] retry false",
+        recorded.value
+    );
     assert_eq!(1, recorded.actions.len());
     assert_eq!(WorkspaceScriptActionStatus::Ok, recorded.actions[0].status);
 }
@@ -925,7 +969,7 @@ async fn console_log_returns_text_after_host_actions() {
 #[tokio::test]
 async fn console_log_respects_the_result_bound_and_explicit_returns() {
     for (source, expected) in [
-        (r#"console.log("\u0000".repeat(1024));"#, None),
+        (r#"console.warn("\u0000".repeat(1024));"#, None),
         (
             r#"console.log("large payload".repeat(1024)); return null;"#,
             Some(Value::Null),
@@ -950,7 +994,7 @@ async fn console_log_respects_the_result_bound_and_explicit_returns() {
             assert_eq!(expected, value);
         } else {
             let text = value.as_str().unwrap();
-            assert!(text.starts_with('\0'));
+            assert!(text.starts_with("[warn] \0"));
             assert!(text.ends_with("[console output truncated]"));
         }
     }
@@ -970,7 +1014,7 @@ where
         execute(
             code.into(),
             Arc::new(host),
-            limits,
+            Arc::new(ScriptExecution::new(limits)),
             WorkspaceExecutionHost::new(1, 2).unwrap(),
             Arc::new(Notify::new()),
         ),

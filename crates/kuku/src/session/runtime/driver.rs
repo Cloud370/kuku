@@ -2,59 +2,183 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
-use crate::event::{EventPayload, EventStore};
-use crate::query::{PermissionChoice, UiEvent};
+use crate::event::EventPayload;
+use crate::query::{DriveFailure, ResolvedRuntime, TurnSetup, UiEvent, WorkerExit};
 use crate::{Error, Result};
 
-use super::boundary::TurnWork;
-use super::record::{Record, State, timestamp};
+use super::record::{AgentState, Record, State, timestamp};
+use super::turns::TurnProgress;
 use super::usage::UnfinishedSummary;
-use super::{Activation, AgentStatus, InputSource, Session, Worker, ensure_open};
+use super::{
+    Activation, AgentStatus, Input, InputSource, InputStatus, Receipt, RuntimeLimits, Session,
+    Worker, ensure_open,
+};
 
-enum DriveFailure {
-    Execution(Error),
-    Cleanup(Error),
+pub(super) enum Trigger<'a> {
+    // A control operation released the worker or cleared a blocker.
+    Released,
+    Delivery(&'a Receipt),
+    Advance,
 }
 
 pub(super) enum Work {
     Turn,
-    Compaction(Box<crate::Query>, AgentStatus),
+    Compaction(Box<TurnSetup>, AgentStatus, u64),
 }
 
-impl From<Error> for DriveFailure {
-    fn from(error: Error) -> Self {
-        Self::Execution(error)
+impl AgentState {
+    fn queued_wake(&self, receipt: &Receipt) -> Option<&super::record::QueuedDelivery> {
+        self.inbox
+            .iter()
+            .rev()
+            .find(|entry| entry.receipt == *receipt && entry.input.activation == Activation::Wake)
+    }
+
+    pub(super) fn resumes_on_delivery(&self, receipt: &Receipt, new_input: bool) -> bool {
+        (self.snapshot.status == AgentStatus::Stopped
+            || new_input && self.snapshot.status == AgentStatus::Interrupted)
+            && self.active_epoch.is_none()
+            && !self.snapshot.resume_blocked
+            && self.snapshot.job_needing_review().is_none()
+            && self.stopped_at.is_none_or(|stop| receipt.event_id > stop)
+            && self.queued_wake(receipt).is_some_and(|entry| {
+                matches!(entry.input.source, InputSource::User | InputSource::Host(_))
+            })
+    }
+
+    fn ready(&self, state: &State, trigger: Trigger<'_>, limits: &RuntimeLimits) -> bool {
+        match (self.snapshot.status, trigger) {
+            (AgentStatus::Stopped | AgentStatus::Interrupted, _) => false,
+            (AgentStatus::Waiting, trigger) => {
+                let Some(wait) = &self.waiting_for else {
+                    return false;
+                };
+                let wait = wait.admission(self, limits);
+                // A delivery can only wake its own wait. Another queued reply
+                // may still be waiting for the host to reserve capacity.
+                self.snapshot.permission.is_none()
+                    && match trigger {
+                        Trigger::Delivery(receipt) => self
+                            .queued_wake(receipt)
+                            .is_some_and(|entry| wait.accepts(entry)),
+                        Trigger::Released | Trigger::Advance => self.inbox.iter().any(|entry| {
+                            (matches!(trigger, Trigger::Advance)
+                                || entry.input.activation == Activation::Wake)
+                                && wait.accepts(entry)
+                        }),
+                    }
+            }
+            (_, Trigger::Delivery(receipt)) => self.queued_wake(receipt).is_some(),
+            (AgentStatus::Idle, _) => {
+                // After a crash the triggering delivery may have been withdrawn.
+                // Let admission restore the original wait and its execution ID.
+                !self.inbox.is_empty()
+                    || self.waiting_for.is_some()
+                    || self.has_resumable_work(&state.turns)
+            }
+            (AgentStatus::Running, _) => !self.inbox.is_empty(),
+        }
     }
 }
 
 impl Session {
+    // A message can steer an active recipient at the next Step. Starting a
+    // worker for it, including after settling an assignment, may need a new slot.
+    pub(super) fn wakes_inline(&self, input: &Input) -> bool {
+        input.activation == Activation::Wake
+            && (self.inner.options.message_activation == Activation::Wake
+                || !matches!(input.source, InputSource::Agent(_)))
+    }
+
+    fn execution_started(&self, address: &str) -> Record {
+        Record::ExecutionStarted {
+            address: address.into(),
+            external_harness: self.inner.options.harnesses.contains_key(address),
+        }
+    }
+
     pub(super) fn schedule_locked(&self, state: &mut State, address: &str) -> Result<()> {
+        self.start_ready(state, address, Trigger::Released)
+    }
+
+    /// Whether retrying this delivery may start a worker. Verify the original
+    /// payload first. A host can return the receipt directly if no wake is due.
+    pub fn input_retry_needs_capacity(&self, receipt: &Receipt) -> Result<bool> {
+        let state = self.inner.state.lock().unwrap();
+        let agent = state.agent(&receipt.agent)?;
+        let ready = state.input_status(&receipt.agent, &receipt.command_id)? == InputStatus::Queued
+            && (agent.resumes_on_delivery(receipt, false)
+                || self.ready_to_start(&state, agent, Trigger::Delivery(receipt)))
+            && agent
+                .queued_wake(receipt)
+                .is_some_and(|entry| self.wakes_inline(&entry.input));
+        // The receipt is already durable. A blocked queue needs no execution slot.
+        Ok(ready
+            && agent
+                .blocked_input(&state, &self.inner.options.limits)
+                .is_none())
+    }
+
+    /// Whether an explicit advance may start a worker, assuming the caller
+    /// has resolved any outstanding cleanup or side-effect review.
+    /// This is a scheduling hint. Advance rechecks all admission conditions.
+    pub fn advance_needs_capacity(&self, address: &str) -> Result<bool> {
+        let state = self.inner.state.lock().unwrap();
+        self.check_advance(&state, address)
+    }
+
+    pub(super) fn check_advance(&self, state: &State, address: &str) -> Result<bool> {
+        let agent = state.agent(address)?;
+        let ready = agent.active_epoch.is_none()
+            && match agent.snapshot.status {
+                AgentStatus::Interrupted | AgentStatus::Stopped => {
+                    !agent.inbox.is_empty() || agent.continuing_turn()
+                }
+                _ => agent.ready(state, Trigger::Advance, &self.inner.options.limits),
+            };
+        if ready && agent.snapshot.job_needing_review().is_none() {
+            self.check_next_input(state, agent)?;
+        }
+        Ok(ready)
+    }
+
+    // A blocked next Turn cannot undo the delivery or settlement that woke it.
+    fn can_activate(&self, state: &mut State, address: &str) -> Result<bool> {
+        if let Err(error) = self.check_next_input(state, state.agent(address)?) {
+            state.agent_mut(address)?.snapshot.last_error = Some(error.to_string());
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn ready_to_start(&self, state: &State, agent: &AgentState, trigger: Trigger<'_>) -> bool {
+        agent.active_epoch.is_none()
+            && agent.snapshot.job_needing_review().is_none()
+            && (!agent.external_harness
+                || self
+                    .inner
+                    .options
+                    .harnesses
+                    .contains_key(&agent.snapshot.address))
+            && agent.ready(state, trigger, &self.inner.options.limits)
+    }
+
+    pub(super) fn start_ready(
+        &self,
+        state: &mut State,
+        address: &str,
+        trigger: Trigger<'_>,
+    ) -> Result<()> {
         ensure_open(state)?;
         self.ensure_journal_healthy()?;
         let agent = state.agent(address)?;
-        if matches!(
-            agent.snapshot.status,
-            AgentStatus::Stopped | AgentStatus::Interrupted | AgentStatus::Waiting
-        ) {
-            return Ok(());
-        }
-        if agent.active_epoch.is_some() {
-            return Ok(());
-        }
-        if agent.snapshot.job_needing_review().is_some()
-            || agent.inbox.is_empty() && agent.permission_reply.is_none()
-        {
+        if !self.ready_to_start(state, agent, trigger) || !self.can_activate(state, address)? {
             return Ok(());
         }
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
             Error::InvalidArgument("activating a session requires a Tokio runtime".into())
         })?;
-        let epoch = self.commit(
-            state,
-            Record::ExecutionStarted {
-                address: address.into(),
-            },
-        )?;
+        let epoch = self.commit(state, self.execution_started(address))?;
         self.spawn_worker(state, address, epoch, runtime, Work::Turn)
     }
 
@@ -70,7 +194,7 @@ impl Session {
         agent.active_epoch = Some(epoch);
         let mut workers = self.inner.workers.lock().unwrap();
         workers.retain(|_, worker| !worker.join.is_finished());
-        let (cancel, receive_cancel) = watch::channel(false);
+        let (cancel, receive_cancel) = watch::channel(None);
         let (complete, done) = watch::channel(None);
         let session = self.clone();
         let target = address.to_string();
@@ -80,9 +204,9 @@ impl Session {
                     Ok(()) => Ok(()),
                     Err(failure) => session.settle_worker_failure(&target, epoch, failure),
                 },
-                Work::Compaction(query, status) => {
+                Work::Compaction(setup, status, turn) => {
                     session
-                        .drive_compaction(&target, epoch, *query, status, receive_cancel)
+                        .drive_compaction(&target, epoch, *setup, status, turn, receive_cancel)
                         .await
                 }
             };
@@ -107,14 +231,14 @@ impl Session {
         &self,
         address: &str,
         epoch: u64,
-        mut cancel: watch::Receiver<bool>,
+        cancel: watch::Receiver<Option<crate::StopSource>>,
     ) -> std::result::Result<(), DriveFailure> {
         let settle_cancelled = || {
             self.settle_cancelled(address, epoch)
                 .map_err(DriveFailure::Cleanup)
         };
         loop {
-            if *cancel.borrow() || self.inner.state.lock().unwrap().closing {
+            if cancel.borrow().is_some() || self.inner.state.lock().unwrap().closing {
                 return settle_cancelled();
             }
             let Some(mut work) = self.accept_turn(address, epoch)? else {
@@ -123,207 +247,127 @@ impl Session {
             let execution = work.execution;
             let turn = work.turn;
             let reply = work.reply.take();
-            let query = self.build_query(address, work)?;
-            let mut run = match query.start_nested(&cancel).await {
+            let selection = self.resolve_defaults(address, work.config)?;
+            let mut setup = self
+                .with_turn_tools(address, execution, turn, &selection)?
+                .setup_with_tools(address, selection)?;
+            setup.input_sources = work.sources;
+            setup.input_skills = work.skills;
+            setup.feedback_before_wait = work.feedback_before_wait;
+            if !setup.selection.no_skills {
+                setup
+                    .input_skills
+                    .extend(setup.selection.bootstrap_skill.clone());
+            }
+            setup.resume_turn = work.resume_turn;
+            setup.resume_input_turn = work.resume_input_turn;
+            let mut run = match setup.start_turn(execution, turn, &cancel).await {
                 Err(Error::Io(error))
-                    if error.kind() == std::io::ErrorKind::Interrupted && *cancel.borrow() =>
+                    if error.kind() == std::io::ErrorKind::Interrupted
+                        && cancel.borrow().is_some() =>
                 {
                     return settle_cancelled();
                 }
                 result => result?,
             };
-            if *cancel.borrow() || self.inner.state.lock().unwrap().closing {
-                self.cleanup_failed_run(address, execution, turn, &mut run)
+            let source = *cancel.borrow();
+            if source.is_some() || self.inner.state.lock().unwrap().closing {
+                run.cleanup(source.unwrap_or(crate::StopSource::SessionClosed))
                     .await
                     .map_err(DriveFailure::Cleanup)?;
                 return settle_cancelled();
             }
             if let Some((request_id, allow)) = reply {
-                let original_id = self
-                    .agent(address)?
-                    .permission
-                    .map(|request| request.tool_call_id)
-                    .ok_or(Error::PermissionRequestNotPending(request_id))?;
-                run.decide(
-                    &original_id,
-                    if allow {
-                        PermissionChoice::Once
-                    } else {
-                        PermissionChoice::Deny
-                    },
-                )
-                .await?;
-            }
-            let mut cancelling = false;
-            let mut cleanup_failure = None;
-            loop {
-                let event = if cancelling {
-                    run.next_with_tool_faults().await
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.changed() => { cancelling = true; run.cancel(); continue }
-                        result = run.next_with_tool_faults() => result,
-                    }
-                };
-                let event = match event {
-                    Ok(event) => event,
-                    Err(error) => {
-                        self.cleanup_failed_run(address, execution, turn, &mut run)
-                            .await
-                            .map_err(DriveFailure::Cleanup)?;
-                        if matches!(error, Error::ExecutionNotActive(id) if id == execution) {
-                            return settle_cancelled();
-                        }
-                        return Err(error.into());
-                    }
-                };
-                let Some((event, faults)) = event else {
-                    if cancelling {
-                        settle_cancelled()?;
-                        return cleanup_failure
-                            .map_or(Ok(()), |error| Err(DriveFailure::Cleanup(error)));
-                    }
-                    return Err(Error::InvalidEventStream(format!(
-                        "agent '{address}' execution ended without a durable completion"
-                    ))
-                    .into());
-                };
-                if !matches!(
-                    event,
-                    UiEvent::Done { .. } | UiEvent::PermissionRequested { .. }
-                ) {
-                    self.publish(address, execution, turn, event.clone());
-                }
-                let output_failure = faults
-                    .output_persistence_failed
-                    .then(|| self.remember_foreground_output_failure(address));
-                if faults.cleanup_incomplete {
-                    let message = format!(
-                        "agent '{address}' tool cleanup did not finish; owned resources may remain"
-                    );
+                let waits = {
                     let mut state = self.inner.state.lock().unwrap();
-                    let result = self.commit(
-                        &mut state,
-                        Record::CleanupFailed {
-                            address: address.into(),
-                            message: message.clone(),
-                        },
-                    );
-                    cleanup_failure.get_or_insert_with(|| {
-                        result.err().unwrap_or(Error::InvalidEventStream(message))
-                    });
-                    cancelling = true;
-                    continue;
-                }
-                if let Some(error) = output_failure {
-                    self.cleanup_failed_run(address, execution, turn, &mut run)
+                    std::mem::take(&mut state.agent_mut(address)?.paused_job_waits)
+                };
+                run.restore_job_waits(waits);
+                if let Err(error) = run.reply_permission(&request_id, allow).await {
+                    run.cleanup(crate::StopSource::Unknown)
                         .await
                         .map_err(DriveFailure::Cleanup)?;
-                    return Err(DriveFailure::Cleanup(error));
-                }
-                match event {
-                    UiEvent::Done { output, .. } => {
-                        let (delegated_preview, mut retained) =
-                            self.delegated_preview(address, &output.text).await?;
-                        let mut state = self.inner.state.lock().unwrap();
-                        if state.agent_mut(address)?.active_epoch != Some(epoch) {
-                            return Ok(());
-                        }
-                        cancelling |= state.agents[address].snapshot.status == AgentStatus::Stopped;
-                        if cancelling || state.closing {
-                            drop(state);
-                            return settle_cancelled();
-                        }
-                        let waiting = state.agents[address].snapshot.question.is_some();
-                        let usage = state.agents[address]
-                            .model_usage
-                            .turn_totals(Some(output.turn));
-                        self.commit(
-                            &mut state,
-                            Record::TurnSettled {
-                                delegated_preview,
-                                address: address.into(),
-                                status: if waiting {
-                                    AgentStatus::Waiting
-                                } else {
-                                    AgentStatus::Idle
-                                },
-                                output: Some(output.text.clone()),
-                                error: None,
-                                resume_blocked: false,
-                                turn: Some(output.turn),
-                                usage,
-                            },
-                        )?;
-                        if let Some(reservation) = &mut retained {
-                            reservation.keep();
-                        }
-                        self.publish_locked(
-                            &mut state,
-                            address,
-                            execution,
-                            turn,
-                            UiEvent::Done {
-                                output,
-                                usage: None,
-                                turn,
-                            },
-                        );
-                        let pending = &state.agents[address].inbox;
-                        if waiting
-                            || state.agents[address]
-                                .snapshot
-                                .job_needing_review()
-                                .is_some()
-                            || !pending
-                                .iter()
-                                .any(|entry| entry.input.activation == Activation::Wake)
-                        {
-                            state.agent_mut(address)?.active_epoch = None;
-                            return Ok(());
-                        }
-                        self.commit(
-                            &mut state,
-                            Record::ExecutionStarted {
-                                address: address.into(),
-                            },
-                        )?;
-                        break;
-                    }
-                    UiEvent::Cancelled { .. } => {
-                        settle_cancelled()?;
-                        return cleanup_failure
-                            .map_or(Ok(()), |error| Err(DriveFailure::Cleanup(error)));
-                    }
-                    UiEvent::PermissionRequested { mut request } => {
-                        request.id = format!(
-                            "permission:{address}:{}:{}",
-                            request.turn, request.tool_call_id
-                        );
-                        if self.wait_for_permission(address, epoch, request)? {
-                            return Ok(());
-                        }
-                        self.cleanup_failed_run(address, execution, turn, &mut run)
-                            .await
-                            .map_err(DriveFailure::Cleanup)?;
-                        return settle_cancelled();
-                    }
-                    UiEvent::TextDelta { .. }
-                    | UiEvent::ThinkingDelta { .. }
-                    | UiEvent::ModelProgress { .. }
-                    | UiEvent::ModelOutputUsage { .. }
-                    | UiEvent::ToolStart { .. }
-                    | UiEvent::ToolOutput { .. }
-                    | UiEvent::ToolIo { .. }
-                    | UiEvent::ToolEnd { .. }
-                    | UiEvent::Error { .. }
-                    | UiEvent::ModelRequest { .. }
-                    | UiEvent::ModelRecovery { .. }
-                    | UiEvent::Log { .. }
-                    | UiEvent::TurnStart { .. } => {}
+                    return Err(error.into());
                 }
             }
+            let output = match run.drive().await {
+                Ok(WorkerExit::Completed(output)) => output,
+                Ok(WorkerExit::Paused) => {
+                    #[cfg(feature = "test_support")]
+                    crate::test_support::wait_after_question_pause(self.events_path()).await;
+                    return Ok(());
+                }
+                Ok(WorkerExit::Permission(request)) => {
+                    let pause =
+                        self.wait_for_permission(address, epoch, request, run.take_job_waits());
+                    if matches!(pause, Ok(true)) {
+                        return Ok(());
+                    }
+                    let source = cancel.borrow().unwrap_or(crate::StopSource::Unknown);
+                    run.cleanup(source).await.map_err(DriveFailure::Cleanup)?;
+                    pause?;
+                    return settle_cancelled();
+                }
+                Ok(WorkerExit::Cancelled) => return settle_cancelled(),
+                Err(error) => return Err(error),
+            };
+
+            let (delegated_preview, mut retained) =
+                self.delegated_preview(address, &output.text).await?;
+            let mut state = self.inner.state.lock().unwrap();
+            let agent = state.agent(address)?;
+            if agent.active_epoch != Some(epoch) {
+                return Ok(());
+            }
+            if agent.snapshot.status == AgentStatus::Stopped
+                || state.closing
+                || cancel.borrow().is_some()
+            {
+                drop(state);
+                return settle_cancelled();
+            }
+            if agent.snapshot.execution_id != Some(execution)
+                || agent.snapshot.turn != Some(turn)
+                || output.turn != turn
+            {
+                return Err(Error::ExecutionNotActive(execution).into());
+            }
+            let usage = agent.model_usage.turn_totals(Some(turn));
+            self.commit(
+                &mut state,
+                Record::TurnSettled {
+                    delegated_preview,
+                    address: address.into(),
+                    status: AgentStatus::Idle,
+                    output: Some(output.text.clone()),
+                    error: None,
+                    resume_blocked: false,
+                    turn: Some(turn),
+                    usage,
+                },
+            )?;
+            if let Some(reservation) = &mut retained {
+                reservation.keep();
+            }
+            self.publish_locked(
+                &mut state,
+                address,
+                execution,
+                turn,
+                UiEvent::Done { output },
+            );
+            let agent = state.agent(address)?;
+            if agent.snapshot.job_needing_review().is_some()
+                || !agent
+                    .inbox
+                    .iter()
+                    .any(|entry| self.wakes_inline(&entry.input))
+                || !self.can_activate(&mut state, address)?
+            {
+                state.agent_mut(address)?.active_epoch = None;
+                return Ok(());
+            }
+            self.commit(&mut state, self.execution_started(address))?;
         }
     }
 
@@ -335,7 +379,7 @@ impl Session {
     ) -> Result<()> {
         self.settle_failure(address, epoch, &failure)?;
         match failure {
-            DriveFailure::Execution(_) => Ok(()),
+            DriveFailure::Execution(_) | DriveFailure::PartialReply(..) => Ok(()),
             DriveFailure::Cleanup(error) => Err(error),
         }
     }
@@ -345,6 +389,7 @@ impl Session {
         address: &str,
         epoch: u64,
         request: crate::query::PermissionRequest,
+        waits: crate::query::PausedJobWaits,
     ) -> Result<bool> {
         let mut state = self.inner.state.lock().unwrap();
         let agent = state.agent(address)?;
@@ -361,74 +406,59 @@ impl Session {
                 request,
             },
         )?;
-        state.agent_mut(address)?.active_epoch = None;
+        let agent = state.agent_mut(address)?;
+        agent.paused_job_waits = waits;
+        agent.active_epoch = None;
         Ok(true)
     }
 
-    fn build_query(&self, address: &str, work: TurnWork) -> Result<crate::Query> {
-        let bootstrap = work
-            .config
-            .bootstrap_skill
-            .clone()
-            .filter(|_| !work.config.no_skills);
-        let mut query = self.query_for_config(address, work.config, work.text)?;
-        query.input_source = work.source;
-        query.input_skills = work.skills;
-        query.input_skills.extend(bootstrap);
-        query.runtime_execution = Some(work.execution);
-        query.turn_override = Some(work.turn);
-        query.skip_user_message = work.skip_user_message;
-        query.input_delivery = work.delivery;
-        query.input_images = work.images;
-        query.resume_input_turn = work.resume_input_turn;
-        Ok(query)
-    }
-
-    pub(super) fn query_for_config(
+    pub(crate) fn turn_setup(
         &self,
         address: &str,
-        config: super::AgentConfig,
-        text: String,
-    ) -> Result<crate::Query> {
-        let config = self.resolve_defaults(address, config)?;
-        let mut query = crate::query(text)
-            .session(&self.inner.id)
-            .conversation(address)
-            .workspace(self.workspace_for(&config))
-            .kuku_home(&self.inner.options.data_dir)
-            .config(self.inner.options.model_config().into_owned());
-        query.connection = config.connection.clone();
-        query.reasoning_effort = config.reasoning_effort.clone();
-        query.output = config.output;
-        query.service_tier = config.service_tier.clone();
-        query.authorizer = Some(self.inner.options.authorizer.clone());
-        query.model_adapter = self.inner.options.model_adapter.clone();
-        query.provider_trace = self.inner.options.provider_trace;
-        query.tool_adapters = self.inner.tool_adapters.clone();
-        query.runtime_limits = self.inner.options.limits.clone();
-        query.model_capacity = Some(self.inner.model_capacity.clone());
-        query.model_request_budget = self.inner.model_request_budget.clone();
-        query.runtime = Some(Arc::downgrade(&self.inner));
-        query.events_path_override = Some(self.inner.events_path.clone());
-        if let Some(model) = &config.model {
-            query = query.model(model);
-        }
-        if let Some(max_output_tokens) = config.max_output_tokens {
-            query = query.max_output_tokens(max_output_tokens);
-        }
-        if let Some(prompts_dir) = &self.inner.options.prompts_dir {
-            query = query.prompts_dir(prompts_dir);
-        }
-        if config.no_skills {
-            query = query.no_skills();
-        }
-        if config.no_agents {
-            query = query.no_agents();
-        }
-        query.agent_instructions = config.instructions.clone();
-        query.tool_registry_override =
-            Some(self.selected_tools(&config, &self.resolve_model(&config)?)?);
-        Ok(query)
+        selection: super::AgentConfig,
+    ) -> Result<TurnSetup> {
+        let selection = self.resolve_defaults(address, selection)?;
+        self.with_current_tools()
+            .setup_with_tools(address, selection)
+    }
+
+    fn setup_with_tools(&self, address: &str, selection: super::AgentConfig) -> Result<TurnSetup> {
+        let config = Arc::new(self.current_model_config().into_owned());
+        let resolved = self.resolve_runtime(address, &selection, &config)?;
+        Ok(TurnSetup {
+            session: self.clone(),
+            conversation: crate::conversation::address::ConversationAddress::parse(address)
+                .map_err(Error::InvalidArgument)?,
+            workspace: self.workspace_for(&selection).to_owned(),
+            selection,
+            config,
+            resolved,
+            input_sources: Arc::from([InputSource::User]),
+            input_skills: Vec::new(),
+            feedback_before_wait: false,
+            resume_turn: false,
+            resume_input_turn: None,
+        })
+    }
+
+    pub(crate) fn resolve_runtime(
+        &self,
+        address: &str,
+        selection: &super::AgentConfig,
+        routes: &crate::config::Config,
+    ) -> Result<ResolvedRuntime> {
+        let config = super::resolve_agent_model(
+            routes,
+            selection,
+            self.inner.options.limits.max_output_tokens_per_request,
+        )?;
+        let registry = self.selected_tools(address, selection, &config, true)?;
+        let directory = crate::query::discovery::directory(self, &registry)?;
+        Ok(ResolvedRuntime {
+            config,
+            registry: registry.into(),
+            directory,
+        })
     }
 
     fn settle_cancelled(&self, address: &str, epoch: u64) -> Result<()> {
@@ -438,14 +468,12 @@ impl Session {
         }
         self.settle_open_summary(&mut state, address, UnfinishedSummary::Cancelled)?;
         let agent = state.agent(address)?;
-        let cancellation_error = if agent.accepted.is_empty() {
-            None
-        } else {
-            agent
-                .snapshot
-                .turn
-                .and_then(|turn| self.settle_cancelled_turn(address, turn).err())
-        };
+        let turn = agent.snapshot.turn.filter(|_| !agent.accepted.is_empty());
+        let fallback = state.closing.then_some(crate::StopSource::SessionClosed);
+        let cancellation_error = turn.and_then(|turn| {
+            self.settle_cancelled_turn(&mut state, address, turn, fallback)
+                .err()
+        });
         let resume_blocked = matches!(cancellation_error, Some(Error::InterruptedOpenTool(_)));
         let cleanup = if resume_blocked {
             cancellation_error.as_ref().map(ToString::to_string)
@@ -456,25 +484,8 @@ impl Session {
                 .cloned()
                 .or_else(|| cancellation_error.as_ref().map(ToString::to_string))
         };
-        let usage = agent.pending_usage();
-        let turn = agent.snapshot.turn.filter(|_| !agent.accepted.is_empty());
-        self.commit(
-            &mut state,
-            Record::TurnSettled {
-                delegated_preview: None,
-                address: address.into(),
-                status: if cleanup.is_some() {
-                    AgentStatus::Interrupted
-                } else {
-                    AgentStatus::Stopped
-                },
-                output: None,
-                error: cleanup,
-                resume_blocked,
-                turn,
-                usage,
-            },
-        )?;
+        let record = self.unfinished_settlement(state.agent(address)?, cleanup, resume_blocked);
+        self.commit(&mut state, record)?;
         state.agent_mut(address)?.active_epoch = None;
         self.resume_after_stop(&mut state, address)?;
         cancellation_error.map_or(Ok(()), Err)
@@ -509,94 +520,92 @@ impl Session {
             return Ok(());
         }
         if agent.snapshot.status == AgentStatus::Stopped
-            && matches!(failure, DriveFailure::Execution(_))
+            && matches!(
+                failure,
+                DriveFailure::Execution(_) | DriveFailure::PartialReply(..)
+            )
         {
             drop(state);
             return self.settle_cancelled(address, epoch);
         }
-        let (DriveFailure::Execution(error) | DriveFailure::Cleanup(error)) = failure;
-        let usage = agent.pending_usage();
-        let turn = agent.snapshot.turn.filter(|_| !agent.accepted.is_empty());
-        if let Some(turn) = turn {
-            self.interrupt_open_turn(address, turn, error.code())?;
+        let (error, partial_reply) = match failure {
+            DriveFailure::PartialReply(error, reply) => (error, Some(reply.clone())),
+            DriveFailure::Execution(error) | DriveFailure::Cleanup(error) => (error, None),
+        };
+        let reason = match error {
+            Error::Provider { kind, .. } => kind.as_event_kind(),
+            Error::InvalidEventStream(message) if message == "model usage overflow" => {
+                "usage_overflow"
+            }
+            _ => error.code(),
+        };
+        if let Some(turn) = agent.snapshot.turn.filter(|_| agent.continuing_turn())
+            && let Some(TurnProgress::Started { model_interruption }) =
+                state.turns.progress(address, turn)
+        {
+            let reason = model_interruption.as_deref().unwrap_or(reason).to_owned();
+            self.append_execution_fact(
+                &mut state,
+                EventPayload::TurnInterrupted {
+                    ts: timestamp()?,
+                    conversation: address.into(),
+                    turn,
+                    partial_reply,
+                    reason,
+                },
+            )?;
         }
         self.settle_open_summary(
             &mut state,
             address,
             UnfinishedSummary::Interrupted("Execution ended before compaction settled"),
         )?;
-        let message = error.to_string();
-        let delegated_preview = state
-            .agent(address)?
-            .snapshot
-            .assignment
-            .as_ref()
-            .and_then(|_| self.failure_preview(&message));
-        self.commit(
-            &mut state,
-            Record::TurnSettled {
-                delegated_preview,
-                address: address.into(),
-                status: AgentStatus::Interrupted,
-                output: None,
-                error: Some(message),
-                resume_blocked: matches!(error, Error::InterruptedOpenTool(_)),
-                turn,
-                usage,
-            },
-        )?;
+        let record = self.unfinished_settlement(
+            state.agent(address)?,
+            Some(error.to_string()),
+            matches!(error, Error::InterruptedOpenTool(_)),
+        );
+        self.commit(&mut state, record)?;
         state.agent_mut(address)?.active_epoch = None;
         Ok(())
     }
 
-    fn interrupt_open_turn(&self, address: &str, turn: u64, reason: &str) -> Result<()> {
-        let mut cursor = turn;
-        let mut started = false;
-        loop {
-            let events = self.events(cursor, 128)?;
-            if events.is_empty() {
-                break;
-            }
-            for event in events {
-                cursor = event.id;
-                match event.payload {
-                    EventPayload::TurnStarted {
-                        conversation,
-                        turn: target,
-                        ..
-                    } if conversation == address && target == turn => started = true,
-                    EventPayload::TurnCompleted {
-                        conversation,
-                        turn: target,
-                        ..
-                    }
-                    | EventPayload::TurnCancelled {
-                        conversation,
-                        turn: target,
-                        ..
-                    }
-                    | EventPayload::TurnInterrupted {
-                        conversation,
-                        turn: target,
-                        ..
-                    } if conversation == address && target == turn => return Ok(()),
-                    _ => {}
-                }
-            }
+    pub(super) fn unfinished_settlement(
+        &self,
+        agent: &AgentState,
+        mut error: Option<String>,
+        resume_blocked: bool,
+    ) -> Record {
+        // Errors from external implementations are unbounded. Keep space for
+        // escaped text, usage and the delegation preview in a settlement record.
+        const MAX_FAILURE_BYTES: usize = 16 * 1024;
+        if let Some(message) = &mut error
+            && message.len() > MAX_FAILURE_BYTES
+        {
+            message.truncate(message.floor_char_boundary(MAX_FAILURE_BYTES));
+            message.push('…');
         }
-        if started {
-            EventStore::open(self.events_path())?.append(EventPayload::TurnInterrupted {
-                ts: timestamp()?,
-                conversation: address.into(),
-                turn,
-                partial_reply: None,
-                reason: reason.into(),
-            })?;
+        let delegated_preview = error
+            .as_deref()
+            .filter(|_| agent.snapshot.assignment.is_some())
+            .and_then(|message| self.failure_preview(message));
+        Record::TurnSettled {
+            delegated_preview,
+            address: agent.snapshot.address.clone(),
+            status: if error.is_some() {
+                AgentStatus::Interrupted
+            } else {
+                AgentStatus::Stopped
+            },
+            output: None,
+            error,
+            resume_blocked,
+            turn: agent.snapshot.turn.filter(|_| agent.continuing_turn()),
+            usage: agent.pending_usage(),
         }
-        Ok(())
     }
 
-    fn remember_foreground_output_failure(&self, address: &str) -> Error {
+    pub(crate) fn remember_foreground_output_failure(&self, address: &str) -> Error {
         let message = format!(
             "agent '{address}': tool output could not be durably captured; execution stopped before the next model request"
         );
@@ -608,47 +617,49 @@ impl Session {
         Error::InvalidEventStream(message)
     }
 
-    async fn cleanup_failed_run(
-        &self,
-        address: &str,
-        execution: u64,
-        turn: u64,
-        run: &mut crate::Run,
-    ) -> Result<()> {
-        run.cancel();
-        let mut failure = None;
-        while !run.slots.is_empty() {
-            match run.next_with_tool_faults().await {
-                Ok(Some((event, faults))) => {
-                    if faults.output_persistence_failed {
-                        let error = self.remember_foreground_output_failure(address);
-                        failure.get_or_insert(error);
-                    }
-                    if faults.cleanup_incomplete {
-                        let message = format!(
-                            "agent '{address}' cleanup after an execution error was incomplete"
-                        );
-                        let mut state = self.inner.state.lock().unwrap();
-                        let result = self.commit(
-                            &mut state,
-                            Record::CleanupFailed {
-                                address: address.into(),
-                                message: message.clone(),
-                            },
-                        );
-                        failure.get_or_insert_with(|| {
-                            result.err().unwrap_or(Error::InvalidEventStream(message))
-                        });
-                    }
-                    self.publish(address, execution, turn, event);
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    failure.get_or_insert(error);
-                }
-            }
-        }
-        failure.map_or(Ok(()), Err)
+    pub(crate) fn note_cleanup_failure(&self, address: &str, message: String) -> Error {
+        let mut state = self.inner.state.lock().unwrap();
+        self.commit(
+            &mut state,
+            Record::CleanupFailed {
+                address: address.into(),
+                message: message.clone(),
+            },
+        )
+        .err()
+        .unwrap_or(Error::InvalidEventStream(message))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_test_turn(&self, address: &str) -> (u64, u64) {
+        let mut state = self.inner.state.lock().unwrap();
+        self.commit(
+            &mut state,
+            Record::AgentCreated {
+                external_harness: false,
+                task: None,
+                title: None,
+                command_id: format!("create-{address}"),
+                fingerprint: String::new(),
+                address: address.into(),
+                config: crate::AgentConfig::default(),
+            },
+        )
+        .unwrap();
+        let execution = self
+            .commit(
+                &mut state,
+                Record::ExecutionStarted {
+                    external_harness: false,
+                    address: address.into(),
+                },
+            )
+            .unwrap();
+        let agent = state.agent_mut(address).unwrap();
+        agent.active_epoch = Some(execution);
+        let turn = execution + 1;
+        agent.snapshot.turn = Some(turn);
+        (execution, turn)
     }
 }
 
@@ -744,7 +755,9 @@ mod tests {
             .commit(
                 &mut state,
                 Record::AgentCreated {
+                    external_harness: false,
                     task: None,
+                    title: None,
                     command_id: "create-main".into(),
                     fingerprint: String::new(),
                     address: "main".into(),
@@ -764,6 +777,7 @@ mod tests {
             .commit(
                 &mut state,
                 Record::ExecutionStarted {
+                    external_harness: false,
                     address: "main".into(),
                 },
             )
@@ -793,7 +807,7 @@ mod tests {
         session.close().await.unwrap();
 
         let (_directory, session, epoch) = running_session().await;
-        let (cancel, _) = watch::channel(false);
+        let (cancel, _) = watch::channel(None);
         let (complete, done) = watch::channel(None);
         let join = tokio::spawn(async { Ok::<(), Error>(()) });
         drop(complete);
@@ -819,7 +833,7 @@ mod tests {
     #[tokio::test]
     async fn wait_for_agent_returns_a_typed_timeout() {
         let (_directory, session, epoch) = running_session().await;
-        let (cancel, _) = watch::channel(false);
+        let (cancel, _) = watch::channel(None);
         let (complete, done) = watch::channel(None);
         let join = tokio::spawn(async { Ok::<(), Error>(()) });
         session.inner.workers.lock().unwrap().insert(
@@ -863,7 +877,7 @@ mod tests {
                 .unwrap();
             state.agent_mut("main").unwrap().active_epoch = None;
         }
-        let (cancel, _) = watch::channel(false);
+        let (cancel, _) = watch::channel(None);
         let (complete, done) = watch::channel(Some(Err("worker cleanup failure".into())));
         drop(complete);
         let join = tokio::spawn(async {
@@ -923,7 +937,7 @@ mod tests {
             state.agent_mut("main").unwrap().active_epoch = None;
         }
         session.record_worker_outcome("main", epoch - 1, Err("stale worker failure".into()));
-        let (cancel, _) = watch::channel(false);
+        let (cancel, _) = watch::channel(None);
         let (complete, done) = watch::channel(Some(Ok(())));
         drop(complete);
         let join = tokio::spawn(async { Ok::<(), Error>(()) });
@@ -1019,8 +1033,7 @@ mod tests {
         let events = session.events(0, 256).unwrap();
         assert!(!events.iter().any(|event| matches!(
             &event.payload,
-            EventPayload::TurnCompleted { conversation, .. }
-                | EventPayload::TurnCancelled { conversation, .. }
+            EventPayload::TurnCancelled { conversation, .. }
                 | EventPayload::TurnInterrupted { conversation, .. }
                 if conversation == "main"
         ) || matches!(

@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use crate::text::single_line;
 use crate::theme::{MUTED, SURFACE_TEXT, tool_operation_color};
 
@@ -31,7 +32,7 @@ impl Tool {
         let body_width = width;
         let (status, _) = self.status_line();
         let mut rows = Row::styled_status(
-            "Read file",
+            ui().tool_read_file(),
             status,
             tool_operation_color("read_file"),
             width,

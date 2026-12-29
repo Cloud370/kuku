@@ -3,8 +3,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -12,20 +11,19 @@ use tokio::process::Child;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Duration, Instant as TokioInstant, sleep_until, timeout};
 
-use crate::execution::CommandTermination;
+use crate::execution::{CommandTermination, command_program_label};
 use crate::tool::ToolResultEnvelope;
 
+use crate::util::ProcessTree;
 use crate::util::bound_directory::BoundDirectory;
 use output::{OutputLimits, OutputRead, OutputStream, OutputWriter, read_output};
-use process::ProcessTree;
 use render::render_command_result;
 use request::{CommandRequest, command_directory_changed, run_command_request};
 
 pub(crate) use request::{
-    changed_command_directory, command_permission_candidate, prepare_command_args,
+    changed_command_directory, command_permission_candidate, job_invocation, prepare_command_args,
     prepared_command_guard,
 };
-pub(crate) use shell::available_shells;
 
 #[cfg(unix)]
 mod directory;
@@ -34,13 +32,11 @@ mod guard;
 #[cfg(unix)]
 mod native;
 pub(crate) mod output;
-mod process;
 mod render;
 mod reports;
 mod request;
 
 use guard::blocked_command_reason;
-mod shell;
 mod summary;
 
 #[cfg(all(test, windows))]
@@ -49,7 +45,6 @@ mod windows_tests;
 const RUN_COMMAND_MAX_CHARS: usize = 80_000;
 const READ_BUFFER_BYTES: usize = 8192;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
-static OUTPUT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub(crate) enum CommandEvent {
@@ -73,7 +68,7 @@ struct CommandOutcome {
 pub(crate) enum ModelOutputAccess {
     Unavailable,
     Read,
-    Script,
+    Script { search: bool },
 }
 
 enum CommandView {
@@ -155,43 +150,22 @@ impl<'a> CommandCapture<'a> {
     }
 }
 
-pub(crate) async fn run_command(
+#[cfg(test)]
+async fn run_command(
     args: &Value,
     workspace: &Path,
     event_tx: Option<mpsc::Sender<CommandEvent>>,
     cancel: Option<Arc<Notify>>,
 ) -> ToolResultEnvelope {
-    let definition = crate::tool::registry::run_command_definition(&available_shells(), false);
-    let mut args = args.clone();
-    if let Err(result) = prepare_command_args(&mut args, workspace, &definition) {
-        return result;
-    }
-    run_prepared_command(&args, workspace, event_tx, cancel).await
-}
-
-pub(crate) async fn run_prepared_command(
-    args: &Value,
-    workspace: &Path,
-    event_tx: Option<mpsc::Sender<CommandEvent>>,
-    cancel: Option<Arc<Notify>>,
-) -> ToolResultEnvelope {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let sequence = OUTPUT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let output_id = format!("command-{}-{timestamp}-{sequence}", std::process::id());
-    run_command_to(
+    let output_id = uuid::Uuid::new_v4().to_string();
+    run_command_with_output(
         args,
-        CommandCwd::prepared(workspace),
+        workspace,
         event_tx,
         cancel,
-        CommandCapture::model(
-            &workspace.join(".kuku").join("outputs"),
-            &output_id,
-            OutputLimits::default(),
-            ModelOutputAccess::Unavailable,
-        ),
+        &workspace.join(".kuku").join("outputs"),
+        &output_id,
+        OutputLimits::default(),
     )
     .await
 }
@@ -206,9 +180,14 @@ pub(crate) async fn run_command_with_output(
     output_id: &str,
     limits: OutputLimits,
 ) -> ToolResultEnvelope {
+    let mut args = args.clone();
+    let definition = crate::tool::registry::run_command_definition();
+    if let Err(result) = prepare_command_args(&mut args, workspace, &definition) {
+        return result;
+    }
     run_command_to(
-        args,
-        CommandCwd::unprepared(workspace),
+        &args,
+        workspace,
         event_tx,
         cancel,
         CommandCapture::model(
@@ -221,31 +200,9 @@ pub(crate) async fn run_command_with_output(
     .await
 }
 
-pub(crate) struct CommandCwd<'a> {
-    workspace: &'a Path,
-    prepared: bool,
-}
-
-impl<'a> CommandCwd<'a> {
-    pub(crate) fn prepared(workspace: &'a Path) -> Self {
-        Self {
-            workspace,
-            prepared: true,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unprepared(workspace: &'a Path) -> Self {
-        Self {
-            workspace,
-            prepared: false,
-        }
-    }
-}
-
 pub(crate) async fn run_command_to(
     args: &Value,
-    cwd: CommandCwd<'_>,
+    workspace: &Path,
     event_tx: Option<mpsc::Sender<CommandEvent>>,
     cancel: Option<Arc<Notify>>,
     output: CommandCapture<'_>,
@@ -254,11 +211,11 @@ pub(crate) async fn run_command_to(
     let cancelled = cancel.notified();
     tokio::pin!(cancelled);
     cancelled.as_mut().enable();
-    let mut request = match run_command_request(args, cwd.workspace) {
+    let mut request = match run_command_request(args, workspace) {
         Ok(request) => request,
         Err(result) => return result,
     };
-    if cwd.prepared && args["cwd"].as_str().map(Path::new) != Some(request.cwd.as_path()) {
+    if args["cwd"].as_str().map(Path::new) != Some(request.cwd.as_path()) {
         return command_directory_changed();
     }
     if let Some(seconds) = output.max_seconds.map(NonZeroU32::get) {
@@ -276,7 +233,7 @@ pub(crate) async fn run_command_to(
     }
     let started = Instant::now();
     let collector = match output.view {
-        CommandView::Model(ModelOutputAccess::Read | ModelOutputAccess::Script) => {
+        CommandView::Model(ModelOutputAccess::Read | ModelOutputAccess::Script { .. }) => {
             summary::Collector::new(&request.invocation)
         }
         _ => None,
@@ -343,11 +300,10 @@ pub(crate) async fn run_command_to(
     {
         Ok(result) => result,
         Err(error) => {
-            return outcome.annotate_failure(output_error(
-                "sync",
-                error,
-                outcome.cleanup_incomplete,
-            ));
+            return outcome.annotate_failure(
+                &request,
+                output_error("sync", error, outcome.cleanup_incomplete),
+            );
         }
     };
     let memory_bytes = output.memory_bytes;
@@ -479,38 +435,62 @@ async fn execute_command(
             if let Some(data) = result.structured.as_mut() {
                 data["cleanup_incomplete"] = serde_json::json!(outcome.cleanup_incomplete);
             }
-            Err(outcome.annotate_failure(result))
+            Err(outcome.annotate_failure(request, result))
         }
     }
 }
 
 impl CommandOutcome {
-    fn annotate_failure(&self, result: ToolResultEnvelope) -> ToolResultEnvelope {
+    fn termination(&self) -> Option<CommandTermination> {
+        if self.cancelled {
+            Some(CommandTermination::Cancelled)
+        } else if self.timed_out {
+            Some(CommandTermination::TimedOut)
+        } else if let Some((termination, _)) = &self.start_error {
+            Some(*termination)
+        } else {
+            self.exit_status.map(|_| CommandTermination::Exited)
+        }
+    }
+
+    fn annotate_failure(
+        &self,
+        request: &CommandRequest,
+        result: ToolResultEnvelope,
+    ) -> ToolResultEnvelope {
         annotate_command_failure(
             result,
+            &request.invocation.program,
             self.started,
+            self.termination(),
             self.exit_status.and_then(|status| status.code()),
             render::exit_signal(self.exit_status),
-            self.cancelled,
-            self.timed_out,
         )
     }
 }
 
 fn annotate_command_failure(
     mut result: ToolResultEnvelope,
+    program: &str,
     started: bool,
+    termination: Option<CommandTermination>,
     exit_code: Option<i32>,
     signal: Option<i32>,
-    cancelled: bool,
-    timed_out: bool,
 ) -> ToolResultEnvelope {
     if let Some(data) = result.structured.as_mut() {
+        data["program"] = command_program_label(program).into();
         data["started"] = serde_json::json!(started);
+        if let Some(termination) = termination {
+            data["termination"] = serde_json::json!(termination);
+        }
         data["exit_code"] = serde_json::json!(exit_code);
         data["signal"] = serde_json::json!(signal);
-        data["cancelled"] = serde_json::json!(cancelled);
-        data["timed_out"] = serde_json::json!(timed_out);
+        data["cancelled"] = (termination == Some(CommandTermination::Cancelled)).into();
+        data["timed_out"] = (termination == Some(CommandTermination::TimedOut)).into();
+        // A failed capture does not undo the process or acknowledge an output ID.
+        result
+            .model_content
+            .insert_str(0, &format!("Observed command facts\n{data}\n"));
     }
     result
 }

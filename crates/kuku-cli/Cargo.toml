@@ -19,8 +19,12 @@ path = "src/bin/kuku-cli.rs"
 [lints]
 workspace = true
 
+[features]
+ui-lab = ["kuku-tui/ui-lab"]
+
 [dependencies]
 kuku = { workspace = true }
+kuku-acp = { path = "../kuku-acp" }
 kuku-client = { path = "../kuku-client" }
 kuku-tui = { path = "../kuku-tui" }
 kuku-server = { path = "../kuku-server" }

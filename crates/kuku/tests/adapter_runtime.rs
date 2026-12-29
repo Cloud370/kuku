@@ -94,7 +94,8 @@ impl ModelAdapter for Model {
 #[derive(Debug, Default)]
 struct FileTool {
     calls: AtomicUsize,
-    started: AtomicBool,
+    started: tokio::sync::Notify,
+    outcome_after_stop: Option<ToolStatus>,
     cleaned: AtomicBool,
     incomplete: bool,
     structured_bytes: usize,
@@ -109,6 +110,9 @@ impl ToolAdapter for FileTool {
             input_schema: json!({"type":"object","properties":{"name":{"type":"string"},"wait":{"type":"boolean"}},"required":["name"]}),
             access: ToolAccess::Write,
             max_result_bytes: 2048,
+            deferred: false,
+            scriptable: false,
+            binding: None,
         }
     }
 
@@ -121,12 +125,30 @@ impl ToolAdapter for FileTool {
             self.calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!("host_file", action.tool.name);
             assert_eq!("main", action.agent);
-            assert_eq!(InputSource::External("test-input".into()), action.source);
+            assert_eq!(
+                &[InputSource::External("test-input".into())],
+                action.sources.as_ref()
+            );
             let path = action.workspace.join(action.args["name"].as_str().unwrap());
             std::fs::write(&path, "actual host tool output")?;
-            self.started.store(true, Ordering::SeqCst);
+            self.started.notify_one();
             if action.args["wait"] == true {
                 cancellation.cancelled().await;
+                if let Some(status) = self.outcome_after_stop {
+                    return Ok(ToolOutput {
+                        status,
+                        summary: if status == ToolStatus::Error {
+                            "file written, verification failed"
+                        } else {
+                            "file verified"
+                        }
+                        .into(),
+                        content: format!("file written\n{}", "x".repeat(4096)),
+                        data: Some(json!({"written":true})),
+                        outcome_unknown: false,
+                        cleanup_incomplete: false,
+                    });
+                }
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 std::fs::remove_file(path)?;
                 self.cleaned.store(true, Ordering::SeqCst);
@@ -135,6 +157,7 @@ impl ToolAdapter for FileTool {
                     summary: "cleaned".into(),
                     content: "cancelled after cleanup".into(),
                     data: None,
+                    outcome_unknown: false,
                     cleanup_incomplete: self.incomplete,
                 });
             }
@@ -477,7 +500,6 @@ async fn external_model_and_tool_use_final_selection_authority_and_durable_bound
             &OutputRead {
                 offset: 19_980,
                 limit: 1024,
-                search: None,
             },
         )
         .unwrap();
@@ -545,44 +567,114 @@ async fn external_model_and_tool_use_final_selection_authority_and_durable_bound
     session.close().await.unwrap();
 }
 
+async fn start_waiting_file_tool(
+    workspace: &std::path::Path,
+    data: &std::path::Path,
+    tool: &Arc<FileTool>,
+) -> (Session, Arc<Model>) {
+    let model = Arc::new(Model {
+        wait: true,
+        ..Default::default()
+    });
+    let session = Session::open(options(
+        workspace,
+        data,
+        model.clone(),
+        tool.clone(),
+        Arc::new(Gate::default()),
+    ))
+    .await
+    .unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    session.send(input()).unwrap();
+    tokio::time::timeout(common::SESSION_EVENT_TIMEOUT, tool.started.notified())
+        .await
+        .unwrap();
+    (session, model)
+}
+
+#[tokio::test]
+async fn custom_tool_stop_preserves_the_reported_outcome_after_a_write() {
+    for (outcome, status, requester, source) in [
+        (ToolStatus::Ok, "ok", kuku::StopRequester::User, "user"),
+        (
+            ToolStatus::Error,
+            "error",
+            kuku::StopRequester::Host,
+            "host",
+        ),
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let tool = Arc::new(FileTool {
+            outcome_after_stop: Some(outcome),
+            ..Default::default()
+        });
+        let (session, model) = start_waiting_file_tool(workspace.path(), data.path(), &tool).await;
+        let execution = session.agent("main").unwrap().execution_id.unwrap();
+        tokio::time::timeout(
+            common::SESSION_EVENT_TIMEOUT,
+            session.cancel_execution("stop", "main", execution, requester),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(session.agent("main").unwrap().status, AgentStatus::Stopped);
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(model.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("active.txt")).unwrap(),
+            "actual host tool output"
+        );
+        let events = session.events(0, 256).unwrap();
+        let mut results = events.iter().filter_map(|event| match &event.payload {
+            EventPayload::ToolResult { tool_call_id, .. } if tool_call_id == "wait" => {
+                Some(&event.payload)
+            }
+            _ => None,
+        });
+        let Some(EventPayload::ToolResult {
+            status: actual,
+            model_content,
+            structured: Some(facts),
+            ..
+        }) = results.next()
+        else {
+            panic!("missing host tool result");
+        };
+        assert!(results.next().is_none());
+        assert_eq!(actual, status);
+        assert_eq!(facts["stop_source"], source);
+        assert_eq!(facts["data"]["written"], true);
+        assert_eq!(facts["cleanup_incomplete"], false);
+        assert!(model_content.contains("file written"));
+        assert!(model_content.len() <= tool.definition().max_result_bytes);
+        assert_eq!(
+            model_content.starts_with("Stop source:"),
+            outcome == ToolStatus::Error
+        );
+        session.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn custom_tool_cancellation_waits_for_cleanup_and_known_failure_is_visible() {
     for incomplete in [false, true] {
         let workspace = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let model = Arc::new(Model {
-            wait: true,
-            ..Default::default()
-        });
         let tool = Arc::new(FileTool {
             incomplete,
             ..Default::default()
         });
-        let session = Session::open(options(
-            workspace.path(),
-            data.path(),
-            model.clone(),
-            tool.clone(),
-            Arc::new(Gate::default()),
-        ))
-        .await
-        .unwrap();
-        session.create_agent("create", "main", agent()).unwrap();
-        session.send(input()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !tool.started.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let (session, model) = start_waiting_file_tool(workspace.path(), data.path(), &tool).await;
         let cancel = session.cancel("main").await;
         assert_eq!(!incomplete, cancel.is_ok());
         assert!(tool.cleaned.load(Ordering::SeqCst));
         assert!(!workspace.path().join("active.txt").exists());
         assert_eq!(1, model.requests.lock().unwrap().len());
         let events = session.events(0, 256).unwrap();
-        assert!(events.iter().any(|event| matches!(&event.payload, EventPayload::ToolResult { status, structured:Some(value), .. } if status == "cancelled" && value["cleanup_incomplete"] == incomplete)));
+        assert!(events.iter().any(|event| matches!(&event.payload, EventPayload::ToolResult { status, structured:Some(value), .. } if status == "cancelled" && value["stop_source"] == "host" && value["cleanup_incomplete"] == incomplete)));
         let close = session.close().await;
         if incomplete {
             let error = close.unwrap_err().to_string();

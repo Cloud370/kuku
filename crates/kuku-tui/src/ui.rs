@@ -1,3 +1,4 @@
+use crate::i18n::ui;
 use kuku_client::AgentStatus;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -12,20 +13,25 @@ use crate::keys::Shortcut;
 use crate::markup::{render_literal, wrap};
 use crate::menu::{ChoiceKind, Picker, PickerKind, Prompt, PromptKind};
 use crate::output::OutputViewer;
+use crate::selection::{RequestAction, TextSelection};
 use crate::text::{shorten, single_line};
 use crate::theme::{
-    ACCENT, ERROR, MAIN_AGENT, MAX_DRAFT_ROWS, MODEL, MUTED, PICKER_HEIGHT, PICKER_WIDTH,
-    SHORT_PROMPT_HEIGHT, STATUS_EDITOR_HEIGHT, WARNING, composer_padding, composer_surface,
-    emphasis, focused_row, panel, panel_padding, session_area,
+    ACCENT, ERROR, MAIN_AGENT, MAX_DRAFT_ROWS, MODEL, MUTED, WARNING, composer_padding, emphasis,
+    focused_row, padded_area, panel, panel_padding, session_area, surface,
 };
 
 mod activity;
+pub(crate) mod background;
 mod composer_panel;
 mod contextual;
 mod delivery;
 mod header;
-mod model_default_confirmation;
+pub(crate) mod help;
+mod memory;
+mod model_review;
+mod questions;
 mod rewind_picker;
+pub(crate) mod sidebar;
 mod transcript_body;
 pub(crate) use activity::{ActivityClock, ActivityFrame};
 
@@ -36,28 +42,131 @@ const FOOTER_SPACE_HEIGHT: u16 = 16;
 const COMPOSER_SPACE_HEIGHT: u16 = 20;
 const COMPOSER_SPACE_WIDTH: usize = 42;
 
+// Build labels and hit regions together. Only fully visible controls can act.
+#[derive(Default)]
+pub(crate) struct RequestButtons(Vec<(Rect, RequestAction)>);
+
+impl RequestButtons {
+    pub(crate) fn push(
+        &mut self,
+        line: &mut Line<'static>,
+        row: usize,
+        width: usize,
+        label: &'static str,
+        action: Option<RequestAction>,
+    ) {
+        let gap = if line.width() == 0 { "" } else { " · " };
+        let x = line.width() + gap.width();
+        if x + label.width() > width {
+            return;
+        }
+        if let Some(action) = action {
+            self.0.push((
+                Rect::new(x as u16, row as u16, label.width() as u16, 1),
+                action,
+            ));
+        }
+        line.push_span(Span::styled(gap, Style::new().fg(MUTED)));
+        let style = if action.is_some() {
+            emphasis(ACCENT)
+        } else {
+            Style::new().fg(MUTED)
+        };
+        line.push_span(Span::styled(label, style));
+    }
+
+    pub(crate) fn add(&mut self, rect: Rect, action: RequestAction) {
+        self.0.push((rect, action));
+    }
+
+    fn place(self, selection: &mut TextSelection, area: Rect) {
+        for (mut rect, action) in self.0 {
+            if rect.right() <= area.width && rect.bottom() <= area.height {
+                rect.x += area.x;
+                rect.y += area.y;
+                selection.request_hits.push((rect, action));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn render(frame: &mut Frame<'_>, app: &mut App) {
     let activity = ActivityFrame::test_frame(app, None);
-    render_at(frame, app, activity);
+    render_at(frame, frame.area(), app, activity);
 }
 
 pub(crate) fn render_at(
     frame: &mut Frame<'_>,
+    area: Rect,
     app: &mut App,
     activity_frame: ActivityFrame,
 ) -> bool {
-    if let Some(editor) = &mut app.model_editor {
-        editor.render(frame);
+    app.locale().using(|| {
+        if app.model_editor.is_some() && app.showing_link() {
+            // Cover the setup form, including any sensitive fields and OSC 8 target.
+            if let Some(inner) = render_modal(frame, area, area, area.x, app) {
+                app.modal_selection
+                    .render(frame.buffer_mut(), &[inner], None);
+            }
+            return false;
+        }
+        if let Some(editor) = &mut app.model_editor
+            && editor.is_first_run()
+        {
+            // A blank workspace has no useful context behind the first-run dialog.
+            editor.render(frame);
+            return false;
+        }
+        let animate = render_workspace(frame, area, app, activity_frame);
+        if let Some(editor) = &mut app.model_editor {
+            let backdrop = frame.area();
+            frame.buffer_mut().set_style(
+                backdrop,
+                Style::new()
+                    .fg(MUTED)
+                    .add_modifier(ratatui::style::Modifier::DIM),
+            );
+            editor.render(frame);
+            return false;
+        }
+        animate
+    })
+}
+
+fn render_workspace(
+    frame: &mut Frame<'_>,
+    outer: Rect,
+    app: &mut App,
+    activity_frame: ActivityFrame,
+) -> bool {
+    if let Some(Modal::Language(picker)) = &mut app.modal
+        && picker.first
+    {
+        let width = outer.width.saturating_sub(4).min(66);
+        let height = outer.height.min(9);
+        let area = Rect::new(
+            (outer.width - width) / 2,
+            (outer.height - height) / 2,
+            width,
+            height,
+        );
+        picker.render(frame, area);
         return false;
     }
     if let Some(repair) = &mut app.credential_repair {
         repair.render(frame);
         return false;
     }
-    let outer = frame.area();
+    let outer = sidebar::render(frame, outer, app);
+    app.text_selection.request_hits.clear();
+    app.modal_selection.request_hits.clear();
+    app.text_selection.approval_hit = None;
+    app.modal_selection.approval_hit = None;
     app.contextual_hits.clear();
     app.recipient_area = Rect::ZERO;
+    app.text_selection.turn_hits = [None; 2];
+    app.memory_area = Rect::ZERO;
     if outer.is_empty() {
         app.text_selection.clear();
         app.modal_selection.clear();
@@ -66,21 +175,22 @@ pub(crate) fn render_at(
         app.request_area = Rect::ZERO;
         app.request_hit = None;
         app.permission_choice_areas = [Rect::ZERO; 2];
-        app.contextual_hits.clear();
         app.reading_area = Rect::ZERO;
         app.composer_area = Rect::ZERO;
         return false;
     }
     let area = session_area(outer);
     let width = usize::from(area.width);
+    // The footer can use the full pane for configured fields and service controls.
+    let footer_area = padded_area(outer);
+    let footer_width = usize::from(footer_area.width);
     let footer = app.displayed_statusline().render_rows(
         app,
-        width,
+        footer_width,
         area.height,
         activity_frame.agent_activity(app),
     );
-    let focused_hint = contextual::focused_hint(app, width);
-    let service_row = contextual::service_row(&footer, app);
+    let focused_hint = contextual::focused_hint(app, footer_width);
     let status_height = focused_hint.as_ref().map_or(footer.len() as u16, |_| 2);
     let status_gap = u16::from(status_height > 0 && area.height >= FOOTER_SPACE_HEIGHT);
     let below_editor = status_height + status_gap;
@@ -95,7 +205,7 @@ pub(crate) fn render_at(
     let space_above_editor = area
         .height
         .saturating_sub(below_editor + chrome_rows + padding_rows + composer_gap + 2);
-    let unobstructed = app.modal.is_none();
+    let unobstructed = app.modal.is_none() && app.model_editor.is_none();
     let anchored = app.modal.as_ref().is_some_and(Modal::composer_anchored);
     let browsing_edits = app.pane().transcript.browsing_edits();
     let focused = unobstructed && app.composer_focused() && !browsing_edits;
@@ -106,25 +216,19 @@ pub(crate) fn render_at(
     } else {
         MUTED
     };
-    let mut composer = Block::new().style(composer_surface(app.is_subagent()));
-    if area.width >= 4 {
-        composer = composer
-            .borders(Borders::LEFT)
-            .border_style(Style::default().fg(composer_edge))
-            .padding(padding);
-    }
+    let composer = composer_block(area, composer_edge);
     let composer_content = composer.inner(area);
     let content_width = usize::from(composer_content.width);
-    let hint_limit = if content_width >= 70 {
-        content_width.saturating_sub(12).min(70)
-    } else {
-        content_width.saturating_sub(7)
-    };
+    // Leave room for the turn number and the short jump action on phones.
+    let hint_limit = content_width
+        .saturating_sub(15)
+        .clamp(Shortcut::LATEST.label.width(), 70)
+        .min(content_width);
     let reading = if browsing_edits {
         let hint = if app.pane().transcript.selected_edit().is_some() {
-            "↑↓ Select · Enter Edit · Esc Back"
+            ui().hint_edit()
         } else {
-            "Loading messages · Esc Back"
+            ui().history_loading()
         };
         Some(Line::raw(shorten(hint, hint_limit)))
     } else if app.pane().original_message().is_some() {
@@ -134,15 +238,25 @@ pub(crate) fn render_at(
     };
     let hint_width = reading.as_ref().map_or(0, Line::width);
     let stats_width = content_width.saturating_sub(hint_width + usize::from(hint_width > 0));
-    let expanded_request = app.pane().keyboard_focus == crate::app::KeyboardFocus::Request
-        && app.pane().question().is_none()
-        && app.pane().permission().is_some();
+    let expanded_request = app.pane().focused_permission_id().is_some();
+    let answering = app.question_prompt().is_some();
+    let question = questions::panel(
+        app,
+        width,
+        space_above_editor.min(if answering { 16 } else { 3 }),
+    );
     let request = delivery::request_lines(
         app,
         width,
-        space_above_editor.min(if expanded_request { 12 } else { 3 }),
+        if question.is_some() {
+            0
+        } else {
+            space_above_editor.min(if expanded_request { 12 } else { 3 })
+        },
     );
-    let request_height = request.lines.len() as u16;
+    let request_height = question
+        .as_ref()
+        .map_or(request.lines.len(), |panel| panel.lines.len()) as u16;
     app.pane_mut().request_detail_page_size = request.detail_page_size;
     let deliveries = delivery::lines(
         app,
@@ -172,26 +286,32 @@ pub(crate) fn render_at(
         .min(MAX_BANNER_ROWS);
     let draft_hint = if app.pane().original_message().is_some() {
         Some(if app.wait_for_enter_release {
-            "Editing past message · Tab then Enter to send · Esc cancel"
+            ui().hint_edit_tab()
         } else {
-            "Editing past message · Enter sends from this point · Esc cancel"
+            ui().hint_edit_send()
         })
     } else if app.pane().draft.is_recalling() {
         Some(if app.wait_for_enter_release {
-            "Input from history · Tab then Enter to send · Esc restores previous draft"
+            ui().hint_recall_tab()
         } else {
-            "Input from history · Enter send · Esc restores previous draft"
+            ui().hint_recall()
         })
-    } else if app.wait_for_enter_release && !app.pane().draft.text().is_empty() {
-        Some("Tab then Enter to send")
+    } else if app.guarded_draft() {
+        Some(ui().hint_arm())
     } else {
         None
     };
     let hint_rows = u16::from(draft_hint.is_some() && banner_rows > 0);
-    let mut banner = banner(app, width, usize::from(banner_rows - hint_rows));
+    let (mut banner, waiting_rows) = banner(app, width, usize::from(banner_rows - hint_rows));
     if let Some(hint) = draft_hint.filter(|_| hint_rows > 0) {
         banner.push(Line::raw(shorten(hint, width)));
     }
+    let memory_start = banner.len();
+    let remaining = usize::from(banner_rows).saturating_sub(memory_start);
+    if remaining > 0 {
+        memory::append_banner(app, width, remaining, &mut banner);
+    }
+    let memory_rows = banner.len() - memory_start;
     let [
         transcript,
         banner_area,
@@ -212,6 +332,11 @@ pub(crate) fn render_at(
         Constraint::Length(status_height),
     ])
     .areas(area);
+    let status = Rect {
+        x: footer_area.x,
+        width: footer_area.width,
+        ..status
+    };
     let dock_area = if gap.height > 0 {
         gap
     } else {
@@ -233,6 +358,7 @@ pub(crate) fn render_at(
     } else {
         transcript
     };
+    app.request_area = request_area;
     let (transcript_body, row_insets, dock) = render_transcript(
         frame,
         transcript_view,
@@ -240,8 +366,33 @@ pub(crate) fn render_at(
         app,
         banner_area.height == 0,
         &activity_frame,
-        reading.as_ref().map(|_| stats_width),
+        reading
+            .as_ref()
+            .filter(|_| !browsing_edits)
+            .map(|_| stats_width),
     );
+    if memory_rows > 0 {
+        app.memory_area = Rect::new(
+            banner_area.x,
+            banner_area.y + memory_start as u16,
+            banner_area.width,
+            memory_rows as u16,
+        );
+    }
+    if !waiting_rows.is_empty() {
+        app.text_selection.approval_hit = app.first_approval(false);
+        for row in waiting_rows {
+            let area = Rect::new(
+                banner_area.x,
+                banner_area.y + row as u16,
+                banner[row].width() as u16,
+                1,
+            );
+            app.text_selection
+                .request_hits
+                .push((area, RequestAction::Review));
+        }
+    }
     frame.render_widget(Paragraph::new(banner), banner_area);
     let dock_inner = Rect::new(
         composer_content.x,
@@ -253,29 +404,32 @@ pub(crate) fn render_at(
         Layout::horizontal([Constraint::Min(0), Constraint::Length(hint_width as u16)])
             .areas(dock_inner);
     if dock.is_some() || reading.is_some() {
-        let edge = if area.width >= 4 {
-            Borders::LEFT
-        } else {
-            Borders::NONE
-        };
-        frame.render_widget(
-            Block::new()
-                .borders(edge)
-                .border_style(Style::new().fg(if focused { ACCENT } else { MUTED }))
-                .style(Style::new().bg(crate::theme::TURN_CARD)),
-            dock_area,
-        );
+        frame.render_widget(Block::new().style(panel()), dock_area);
     }
-    if let Some(line) = dock {
+    if let Some((line, edge)) = dock
+        && line.width() > 0
+        && !stats_area.is_empty()
+    {
+        // Keep the return-to-latest control independent of the end-of-turn jump.
+        let hit = Rect::new(dock_area.x, dock_area.y, reading_area.x - dock_area.x, 1);
+        app.text_selection.turn_hits[1] = edge.clickable().then_some((hit, edge));
         frame.render_widget(Paragraph::new(line), stats_area);
     }
     if let Some(line) = reading {
-        frame.render_widget(
-            Paragraph::new(line).style(Style::new().bg(crate::theme::TURN_CARD)),
-            reading_area,
-        );
+        frame.render_widget(Paragraph::new(line), reading_area);
     }
-    frame.render_widget(Paragraph::new(request.lines), request_area);
+    app.request_hit = if let Some(panel) = question {
+        let hit = panel.hit.clone();
+        questions::render(frame, request_area, panel, &mut app.modal_selection);
+        Some(hit)
+    } else {
+        frame.render_widget(Paragraph::new(request.lines), request_area);
+        request.buttons.place(&mut app.text_selection, request_area);
+        app.pane()
+            .pending_request_id()
+            .filter(|_| !request_area.is_empty())
+            .map(|id| (app.selection().target, id.to_owned()))
+    };
     frame.render_widget(Paragraph::new(deliveries.lines), delivery_area);
     if let Some((range, control)) = deliveries.action {
         app.contextual_hits.push(crate::contextual::ContextHit {
@@ -288,13 +442,6 @@ pub(crate) fn render_at(
             control,
         });
     }
-    app.request_area = request_area;
-    let request_id = app.pane().pending_request_id().map(str::to_owned);
-    app.request_hit = if request_area.is_empty() {
-        None
-    } else {
-        request_id.map(|request_id| (app.selection().target, request_id))
-    };
     app.delivery_area = delivery_area;
     app.delivery_hits = deliveries.hits;
     app.permission_choice_areas =
@@ -334,7 +481,7 @@ pub(crate) fn render_at(
                         ))
         });
         let (area, control) = if let Some(control) = run_control.filter(|_| heading.width >= 48) {
-            let chip_width = u16::try_from(contextual::label(&control).width())
+            let chip_width = u16::try_from(contextual::label(app, &control).width())
                 .unwrap_or(u16::MAX)
                 .min(heading.width);
             let gap = u16::from(chip_width < heading.width);
@@ -360,7 +507,10 @@ pub(crate) fn render_at(
             delivery_height > 0,
         );
         frame.render_widget(Paragraph::new(line), area);
-        if let Some(range) = recipient.filter(|_| unobstructed) {
+        if let Some(range) = recipient.filter(|_| {
+            unobstructed
+                || matches!(&app.modal, Some(Modal::Picker(p)) if p.kind == PickerKind::Agents)
+        }) {
             app.recipient_area =
                 Rect::new(area.x + range.start as u16, area.y, range.len() as u16, 1);
         }
@@ -370,35 +520,58 @@ pub(crate) fn render_at(
     }
     if let Some(draft) = draft {
         let pane = app.pane();
-        let placeholder = (!browsing_edits && pane.draft.text().is_empty()).then(|| {
-            if app.setup_required {
-                return shorten("Ctrl+L or /model to set up a model", content_width);
-            }
-            let paused = pane.snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot.agent.resume_blocked
-                    || snapshot.agent.job_needing_review().is_some()
-                    || snapshot.cleaning_up
+        let placeholder =
+            (unobstructed && !browsing_edits && pane.draft.text().is_empty()).then(|| {
+                if app.setup_required {
+                    return shorten(ui().hint_setup(), content_width);
+                }
+                let paused = pane.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.agent.resume_blocked
+                        || snapshot.agent.job_needing_review().is_some()
+                        || snapshot.cleaning_up
+                });
+                let send = match (paused, pane.value_attachments.is_empty()) {
+                    (true, true) => ui().hint_queue(),
+                    (true, false) => ui().hint_queue_values(),
+                    (false, true) if app.can_continue() => ui().hint_continue(),
+                    (false, true) => ui().hint_send(),
+                    (false, false) => ui().hint_send_values(),
+                };
+                shorten(
+                    &ui().shell_compose(send, Shortcut::ACTIONS.label),
+                    content_width,
+                )
             });
-            let send = match (paused, pane.value_attachments.is_empty()) {
-                (true, true) => "Enter queue only",
-                (true, false) => "Enter queue with values",
-                (false, true) if app.can_continue() => "Enter continue",
-                (false, true) => "Enter send",
-                (false, false) => "Enter send with values",
-            };
-            shorten(
-                &format!("{send} · / actions · {} help", Shortcut::ACTIONS.label),
-                content_width,
-            )
-        });
         render_editor_view(frame, inner, draft, focused, placeholder.as_deref());
     }
     if let Some(lines) = focused_hint {
-        contextual::cache_warning_hit(app, status, &lines, true);
+        if matches!(
+            app.pane().contextual_focus.cursor,
+            Some(crate::contextual::ContextControl::CacheWarning { .. })
+        ) && app.pane().contextual_focus.active
+            && let Some(action) = lines.get(1)
+        {
+            contextual::cache_warning_hit(app, status, 1, 0, action.width());
+        }
         frame.render_widget(Paragraph::new(lines), status);
     } else {
-        contextual::cache_warning_hit(app, status, &footer, false);
-        frame.render_widget(Paragraph::new(footer), status);
+        let mut service_row = None;
+        for (i, row) in footer
+            .into_iter()
+            .take(usize::from(status.height))
+            .enumerate()
+        {
+            if row.connection {
+                service_row = Some((i, row.line.width() as u16));
+            }
+            if let Some((x, len)) = row.cache {
+                contextual::cache_warning_hit(app, status, i, x, len);
+            }
+            frame.render_widget(
+                row.line,
+                Rect::new(status.x, status.y + i as u16, status.width, 1),
+            );
+        }
         if let Some((row, used_width)) = service_row {
             let start = used_width.saturating_add(2).min(status.width);
             contextual::render_service(
@@ -424,7 +597,7 @@ pub(crate) fn render_at(
         banner_area,
         request_area,
         delivery_area,
-        reading_area,
+        dock_area,
         heading,
         inner,
         status,
@@ -436,14 +609,14 @@ pub(crate) fn render_at(
             Some((transcript_body, row_insets)),
         );
     }
-    let modal_area = if anchored {
-        composer_panel::render(frame, editor, composer_content.x, app)
+    let modal_area = if answering {
+        Some(request_area)
     } else {
-        render_modal(frame, outer, app)
+        render_modal(frame, outer, editor, composer_content.x, app)
     };
     if let Some(area) = modal_area {
         app.modal_selection
-            .render(frame.buffer_mut(), &[area], None);
+            .render(frame.buffer_mut(), &[area, app.recipient_area], None);
     }
     composer_panel::render_alias_hint(frame, status_gap_area, editor, composer_content.x, app);
     activity_visible
@@ -460,20 +633,32 @@ fn render_transcript(
 ) -> (
     Rect,
     Vec<crate::selection::TextInsets>,
-    Option<Line<'static>>,
+    Option<(Line<'static>, crate::transcript::TurnEdge)>,
 ) {
     if area.is_empty() {
         app.text_selection.set_messages_area(None);
         app.transcript_area = (usize::from(area.width).max(1), 1);
         return (area, Vec::new(), None);
     }
-    let [header, body] = Layout::vertical([
+    let [_, header, turn_row, body] = Layout::vertical([
+        Constraint::Length(u16::from(area.height >= 12)),
         Constraint::Length(header::session_rows(app, area.height)),
+        Constraint::Length(u16::from(
+            area.height >= 8 || (dock_width.is_some() && area.height >= 4),
+        )),
         Constraint::Min(0),
     ])
     .areas(area);
     let (width, height) = (usize::from(body.width), usize::from(body.height));
     app.transcript_area = (width.max(1), height.max(1));
+    let question = if !app.request_area.is_empty()
+        && let Some(Modal::Prompt(p)) = &app.modal
+        && let PromptKind::Question { request, .. } = &p.kind
+    {
+        Some(request.as_ref())
+    } else {
+        None
+    };
     let transcript = &mut app
         .panes
         .get_mut(&app.active)
@@ -486,16 +671,31 @@ fn render_transcript(
             .iter()
             .map(|agent| (agent.address, agent.status, agent.preview)),
     );
-    let mut view = transcript.project(width, height);
-    let dock = dock_width
-        .and_then(|width| transcript.turn_dock_unless_visible(width, &view.visible_turn_summaries));
+    let mut view = transcript.project_with_panel(width, height, question);
+    let dock = dock_width.zip(view.edges[1]).map(|(width, edge)| {
+        (
+            transcript.turn_label(
+                edge,
+                width,
+                !view.visible_turn_summaries.contains(&edge.turn),
+            ),
+            edge,
+        )
+    });
     if let Some(row) = view.thinking_row {
         view.lines[row] = if app.pane().activity() == crate::app::Activity::Thinking {
             let card = crate::theme::CardFrame::timeline(width);
             card.line(activity.thinking_line(card.content_width()))
         } else {
-            Line::default()
+            crate::theme::CardFrame::timeline(width).line(Line::default())
         };
+    }
+    if view.following
+        && app.pane().activity().executing()
+        && let Some(last) = view.turn_rows.last_mut()
+        && last.end + 1 >= view.lines.len()
+    {
+        last.end = height;
     }
     if view.lines.is_empty() && !app.pane().exists {
         app.text_selection.set_messages_area(None);
@@ -511,6 +711,21 @@ fn render_transcript(
     if view.lines.is_empty() && height > 0 {
         view.lines = header::empty_notice(app, width, show_service_problem);
     }
+    let header = sidebar::opener(frame, app, header);
+    if dock_width.is_some()
+        && let Some(edge) = view.edges[0]
+        && !turn_row.is_empty()
+        && composer_content.width > 0
+    {
+        let line =
+            app.pane()
+                .transcript
+                .turn_label(edge, usize::from(composer_content.width), false);
+        let inner = Rect::new(composer_content.x, turn_row.y, composer_content.width, 1);
+        app.text_selection.turn_hits[0] = edge.clickable().then_some((turn_row, edge));
+        frame.render_widget(Block::new().style(panel()), turn_row);
+        frame.render_widget(Paragraph::new(line), inner);
+    }
     let messages_area = header::render_session(
         frame,
         header,
@@ -519,30 +734,30 @@ fn render_transcript(
         view.tool_hint.as_deref(),
     );
     app.text_selection.set_messages_area(messages_area);
-    transcript_body::render(frame, body, view.lines, view.turn_surface);
+    transcript_body::render(frame, body, view.lines, view.turn_rows);
     (body, view.row_insets, dock)
 }
 
-fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+fn banner(app: &App, width: usize, height: usize) -> (Vec<Line<'static>>, std::ops::Range<usize>) {
     if height == 0 {
-        return Vec::new();
+        return (Vec::new(), 0..0);
     }
     let pane = app.pane();
     let mut lines = Vec::new();
     let images = pane.attached_images().count();
     if images > 0 {
         let label = if images == 1 {
-            "1 image".to_owned()
+            ui().image_single().to_owned()
         } else {
-            format!("{images} images")
+            ui().shell_images(images)
         };
         let transparency = if pane.has_transparent_images() {
-            " · Transparency kept (PNG)"
+            &format!(" · {}", ui().shell_png())[..]
         } else {
             ""
         };
         lines.push(Line::styled(
-            shorten(&format!("{label} attached{transparency}"), width),
+            shorten(&ui().shell_attach(label, transparency), width),
             Style::new().fg(ACCENT),
         ));
     }
@@ -567,9 +782,9 @@ fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
                 .filter(|snapshot| snapshot.agent.status == AgentStatus::Interrupted)
             {
                 let action = if app.can_continue() {
-                    " · Enter continue"
+                    format!(" · {}", ui().hint_continue())
                 } else {
-                    ""
+                    String::new()
                 };
                 let reason = snapshot
                     .agent
@@ -582,10 +797,10 @@ fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
                     // The delivery panel owns the state and next action.
                     reason
                 } else {
-                    format!("Paused{action} · {reason}")
+                    ui().shell_paused_why(action, reason)
                 }
             } else {
-                "Automatic retry stopped; see transcript for details.".into()
+                ui().retry_halted().into()
             };
             lines.push(Line::styled(shorten(&notice, width), emphasis(color)));
         } else {
@@ -613,7 +828,9 @@ fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
             }
         }
     }
+    let waiting_start = lines.len();
     lines.extend(waiting(app, width));
+    let waiting_rows = waiting_start..lines.len().min(height);
     if !pane.value_attachments.is_empty() {
         let names: Vec<_> = pane
             .value_attachments
@@ -621,7 +838,7 @@ fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
             .map(|(name, _)| name.as_str())
             .collect();
         lines.push(Line::styled(
-            shorten(&format!("Attached · {} · /values", names.join(", ")), width),
+            shorten(&ui().shell_values(names.join(", ")), width),
             Style::new().fg(ACCENT),
         ));
     }
@@ -635,10 +852,7 @@ fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     }
     if let Some(problem) = pane.model_problem.as_ref() {
         lines.push(Line::styled(
-            shorten(
-                &format!("Server configuration · /model · {}", single_line(problem)),
-                width,
-            ),
+            shorten(&ui().shell_config(single_line(problem)), width),
             emphasis(WARNING),
         ));
     } else if let Some(next) = pane.next_model_label(width) {
@@ -653,9 +867,9 @@ fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
                 && !snapshot.agent.resume_blocked
             {
                 let recovery = if snapshot.agent.status == AgentStatus::Interrupted {
-                    format!("Interrupted · review tool effects · {}", single_line(error))
+                    ui().shell_interrupted(single_line(error))
                 } else {
-                    format!("Execution failed · {}", single_line(error))
+                    ui().shell_exec_error(single_line(error))
                 };
                 lines.push(Line::styled(
                     shorten(&recovery, width),
@@ -672,41 +886,30 @@ fn banner(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
         ));
     }
     lines.truncate(height);
-    lines
+    (lines, waiting_rows)
 }
 
 fn waiting(app: &App, width: usize) -> Vec<Line<'static>> {
     if !app.approvals().is_empty() && app.available() {
         let count = app.approvals().len();
         return vec![Line::styled(
-            shorten(
-                &format!(
-                    "Tool approvals ({count}) · {} Review",
-                    Shortcut::REPLY.label
-                ),
-                width,
-            ),
+            shorten(&ui().shell_approve(count, contextual::tab_hint(app)), width),
             emphasis(WARNING),
         )];
     }
-    // Questions have a dedicated request dock with the authoritative Agent,
-    // action and (when needed) text preview.
-    if app.pane().question().is_some() {
-        return Vec::new();
-    }
     let (action, request) = if let Some(permission) = app.pane().permission() {
-        ("Review authorization", &permission.summary)
+        (ui().approval_review(), &permission.summary)
     } else {
         return Vec::new();
     };
     let agent = single_line(&app.active.agent);
     let compact = if app.available() {
-        format!("{} {action}", Shortcut::REPLY.label)
+        format!("{} {action}", contextual::tab_hint(app))
     } else {
-        "Last seen waiting".into()
+        ui().approval_last().into()
     };
     let title = if app.available() {
-        format!("Waiting · {agent} · {compact}")
+        ui().shell_wait_agent(agent, compact.as_str())
     } else {
         format!("{compact} · {agent}")
     };
@@ -725,26 +928,95 @@ fn waiting(app: &App, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Option<Rect> {
+// Place short decisions and lists immediately above the draft. Only history,
+// extensive help and full output need an independent reading surface.
+fn render_modal(
+    frame: &mut Frame<'_>,
+    outer: Rect,
+    editor: Rect,
+    text_x: u16,
+    app: &mut App,
+) -> Option<Rect> {
+    let t = ui();
+    let modal = app.modal.as_mut()?;
+    let rows = match modal {
+        Modal::Help(guide) => return Some(guide.render(frame, outer)),
+        Modal::Output(viewer) => return Some(render_output(frame, padded_area(outer), viewer)),
+        Modal::Jobs => return Some(background::preview(frame, outer, editor, text_x, app)),
+        Modal::Language(_) | Modal::ExitConfirmation | Modal::SendRouteConfirmation(_) => {
+            return composer_panel::render(frame, editor, text_x, app);
+        }
+        Modal::Picker(p) if p.kind.compact_list() => {
+            return composer_panel::render(frame, editor, text_x, app);
+        }
+        Modal::Picker(p) if matches!(p.kind, PickerKind::Link { .. }) => outer.height.min(15),
+        Modal::Picker(p) if matches!(p.kind, PickerKind::Server) => editor.y.min(20),
+        Modal::Picker(p) if matches!(p.kind, PickerKind::HistoryJump) => rewind_picker::height(p),
+        Modal::Picker(p)
+            if matches!(p.kind, PickerKind::ModelDefault | PickerKind::RemovalReview) =>
+        {
+            editor.y.min(24)
+        }
+        Modal::Picker(p) if p.kind == PickerKind::Messages => {
+            let count = p.choice_count().min(usize::from(editor.y)) as u16;
+            count
+                .saturating_add(5)
+                .clamp(8, editor.y.saturating_mul(3).saturating_div(4).max(8))
+        }
+        Modal::Picker(p) => {
+            let list = (p.choice_count().min(usize::from(editor.y)) as u16).saturating_mul(2);
+            let header = (p.header.lines().count().min(6)) as u16;
+            list.saturating_add(header + 7)
+                .clamp(9, editor.y.saturating_mul(3).saturating_div(4).max(15))
+        }
+        Modal::Prompt(p) => {
+            if matches!(
+                p.kind,
+                PromptKind::QueuedInput { .. } | PromptKind::SavePaste
+            ) {
+                editor.y.min(25)
+            } else {
+                12
+            }
+        }
+        Modal::Approvals(_) => 17,
+        Modal::Permissions(_) => 8,
+        Modal::Notifications(_) => 9,
+        Modal::StatusLineEditor(_) => 20,
+        Modal::Memory(panel) => match panel.view {
+            crate::interaction::memory::View::Browse => editor.y.clamp(16, 30),
+            crate::interaction::memory::View::Document => editor.y,
+            crate::interaction::memory::View::Mode(_) => 13,
+            crate::interaction::memory::View::Edit { .. } => 10,
+            crate::interaction::memory::View::Confirm(_) => 17,
+        },
+    };
+    let area = if modal.composer_anchored() {
+        let h = rows.min(editor.y);
+        Rect::new(editor.x, editor.y - h, editor.width, h)
+    } else {
+        reading_area(outer, rewind_picker::WIDTH, rows)
+    };
+    let anchored = modal.composer_anchored();
+    let panel = |frame: &mut Frame<'_>, title: &str| {
+        if anchored {
+            let inner =
+                composer_panel::render_panel(frame, area, text_x, area.width, area.height >= 9);
+            panel_heading(frame, inner, title)
+        } else {
+            reading_panel(frame, area, title)
+        }
+    };
     if let Some(Modal::Approvals(editor)) = &app.modal {
-        let area = popup(area, PICKER_WIDTH, 17);
-        let inner = render_popup(frame, area, "Tool approval");
-        editor.render(frame, inner, app.approvals(), app.permission_mode);
+        let inner = panel(frame, t.approval_tool());
+        let buttons = editor.render(frame, inner, app.approvals(), app.permission_mode);
+        app.modal_selection.approval_hit = Some(editor.request_hit(app));
+        buttons.place(&mut app.modal_selection, inner);
         return Some(inner);
     }
     Some(match app.modal.as_mut()? {
-        Modal::Help => composer_panel::render_help(frame, area),
         Modal::Picker(picker) => {
-            let (width, height) = match picker.kind {
-                PickerKind::Models | PickerKind::Agents => {
-                    let rows = picker.choice_count().clamp(4, 8) as u16;
-                    (PICKER_WIDTH, 9 + rows * 2)
-                }
-                PickerKind::HistoryJump => (rewind_picker::WIDTH, rewind_picker::height(picker)),
-                _ => (PICKER_WIDTH, PICKER_HEIGHT),
-            };
-            let area = popup(area, width, height);
-            let inner = render_popup(frame, area, picker.kind.title());
+            let inner = panel(frame, picker.kind.title());
             let (width, page, header) = render_picker(frame, inner, picker);
             app.modal_editor_width = width;
             app.modal_page = page;
@@ -752,67 +1024,51 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &mut App) -> Option<Rect
             inner
         }
         Modal::Prompt(prompt) => {
-            if matches!(prompt.kind, PromptKind::Question { .. }) {
-                let area = contextual::question_popup(area, prompt);
-                let inner = render_popup(frame, area, &prompt.title);
-                let (width, header) = contextual::render_question_prompt(frame, inner, prompt);
-                app.modal_editor_width = width;
-                app.modal_info_rows = header;
-                return Some(inner);
-            }
             if matches!(prompt.kind, PromptKind::HistoryJump(_)) {
                 let (inner, page) = rewind_picker::render_history_jump(
                     frame,
-                    area,
+                    outer,
                     prompt,
                     app.wait_for_enter_release,
                 );
                 app.modal_info_rows = page;
                 return Some(inner);
             }
-            let height = match prompt.kind {
-                PromptKind::Agent => SHORT_PROMPT_HEIGHT,
-                PromptKind::Question { .. }
-                | PromptKind::QueuedInput { .. }
-                | PromptKind::SavePaste => PICKER_HEIGHT,
-                PromptKind::SaveValue { .. } => SHORT_PROMPT_HEIGHT,
-                PromptKind::WithdrawAgentInput { .. } => SHORT_PROMPT_HEIGHT,
-                PromptKind::HistoryJump(_) => unreachable!("history switch rendered above"),
-            };
-            let area = popup(area, PICKER_WIDTH, height);
-            let inner = render_popup(frame, area, &prompt.title);
+            let inner = panel(frame, &prompt.title);
             let (width, header) = render_prompt(frame, inner, prompt);
             app.modal_editor_width = width;
             app.modal_info_rows = header;
             inner
         }
-        Modal::Output(viewer) => render_output(frame, session_area(area), viewer),
         Modal::StatusLineEditor(editor) => {
-            let available = Rect {
-                height: area.height.saturating_sub(1),
-                ..area
-            };
-            let area = popup(available, PICKER_WIDTH, STATUS_EDITOR_HEIGHT);
-            let inner = render_popup(frame, area, "Status line settings");
+            let inner = panel(frame, t.menu_statusline());
             editor.render(frame, inner);
             inner
         }
+        Modal::Memory(memory) => {
+            let title = if memory.changed
+                && matches!(memory.view, crate::interaction::memory::View::Browse)
+            {
+                t.memory_latest()
+            } else {
+                t.menu_memory()
+            };
+            let inner = panel(frame, title);
+            app.modal_editor_width = usize::from(inner.width);
+            memory::render(frame, inner, memory);
+            inner
+        }
         Modal::Notifications(editor) => {
-            let area = popup(area, PICKER_WIDTH, 9);
-            let inner = render_popup(frame, area, "Terminal notifications");
+            let inner = panel(frame, t.menu_notifications());
             editor.render(frame, inner);
             inner
         }
         Modal::Permissions(editor) => {
-            let area = popup(area, PICKER_WIDTH, 8);
-            let inner = render_popup(frame, area, "Workspace permissions");
+            let inner = panel(frame, t.menu_permissions());
             editor.render(frame, inner, app.permission_mode);
             inner
         }
-        Modal::Approvals(_) => unreachable!("approval is rendered before the editable modals"),
-        Modal::ExitConfirmation | Modal::SendRouteConfirmation(_) => {
-            unreachable!("confirmation is anchored to the composer")
-        }
+        _ => unreachable!("handled before laying out the panel"),
     })
 }
 
@@ -820,11 +1076,14 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
     if picker.kind == PickerKind::HistoryJump {
         return rewind_picker::render(frame, inner, picker);
     }
+    if picker.kind == PickerKind::RemovalReview && !picker.loading {
+        return model_review::render(frame, inner, picker);
+    }
     if matches!(picker.kind, PickerKind::ModelDefault)
         && !picker.loading
         && picker.problem.is_none()
     {
-        return model_default_confirmation::render_model_default_confirmation(frame, inner, picker);
+        return model_review::render(frame, inner, picker);
     }
     let width = usize::from(inner.width);
     let search_rows = u16::from(picker.kind.searchable() && inner.height >= 3);
@@ -837,8 +1096,19 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
             width,
         )
     };
-    let header_count = usize::from(inner.height.saturating_sub(search_rows + 3)) / 2;
+    let controls = if matches!(picker.kind, PickerKind::Link { .. }) {
+        2
+    } else {
+        3
+    };
+    let spare = usize::from(inner.height.saturating_sub(search_rows + controls));
+    let header_count = if picker.kind.scrollable_header() {
+        spare
+    } else {
+        spare / 2
+    };
     let header_rows = header.len().min(header_count);
+    let has_more_header = header.len() > header_rows;
     picker.header_top = picker
         .header_top
         .min(header.len().saturating_sub(header_rows));
@@ -865,17 +1135,18 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
         Layout::horizontal([Constraint::Length(marker_width), Constraint::Min(0)]).areas(search);
     if search_rows > 0 {
         frame.render_widget(Paragraph::new(Span::styled("/ ", emphasis(ACCENT))), marker);
-        render_editor(frame, field, &mut picker.query, true, "Search…");
+        render_editor(frame, field, &mut picker.query, true, ui().hint_search());
     }
+    let options = picker.visible_choices();
     let cell_height = if list.height >= 6
-        && !matches!(picker.kind, PickerKind::AgentSetup(_) | PickerKind::Jobs)
+        && !matches!(picker.kind, PickerKind::AgentSetup(_))
+        && picker.kind != PickerKind::Messages
     {
         2
     } else {
         1
     };
     let count = usize::from(list.height / cell_height).max(1);
-    let options = picker.visible_choices();
     let first = picker
         .selected
         .saturating_sub(count - 1)
@@ -890,37 +1161,13 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
         } else if section {
             emphasis(MUTED)
         } else {
-            panel()
+            Style::new().fg(crate::theme::SURFACE_TEXT)
         };
-        let prefix = if active { "› " } else { "  " };
-        if let ChoiceKind::BackgroundJob(job) = &choice.kind {
-            let label = crate::jobs::job_list_label(job, width.saturating_sub(prefix.width()));
-            let color = match job.status {
-                kuku_client::JobStatus::Running => ACCENT,
-                kuku_client::JobStatus::Failed => ERROR,
-                kuku_client::JobStatus::TimedOut
-                | kuku_client::JobStatus::Cancelled
-                | kuku_client::JobStatus::Interrupted => WARNING,
-                kuku_client::JobStatus::Completed => MUTED,
-            };
-            let status = crate::jobs::job_status_label(job.status);
-            let mut line = Vec::new();
-            line.push(Span::styled(prefix, style));
-            if let Some(rest) = label.strip_prefix(status) {
-                line.push(Span::styled(status, style.fg(color)));
-                line.push(Span::styled(rest.to_owned(), style));
-            } else {
-                line.push(Span::styled(label.clone(), style));
-            }
-            if active {
-                line.push(Span::styled(
-                    " ".repeat(width.saturating_sub(prefix.width() + label.width())),
-                    style,
-                ));
-            }
-            lines.push(Line::from(line));
+        if picker.kind == PickerKind::Messages && width >= 38 && !section {
+            lines.push(message_row(choice, width, active, style));
             continue;
         }
+        let prefix = if active { "› " } else { "  " };
         let label = single_line(&choice.label);
         let detail = single_line(&choice.detail);
         let label = if cell_height == 1 && !detail.is_empty() {
@@ -928,9 +1175,13 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
         } else {
             label
         };
-        let main = matches!(&choice.kind, ChoiceKind::Agent { target } if target.agent == "main");
         lines.push(picker_label_line(
-            prefix, &label, main, width, active, style,
+            prefix,
+            &label,
+            &choice.kind,
+            width,
+            active,
+            style,
         ));
         if cell_height == 2 {
             lines.push(picker_line(
@@ -944,9 +1195,9 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
     if options.is_empty() {
         lines.push(Line::styled(
             if picker.loading {
-                "Loading…"
+                ui().label_loading()
             } else {
-                "No matching entries"
+                ui().label_no_matches()
             },
             Style::default().fg(MUTED),
         ));
@@ -959,37 +1210,37 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
             Style::default().fg(ERROR),
         )
     } else if let Some(help) = match picker.kind {
-        PickerKind::InputHistory => Some("↑↓ Select · Enter Load draft · Esc Close"),
-        PickerKind::Messages => Some("Operate message · ↑↓ Select · Enter Actions · Esc Close"),
-        PickerKind::MessageActions => {
-            Some("Operate message · ←→/Tab Select · Enter Run · Esc Back")
-        }
-        PickerKind::AgentSetup(_) => Some("↑↓ Select · Enter Choose · Esc Back"),
-        PickerKind::Tools if picker.previous.is_some() => Some("↑↓ Select · Enter Open · Esc Back"),
-        PickerKind::JobActions if width < 38 => Some("PgUp/Dn · ↑↓ · Enter · Esc"),
-        PickerKind::JobActions => Some("PgUp/Dn Details · ↑↓ · Enter · Esc"),
+        PickerKind::RemovalScope => Some(ui().models_actions()),
+        PickerKind::InputHistory => Some(ui().hint_load()),
+        PickerKind::Messages => Some(ui().hint_message()),
+        PickerKind::MessageActions => Some(ui().hint_action()),
+        PickerKind::AgentSetup(_) => Some(ui().hint_pick()),
+        PickerKind::Tools if picker.previous.is_some() => Some(ui().hint_open()),
+
         _ => None,
     } {
         Line::styled(shorten(help, width), Style::new().fg(MUTED))
-    } else if width < 32 {
-        Line::styled(
-            shorten("↑↓ Select · Enter · Esc", width),
-            Style::new().fg(MUTED),
-        )
-    } else {
-        let select = format!("{}{} Select", Shortcut::UP.label, Shortcut::DOWN.label);
-        let confirm = format!(
-            "{} Confirm · {} Close",
-            Shortcut::ENTER.label,
-            Shortcut::ESCAPE.label
+    } else if has_more_header && matches!(picker.kind, PickerKind::Link { .. }) {
+        let confirm = ui().shell_confirm_keys(Shortcut::ENTER.label, Shortcut::ESCAPE.label);
+        let help = format!(
+            "{}/{} · {confirm}",
+            Shortcut::PAGE_UP.label,
+            Shortcut::PAGE_DOWN.label
         );
+        Line::styled(shorten(&help, width), Style::new().fg(MUTED))
+    } else if width < 32 {
+        Line::styled(shorten(ui().hint_short(), width), Style::new().fg(MUTED))
+    } else {
+        let select = ui().shell_select_keys(Shortcut::UP.label, Shortcut::DOWN.label);
+        let confirm = ui().shell_confirm_keys(Shortcut::ENTER.label, Shortcut::ESCAPE.label);
         let help = if picker.kind.completes_text() {
-            format!("{select} · {} Complete · {confirm}", Shortcut::TAB.label)
-        } else if matches!(picker.kind, PickerKind::Server) {
-            format!(
-                "{}/{} Details · {select} · {confirm}",
+            ui().shell_complete(select, Shortcut::TAB.label, confirm)
+        } else if picker.kind.scrollable_header() {
+            ui().shell_details(
                 Shortcut::PAGE_UP.label,
                 Shortcut::PAGE_DOWN.label,
+                select,
+                confirm,
             )
         } else {
             format!("{select} · {confirm}")
@@ -998,6 +1249,57 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
     };
     frame.render_widget(Paragraph::new(footer_text), footer);
     (usize::from(field.width).max(1), count, header_rows)
+}
+
+fn message_row(
+    choice: &crate::menu::Choice,
+    width: usize,
+    active: bool,
+    style: Style,
+) -> Line<'static> {
+    use crate::transcript::MessageKind;
+    let prefix = if active { "› " } else { "  " };
+    // Leave enough room for a tool or Agent and its turn on a 72-column terminal.
+    let column = (width * 2 / 5).clamp(15, 32);
+    let label = shorten(&single_line(&choice.label), column);
+    let color = match &choice.kind {
+        ChoiceKind::MessageEntry(entry) => match entry.kind {
+            MessageKind::User => crate::theme::USER,
+            MessageKind::Assistant => crate::theme::ASSISTANT,
+            MessageKind::Agent => MODEL,
+            MessageKind::Tool => crate::theme::READ,
+        },
+        ChoiceKind::OpenHistoryBranches => ACCENT,
+        _ => MUTED,
+    };
+    let detail = shorten(
+        &single_line(&choice.detail),
+        width.saturating_sub(column + 4),
+    );
+    let mut line = Line::from(vec![
+        Span::styled(
+            format!("{prefix}{label}"),
+            if active {
+                emphasis(crate::theme::SURFACE_TEXT)
+            } else {
+                Style::new().fg(color)
+            },
+        ),
+        Span::raw(" ".repeat(column + 2 - label.width())),
+        Span::styled(
+            detail,
+            Style::new().fg(if active {
+                crate::theme::SURFACE_TEXT
+            } else {
+                MUTED
+            }),
+        ),
+    ])
+    .style(style);
+    if active {
+        line.push_span(" ".repeat(width.saturating_sub(line.width())));
+    }
+    line
 }
 
 fn picker_line(text: &str, width: usize, selected: bool, style: Style) -> Line<'static> {
@@ -1011,25 +1313,45 @@ fn picker_line(text: &str, width: usize, selected: bool, style: Style) -> Line<'
 fn picker_label_line(
     prefix: &str,
     label: &str,
-    main: bool,
+    kind: &ChoiceKind,
     width: usize,
     selected: bool,
     style: Style,
 ) -> Line<'static> {
-    let line = picker_line(&format!("{prefix}{label}"), width, selected, style);
-    if main
-        && let Some(suffix) = line
-            .spans
-            .first()
-            .and_then(|span| span.content.strip_prefix(prefix))
-            .and_then(|label| label.strip_prefix("main"))
-    {
-        // The row keeps its focus background; only the durable identity gets its own color.
-        return Line::from(vec![
-            Span::styled(prefix.to_owned(), style),
-            Span::styled("main", style.patch(emphasis(MAIN_AGENT))),
-            Span::styled(suffix.to_owned(), style),
-        ]);
+    let ChoiceKind::Agent { target, title } = kind else {
+        return picker_line(&format!("{prefix}{label}"), width, selected, style);
+    };
+    let available = width.saturating_sub(prefix.width());
+    let identity = header::agent_identity(
+        title.as_deref(),
+        &target.agent,
+        if available >= 36 {
+            available - 12
+        } else {
+            available
+        },
+    );
+    let identity_style = if target.agent == crate::app::DEFAULT_AGENT {
+        style.patch(emphasis(MAIN_AGENT))
+    } else {
+        style
+    };
+    let remaining = available.saturating_sub(identity.width());
+    let mut line = Line::from(vec![
+        Span::styled(shorten(prefix, width), style),
+        Span::styled(identity, identity_style),
+    ]);
+    if remaining > 3 {
+        line.push_span(Span::styled(
+            shorten(&format!(" · {label}"), remaining),
+            style,
+        ));
+    }
+    if selected {
+        line.push_span(Span::styled(
+            " ".repeat(width.saturating_sub(line.width())),
+            style,
+        ));
     }
     line
 }
@@ -1066,15 +1388,10 @@ fn render_prompt(frame: &mut Frame<'_>, inner: Rect, prompt: &mut Prompt) -> (us
         info,
     );
     let hint = if withdraw {
-        format!(
-            "{} Withdraw · {} Keep queued",
-            Shortcut::ENTER.label,
-            Shortcut::ESCAPE.label
-        )
+        ui().shell_withdraw(Shortcut::ENTER.label, Shortcut::ESCAPE.label)
     } else {
-        render_editor(frame, editor, &mut prompt.editor, true, "Type here…");
-        format!(
-            "{} Confirm · {} Clear · {}/{} Details · {} Close",
+        render_editor(frame, editor, &mut prompt.editor, true, ui().hint_type());
+        ui().shell_prompt_keys(
             Shortcut::ENTER.label,
             Shortcut::CLEAR.label,
             Shortcut::PAGE_UP.label,
@@ -1091,11 +1408,11 @@ fn render_prompt(frame: &mut Frame<'_>, inner: Rect, prompt: &mut Prompt) -> (us
 
 fn render_output(frame: &mut Frame<'_>, area: Rect, viewer: &mut OutputViewer) -> Rect {
     let title = if viewer.tool.name.is_empty() {
-        "Tool details"
+        ui().menu_details()
     } else {
         &viewer.tool.name
     };
-    let inner = render_popup(frame, area, title);
+    let inner = reading_panel(frame, area, title);
     let [body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
     let lines = viewer.render_lines(usize::from(body.width), usize::from(body.height));
     frame.render_widget(Paragraph::new(lines), body);
@@ -1118,6 +1435,17 @@ fn render_editor(
     let view = editor.project(width, height);
     let placeholder = editor.text().is_empty().then_some(placeholder);
     render_editor_view(frame, area, view, focused, placeholder);
+}
+
+fn composer_block(area: Rect, edge: ratatui::style::Color) -> Block<'static> {
+    let mut composer = Block::new().style(surface());
+    if area.width >= 4 {
+        composer = composer
+            .borders(Borders::LEFT)
+            .border_style(Style::new().fg(edge))
+            .padding(composer_padding(area));
+    }
+    composer
 }
 
 fn render_editor_view(
@@ -1155,19 +1483,19 @@ fn render_editor_view(
     }
 }
 
-fn render_popup(frame: &mut Frame<'_>, area: Rect, title: &str) -> Rect {
-    let screen = frame.area();
-    frame
-        .buffer_mut()
-        .set_style(screen, crate::theme::backdrop());
+fn reading_panel(frame: &mut Frame<'_>, area: Rect, title: &str) -> Rect {
     frame.render_widget(Clear, area);
     let block = Block::new().style(panel()).padding(panel_padding(area));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    panel_heading(frame, inner, title)
+}
+
+fn panel_heading(frame: &mut Frame<'_>, inner: Rect, title: &str) -> Rect {
     if inner.height < 3 {
         return inner;
     }
-    let gap = u16::from(inner.height >= 9);
+    let gap = u16::from(inner.height >= 10);
     let [title_area, _gap, content] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(gap),
@@ -1182,7 +1510,7 @@ fn render_popup(frame: &mut Frame<'_>, area: Rect, title: &str) -> Rect {
     content
 }
 
-fn popup(area: Rect, limit_width: u16, limit_height: u16) -> Rect {
+fn reading_area(area: Rect, limit_width: u16, limit_height: u16) -> Rect {
     let horizontal = u16::from(area.width > 24) * 2;
     let vertical = u16::from(area.height > 10) * 2;
     let width = limit_width.min(area.width.saturating_sub(horizontal));

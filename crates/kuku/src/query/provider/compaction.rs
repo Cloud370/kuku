@@ -15,22 +15,22 @@ use crate::provider::cost::RequestPricing;
 use crate::provider::types::{
     PreparedProviderRequest, ProviderCorrelation, ProviderReport, ProviderUsage, ResolvedProvider,
 };
-use crate::query::frozen::ContextCommit;
+use crate::query::frozen::{ContextCommit, PreparedContext};
 use crate::query::helpers::now_timestamp;
-use crate::query::request::OwnedRequestBase;
-use crate::query::types::{PendingRun, StreamGeneration};
+use crate::query::request::{IMAGE_TOKENS, OwnedRequestBase};
+use crate::query::types::{AttemptUsage, TurnState};
 
-use super::dispatch::prepare_request;
+use super::dispatch::{checked_attempt, prepare_request};
 
 const COMPACTION_RELIEF_TOKENS: u32 = 512;
 const MIN_RETRY_MATERIAL_TOKENS: u32 = 512;
+const EXCERPT_BYTES: [usize; 3] = [4096, 1024, 256];
 
 pub(super) enum Outcome {
     Keep,
     Failed,
     Replace(Box<PreparedProviderRequest>),
     Cancelled,
-    NewInput,
 }
 
 #[derive(Clone, Copy)]
@@ -42,20 +42,14 @@ pub(super) enum Trigger<'a> {
 }
 
 pub(super) fn needed(
-    pending: &PendingRun,
-    context: &ContextCommit,
+    pending: &TurnState,
+    context: &PreparedContext,
     resolved: &ResolvedProvider,
 ) -> bool {
-    let handoff = pending.config.handoff();
-    let budget = pending
-        .request_base
-        .as_ref()
-        .expect("prepared task request")
-        .context_headroom(resolved)
-        .input_budget();
-    handoff.enabled
-        && budget > 0
-        && context.estimated_input_tokens >= pressure_threshold(budget, handoff.threshold)
+    let budget = context.request.context_headroom(resolved).input_budget();
+    budget > 0
+        && context.commit.estimated_input_tokens
+            >= pressure_threshold(budget, pending.config.handoff().threshold)
 }
 
 fn pressure_threshold(budget: u32, threshold: f64) -> u32 {
@@ -63,8 +57,8 @@ fn pressure_threshold(budget: u32, threshold: f64) -> u32 {
 }
 
 pub(super) async fn compact(
-    pending: &mut PendingRun,
-    context: &mut ContextCommit,
+    pending: &mut TurnState,
+    selection: &mut PreparedContext,
     resolved: &ResolvedProvider,
     correlation: &ProviderCorrelation,
     before_bytes: Option<usize>,
@@ -76,19 +70,14 @@ pub(super) async fn compact(
         Trigger::ProviderOverflow { rejected_request } => Some(rejected_request),
         _ => None,
     };
-    let wire_limit = pending.query.runtime_limits.max_request_bytes;
-    let task = pending
-        .request_base
-        .as_ref()
-        .expect("prepared task request");
-    if !context.can_checkpoint() {
-        return Ok(Outcome::Keep);
-    }
-    let execution = pending
-        .query
-        .runtime_execution
-        .expect("compaction belongs to an execution");
-    let session = super::runtime_session(pending, execution)?;
+    let wire_limit = pending.session.inner.options.limits.max_request_bytes;
+    let PreparedContext {
+        request: task,
+        commit: context,
+        tool_image_tokens,
+        ..
+    } = selection;
+    let (session, execution) = (pending.session.clone(), pending.execution);
     let agent = pending.conversation.as_str().to_owned();
     let input_turns = if closed_turn {
         None
@@ -97,12 +86,19 @@ pub(super) async fn compact(
         turns.insert(pending.turn);
         Some(turns)
     };
-    let retained = context.retained_at_checkpoint(input_turns.as_ref());
-    let can_admit_input = manual || !task.has_current_images();
+    let Some((retained, source_end, mut recent_instructions)) =
+        context.retained_at_checkpoint(pending, input_turns.as_ref(), manual)?
+    else {
+        return Ok(Outcome::Keep);
+    };
     let headroom = task.context_headroom(resolved);
     let context_limit = headroom.total_budget();
     let budget = headroom.input_budget();
-    let before_tokens = task.estimated_input_tokens();
+    // Savings compare two local estimates. Only the original request can
+    // reuse a provider measurement, never its rewritten successor.
+    let before_tokens = task
+        .estimated_input_tokens(None)
+        .saturating_add(*tool_image_tokens);
     let pressure = matches!(trigger, Trigger::Pressure) && context.estimated_input_tokens <= budget;
     let mut minimum_savings = 1;
     let material_tokens = if pressure {
@@ -151,42 +147,113 @@ pub(super) async fn compact(
     let instruction = format!("{instruction}{running_jobs}");
     let mut candidate = context.clone();
     let mut next = task.clone();
-    candidate.record_checkpoint_files(pending, &retained)?;
+    candidate.record_checkpoint_files(pending, source_end)?;
     let empty_checkpoint = task.render_checkpoint(&candidate.summary_with_files(&running_jobs))?;
-    candidate.apply_checkpoint(&mut next, pending.turn, empty_checkpoint, &retained);
-    let minimum_input = next.estimated_input_tokens();
-    if minimum_input > budget || before_tokens.saturating_sub(minimum_input) < minimum_savings {
-        return Ok(Outcome::Keep);
+    candidate.apply_checkpoint(
+        &mut next,
+        pending.turn,
+        empty_checkpoint,
+        &retained,
+        source_end,
+    );
+    candidate.restore_selected_skills(pending, &mut next)?;
+    let fits_tokens =
+        |tokens| tokens <= budget && before_tokens.saturating_sub(tokens) >= minimum_savings;
+    let fits_bytes = |bytes| {
+        wire_limit.is_none_or(|limit| bytes <= limit)
+            && (rejected_request.is_none() || before_bytes.is_none_or(|before| bytes < before))
+    };
+    let prepare_candidate = |pending: &TurnState, next: &OwnedRequestBase, tokens: u32| {
+        let request = prepare_request(pending, resolved, correlation, next).ok()?;
+        let tokens = tokens.saturating_add(request.body.tool_image_count * IMAGE_TOKENS);
+        (fits_tokens(tokens) && fits_bytes(request.body.as_bytes().len()))
+            .then_some((request, tokens))
+    };
+    // Release previously delivered directory rules before touching a pending
+    // batch. Only a hard limit can require a bounded result preview.
+    let turn = pending.turn;
+    let mut limits = EXCERPT_BYTES.into_iter();
+    let mut reduce = |candidate: &mut ContextCommit, next: &mut OwnedRequestBase| {
+        recent_instructions.release_lowest_priority(candidate, next, turn)
+            || (!manual
+                && !pressure
+                && limits.any(|limit| candidate.limit_pending_results(next, turn, limit)))
+    };
+    let check_body = matches!(trigger, Trigger::RequestBytes) || *tool_image_tokens > 0;
+    loop {
+        let tokens = next.estimated_input_tokens(None);
+        if fits_tokens(tokens)
+            && (!check_body || prepare_candidate(pending, &next, tokens).is_some())
+        {
+            break;
+        }
+        if !reduce(&mut candidate, &mut next) {
+            return Ok(Outcome::Keep);
+        }
     }
 
     let prepared = {
-        let source = context.checkpoint_source(pending.turn);
         let max_summary_input = if rejected_request.is_some() {
             context_limit.min(before_tokens.saturating_sub((before_tokens / 32).max(1)))
         } else {
             context_limit
         };
-        let prepare_summary = |mut checkpoint: OwnedRequestBase| {
-            let estimated_input = checkpoint.estimated_input_tokens();
+        let prepare_summary = |mut checkpoint: OwnedRequestBase, prefix| {
+            let estimated_input = checkpoint.estimated_input_tokens(prefix);
             if estimated_input > budget || estimated_input >= max_summary_input {
                 return None;
             }
             checkpoint.limit_checkpoint_output(context_limit - estimated_input);
             let prepared = prepare_request(pending, resolved, correlation, &checkpoint).ok()?;
+            // A reused prefix already includes its images. A changed summary
+            // must independently fit its actual media and reserved output.
+            let tokens = checkpoint.with_tool_images(
+                estimated_input,
+                if prefix.is_some() {
+                    *tool_image_tokens
+                } else {
+                    0
+                },
+                prepared.body.tool_image_count * IMAGE_TOKENS,
+            );
+            if tokens > budget
+                || tokens >= max_summary_input
+                || checkpoint
+                    .request()
+                    .max_output_tokens
+                    .is_some_and(|limit| limit > context_limit - tokens)
+            {
+                return None;
+            }
             wire_limit
                 .is_none_or(|limit| prepared.body.as_bytes().len() <= limit)
                 .then_some(prepared)
         };
-        let warm = task.checkpoint_request(source, instruction.clone(), true);
-        match prepare_summary(warm) {
+        // Only an unchanged task prefix can carry its Step estimate forward.
+        // The summary excludes project rules and any interrupted manual tail.
+        let prefix = (source_end == task.request().history.len())
+            .then_some((source_end, context.estimated_input_tokens));
+        let warm = if rejected_request.is_none() && prefix.is_none_or(|(_, tokens)| tokens < budget)
+        {
+            let history = context.checkpoint_history(&task.request().history[..source_end]);
+            let prefix = prefix.filter(|(count, _)| *count == history.len());
+            prepare_summary(
+                task.checkpoint_request(history, instruction.clone(), true),
+                prefix,
+            )
+        } else {
+            None
+        };
+        match warm {
             Some(prepared) => prepared,
             None => {
                 let Some(prepared) = prepare_isolated_summary(
                     task,
                     context,
+                    source_end,
                     &retained,
                     &instruction,
-                    prepare_summary,
+                    |checkpoint| prepare_summary(checkpoint, None),
                 )?
                 else {
                     return Ok(Outcome::Keep);
@@ -206,7 +273,21 @@ pub(super) async fn compact(
         )
     };
     super::require_runtime_execution(pending)?;
-    if !crate::query::budget::try_reserve_compaction(&pending.query, manual) {
+    let mut cancellation = pending.stop.clone();
+    let first = tokio::select! {
+        biased;
+        _ = cancellation.wait_for(Option::is_some) => return Ok(Outcome::Cancelled),
+        result = crate::query::adapters::prepare_model_dispatch(
+            pending, &request_id, resolved, &prepared, None,
+        ) => result,
+    };
+    let attempt = checked_attempt(pending, resolved, first)?;
+    if !pending
+        .session
+        .inner
+        .model_budget
+        .try_reserve_compaction(manual)
+    {
         return Ok(Outcome::Keep);
     }
     let started = Instant::now();
@@ -227,47 +308,40 @@ pub(super) async fn compact(
         "request_hash":format!("{:x}", Sha256::digest(prepared.body.as_bytes())),
     }))])?;
     let mut summary = Summary::default();
-    let cancellation = pending.cancel_token.clone();
+    pending.unsettled_usage = Some(AttemptUsage::new(&request_id, 1));
     let completed = tokio::select! {
         biased;
-        _ = cancellation.notified() => false,
+        _ = cancellation.wait_for(Option::is_some) => false,
         _ = async {
-            let stream = crate::query::adapters::model_stream(pending, &request_id, resolved, &prepared, None).await;
-            match stream {
-                Ok(stream) => summary.read(stream).await,
+            match attempt.await {
+                Ok(stream) => summary.read(stream, |chunk| pending.observe_attempt(chunk)).await,
                 Err(error) => summary.provider_failure(error.kind),
             }
         } => true,
     };
-    let waiting_for_input = completed
-        && can_admit_input
-        && session.has_admissible_step_input(
-            &agent,
-            pending
-                .skill_registry
-                .as_ref()
-                .map_or(&[], |registry| registry.names()),
-        )?;
     pending.model_request_count += 1;
     let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-    let generation_us = if completed && summary.end {
-        summary.generation.elapsed_us()
-    } else {
-        None
-    };
     let pricing = RequestPricing::new(
         &resolved.options,
         &prepared.model,
         &prepared.url,
         prepared.settings.service_tier.as_deref(),
     );
-    let cost = pricing.cost(summary.usage.as_ref(), summary.report.as_ref());
-    session.commit_compaction_accounting(&agent, execution, EventPayload::Unknown(json!({
+    let usage = pending
+        .unsettled_usage
+        .take()
+        .expect("summary attempt")
+        .usage;
+    let cost = summary.cost(&pricing, usage.as_ref(), completed);
+    session.commit_attempt_accounting(
+        &agent,
+        execution,
+        EventPayload::Unknown(json!({
             "kind":"runtime.model_usage", "ts":now_timestamp()?, "agent":agent, "turn":pending.turn,
-            "request_id":request_id, "attempt":1, "usage":summary.usage, "elapsed_us":elapsed_us, "cost":cost,
-            "generation_us":generation_us,
-        })))?;
-    if let Some(usage) = &summary.usage {
+            "request_id":request_id, "attempt":1, "usage":usage, "cost":cost,
+        })),
+    )?;
+    if let Some(usage) = &usage {
         crate::query::step::accumulate_usage(&mut pending.cumulative, usage)?;
     }
     let mut finish = json!({
@@ -277,28 +351,32 @@ pub(super) async fn compact(
         "stop_reason":summary.stop.as_ref(),
     });
     let mut record_too_large = false;
-    if completed && !waiting_for_input && summary.usable() {
+    // A queued delivery cannot invalidate this frozen Step. The next admission
+    // boundary will see it unless the sender withdraws it in the meantime.
+    if completed && summary.usable() {
         let text = format!("{}{running_jobs}", summary.text.trim());
         let summary_with_files = candidate.summary_with_files(&text);
         let text = next.render_checkpoint(&summary_with_files)?;
         candidate.fill_checkpoint(&mut next, pending.turn, text);
-        candidate.restore_selected_skills(pending, &mut next)?;
-        if let Ok(body) = prepare_request(pending, resolved, correlation, &next) {
-            let bytes = body.body.as_bytes().len();
-            let after_tokens = next.estimated_input_tokens();
-            if wire_limit.is_none_or(|limit| bytes <= limit)
-                && after_tokens <= budget
-                && before_tokens.saturating_sub(after_tokens) >= minimum_savings
+        loop {
+            let tokens = next.estimated_input_tokens(None);
+            if fits_tokens(tokens)
+                && let Some((body, after_tokens)) = prepare_candidate(pending, &next, tokens)
             {
+                let bytes = body.body.as_bytes().len();
                 let mut confirmation = finish.clone();
                 confirmation["elapsed_ms"] = u64::try_from(started.elapsed().as_millis())
                     .unwrap_or(u64::MAX)
                     .into();
                 confirmation["status"] = "completed".into();
-                confirmation["url"] = json!(prepared.url);
+                confirmation["url"] = crate::config::journal_url(
+                    &prepared.url,
+                    resolved.options.endpoint_url.is_some(),
+                )
+                .into();
                 confirmation["after_bytes"] = bytes.into();
                 confirmation["estimated_input_tokens_after"] = after_tokens.into();
-                if let Some(tokens) = summary.usage.as_ref().and_then(|usage| usage.output_tokens) {
+                if let Some(tokens) = usage.as_ref().and_then(|usage| usage.output_tokens) {
                     confirmation["summary_output_tokens"] = tokens.into();
                 }
                 confirmation["checkpointed_messages"] = candidate.checkpointed_messages().into();
@@ -306,15 +384,19 @@ pub(super) async fn compact(
                 match candidate.record_checkpoint(pending, confirmation) {
                     Ok(true) => {
                         candidate.estimated_input_tokens = after_tokens;
+                        *tool_image_tokens = after_tokens - tokens;
                         *context = candidate;
                         pending.failed_compaction = None;
-                        pending.request_base = Some(next);
+                        *task = next;
                         return Ok(Outcome::Replace(Box::new(body)));
                     }
-                    Ok(false) => record_too_large = true,
+                    Ok(false) => {
+                        record_too_large = true;
+                        break;
+                    }
                     Err(crate::Error::ExecutionNotActive(current)) if current == execution => {
                         finish["status"] = "cancelled".into();
-                        session.commit_compaction_accounting(
+                        session.commit_attempt_accounting(
                             &agent,
                             execution,
                             EventPayload::Unknown(finish),
@@ -324,16 +406,13 @@ pub(super) async fn compact(
                     Err(error) => return Err(error),
                 }
             }
+            if !reduce(&mut candidate, &mut next) {
+                break;
+            }
         }
     }
     let (outcome, status, reason) = if !completed {
         (Outcome::Cancelled, "cancelled", None)
-    } else if waiting_for_input {
-        (
-            Outcome::NewInput,
-            "interrupted",
-            Some("New input arrived".into()),
-        )
     } else {
         let reason = if record_too_large {
             "The checkpoint exceeds the Session journal record limit".into()
@@ -356,18 +435,19 @@ pub(super) async fn compact(
             && wire_limit.is_none_or(|limit| before_bytes.is_some_and(|bytes| bytes <= limit)))
         .into();
     }
-    session.commit_compaction_accounting(&agent, execution, EventPayload::Unknown(finish))?;
+    session.commit_attempt_accounting(&agent, execution, EventPayload::Unknown(finish))?;
     Ok(outcome)
 }
 
 fn prepare_isolated_summary(
     task: &OwnedRequestBase,
     context: &ContextCommit,
+    source_end: usize,
     retained: &HashSet<usize>,
     instruction: &str,
     prepare: impl Fn(OwnedRequestBase) -> Option<PreparedProviderRequest>,
 ) -> Result<Option<PreparedProviderRequest>> {
-    let mut active_goal = context.checkpoint_active_goal(retained);
+    let mut active_goal = context.checkpoint_active_goal(source_end, retained);
     if !active_goal.is_empty() {
         active_goal = format!("<active_input_excerpt>\n{active_goal}\n</active_input_excerpt>\n\n");
     }
@@ -379,12 +459,12 @@ fn prepare_isolated_summary(
             false,
         ))
     };
-    let mut evidence = context.checkpoint_evidence(retained, None);
-    for limit in [4096, 1024, 256] {
+    let mut evidence = context.checkpoint_evidence(source_end, retained, None);
+    for limit in EXCERPT_BYTES {
         if let Some(prepared) = attempt(serde_json::to_string(&evidence)?) {
             return Ok(Some(prepared));
         }
-        evidence = context.checkpoint_evidence(retained, Some(limit));
+        evidence = context.checkpoint_evidence(source_end, retained, Some(limit));
     }
     if let Some(prepared) = attempt(serde_json::to_string(&evidence)?) {
         return Ok(Some(prepared));
@@ -425,23 +505,40 @@ fn prepare_isolated_summary(
 #[derive(Default)]
 struct Summary {
     text: String,
-    usage: Option<ProviderUsage>,
     report: Option<ProviderReport>,
     end: bool,
     stop: Option<ModelStopReason>,
     problem: Option<String>,
-    generation: StreamGeneration,
 }
 
 impl Summary {
-    async fn read(&mut self, mut stream: ProviderChunkStream) {
-        while let Some(chunk) = stream.next().await {
-            match chunk.map(|received| {
-                self.generation
-                    .observe(&received.chunk, received.received_at);
-                received.chunk
-            }) {
-                Ok(ProviderChunk::TextDelta { text }) => {
+    async fn read(
+        &mut self,
+        mut stream: ProviderChunkStream,
+        mut observe: impl FnMut(&ProviderChunk),
+    ) {
+        let mut started = false;
+        while let Some(item) = stream.next().await {
+            let received = match item {
+                Ok(received) => received,
+                Err(error) => {
+                    self.provider_failure(error.kind);
+                    break;
+                }
+            };
+            if !crate::query::step::valid_stream_order(
+                &received.chunk,
+                started,
+                self.stop.is_some(),
+                self.end,
+            ) {
+                self.problem = Some("The provider sent summary events out of order".into());
+                break;
+            }
+            observe(&received.chunk);
+            match received.chunk {
+                ProviderChunk::StreamStart { .. } => started = true,
+                ProviderChunk::TextDelta { text } => {
                     if text.len() > MAX_RECORD_BYTES.saturating_sub(self.text.len()) {
                         self.problem =
                             Some("The checkpoint exceeds the Session journal record limit".into());
@@ -451,44 +548,35 @@ impl Summary {
                         self.text.push_str(&text);
                     }
                 }
-                Ok(ProviderChunk::StreamUsage {
-                    input_tokens,
-                    output_tokens,
-                    cache_read_input_tokens,
-                    cache_creation_input_tokens,
-                }) => {
-                    self.usage = Some(ProviderUsage {
-                        input_tokens,
-                        output_tokens,
-                        cache_read_input_tokens,
-                        cache_creation_input_tokens,
-                    });
-                }
-                Ok(ProviderChunk::Report { report }) => self.report = Some(report),
-                Ok(ProviderChunk::StopReason { reason }) => self.stop = Some(reason),
-                Ok(ProviderChunk::StreamEnd) => {
-                    self.end = true;
-                    break;
-                }
-                Ok(
-                    ProviderChunk::ToolCallStart { .. }
-                    | ProviderChunk::ToolCallArgDelta { .. }
-                    | ProviderChunk::ToolCallStop { .. }
-                    | ProviderChunk::InvalidToolStream,
-                ) => {
+                ProviderChunk::Report { report } => self.report = Some(report),
+                ProviderChunk::StopReason { reason } => self.stop = Some(reason),
+                ProviderChunk::StreamEnd => self.end = true,
+                ProviderChunk::ToolCallStart { .. }
+                | ProviderChunk::ToolCallArgDelta { .. }
+                | ProviderChunk::ToolCallStop { .. }
+                | ProviderChunk::InvalidToolStream => {
                     self.problem = Some("The summary response attempted a tool call".into());
                 }
-                Err(error) => {
-                    self.provider_failure(error.kind);
-                    break;
-                }
-                Ok(ProviderChunk::ServerError { .. }) => {
+                ProviderChunk::ServerError { .. } => {
                     self.problem = Some("The provider stopped the summary with an error".into());
                     break;
                 }
-                Ok(_) => {}
+                _ => {}
             }
         }
+    }
+
+    fn cost(
+        &self,
+        pricing: &RequestPricing,
+        usage: Option<&ProviderUsage>,
+        completed: bool,
+    ) -> crate::provider::RequestCost {
+        // Interrupted streams can report usage without confirming a charge.
+        pricing.cost(
+            usage.filter(|_| completed && self.usable()),
+            self.report.as_ref(),
+        )
     }
 
     fn usable(&self) -> bool {
@@ -514,6 +602,139 @@ impl Summary {
             "The model reached its output limit before completing the checkpoint".into()
         } else {
             "The model did not finish a usable checkpoint".into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::chunk::ReceivedChunk;
+
+    async fn read_summary(tail: Vec<ProviderChunk>) -> (Summary, AttemptUsage) {
+        let chunks = std::iter::once(ProviderChunk::TextDelta {
+            text: "checkpoint".into(),
+        })
+        .chain(tail)
+        .map(|chunk| {
+            Ok(ReceivedChunk {
+                chunk,
+                received_at: Instant::now(),
+            })
+        });
+        let mut summary = Summary::default();
+        let mut accounting = AttemptUsage::new("summary", 1);
+        summary
+            .read(Box::pin(tokio_stream::iter(chunks)), |chunk| {
+                accounting.observe(chunk)
+            })
+            .await;
+        (summary, accounting)
+    }
+
+    #[tokio::test]
+    async fn failed_or_cancelled_summary_only_counts_explicit_charges() {
+        use crate::config::{ModelPricing, ProviderOptions, TokenRates};
+        use crate::provider::RequestCost;
+        let mut options = ProviderOptions::default();
+        options.model_pricing.insert(
+            "test".into(),
+            ModelPricing::Configured {
+                rates: TokenRates {
+                    input: Some(2.0),
+                    output: Some(4.0),
+                    ..Default::default()
+                },
+            },
+        );
+        let pricing = RequestPricing::new(&options, "test", "https://example.com/responses", None);
+        let counters = ProviderChunk::StreamUsage {
+            input_tokens: Some(12),
+            output_tokens: Some(0),
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+        };
+        let (failed, attempt) = read_summary(vec![
+            counters.clone(),
+            ProviderChunk::ServerError {
+                code: "rate_limit_error".into(),
+                message: "retry".into(),
+            },
+        ])
+        .await;
+        let usage = attempt.usage.as_ref();
+        assert_eq!(Some(12), usage.unwrap().input_tokens);
+        assert_eq!(RequestCost::Unknown, failed.cost(&pricing, usage, true));
+        let (mut completed, _) = read_summary(vec![
+            counters,
+            ProviderChunk::StopReason {
+                reason: ModelStopReason::EndTurn,
+            },
+            ProviderChunk::StreamEnd,
+        ])
+        .await;
+        assert!(matches!(
+            completed.cost(&pricing, usage, true),
+            RequestCost::Estimated { .. }
+        ));
+        assert_eq!(RequestCost::Unknown, completed.cost(&pricing, usage, false));
+        completed.report = Some(ProviderReport {
+            cost_usd: Some(0.00001),
+            ..Default::default()
+        });
+        assert_eq!(
+            RequestCost::Reported {
+                nanodollars: 10_000
+            },
+            completed.cost(&pricing, usage, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_requires_one_successful_stop_and_a_clean_stream_end() {
+        use ProviderChunk::{StopReason, StreamEnd, StreamUsage, TextDelta};
+
+        let done = StopReason {
+            reason: ModelStopReason::EndTurn,
+        };
+        let usage = StreamUsage {
+            input_tokens: None,
+            output_tokens: Some(7),
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+        };
+        let (valid, accounting) = read_summary(vec![done.clone(), usage.clone(), StreamEnd]).await;
+        assert!(valid.usable());
+        assert_eq!(accounting.usage.unwrap().output_tokens, Some(7));
+        for tail in [
+            vec![done.clone()],
+            vec![done.clone(), done.clone(), StreamEnd],
+            vec![
+                StopReason {
+                    reason: ModelStopReason::Length,
+                },
+                done.clone(),
+                StreamEnd,
+            ],
+            vec![
+                done.clone(),
+                TextDelta {
+                    text: "late".into(),
+                },
+                StreamEnd,
+            ],
+            vec![done.clone(), StreamEnd, StreamEnd],
+            vec![
+                done.clone(),
+                StreamEnd,
+                ProviderChunk::ServerError {
+                    code: "failed".into(),
+                    message: "late failure".into(),
+                },
+            ],
+            vec![done, StreamEnd, usage],
+        ] {
+            assert!(!read_summary(tail).await.0.usable());
         }
     }
 }

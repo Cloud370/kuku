@@ -1,33 +1,26 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::json::{
-    bool_field, optional_json_field, optional_stop_reason_field, optional_string_field,
-    optional_u64_field, string_field, u8_field, u32_field, u64_field, usize_field,
-    vec_string_field,
-};
+use super::json::{bool_field, optional_string_field, optional_u64_field, string_field, u64_field};
+use super::tool;
 use super::turn::PartialReply;
-use crate::context::provenance::{
-    AgentRegistryProvenance, FileSource, PluginRegistryProvenance, PromptCapabilityMetadata,
-    PromptRendererIdentity, SkillRegistryProvenance, ToolRegistryProvenance,
-};
 
 pub use super::model_stop_reason::ModelStopReason;
 pub use super::stored_event::StoredEvent;
-
-/// A single message in a frozen prelude snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContextMessage {
-    pub role: String,
-    pub content: String,
-}
 
 /// Identity of a submitted input recorded as an individual message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageDelivery {
     pub command_id: String,
+    /// Client name recorded for this user input or reply, when supplied.
+    #[serde(
+        default,
+        deserialize_with = "crate::Input::deserialize_channel",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub channel: Option<String>,
     pub steering: bool,
-    /// Output references granted to the recipient by this delivery.
+    /// Output references sent to the recipient, including its own Job captures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<crate::execution::OutputReference>,
 }
@@ -36,19 +29,11 @@ pub struct MessageDelivery {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventPayload {
-    ContextSources {
-        turn: u64,
-        ts: String,
-        request_id: String,
-        project_instruction_sources: Vec<FileSource>,
-        memory_sources: Vec<FileSource>,
-    },
     ContextSkills {
         conversation: String,
         turn: u64,
         ts: String,
         catalog_id: String,
-        bootstrap_loaded: Vec<String>,
     },
     ModelResponse {
         conversation: String,
@@ -57,7 +42,7 @@ pub enum EventPayload {
         request_id: String,
         text: String,
         thinking: Option<String>,
-        stop_reason: Option<ModelStopReason>,
+        stop_reason: ModelStopReason,
         input_tokens_total: Option<u64>,
         output_tokens_total: Option<u64>,
     },
@@ -69,27 +54,10 @@ pub enum EventPayload {
         kind: String,
         message: String,
     },
-    ModelRecovery {
-        conversation: String,
-        turn: u64,
-        ts: String,
-        from_request_id: String,
-        to_request_id: String,
-        reason: ModelStopReason,
-        attempt: u8,
-        max_attempts: u8,
-        failed_max_output_tokens: Option<u32>,
-        retry_max_output_tokens: Option<u32>,
-        output_tokens_total: Option<u64>,
-        discarded_tool_calls: u64,
-        notice: String,
-        prompt_path: String,
-        prompt_hash: String,
-    },
     ToolCall {
         turn: u64,
         ts: String,
-        conversation: Option<String>,
+        conversation: String,
         tool_call_id: String,
         request_id: String,
         index: u64,
@@ -101,8 +69,6 @@ pub enum EventPayload {
         ts: String,
         tool_call_id: String,
         tool: String,
-        scope: String,
-        matcher: String,
         source: String,
     },
     PermissionRequested {
@@ -127,24 +93,13 @@ pub enum EventPayload {
     ToolResult {
         turn: u64,
         ts: String,
-        conversation: Option<String>,
+        conversation: String,
         tool_call_id: String,
         status: String,
         summary: String,
         model_content: String,
         truncated: bool,
-        files_read: Vec<String>,
-        files_changed: Vec<String>,
-        commands_run: Vec<String>,
-        memory_changed: Option<Value>,
         structured: Option<Value>,
-    },
-    Handoff {
-        turn: u64,
-        ts: String,
-        request_id: String,
-        summary: String,
-        keep_turns: usize,
     },
     SessionCreated {
         ts: String,
@@ -152,48 +107,16 @@ pub enum EventPayload {
         created_at: String,
         default_model: Option<crate::config::ModelRef>,
     },
-    PromptSnapshot {
-        ts: String,
-        conversation: String,
-        snapshot_id: String,
-        turn: u64,
-        messages: Vec<ContextMessage>,
-        project_instruction_sources: Vec<FileSource>,
-        memory_sources: Vec<FileSource>,
-        prompt_asset_sources: Vec<FileSource>,
-        skills: Value,
-        bootstrap_loaded: Vec<String>,
-        provider: String,
-        model: String,
-        renderer: PromptRendererIdentity,
-        tool_registry: Box<ToolRegistryProvenance>,
-        agent_registry: Option<AgentRegistryProvenance>,
-        skill_registry: Box<Option<SkillRegistryProvenance>>,
-        plugin_registry: Box<Option<PluginRegistryProvenance>>,
-        capabilities: PromptCapabilityMetadata,
-    },
     MessageUser {
         ts: String,
         conversation: String,
         turn: u64,
         text: String,
         source: crate::InputSource,
-        delivery: Option<MessageDelivery>,
+        delivery: MessageDelivery,
         images: Vec<crate::execution::InputImage>,
     },
-    MessageAssistant {
-        ts: String,
-        conversation: String,
-        turn: u64,
-        message_id: String,
-        text: String,
-    },
     TurnStarted {
-        ts: String,
-        conversation: String,
-        turn: u64,
-    },
-    TurnCompleted {
         ts: String,
         conversation: String,
         turn: u64,
@@ -202,7 +125,7 @@ pub enum EventPayload {
         ts: String,
         conversation: String,
         turn: u64,
-        reason: String,
+        stop_source: crate::StopSource,
         stop_event_id: Option<u64>,
     },
     TurnInterrupted {
@@ -216,32 +139,35 @@ pub enum EventPayload {
 }
 
 impl EventPayload {
-    pub(crate) fn is_explicit_stop(&self, address: &str, turn: u64) -> bool {
-        matches!(self, Self::Unknown(value) if value["kind"] == "runtime.operation"
-            && value["record"]["operation"] == "agent_stopped"
-            && value["record"]["address"] == address
-            && value["record"]["interruption"]["turn"] == turn)
+    pub(crate) fn explicit_stop(&self, address: &str, turn: u64) -> Option<crate::StopSource> {
+        let Self::Unknown(value) = self else {
+            return None;
+        };
+        let record = &value["record"];
+        if value["kind"] == "runtime.operation"
+            && record["operation"] == "agent_stopped"
+            && record["address"] == address
+            && record["interruption"]["turn"] == turn
+        {
+            serde_json::from_value(record["stop_source"].clone()).ok()
+        } else {
+            None
+        }
     }
 
     pub fn kind_name(&self) -> &str {
         match self {
-            Self::ContextSources { .. } => "context.sources",
             Self::ContextSkills { .. } => "context.skills",
             Self::ModelResponse { .. } => "model.response",
             Self::ModelError { .. } => "model.error",
-            Self::ModelRecovery { .. } => "model.recovery",
             Self::ToolCall { .. } => "tool.call",
             Self::PermissionRequested { .. } => "permission.requested",
             Self::PermissionAllow { .. } => "permission.allow",
             Self::PermissionDeny { .. } => "permission.deny",
             Self::ToolResult { .. } => "tool.result",
-            Self::Handoff { .. } => "handoff",
             Self::SessionCreated { .. } => "session.created",
-            Self::PromptSnapshot { .. } => "prompt.snapshot",
             Self::MessageUser { .. } => "message.user",
-            Self::MessageAssistant { .. } => "message.assistant",
             Self::TurnStarted { .. } => "turn.started",
-            Self::TurnCompleted { .. } => "turn.completed",
             Self::TurnCancelled { .. } => "turn.cancelled",
             Self::TurnInterrupted { .. } => "turn.interrupted",
             Self::Unknown(value) => value
@@ -255,28 +181,15 @@ impl EventPayload {
         self.kind_name()
     }
 
-    pub(super) fn from_json_object(object: &Map<String, Value>) -> Option<Self> {
+    pub(super) fn from_stored_value(value: Value) -> Option<Self> {
+        let object = value.as_object()?;
         let kind = object.get("kind").and_then(Value::as_str)?;
-        let value = Value::Object(object.clone());
         match kind {
-            "context.sources" => Some(Self::ContextSources {
-                turn: u64_field(object, "turn")?,
-                ts: string_field(object, "ts")?,
-                request_id: string_field(object, "request_id")?,
-                project_instruction_sources: serde_json::from_value(
-                    object.get("project_instruction_sources")?.clone(),
-                )
-                .ok()?,
-                memory_sources: serde_json::from_value(object.get("memory_sources")?.clone())
-                    .ok()?,
-            }),
             "context.skills" => Some(Self::ContextSkills {
                 conversation: string_field(object, "conversation")?,
                 turn: u64_field(object, "turn")?,
                 ts: string_field(object, "ts")?,
                 catalog_id: string_field(object, "catalog_id")?,
-                bootstrap_loaded: serde_json::from_value(object.get("bootstrap_loaded")?.clone())
-                    .ok()?,
             }),
             "model.response" => Some(Self::ModelResponse {
                 conversation: string_field(object, "conversation")?,
@@ -285,7 +198,7 @@ impl EventPayload {
                 request_id: string_field(object, "request_id")?,
                 text: string_field(object, "text")?,
                 thinking: optional_string_field(object, "thinking"),
-                stop_reason: optional_stop_reason_field(object, "stop_reason"),
+                stop_reason: ModelStopReason::from_wire(object.get("stop_reason")?.as_str()?)?,
                 input_tokens_total: optional_u64_field(object, "input_tokens_total"),
                 output_tokens_total: optional_u64_field(object, "output_tokens_total"),
             }),
@@ -297,27 +210,10 @@ impl EventPayload {
                 kind: string_field(object, "error_kind")?,
                 message: string_field(object, "message")?,
             }),
-            "model.recovery" => Some(Self::ModelRecovery {
-                conversation: string_field(object, "conversation")?,
-                turn: u64_field(object, "turn")?,
-                ts: string_field(object, "ts")?,
-                from_request_id: string_field(object, "from_request_id")?,
-                to_request_id: string_field(object, "to_request_id")?,
-                reason: optional_stop_reason_field(object, "reason")?,
-                attempt: u8_field(object, "attempt")?,
-                max_attempts: u8_field(object, "max_attempts")?,
-                failed_max_output_tokens: u32_field(object, "failed_max_output_tokens"),
-                retry_max_output_tokens: u32_field(object, "retry_max_output_tokens"),
-                output_tokens_total: optional_u64_field(object, "output_tokens_total"),
-                discarded_tool_calls: u64_field(object, "discarded_tool_calls")?,
-                notice: string_field(object, "notice")?,
-                prompt_path: string_field(object, "prompt_path")?,
-                prompt_hash: string_field(object, "prompt_hash")?,
-            }),
             "tool.call" => Some(Self::ToolCall {
                 turn: u64_field(object, "turn")?,
                 ts: string_field(object, "ts")?,
-                conversation: optional_string_field(object, "conversation"),
+                conversation: string_field(object, "conversation")?,
                 tool_call_id: string_field(object, "tool_call_id")?,
                 request_id: string_field(object, "request_id")?,
                 index: u64_field(object, "index")?,
@@ -329,8 +225,6 @@ impl EventPayload {
                 ts: string_field(object, "ts")?,
                 tool_call_id: string_field(object, "tool_call_id")?,
                 tool: string_field(object, "tool")?,
-                scope: string_field(object, "scope")?,
-                matcher: string_field(object, "matcher")?,
                 source: string_field(object, "source")?,
             }),
             "permission.requested" => Some(Self::PermissionRequested {
@@ -355,24 +249,13 @@ impl EventPayload {
             "tool.result" => Some(Self::ToolResult {
                 turn: u64_field(object, "turn")?,
                 ts: string_field(object, "ts")?,
-                conversation: optional_string_field(object, "conversation"),
+                conversation: string_field(object, "conversation")?,
                 tool_call_id: string_field(object, "tool_call_id")?,
                 status: string_field(object, "status")?,
                 summary: string_field(object, "summary")?,
                 model_content: string_field(object, "model_content")?,
                 truncated: bool_field(object, "truncated")?,
-                files_read: vec_string_field(object, "files_read"),
-                files_changed: vec_string_field(object, "files_changed"),
-                commands_run: vec_string_field(object, "commands_run"),
-                memory_changed: object.get("memory_changed").cloned(),
                 structured: object.get("structured").cloned(),
-            }),
-            "handoff" => Some(Self::Handoff {
-                turn: u64_field(object, "turn")?,
-                ts: string_field(object, "ts")?,
-                request_id: string_field(object, "request_id")?,
-                summary: string_field(object, "summary")?,
-                keep_turns: usize_field(object, "keep_turns")?,
             }),
             "session.created" => Some(Self::SessionCreated {
                 ts: string_field(object, "ts")?,
@@ -383,71 +266,19 @@ impl EventPayload {
                     None => None,
                 },
             }),
-            "prompt.snapshot" => Some(Self::PromptSnapshot {
-                ts: string_field(object, "ts")?,
-                conversation: string_field(object, "conversation")?,
-                snapshot_id: string_field(object, "snapshot_id")?,
-                turn: u64_field(object, "turn")?,
-                messages: serde_json::from_value(object.get("messages")?.clone()).ok()?,
-                project_instruction_sources: serde_json::from_value(
-                    object.get("project_instruction_sources")?.clone(),
-                )
-                .ok()?,
-                memory_sources: serde_json::from_value(object.get("memory_sources")?.clone())
-                    .ok()?,
-                prompt_asset_sources: serde_json::from_value(
-                    object.get("prompt_asset_sources")?.clone(),
-                )
-                .ok()?,
-                skills: object.get("skills")?.clone(),
-                bootstrap_loaded: serde_json::from_value(object.get("bootstrap_loaded")?.clone())
-                    .ok()?,
-                provider: string_field(object, "provider")?,
-                model: string_field(object, "model")?,
-                renderer: serde_json::from_value(object.get("renderer")?.clone()).ok()?,
-                tool_registry: Box::new(
-                    serde_json::from_value(object.get("tool_registry")?.clone()).ok()?,
-                ),
-                agent_registry: optional_json_field(object, "agent_registry")
-                    .and_then(|value| serde_json::from_value(value).ok()),
-                skill_registry: Box::new(
-                    optional_json_field(object, "skill_registry")
-                        .and_then(|value| serde_json::from_value(value).ok()),
-                ),
-                plugin_registry: Box::new(
-                    optional_json_field(object, "plugin_registry")
-                        .and_then(|value| serde_json::from_value(value).ok()),
-                ),
-                capabilities: serde_json::from_value(object.get("capabilities")?.clone()).ok()?,
-            }),
             "message.user" => Some(Self::MessageUser {
                 ts: string_field(object, "ts")?,
                 conversation: string_field(object, "conversation")?,
                 turn: u64_field(object, "turn")?,
                 text: string_field(object, "text")?,
                 source: serde_json::from_value(object.get("source")?.clone()).ok()?,
-                delivery: match object.get("delivery") {
-                    Some(value) => Some(serde_json::from_value(value.clone()).ok()?),
-                    None => None,
-                },
+                delivery: serde_json::from_value(object.get("delivery")?.clone()).ok()?,
                 images: match object.get("images") {
                     Some(value) => serde_json::from_value(value.clone()).ok()?,
                     None => Vec::new(),
                 },
             }),
-            "message.assistant" => Some(Self::MessageAssistant {
-                ts: string_field(object, "ts")?,
-                conversation: string_field(object, "conversation")?,
-                turn: u64_field(object, "turn")?,
-                message_id: string_field(object, "message_id")?,
-                text: string_field(object, "text")?,
-            }),
             "turn.started" => Some(Self::TurnStarted {
-                ts: string_field(object, "ts")?,
-                conversation: string_field(object, "conversation")?,
-                turn: u64_field(object, "turn")?,
-            }),
-            "turn.completed" => Some(Self::TurnCompleted {
                 ts: string_field(object, "ts")?,
                 conversation: string_field(object, "conversation")?,
                 turn: u64_field(object, "turn")?,
@@ -456,7 +287,7 @@ impl EventPayload {
                 ts: string_field(object, "ts")?,
                 conversation: string_field(object, "conversation")?,
                 turn: u64_field(object, "turn")?,
-                reason: string_field(object, "reason")?,
+                stop_source: serde_json::from_value(object.get("stop_source")?.clone()).ok()?,
                 stop_event_id: optional_u64_field(object, "stop_event_id"),
             }),
             "turn.interrupted" => Some(Self::TurnInterrupted {
@@ -468,6 +299,12 @@ impl EventPayload {
                     .get("partial_reply")
                     .and_then(|value| serde_json::from_value(value.clone()).ok()),
             }),
+            // Validate before any per-Agent filter can skip a damaged dispatch
+            // and make the corresponding call appear safe to reissue.
+            tool::SUBMITTED | tool::PREPARED | tool::DISPATCHED => {
+                tool::ToolFact::read(&value)?;
+                Some(Self::Unknown(value))
+            }
             _ => Some(Self::Unknown(value)),
         }
     }
@@ -488,27 +325,11 @@ impl EventPayload {
                 "created_at": created_at,
                 "default_model": default_model,
             })),
-            Self::ContextSources {
-                turn,
-                ts,
-                request_id,
-                project_instruction_sources,
-                memory_sources,
-            } => Ok(serde_json::json!({
-                "id": id,
-                "ts": ts,
-                "kind": "context.sources",
-                "turn": turn,
-                "request_id": request_id,
-                "project_instruction_sources": project_instruction_sources,
-                "memory_sources": memory_sources,
-            })),
             Self::ContextSkills {
                 conversation,
                 turn,
                 ts,
                 catalog_id,
-                bootstrap_loaded,
             } => Ok(serde_json::json!({
                 "id": id,
                 "ts": ts,
@@ -516,7 +337,6 @@ impl EventPayload {
                 "conversation": conversation,
                 "turn": turn,
                 "catalog_id": catalog_id,
-                "bootstrap_loaded": bootstrap_loaded,
             })),
             Self::TurnStarted {
                 turn,
@@ -548,9 +368,7 @@ impl EventPayload {
                 map.insert("text".into(), Value::from(text.clone()));
                 map.insert("conversation".into(), Value::from(conversation.clone()));
                 map.insert("source".into(), serde_json::to_value(source)?);
-                if let Some(delivery) = delivery {
-                    map.insert("delivery".into(), serde_json::to_value(delivery)?);
-                }
+                map.insert("delivery".into(), serde_json::to_value(delivery)?);
                 if !images.is_empty() {
                     map.insert("images".into(), serde_json::to_value(images)?);
                 }
@@ -578,9 +396,7 @@ impl EventPayload {
                 if let Some(thinking) = thinking {
                     map.insert("thinking".into(), Value::from(thinking.clone()));
                 }
-                if let Some(stop_reason) = stop_reason {
-                    map.insert("stop_reason".into(), Value::from(stop_reason.wire_value()));
-                }
+                map.insert("stop_reason".into(), Value::from(stop_reason.wire_value()));
                 if let Some(input_tokens_total) = input_tokens_total {
                     map.insert(
                         "input_tokens_total".into(),
@@ -614,41 +430,6 @@ impl EventPayload {
                 map.insert("conversation".into(), Value::from(conversation.clone()));
                 Ok(Value::Object(map))
             }
-            Self::ModelRecovery {
-                conversation,
-                turn,
-                ts,
-                from_request_id,
-                to_request_id,
-                reason,
-                attempt,
-                max_attempts,
-                failed_max_output_tokens,
-                retry_max_output_tokens,
-                output_tokens_total,
-                discarded_tool_calls,
-                notice,
-                prompt_path,
-                prompt_hash,
-            } => Ok(serde_json::json!({
-                "id": id,
-                "ts": ts,
-                "kind": "model.recovery",
-                "conversation": conversation,
-                "turn": turn,
-                "from_request_id": from_request_id,
-                "to_request_id": to_request_id,
-                "reason": reason,
-                "attempt": attempt,
-                "max_attempts": max_attempts,
-                "failed_max_output_tokens": failed_max_output_tokens,
-                "retry_max_output_tokens": retry_max_output_tokens,
-                "output_tokens_total": output_tokens_total,
-                "discarded_tool_calls": discarded_tool_calls,
-                "notice": notice,
-                "prompt_path": prompt_path,
-                "prompt_hash": prompt_hash,
-            })),
             Self::ToolCall {
                 turn,
                 ts,
@@ -669,9 +450,7 @@ impl EventPayload {
                 map.insert("index".into(), Value::from(*index));
                 map.insert("tool".into(), Value::from(tool.clone()));
                 map.insert("args".into(), args.clone());
-                if let Some(conversation) = conversation.as_ref() {
-                    map.insert("conversation".into(), Value::from(conversation.clone()));
-                }
+                map.insert("conversation".into(), Value::from(conversation.clone()));
                 Ok(Value::Object(map))
             }
             Self::PermissionAllow {
@@ -679,8 +458,6 @@ impl EventPayload {
                 ts,
                 tool_call_id,
                 tool,
-                scope,
-                matcher,
                 source,
             } => Ok(serde_json::json!({
                 "id": id,
@@ -689,8 +466,6 @@ impl EventPayload {
                 "turn": turn,
                 "tool_call_id": tool_call_id,
                 "tool": tool,
-                "scope": scope,
-                "matcher": matcher,
                 "source": source,
             })),
             Self::PermissionRequested {
@@ -742,10 +517,6 @@ impl EventPayload {
                 summary,
                 model_content,
                 truncated,
-                files_read,
-                files_changed,
-                commands_run,
-                memory_changed,
                 structured,
             } => {
                 let mut map = Map::new();
@@ -758,115 +529,17 @@ impl EventPayload {
                 map.insert("summary".into(), Value::from(summary.clone()));
                 map.insert("model_content".into(), Value::from(model_content.clone()));
                 map.insert("truncated".into(), Value::from(*truncated));
-                if let Some(conversation) = conversation.as_ref() {
-                    map.insert("conversation".into(), Value::from(conversation.clone()));
-                }
-                if !files_read.is_empty() {
-                    map.insert("files_read".into(), serde_json::to_value(files_read)?);
-                }
-                if !files_changed.is_empty() {
-                    map.insert("files_changed".into(), serde_json::to_value(files_changed)?);
-                }
-                if !commands_run.is_empty() {
-                    map.insert("commands_run".into(), serde_json::to_value(commands_run)?);
-                }
-                if let Some(memory_changed) = memory_changed {
-                    map.insert("memory_changed".into(), memory_changed.clone());
-                }
+                map.insert("conversation".into(), Value::from(conversation.clone()));
                 if let Some(structured) = structured {
                     map.insert("structured".into(), structured.clone());
                 }
                 Ok(Value::Object(map))
             }
-            Self::Handoff {
-                turn,
-                ts,
-                request_id,
-                summary,
-                keep_turns,
-            } => Ok(serde_json::json!({
-                "id": id,
-                "ts": ts,
-                "kind": "handoff",
-                "turn": turn,
-                "request_id": request_id,
-                "summary": summary,
-                "keep_turns": keep_turns,
-            })),
-            Self::TurnCompleted {
-                turn,
-                ts,
-                conversation,
-            } => {
-                let mut map = Map::new();
-                map.insert("id".into(), Value::from(id));
-                map.insert("ts".into(), Value::from(ts.clone()));
-                map.insert("kind".into(), Value::from("turn.completed"));
-                map.insert("turn".into(), Value::from(*turn));
-                map.insert("conversation".into(), Value::from(conversation.clone()));
-                Ok(Value::Object(map))
-            }
-            Self::PromptSnapshot {
-                ts,
-                conversation,
-                snapshot_id,
-                turn,
-                messages,
-                project_instruction_sources,
-                memory_sources,
-                prompt_asset_sources,
-                skills,
-                bootstrap_loaded,
-                provider,
-                model,
-                renderer,
-                tool_registry,
-                agent_registry,
-                skill_registry,
-                plugin_registry,
-                capabilities,
-            } => Ok(serde_json::json!({
-                "id": id,
-                "ts": ts,
-                "kind": "prompt.snapshot",
-                "conversation": conversation,
-                "snapshot_id": snapshot_id,
-                "turn": turn,
-                "messages": messages,
-                "project_instruction_sources": project_instruction_sources,
-                "memory_sources": memory_sources,
-                "prompt_asset_sources": prompt_asset_sources,
-                "skills": skills,
-                "bootstrap_loaded": bootstrap_loaded,
-                "provider": provider,
-                "model": model,
-                "renderer": renderer,
-                "tool_registry": tool_registry,
-                "agent_registry": agent_registry,
-            "skill_registry": skill_registry,
-                "plugin_registry": plugin_registry,
-                "capabilities": capabilities,
-            })),
-            Self::MessageAssistant {
-                ts,
-                conversation,
-                turn,
-                message_id,
-                text,
-            } => Ok(serde_json::json!({
-                "id": id,
-                "ts": ts,
-                "kind": "message.assistant",
-                "conversation": conversation,
-                "turn": turn,
-                "message_id": message_id,
-                "text": text,
-            })),
             Self::TurnCancelled {
                 ts,
                 conversation,
                 turn,
-                reason,
+                stop_source,
                 stop_event_id,
             } => {
                 let mut value = serde_json::json!({
@@ -875,7 +548,7 @@ impl EventPayload {
                     "kind": "turn.cancelled",
                     "conversation": conversation,
                     "turn": turn,
-                    "reason": reason,
+                    "stop_source": stop_source,
                 });
                 if let Some(stop) = stop_event_id {
                     value["stop_event_id"] = serde_json::json!(stop);

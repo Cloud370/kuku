@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::json;
@@ -6,28 +8,26 @@ use sha2::{Digest, Sha256};
 use crate::config::MediaAdapterSupport;
 use crate::context::assembly::assemble_segment_context;
 use crate::context::runtime::{
-    AdmittedMessage, CheckpointFileChanges, FrozenSegment, MessageOrigin, RouteSelectors,
+    AdmittedMessage, CheckpointFileChanges, ConfirmedCatalog, ContextCursor, FrozenSegment,
+    MessageOrigin, RecentDirectory, RouteSelectors, budget_new_evidence,
 };
-use crate::context::{
-    CanonicalMessage, ContextAssembly, ContextInput, EnvironmentSource, MessageBlock,
-};
-use crate::event::{EventPayload, EventStore};
+use crate::context::{CanonicalMessage, ContextInput, EnvironmentSource, MessageBlock};
 use crate::prompt::PromptCatalog;
+use crate::provider::prepare::adapt_new_segment_tools;
 use crate::provider::types::{
     PreparedProviderRequest, ProviderCapabilities, ProviderKind, ResolvedProvider,
 };
 use crate::{Error, Result};
 
-use super::helpers::{
-    current_date_string, load_memory_sources, load_project_instruction_sources, now_timestamp,
-    platform_label,
-};
-use super::request::{OwnedRequestBase, estimated_message_tokens};
-use super::types::PendingRun;
+use super::helpers::{current_date_string, load_memory_sources, now_timestamp, platform_label};
+use super::request::OwnedRequestBase;
+use super::types::TurnState;
 
 mod admission;
 mod commit;
 mod compaction;
+mod instructions;
+mod memory;
 mod skill_catalog;
 
 use admission::{append_input_skills, model_history, select_turns};
@@ -36,18 +36,32 @@ use commit::commit_context;
 pub(super) struct PreparedContext {
     pub(super) request: OwnedRequestBase,
     pub(super) commit: ContextCommit,
+    measured_tool_image_tokens: u32,
+    pub(super) tool_image_tokens: u32,
+}
+
+impl PreparedContext {
+    pub(super) fn account_tool_images(&mut self, prepared: &PreparedProviderRequest) {
+        self.tool_image_tokens = prepared.body.tool_image_count * super::request::IMAGE_TOKENS;
+        self.commit.estimated_input_tokens = self.request.with_tool_images(
+            self.commit.estimated_input_tokens,
+            self.measured_tool_image_tokens,
+            self.tool_image_tokens,
+        );
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct ContextCommit {
-    segment: FrozenSegment,
-    messages: Vec<AdmittedMessage>,
+    segment: Arc<FrozenSegment>,
+    messages: Arc<Vec<AdmittedMessage>>,
+    recent_dirs: Arc<Vec<RecentDirectory>>,
     source_head: u64,
     current_input: usize,
     runtime_date_index: Option<usize>,
-    permission_mode_index: Option<usize>,
     prefix_context_head: usize,
     new_segment: bool,
+    memory_reused: bool,
     reason: &'static str,
     checkpointed_messages: usize,
     checkpoint_file_delta: CheckpointFileChanges,
@@ -55,342 +69,360 @@ pub(super) struct ContextCommit {
     context_prepare_us: u64,
     events_read: u64,
     input_skills: Vec<String>,
+    confirmed_skills: Option<Arc<ConfirmedCatalog>>,
+    confirmed_tools: Option<Arc<ConfirmedCatalog>>,
+    catalog_changes: Vec<&'static str>,
+}
+
+pub(super) enum Preparation {
+    Step { pending_image: bool },
+    ManualCompaction,
+}
+
+impl Preparation {
+    // A Harness can accept a dependency reply after an unsent image. The
+    // provider must include media from this input onwards even at its byte limit.
+    fn current_input(
+        &self,
+        messages: &[AdmittedMessage],
+        turn: u64,
+        accepted: &std::collections::HashSet<u64>,
+    ) -> Result<usize> {
+        messages
+            .iter()
+            .rposition(|entry| {
+                entry.origin.is_input()
+                    && match self {
+                        Self::ManualCompaction => true,
+                        Self::Step { pending_image } => {
+                            (entry.turn == turn || accepted.contains(&entry.turn))
+                                && (!pending_image
+                                    || entry
+                                        .message
+                                        .blocks
+                                        .iter()
+                                        .any(|block| matches!(block, MessageBlock::InputImage(_))))
+                        }
+                    }
+            })
+            .ok_or_else(|| match self {
+                Self::ManualCompaction => Error::InvalidArgument(
+                    "there is no remaining conversation history to compact".into(),
+                ),
+                Self::Step { .. } => Error::InvalidEventStream(
+                    "prepared context has no admitted current input".into(),
+                ),
+            })
+    }
 }
 
 pub(super) async fn prepare(
-    pending: &mut PendingRun,
-    compact_only: bool,
+    pending: &mut TurnState,
+    resolved: &ResolvedProvider,
+    title: Option<&str>,
+    preparation: Preparation,
 ) -> Result<PreparedContext> {
-    let started = Instant::now();
-    let resolved = pending
-        .resolved
-        .as_ref()
-        .expect("resolved runtime exists")
-        .config
-        .clone();
-    let mut tools = crate::tool::to_tool_schemas(
-        &pending
-            .resolved
-            .as_ref()
-            .expect("resolved runtime exists")
-            .registry,
+    let compact_only = matches!(preparation, Preparation::ManualCompaction);
+    let pending_image = matches!(
+        preparation,
+        Preparation::Step {
+            pending_image: true
+        }
     );
+    let started = Instant::now();
     let mut cursor = pending.context_cursor.take().unwrap_or_default();
     let read_before = cursor.events_read;
     cursor.refresh(
         &pending.events_path,
         pending.conversation.as_str(),
-        pending.query.runtime_limits.context_replay_bytes(),
+        pending.session.inner.options.limits.context_replay_bytes(),
     )?;
     let route_selectors = RouteSelectors {
-        query_connection: pending.query.connection.clone(),
-        query_model: pending.query.model.clone(),
+        connection: pending.selection.connection.clone(),
+        model: pending.selection.model.clone(),
     };
-    cursor.select_configuration(&route_selectors);
-    let catalog = cursor
-        .catalog
-        .clone()
-        .unwrap_or_else(|| pending.catalog.clone());
-    let current_date = current_date_string();
-    super::provider::render_tool_descriptions(&mut tools, &catalog)?;
-    let behavior = super::provider::render_agent_behavior(pending, &tools, &catalog, &resolved)?;
-    let handoff = cursor
-        .handoff
-        .as_ref()
-        .map(|event| event.id)
-        .or_else(|| cursor.segment.as_ref().map(|segment| segment.handoff))
-        .unwrap_or(0);
-    let current_signature = signature(
-        pending,
-        &resolved,
-        &route_selectors,
-        &tools,
-        &behavior,
-        handoff,
-    )?;
-    let previous = cursor.segment.clone();
-    let route_changed = previous
-        .as_ref()
-        .map(|segment| {
+    let configuration = cursor.configuration_for(&route_selectors);
+    let endpoint_hash = resolved_endpoint_hash(resolved)?;
+    // Authorize against the latest confirmed route, even when undo selected
+    // an older prefix. Each response's native data is checked separately.
+    let route_changed = {
+        let latest = cursor.route_after_cut(&pending.events_path)?;
+        let projected = cursor.segment.as_deref();
+        if let Some(route) = latest.as_ref().or(projected) {
             check_route_snapshot(
                 pending.conversation.as_str(),
-                segment,
-                cursor.configured,
-                &resolved,
+                route,
+                configuration,
+                resolved,
                 &route_selectors,
-            )
-        })
-        .transpose()?
-        .unwrap_or(false);
-    let new_segment = previous
-        .as_ref()
-        .is_none_or(|segment| segment.signature != current_signature);
-    let handoff_changed = previous
-        .as_ref()
-        .map_or(cursor.handoff.is_some(), |segment| {
-            segment.handoff != handoff
-        });
-    let workspace_changed = previous
-        .as_ref()
-        .is_some_and(|segment| segment.workspace != pending.workspace.to_string_lossy());
-    let tool_names_changed = previous.as_ref().is_some_and(|segment| {
+                &endpoint_hash,
+            )? || (latest.is_some()
+                && projected.is_some_and(|segment| {
+                    route_differs(segment, resolved, &route_selectors, &endpoint_hash)
+                }))
+        } else {
+            false
+        }
+    };
+    let previous = cursor.segment.as_ref();
+    let catalog = match previous {
+        Some(segment) => Cow::Borrowed(&segment.catalog),
+        None => Cow::Owned(load_catalog(pending)?),
+    };
+    let current_date = current_date_string();
+    pending
+        .session
+        .inner
+        .options
+        .bind_config_cli(&mut pending.resolved.registry, &catalog)?;
+    let mut tools = super::discovery::declarations(&pending.session, &pending.resolved.registry);
+    super::provider::render_tool_descriptions(&mut tools, &catalog)?;
+    let behavior = super::provider::render_agent_behavior(pending, &tools, &catalog, resolved)?;
+    let current_signature = signature(
+        pending,
+        resolved,
+        &route_selectors,
+        &endpoint_hash,
+        &tools,
+        &behavior,
+    )?;
+    let new_segment =
+        route_changed || previous.is_none_or(|segment| segment.signature != current_signature);
+    let workspace_changed =
+        previous.is_some_and(|segment| segment.workspace != pending.workspace.to_string_lossy());
+    let tool_names_changed = previous.is_some_and(|segment| {
         !segment
             .tools
             .iter()
             .map(|tool| &tool.name)
             .eq(tools.iter().map(|tool| &tool.name))
     });
+    let rebuild = route_changed || workspace_changed || tool_names_changed;
+    // Reopening or writing a note does not invalidate any admitted bytes. The
+    // original prelude remains authoritative until a route or scope rebuild.
+    let memory_reused = previous.is_some() && !rebuild;
     let mut messages = cursor.history(&pending.conversation);
-    let mut segment = match previous.as_ref() {
-        Some(segment) => segment.clone(),
-        None => initial_segment(
-            pending,
-            &catalog,
-            &tools,
-            &behavior,
-            &resolved,
-            &route_selectors,
-        )?,
+    budget_new_evidence(
+        &mut messages[cursor.admitted.len()..],
+        &cursor,
+        pending
+            .session
+            .inner
+            .options
+            .limits
+            .max_batch_evidence_bytes,
+    );
+    let mut segment = match previous {
+        Some(segment) if !rebuild => Arc::clone(segment),
+        _ => Arc::new(
+            initial_segment(
+                pending,
+                catalog.into_owned(),
+                &tools,
+                &behavior,
+                resolved,
+                &route_selectors,
+                &current_date,
+            )
+            .await?,
+        ),
     };
-    if route_changed || workspace_changed || tool_names_changed {
-        segment = initial_segment(
-            pending,
-            &catalog,
-            &tools,
-            &behavior,
-            &resolved,
-            &route_selectors,
-        )?;
-        // The new prelude either starts its own catalog or does not expose Skill tools.
-        // Notices tied to the previous prelude are no longer applicable in either case.
+    let date_message = CanonicalMessage::user_text(crate::prompt::render_runtime_date(
+        &segment.catalog,
+        &current_date,
+    )?);
+    let date_in_policy = segment.policy_date.as_deref() == Some(&current_date);
+    if rebuild {
+        // Corrections, tool directories and Skill notices belong to this selection.
         messages.retain(|entry| {
-            entry.origin != MessageOrigin::Runtime
-                || crate::skill::model_catalog::anchor(&entry.message).is_none()
+            !matches!(
+                entry.origin,
+                MessageOrigin::Memory | MessageOrigin::ToolDirectory
+            ) && !skill_catalog::is_notice(entry)
+                && !(entry.origin == MessageOrigin::Runtime
+                    && date_in_policy
+                    && entry.message == date_message)
         });
-        if let Some(summary) = previous.as_ref().and_then(|segment| {
-            segment
-                .handoff_prelude
-                .and_then(|index| segment.prelude.get(index))
-        }) {
-            segment.handoff_prelude = Some(segment.prelude.len());
-            segment.prelude.push(summary.clone());
-        }
     }
-    if handoff_changed || route_changed || workspace_changed {
-        let (turn, keep) = match cursor
-            .handoff
-            .as_ref()
-            .filter(|_| handoff_changed)
-            .map(|event| &event.payload)
-        {
-            Some(EventPayload::Handoff {
-                turn, keep_turns, ..
-            }) => (*turn, *keep_turns),
-            _ => (
-                pending.turn.saturating_sub(1),
-                pending.config.handoff().keep_turns,
-            ),
-        };
-        select_turns(&mut messages, turn, keep);
+    let handoff = route_changed || workspace_changed;
+    let accepted = if handoff || pending.resume_input_turn.is_some() || pending_image {
+        pending
+            .session
+            .accepted_input_turns(pending.conversation.as_str(), pending.execution)?
+    } else {
+        Default::default()
+    };
+    if workspace_changed {
+        messages.retain(|entry| entry.instructions.is_none());
     }
-    if route_changed {
-        for admitted in &mut messages {
-            admitted.message.blocks.retain(|block| {
-                !matches!(
-                    block,
-                    MessageBlock::ProviderReplay { .. } | MessageBlock::Thinking(_)
-                )
-            });
-        }
-        messages.retain(|admitted| !admitted.message.blocks.is_empty());
+    if handoff {
+        select_turns(
+            &mut messages,
+            pending.turn,
+            &accepted,
+            pending.config.handoff().keep_turns,
+        );
     }
-    let date_message =
-        CanonicalMessage::user_text(crate::prompt::render_runtime_date(&catalog, &current_date)?);
-    let date_already_admitted = messages.iter().any(|admitted| {
-        admitted.origin == MessageOrigin::Runtime && admitted.message == date_message
-    }) || custom_project_policy_has_date(&segment, &current_date);
+    let date_already_admitted = date_in_policy
+        || messages.iter().any(|admitted| {
+            admitted.origin == MessageOrigin::Runtime && admitted.message == date_message
+        });
     if new_segment {
-        replace_behavior(&mut segment, &behavior)?;
+        let segment = Arc::make_mut(&mut segment);
+        replace_behavior(segment, &behavior)?;
         segment.signature = current_signature;
-        segment.configuration = cursor.configuration.max(segment.configuration);
-        segment.handoff = handoff;
+        segment.configuration = configuration.max(segment.configuration);
         segment.connection = resolved.connection_name.clone();
         segment.protocol = resolved.kind.format().as_str().into();
         segment.model = resolved.model.clone();
-        segment.endpoint = resolved.base_url.clone();
+        segment.endpoint = crate::config::journal_url(&resolved.base_url, false);
+        segment.endpoint_hash = endpoint_hash;
         segment.capabilities = resolved.capabilities.clone();
         segment.route_selectors = route_selectors.clone();
         super::provider::set_model_modalities(
             &mut segment.prelude,
             &tools,
-            &resolved,
-            pending.query.model_adapter.is_none(),
-            &catalog,
+            resolved,
+            pending.session.inner.options.model_adapter.is_none(),
+            &segment.catalog,
         )?;
         segment.tools = tools;
-        adapt_new_segment_tools(&resolved, &mut segment.tools);
-        if handoff != 0
-            && (handoff_changed || (tool_names_changed && segment.handoff_prelude.is_some()))
-        {
-            let event = if let Some(event) = &cursor.handoff {
-                event.clone()
-            } else {
-                EventStore::read_page(&pending.events_path, handoff - 1, 1)?
-                    .into_iter()
-                    .next()
-                    .filter(|event| event.id == handoff)
-                    .ok_or_else(|| Error::InvalidEventStream("missing committed handoff".into()))?
-            };
-            let EventPayload::Handoff { summary, .. } = event.payload else {
-                return Err(Error::InvalidEventStream(
-                    "invalid committed handoff".into(),
-                ));
-            };
-            let text = catalog.render_handoff(&summary, &segment.tools)?;
-            if let Some(index) = segment.handoff_prelude {
-                segment.prelude[index] = CanonicalMessage::user_text(text);
-            } else {
-                segment.handoff_prelude = Some(segment.prelude.len());
-                segment.prelude.push(CanonicalMessage::user_text(text));
-            }
-        }
+        adapt_new_segment_tools(resolved, &mut segment.tools);
     }
+    cursor.retain_native_replay(&mut messages, &segment);
+    let frozen_head = if new_segment {
+        0
+    } else {
+        cursor.admitted.len()
+    };
+    if memory_reused {
+        memory::append_updates(pending, &cursor, &mut messages, frozen_head).await?;
+    }
+    let recent_dirs = instructions::append(
+        pending,
+        &cursor,
+        &segment.catalog,
+        &mut messages,
+        frozen_head,
+        workspace_changed,
+        compact_only || new_segment,
+    )
+    .await?;
     append_dynamic(
         pending,
         &mut messages,
-        &catalog,
+        &segment.catalog,
         (!date_already_admitted).then_some(&date_message),
-        if new_segment {
-            0
-        } else {
-            cursor.admitted.len()
-        },
+        frozen_head,
     )?;
-    let permission_mode = append_permission_mode(
+    // Resolve settings for this request, independent of the frozen system and tool prefix.
+    let settings = json!({
+        "agent": pending.conversation.as_str(),
+        "title": title,
+        "model": resolved.model,
+        "reasoning_effort": resolved.settings.reasoning_effort,
+        "service_tier": resolved.settings.service_tier,
+        "host_guidance": pending.session.inner.options.host_guidance.as_deref(),
+    });
+    let text = segment.catalog.render(
+        "runtime/settings.md",
+        minijinja::context! { settings => super::helpers::model_json(&settings) },
+    )?;
+    append_changed_notice(
+        &mut messages,
+        pending.turn,
+        &CanonicalMessage::user_text(text),
+        MessageOrigin::RuntimeSettings,
+        frozen_head,
+    );
+    append_permission_mode(
         pending,
         &mut messages,
         &segment.tools,
-        &catalog,
-        if new_segment {
-            0
-        } else {
-            cursor.admitted.len()
-        },
+        &segment.catalog,
+        frozen_head,
     )?;
-    let mut current_input = if compact_only {
-        messages
-            .iter()
-            .rposition(|entry| entry.origin == MessageOrigin::Input)
-    } else if pending.query.skip_user_message {
-        resumed_current_input(
-            &mut messages,
-            pending.turn,
-            pending.query.resume_input_turn,
-            &pending.events_path,
-            pending.conversation.as_str(),
-        )?
+    let mut catalog_changes = Vec::new();
+    // A manual checkpoint retains the last admitted directory. Let the next
+    // task request announce fresh tools and Skills together.
+    let confirmed_tools = if compact_only {
+        cursor.confirmed_tools.clone()
     } else {
-        messages.iter().rposition(|admitted| {
-            admitted.turn == pending.turn && admitted.origin == MessageOrigin::Input
-        })
+        prepare_tool_directory(pending, &cursor, &mut messages, frozen_head, rebuild)?
+    };
+    if confirmed_tools != cursor.confirmed_tools && previous.is_some() {
+        catalog_changes.push("tools");
     }
-    .ok_or_else(|| {
-        if compact_only {
-            Error::InvalidArgument("there is no remaining conversation history to compact".into())
-        } else {
-            Error::InvalidEventStream("prepared context has no admitted current input".into())
-        }
-    })?;
-    // A recovered input may only have been restored from the journal above. Its
-    // original event ID is the rewind boundary for both kinds of Skill admission.
-    let notice = skill_catalog::append_notice(
+    // Admission repairs torn deliveries. Only the visible projection knows
+    // which inputs survived rewinds and compaction.
+    let mut current_input = preparation.current_input(&messages, pending.turn, &accepted)?;
+    let skills = skill_catalog::append_notice(
         pending,
         &segment,
         &mut messages,
-        if new_segment {
-            0
-        } else {
-            cursor.admitted.len()
-        },
+        frozen_head,
+        cursor.confirmed_skills.as_ref(),
     )?;
-    if notice.is_some_and(|index| index <= current_input) {
+    if skills.changed {
+        catalog_changes.push("skills");
+    }
+    if skills.index.is_some_and(|index| index <= current_input) {
         current_input += 1;
     }
     let input_skills = append_input_skills(pending, &mut messages, &segment.prelude)?;
-    let assembly = ContextAssembly {
-        system_prompt: segment.system_prompt.clone(),
-        prelude_messages: segment.prelude.clone(),
-        history: model_history(&messages, pending.turn),
-        tools: segment.tools.clone(),
-        prompt_asset_sources: Vec::new(),
-        project_instruction_sources: Vec::new(),
-        memory_sources: Vec::new(),
-        runtime_context: None,
-        handoff_summary: None,
-    };
     let request = OwnedRequestBase::new(
-        assembly,
-        catalog,
-        crate::provider::types::CanonicalPromptInput {
-            parts: vec![messages[current_input].message.clone()],
-        },
-        resolved.model.clone(),
+        Arc::clone(&segment),
+        model_history(&messages, pending.turn),
+        &messages[current_input].message,
         resolved.max_output_tokens,
-        pending.query.temperature,
-        resolved.think_level,
-        resolved.thinking.clone(),
         current_input,
     )?;
     let measured = cursor.measured_input.filter(|_| !new_segment);
-    let estimated_input_tokens = measured
-        .and_then(|(head, tokens)| {
-            messages.get(head..).map(|suffix| {
-                tokens.saturating_add(estimated_message_tokens(
-                    suffix.iter().map(|entry| &entry.message),
-                ))
-            })
-        })
-        .unwrap_or_else(|| request.estimated_input_tokens());
+    let estimated_input_tokens =
+        request.estimated_input_tokens(measured.map(|(head, tokens, _)| (head, tokens)));
     let commit = ContextCommit {
         segment,
         runtime_date_index: messages.iter().rposition(|entry| {
             entry.origin == MessageOrigin::Runtime && entry.message == date_message
         }),
-        permission_mode_index: messages.iter().rposition(|entry| {
-            entry.origin == MessageOrigin::Runtime && entry.message == permission_mode
-        }),
-        messages,
+        messages: Arc::new(messages),
+        recent_dirs,
         source_head: cursor.after,
         current_input,
-        prefix_context_head: if new_segment {
-            0
-        } else {
-            cursor.admitted.len()
-        },
+        prefix_context_head: frozen_head,
         new_segment,
+        memory_reused,
         checkpointed_messages: 0,
         checkpoint_file_delta: CheckpointFileChanges::default(),
         estimated_input_tokens,
         reason: if previous.is_none() {
             "initial"
-        } else if handoff_changed {
-            "handoff"
         } else {
             "configuration"
         },
         context_prepare_us: micros(started),
         events_read: cursor.events_read - read_before,
         input_skills,
+        confirmed_skills: skills.confirmed,
+        confirmed_tools,
+        catalog_changes,
     };
     pending.context_cursor = Some(cursor);
-    Ok(PreparedContext { request, commit })
+    Ok(PreparedContext {
+        request,
+        commit,
+        measured_tool_image_tokens: measured.map_or(0, |(_, _, images)| {
+            images.saturating_mul(super::request::IMAGE_TOKENS)
+        }),
+        tool_image_tokens: 0,
+    })
 }
 
 pub(super) fn record_prepared(
-    pending: &mut PendingRun,
+    pending: &mut TurnState,
     request_id: &str,
     prepared: &PreparedProviderRequest,
-    context: ContextCommit,
+    context: &mut ContextCommit,
     request_prepare_us: u64,
     input_limit_tokens: u32,
     route_context_window: Option<u32>,
@@ -399,75 +431,75 @@ pub(super) fn record_prepared(
     let wire = prepared.body.as_bytes();
     let body_hash = format!("{:x}", Sha256::digest(wire));
     let prefix_hash = segment_prefix_hash(&context.segment)?;
-    let history_prefix_hash = pending
+    let cursor = pending
         .context_cursor
         .as_ref()
-        .expect("runtime context cursor exists")
-        .history_prefix_hash(context.prefix_context_head);
-    let payload = json!({"kind":"runtime.step_prepared","ts":now_timestamp()?,"agent":pending.conversation.as_str(),"turn":pending.turn,"request_id":request_id,
-        "segment":context.segment.id,"context_head":context.messages.len(),"current_input":context.current_input,"source_head":context.source_head,
-        "connection":prepared.connection_name,"protocol":context.segment.protocol,"model":prepared.model,"url":prepared.url,"settings":prepared.settings,"correlation_id":prepared.correlation_id,
+        .expect("runtime context cursor exists");
+    let history_prefix_hash = cursor.history_prefix_hash(context.prefix_context_head);
+    let url = crate::config::journal_url(
+        &prepared.url,
+        pending.resolved.config.options.endpoint_url.is_some(),
+    );
+    let mut payload = json!({"kind":"runtime.step_prepared","ts":now_timestamp()?,"agent":pending.conversation.as_str(),"turn":pending.turn,"request_id":request_id,
+        "current_input":context.current_input,
+        "connection":prepared.connection_name,"protocol":context.segment.protocol,"model":prepared.model,"url":url,"endpoint_hash":context.segment.endpoint_hash,
+        "settings":prepared.settings,"correlation_id":prepared.correlation_id,
         "max_output_tokens":body.get("max_output_tokens").or_else(|| body.get("max_tokens")).or_else(|| body.get("max_completion_tokens")),"temperature":body.get("temperature"),
         "context_window_tokens":route_context_window,
-        "input_limit_tokens":input_limit_tokens,"max_request_bytes":pending.query.runtime_limits.max_request_bytes,"request_bytes":wire.len(),
+        "input_limit_tokens":input_limit_tokens,"max_request_bytes":pending.session.inner.options.limits.max_request_bytes,"request_bytes":wire.len(),
         "body_hash":body_hash,"prefix_context_head":context.prefix_context_head,"prefix_hash":prefix_hash,"history_prefix_hash":history_prefix_hash,
         "context_prepare_us":context.context_prepare_us,"request_prepare_us":request_prepare_us,"context_events_read":context.events_read,
         "input_skills":context.input_skills});
-    commit_context(pending, context, payload, false)?;
+    // Even a Step with no new admissions confirms which checkpoint results
+    // are now visible to file tools, just as replaying its receipt does.
+    let images = prepared.body.tool_image_count;
+    if images > 0 {
+        payload["tool_image_count"] = images.into();
+    }
+    commit_context(pending, context, payload, Some((request_id, images)))?;
+    context.new_segment = false;
+    context.prefix_context_head = context.messages.len();
+    context.context_prepare_us = 0;
+    context.events_read = 0;
+    context.input_skills.clear();
     Ok(())
 }
 
-// Keep this out of the signature and provider serializer so an admitted segment
-// reuses its original declaration, including when reopened by a newer binary.
-fn adapt_new_segment_tools(
-    resolved: &crate::provider::types::ResolvedProvider,
-    tools: &mut [crate::context::ToolSchema],
-) {
-    use crate::provider::{prepare, types::ProviderKind};
-
-    if resolved.kind != ProviderKind::OpenAiCompatible
-        || !resolved.model.starts_with("google/gemini-")
-        || !prepare::request_url(resolved)
-            .ok()
-            .and_then(|url| url::Url::parse(&url).ok())
-            .is_some_and(|url| prepare::is_official_openrouter(&url))
-    {
-        return;
-    }
-    // OpenRouter's Gemini conversion turns a root oneOf into a required "input"
-    // object. Keep the properties flat; the tool handlers still enforce exactly
-    // one selector before accessing or creating any retained output.
-    for tool in tools {
-        if matches!(
-            tool.name.as_str(),
-            "read_output" | "search_output" | "save_value"
-        ) {
-            if let Some(schema) = tool.input_schema.as_object_mut() {
-                schema.remove("oneOf");
-            }
-        }
-    }
+fn load_catalog(pending: &TurnState) -> Result<PromptCatalog> {
+    let Some(dir) = pending.session.inner.options.prompts_dir.as_deref() else {
+        return Ok(crate::prompt::builtin_prompt_catalog());
+    };
+    PromptCatalog::load_from_dir(dir).map_err(|error| {
+        Error::PromptRender(format!(
+            "failed to load prompts from {}: {error}",
+            dir.display()
+        ))
+    })
 }
 
-fn initial_segment(
-    pending: &PendingRun,
-    catalog: &PromptCatalog,
+async fn initial_segment(
+    pending: &mut TurnState,
+    catalog: PromptCatalog,
     tools: &[crate::context::ToolSchema],
     behavior: &str,
-    resolved: &crate::provider::types::ResolvedProvider,
+    resolved: &ResolvedProvider,
     route_selectors: &RouteSelectors,
+    current_date: &str,
 ) -> Result<FrozenSegment> {
-    let max_bytes = pending.query.runtime_limits.workspace_io.context_file_bytes;
-    let project_instructions = load_project_instruction_sources(&pending.workspace, max_bytes)?;
-    let (global_memory, project_memory) =
-        load_memory_sources(&pending.kuku_home, &pending.workspace, max_bytes)?;
+    let notes = load_memory_sources(pending).await?;
+    let super::helpers::Notes {
+        global: global_memory,
+        project: project_memory,
+        supplied,
+        unavailable,
+    } = notes;
     let input = ContextInput {
         environment: EnvironmentSource {
             workspace_path: pending.workspace.display().to_string(),
             platform: platform_label().into(),
-            current_date: current_date_string(),
+            current_date: current_date.into(),
         },
-        project_instructions,
+        project_instructions: Vec::new(),
         global_memory,
         project_memory,
         history: Vec::new(),
@@ -476,21 +508,12 @@ fn initial_segment(
         runtime_blocks: None,
         enable_memory: true,
         agent_instructions: behavior.into(),
-        response_contract: pending.query.response_contract.clone(),
     };
     let agent = crate::context::assembly::agent_prompt_facts(
         Some(resolved),
-        pending.query.model_adapter.is_none(),
+        pending.session.inner.options.model_adapter.is_none(),
     );
-    let (mut assembly, slot) = assemble_segment_context(input, catalog, agent)?;
-    if !pending.conversation.is_main() {
-        assembly
-            .prelude_messages
-            .push(CanonicalMessage::user_text(format!(
-                "<kuku_agent_identity>\nYour Session Agent address is {}.\n</kuku_agent_identity>",
-                pending.conversation.as_str()
-            )));
-    }
+    let (mut assembly, slot, policy_date) = assemble_segment_context(input, &catalog, agent)?;
     if let Some(text) = crate::skill::catalog::render_skill_discovery_hint(tools) {
         assembly
             .prelude_messages
@@ -501,75 +524,64 @@ fn initial_segment(
                 .push(crate::skill::model_catalog::full(registry, id));
         }
     }
-    if let Some(skill) = &pending.bootstrap_skill {
-        assembly
-            .prelude_messages
-            .push(CanonicalMessage::user_text(skill.body.clone()));
-    }
     Ok(FrozenSegment {
         id: 0,
         signature: String::new(),
         configuration: 0,
-        handoff: 0,
         system_prompt: assembly.system_prompt,
         prelude: assembly.prelude_messages,
-        tools: tools.to_vec(),
-        catalog: catalog.clone(),
+        tools: assembly.tools,
+        catalog,
         connection: String::new(),
         protocol: String::new(),
         model: String::new(),
         endpoint: String::new(),
-        last_request_url: None,
+        endpoint_hash: String::new(),
         capabilities: resolved.capabilities.clone(),
         route_selectors: route_selectors.clone(),
         behavior: behavior.into(),
-        project_instruction_sources: assembly
-            .project_instruction_sources
-            .into_iter()
-            .map(|source| crate::context::FileSource {
-                path: source.path,
-                hash: source.hash,
-            })
-            .collect(),
+        memory: Arc::new(supplied),
+        memory_unavailable: unavailable,
         identity_slot: slot,
-        handoff_prelude: None,
+        policy_date,
         checkpoint_files: Default::default(),
         checkpoint_files_omitted: false,
         workspace: pending.workspace.to_string_lossy().into_owned(),
     })
 }
 
+fn resolved_endpoint_hash(resolved: &ResolvedProvider) -> Result<String> {
+    let url = crate::provider::prepare::request_url(resolved)
+        .map_err(|failure| Error::InvalidArgument(failure.message))?;
+    Ok(crate::config::request_url_hash(&url))
+}
+
+// Request limits, reasoning and service tier belong to each prepared Step.
+// Only changes to the frozen route, scope or prompt should restart admission.
 fn signature(
-    pending: &PendingRun,
+    pending: &TurnState,
     resolved: &ResolvedProvider,
     route_selectors: &RouteSelectors,
+    endpoint_hash: &str,
     tools: &[crate::context::ToolSchema],
     behavior: &str,
-    handoff: u64,
 ) -> Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(
-            resolved.kind.format(),
-            &resolved.connection_name,
-            &resolved.base_url,
-            &resolved.model,
-            &resolved.capabilities,
-            (
-                resolved.output,
-                resolved
-                    .capabilities
-                    .image_input_support(pending.query.model_adapter.is_none()),
-            ),
-            route_selectors,
-            &resolved.settings,
-            resolved.max_output_tokens,
-            pending.query.temperature,
-            &pending.workspace,
-            tools,
-            behavior,
-            handoff
-        ))?)
+    crate::util::json::fingerprint(&(
+        resolved.kind.format(),
+        &resolved.connection_name,
+        endpoint_hash,
+        &resolved.model,
+        &resolved.capabilities,
+        (
+            resolved.output,
+            resolved
+                .capabilities
+                .image_input_support(pending.session.inner.options.model_adapter.is_none()),
+        ),
+        route_selectors,
+        &pending.workspace,
+        tools,
+        behavior,
     ))
 }
 
@@ -586,25 +598,29 @@ fn replace_behavior(segment: &mut FrozenSegment, behavior: &str) -> Result<()> {
             ));
         }
         segment.prelude.remove(segment.identity_slot);
-        if let Some(index) = &mut segment.handoff_prelude {
-            if *index > segment.identity_slot {
-                *index -= 1;
-            }
-        }
     }
     if !behavior.is_empty() {
         segment.prelude.insert(
             segment.identity_slot.min(segment.prelude.len()),
             CanonicalMessage::user_text(behavior),
         );
-        if let Some(index) = &mut segment.handoff_prelude {
-            if *index >= segment.identity_slot {
-                *index += 1;
-            }
-        }
     }
     segment.behavior = behavior.into();
     Ok(())
+}
+
+fn route_differs(
+    segment: &FrozenSegment,
+    resolved: &ResolvedProvider,
+    selectors: &RouteSelectors,
+    endpoint_hash: &str,
+) -> bool {
+    !segment.matches_native_route(
+        &resolved.connection_name,
+        resolved.kind.format().as_str(),
+        &resolved.model,
+        endpoint_hash,
+    ) || &segment.route_selectors != selectors
 }
 
 fn check_route_snapshot(
@@ -613,26 +629,14 @@ fn check_route_snapshot(
     configured: u64,
     resolved: &ResolvedProvider,
     selectors: &RouteSelectors,
+    endpoint_hash: &str,
 ) -> Result<bool> {
-    let connection_changed = segment.connection != resolved.connection_name;
-    let protocol_changed = segment.protocol != resolved.kind.format().as_str();
-    let model_changed = segment.model != resolved.model;
-    let endpoint_changed = segment.endpoint != resolved.base_url;
-    let effective_route_changed =
-        connection_changed || protocol_changed || model_changed || endpoint_changed;
     let capabilities = &segment.capabilities;
     let selectors_changed = &segment.route_selectors != selectors;
-    let route_changed = effective_route_changed || selectors_changed;
+    let route_changed = route_differs(segment, resolved, selectors, endpoint_hash);
     let capabilities_changed = capabilities != &resolved.capabilities
         && !input_modality_metadata_changed(capabilities, &resolved.capabilities);
-    let media_upgraded = !route_changed
-        && builtin_media_adapter_upgraded(capabilities, resolved)
-        && segment.last_request_url.as_ref().map_or_else(
-            || resolved.options.endpoint_url.is_none(),
-            |url| {
-                crate::provider::prepare::request_url(resolved).is_ok_and(|current| &current == url)
-            },
-        );
+    let media_upgraded = !route_changed && builtin_media_adapter_upgraded(capabilities, resolved);
     let explicit_route_change = configured > segment.configuration && selectors_changed;
     if (route_changed || (capabilities_changed && !media_upgraded)) && !explicit_route_change {
         return Err(Error::MissingProviderConfig(format!(
@@ -664,6 +668,19 @@ fn input_modality_metadata_changed(old: &ProviderCapabilities, new: &ProviderCap
 fn builtin_media_adapter_upgraded(old: &ProviderCapabilities, resolved: &ResolvedProvider) -> bool {
     let new = &resolved.capabilities;
     let adapter = new.media_adapter;
+    if old.media_adapter == MediaAdapterSupport::ResponsesImageInput {
+        // The catalog may confirm an earlier image probe at the same time as
+        // the adapter gains tool images. Only the evidence source may change.
+        return resolved.kind == ProviderKind::OpenAiResponses
+            && adapter == MediaAdapterSupport::ResponsesImageToolResults
+            && old.input_modalities.as_ref().map(|input| &input.value)
+                == new.input_modalities.as_ref().map(|input| &input.value)
+            && (ProviderCapabilities {
+                media_adapter: adapter,
+                input_modalities: new.input_modalities.clone(),
+                ..old.clone()
+            }) == *new;
+    }
     if old.media_adapter != MediaAdapterSupport::TextOnly
         || !matches!(
             (resolved.kind, adapter),
@@ -706,7 +723,7 @@ fn builtin_media_adapter_upgraded(old: &ProviderCapabilities, resolved: &Resolve
 }
 
 fn append_dynamic(
-    pending: &mut PendingRun,
+    pending: &TurnState,
     messages: &mut Vec<AdmittedMessage>,
     catalog: &PromptCatalog,
     date_message: Option<&CanonicalMessage>,
@@ -715,21 +732,19 @@ fn append_dynamic(
     let admitted_at = messages
         .iter()
         .rev()
-        .find(|message| message.turn == pending.turn && message.origin == MessageOrigin::Input)
+        .find(|message| message.turn == pending.turn && message.origin.is_input())
         .map_or(0, |message| message.admitted_at);
     if let Some(date_message) = date_message {
         insert_runtime_notice(
             messages,
             pending.turn,
             date_message,
+            MessageOrigin::Runtime,
             frozen_head,
             admitted_at,
         );
     }
-    if let Some(execution) = pending.query.runtime_execution
-        && let Some(facts) = super::provider::runtime_session(pending, execution)?
-            .work_timing(pending.conversation.as_str())?
-    {
+    if let Some(facts) = pending.session.work_timing(pending.conversation.as_str())? {
         let text = catalog.render(
             "blocks/system-notice.md",
             minijinja::context! {
@@ -738,7 +753,8 @@ fn append_dynamic(
         )?;
         let index = messages
             .iter()
-            .rposition(|entry| entry.turn == pending.turn && entry.origin == MessageOrigin::Input)
+            .rposition(|entry| entry.turn == pending.turn && entry.origin.is_input())
+            .map(|index| admission::before_input(messages, index))
             .filter(|index| *index >= frozen_head)
             .unwrap_or(messages.len());
         let evidence_at = messages
@@ -747,6 +763,7 @@ fn append_dynamic(
         messages.insert(
             index,
             AdmittedMessage {
+                instructions: None,
                 turn: pending.turn,
                 origin: MessageOrigin::Runtime,
                 message: CanonicalMessage::user_text(text),
@@ -754,30 +771,19 @@ fn append_dynamic(
             },
         );
     }
-    if !pending.hook_context.is_empty() {
-        let hook_text = std::mem::take(&mut pending.hook_context).join("\n");
-        let text = catalog.render("blocks/hook-context.md", minijinja::context! { hook_text })?;
-        messages.push(AdmittedMessage {
-            turn: pending.turn,
-            origin: MessageOrigin::Runtime,
-            message: CanonicalMessage::user_text(text),
-            admitted_at,
-        });
-    }
     Ok(())
 }
 
 fn append_permission_mode(
-    pending: &PendingRun,
+    pending: &TurnState,
     messages: &mut Vec<AdmittedMessage>,
     tools: &[crate::context::ToolSchema],
     catalog: &PromptCatalog,
     frozen_head: usize,
-) -> Result<CanonicalMessage> {
+) -> Result<()> {
     use crate::permission::PermissionMode;
 
-    const TAG: &str = "<kuku_permission_mode>";
-    let permission_mode = super::runtime_tools::effective_permission_mode(pending)?;
+    let permission_mode = pending.session.permission_mode();
     let mode = match permission_mode {
         PermissionMode::Full => "Full",
         PermissionMode::Ask => "Ask",
@@ -789,43 +795,133 @@ fn append_permission_mode(
         tools => minijinja::value::Serde(&tools),
         mode,
     })?;
-    let message = CanonicalMessage::user_text(text);
-    let last = messages.iter().rev().find(|entry| {
-        entry.origin == MessageOrigin::Runtime
-            && entry
-                .message
-                .blocks
-                .iter()
-                .any(|block| matches!(block, MessageBlock::Text(text) if text.starts_with(TAG)))
-    });
-    if last.is_none_or(|entry| entry.message != message) {
-        let admitted_at = messages.last().map_or(0, |entry| entry.admitted_at);
-        insert_runtime_notice(messages, pending.turn, &message, frozen_head, admitted_at);
+    append_changed_notice(
+        messages,
+        pending.turn,
+        &CanonicalMessage::user_text(text),
+        MessageOrigin::PermissionMode,
+        frozen_head,
+    );
+    Ok(())
+}
+
+fn prepare_tool_directory(
+    pending: &TurnState,
+    cursor: &ContextCursor,
+    messages: &mut Vec<AdmittedMessage>,
+    frozen_head: usize,
+    rebuild: bool,
+) -> Result<Option<Arc<ConfirmedCatalog>>> {
+    let visible = cursor.tool_directory();
+    // Reopening can narrow the callable MCP registry to unchanged bindings.
+    // Keep that restriction in search and dispatch. This Turn already advertised
+    // its directory, even if the last directory message predates the Turn.
+    if cursor.confirmed_turn == Some(pending.turn) {
+        if rebuild && let Some((directory, _)) = visible {
+            append_changed_notice(
+                messages,
+                pending.turn,
+                directory,
+                MessageOrigin::ToolDirectory,
+                frozen_head,
+            );
+        }
+        return Ok(cursor.confirmed_tools.clone());
     }
-    Ok(message)
+    // A restored prefix may need an already announced directory, or already
+    // contain a revision to which the live catalog has just returned.
+    let empty;
+    let directory = match &pending.resolved.directory {
+        Some(directory) => directory,
+        None if cursor.confirmed_tools.is_some() => {
+            empty = CanonicalMessage::user_text(r#"{"deferred_tools":{}}"#);
+            &empty
+        }
+        None => return Ok(None),
+    };
+    let matching = visible.filter(|(message, _)| *message == directory);
+    let inserted = (rebuild || matching.is_none()).then(|| {
+        append_changed_notice(
+            messages,
+            pending.turn,
+            directory,
+            MessageOrigin::ToolDirectory,
+            frozen_head,
+        )
+    });
+    let id = match matching {
+        Some((_, id)) => Cow::Borrowed(id),
+        None => Cow::Owned(crate::util::json::fingerprint(directory)?),
+    };
+    if let Some(previous) = &cursor.confirmed_tools
+        && previous.id == id.as_ref()
+    {
+        return Ok(Some(Arc::clone(previous)));
+    }
+    let admitted_at = inserted.unwrap_or_else(|| {
+        admission::input_admissions(
+            &messages[frozen_head..],
+            pending.turn,
+            pending.resume_input_turn,
+        )
+        .next()
+        .map_or(pending.turn, |entry| entry.admitted_at)
+    });
+    Ok(Some(Arc::new(ConfirmedCatalog {
+        id: id.into_owned(),
+        admitted_at,
+    })))
+}
+
+// Use the journal origin rather than matching configurable text or external descriptions.
+fn append_changed_notice(
+    messages: &mut Vec<AdmittedMessage>,
+    turn: u64,
+    message: &CanonicalMessage,
+    origin: MessageOrigin,
+    frozen_head: usize,
+) -> u64 {
+    let last = messages.iter().rposition(|entry| entry.origin == origin);
+    if let Some(i) = last
+        && messages[i].message == *message
+    {
+        return messages[i].admitted_at;
+    }
+    // A new route can unfreeze the entire Turn. Its current facts must still
+    // follow later Steps in that Turn which superseded the initial settings.
+    let start = frozen_head.max(last.map_or(0, |i| i + 1));
+    let tail = messages.last().map_or(0, |entry| entry.admitted_at);
+    let index = insert_runtime_notice(messages, turn, message, origin, start, tail);
+    messages[index].admitted_at
 }
 
 fn insert_runtime_notice(
     messages: &mut Vec<AdmittedMessage>,
     turn: u64,
     message: &CanonicalMessage,
+    origin: MessageOrigin,
     frozen_head: usize,
     admitted_at: u64,
 ) -> usize {
-    let current_input = messages
+    let insertion_index = messages
         .iter()
-        .position(|admitted| admitted.turn == turn && admitted.origin == MessageOrigin::Input)
+        .enumerate()
+        .skip(frozen_head)
+        .find(|(_, entry)| entry.turn == turn && entry.origin.is_input())
+        .map(|(index, _)| admission::before_input(messages, index))
+        .filter(|index| *index >= frozen_head)
         .unwrap_or(messages.len());
-    let insertion_index = if current_input < frozen_head {
-        messages.len()
-    } else {
-        current_input
-    };
+    // Rewinding a later member of a batch must preserve earlier inputs and
+    // every notice that already preceded them in the submitted request.
+    let admitted_at = messages
+        .get(insertion_index)
+        .map_or(admitted_at, |m| m.admitted_at);
     messages.insert(
         insertion_index,
         AdmittedMessage {
+            instructions: None,
             turn,
-            origin: MessageOrigin::Runtime,
+            origin,
             message: message.clone(),
             admitted_at,
         },
@@ -833,77 +929,8 @@ fn insert_runtime_notice(
     insertion_index
 }
 
-fn resumed_current_input(
-    messages: &mut Vec<AdmittedMessage>,
-    current_turn: u64,
-    source_turn: Option<u64>,
-    events_path: &std::path::Path,
-    agent: &str,
-) -> Result<Option<usize>> {
-    let source_turn = source_turn.unwrap_or(current_turn);
-    if let Some(index) = messages.iter().rposition(|admitted| {
-        admitted.origin == MessageOrigin::Input
-            && (admitted.turn == current_turn || admitted.turn == source_turn)
-    }) {
-        return Ok(Some(index));
-    }
-
-    // A compaction may have removed this Turn. Recover the last admitted input
-    // by event order, since different senders can submit identical text.
-    let mut restored = None;
-    EventStore::visit_after_path(events_path, source_turn.saturating_sub(1), |event| {
-        if let EventPayload::MessageUser {
-            turn,
-            conversation,
-            text,
-            source,
-            delivery,
-            images,
-            ..
-        } = event.payload
-            && turn == source_turn
-            && conversation == agent
-        {
-            restored = Some((event.id, text, source, delivery, images));
-        }
-        Ok(())
-    })?;
-    let Some((admitted_at, text, source, delivery, images)) = restored else {
-        return Ok(None);
-    };
-    let mut message = CanonicalMessage::user_text(crate::context::replay::render_input(
-        &text,
-        &source,
-        delivery.as_ref(),
-    ));
-    message
-        .blocks
-        .extend(images.into_iter().map(MessageBlock::InputImage));
-    messages.push(AdmittedMessage {
-        turn: source_turn,
-        origin: MessageOrigin::Input,
-        message,
-        admitted_at,
-    });
-    Ok(Some(messages.len() - 1))
-}
-
-fn custom_project_policy_has_date(segment: &FrozenSegment, current_date: &str) -> bool {
-    segment.catalog.blocks.get("project-policy").is_some_and(|template| {
-        segment.prelude.iter().any(|message| {
-            message.blocks.iter().any(|block| {
-                matches!(block, MessageBlock::Text(text) if crate::prompt::render::project_policy_has_date(text, &template.text, current_date))
-            })
-        })
-    })
-}
-
-fn content_hash(value: &impl serde::Serialize) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
-}
-
 fn segment_prefix_hash(segment: &FrozenSegment) -> Result<String> {
-    content_hash(&(&segment.system_prompt, &segment.tools, &segment.prelude))
+    crate::util::json::fingerprint(&(&segment.system_prompt, &segment.tools, &segment.prelude))
 }
 
 fn micros(started: Instant) -> u64 {
@@ -916,46 +943,63 @@ mod date_tests;
 #[path = "frozen/resume_tests.rs"]
 mod resume_tests;
 #[cfg(test)]
+pub(super) fn snapshot_fixture() -> (FrozenSegment, ResolvedProvider, RouteSelectors) {
+    let resolved = ResolvedProvider::default();
+    let selectors = RouteSelectors {
+        connection: Some("default".into()),
+        model: Some("test-model".into()),
+    };
+    let segment = FrozenSegment {
+        memory: Default::default(),
+        memory_unavailable: Vec::new(),
+        id: 1,
+        signature: "fixture".into(),
+        configuration: 5,
+        system_prompt: String::new(),
+        prelude: Vec::new(),
+        tools: Vec::new(),
+        catalog: crate::prompt::builtin_prompt_catalog(),
+        connection: resolved.connection_name.clone(),
+        protocol: resolved.kind.format().as_str().into(),
+        model: resolved.model.clone(),
+        endpoint: resolved.base_url.clone(),
+        endpoint_hash: resolved_endpoint_hash(&resolved).unwrap(),
+        capabilities: resolved.capabilities.clone(),
+        route_selectors: selectors.clone(),
+        behavior: String::new(),
+        identity_slot: 1,
+        policy_date: None,
+        checkpoint_files: Default::default(),
+        checkpoint_files_omitted: false,
+        workspace: String::new(),
+    };
+    (segment, resolved, selectors)
+}
+
+#[cfg(test)]
 mod snapshot_tests {
     use super::*;
     use crate::config::ProviderProfile;
     use crate::provider::types::ProviderKind;
 
-    fn snapshot_fixture() -> (FrozenSegment, ResolvedProvider, RouteSelectors) {
-        let resolved = ResolvedProvider::default();
-        let selectors = RouteSelectors {
-            query_connection: Some("default".into()),
-            query_model: Some("test-model".into()),
-        };
-        let segment = FrozenSegment {
-            id: 1,
-            signature: "fixture".into(),
-            configuration: 5,
-            handoff: 0,
-            system_prompt: String::new(),
-            prelude: Vec::new(),
-            tools: Vec::new(),
-            catalog: crate::prompt::builtin_prompt_catalog(),
-            connection: resolved.connection_name.clone(),
-            protocol: resolved.kind.format().as_str().into(),
-            model: resolved.model.clone(),
-            endpoint: resolved.base_url.clone(),
-            last_request_url: None,
-            capabilities: resolved.capabilities.clone(),
-            route_selectors: selectors.clone(),
-            behavior: String::new(),
-            identity_slot: 1,
-            project_instruction_sources: Vec::new(),
-            handoff_prelude: None,
-            checkpoint_files: Default::default(),
-            checkpoint_files_omitted: false,
-            workspace: String::new(),
-        };
-        (segment, resolved, selectors)
+    fn check(
+        segment: &FrozenSegment,
+        configured: u64,
+        resolved: &ResolvedProvider,
+        selectors: &RouteSelectors,
+    ) -> Result<bool> {
+        check_route_snapshot(
+            "main",
+            segment,
+            configured,
+            resolved,
+            selectors,
+            &resolved_endpoint_hash(resolved)?,
+        )
     }
 
     #[test]
-    fn new_openrouter_gemini_segments_keep_retained_output_selectors_flat() {
+    fn new_openrouter_gemini_segments_keep_output_and_memory_selectors_flat() {
         let (mut frozen, mut route, _) = snapshot_fixture();
         let registry = super::super::runtime_tools::definitions();
         frozen.tools = crate::tool::to_tool_schemas(&registry);
@@ -972,11 +1016,12 @@ mod snapshot_tests {
 
         route.base_url = "https://openrouter.ai/api/v1".into();
         adapt_new_segment_tools(&route, &mut declarations);
+        assert!(declarations.iter().any(|tool| tool.name == "update_memory"));
         for (before, after) in frozen.tools.iter().zip(&declarations) {
             assert_eq!(before.name, after.name);
             if matches!(
                 before.name.as_str(),
-                "read_output" | "search_output" | "save_value"
+                "read_output" | "search_output" | "save_value" | "update_memory"
             ) {
                 let mut expected = before.input_schema.clone();
                 assert!(expected.as_object_mut().unwrap().remove("oneOf").is_some());
@@ -993,7 +1038,7 @@ mod snapshot_tests {
     fn capability_drift_requires_a_changed_route_selector() {
         let (segment, mut resolved, selectors) = snapshot_fixture();
         resolved.capabilities.profile = ProviderProfile::Anthropic;
-        let error = check_route_snapshot("main", &segment, 6, &resolved, &selectors)
+        let error = check(&segment, 6, &resolved, &selectors)
             .unwrap_err()
             .to_string();
         assert!(error.contains("restore the recorded route/profile"));
@@ -1004,16 +1049,17 @@ mod snapshot_tests {
         let (mut segment, mut route, selectors) = snapshot_fixture();
         route.kind = ProviderKind::OpenAiResponses;
         segment.protocol = route.kind.format().as_str().into();
+        segment.endpoint_hash = resolved_endpoint_hash(&route).unwrap();
         route.capabilities.media_adapter = MediaAdapterSupport::ResponsesImageInput;
         route.capabilities.input_modalities = Some(crate::DeclaredCapability {
             value: vec!["text".into(), "image".into()],
             source: crate::CapabilitySource::ImageProbe,
         });
-        assert!(!check_route_snapshot("main", &segment, 5, &route, &selectors).unwrap());
+        assert!(!check(&segment, 5, &route, &selectors).unwrap());
 
         let modalities = route.capabilities.input_modalities.as_mut().unwrap();
         modalities.value.push("audio".into());
-        assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
+        assert!(check(&segment, 5, &route, &selectors).is_err());
         route
             .capabilities
             .input_modalities
@@ -1022,7 +1068,51 @@ mod snapshot_tests {
             .value
             .pop();
         route.options.endpoint_url = Some("https://another.example.test/responses".into());
-        assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
+        assert!(check(&segment, 5, &route, &selectors).is_err());
+    }
+
+    #[test]
+    fn adding_tool_images_to_a_frozen_responses_route_preserves_the_session() {
+        let (mut segment, mut route, selectors) = snapshot_fixture();
+        route.kind = ProviderKind::OpenAiResponses;
+        segment.protocol = route.kind.format().as_str().into();
+        segment.endpoint_hash = resolved_endpoint_hash(&route).unwrap();
+        segment.capabilities.media_adapter = MediaAdapterSupport::ResponsesImageInput;
+        route.capabilities.media_adapter = MediaAdapterSupport::ResponsesImageToolResults;
+        segment.capabilities.subscription_channel =
+            Some(crate::config::SubscriptionChannel::ChatGpt);
+        route.capabilities.subscription_channel = segment.capabilities.subscription_channel;
+        segment.capabilities.input_modalities = Some(crate::DeclaredCapability {
+            value: vec!["text".into(), "image".into()],
+            source: crate::CapabilitySource::ImageProbe,
+        });
+        route.capabilities.input_modalities = segment.capabilities.input_modalities.clone();
+        assert!(!check(&segment, 5, &route, &selectors).unwrap());
+
+        route.capabilities.input_modalities.as_mut().unwrap().source =
+            crate::CapabilitySource::ModelList;
+        assert!(!check(&segment, 5, &route, &selectors).unwrap());
+
+        route
+            .capabilities
+            .input_modalities
+            .as_mut()
+            .unwrap()
+            .value
+            .push("audio".into());
+        assert!(check(&segment, 5, &route, &selectors).is_err());
+        route
+            .capabilities
+            .input_modalities
+            .as_mut()
+            .unwrap()
+            .value
+            .pop();
+        route.options.endpoint_url = Some("https://other.example.test/responses".into());
+        assert!(check(&segment, 5, &route, &selectors).is_err());
+        route.options.endpoint_url = None;
+        route.capabilities.tool_calls = Some(false);
+        assert!(check(&segment, 5, &route, &selectors).is_err());
     }
 
     #[test]
@@ -1036,9 +1126,9 @@ mod snapshot_tests {
         segment.capabilities = route.capabilities.clone();
         route.capabilities.input_modalities.as_mut().unwrap().source =
             crate::CapabilitySource::ModelList;
-        assert!(!check_route_snapshot("main", &segment, 5, &route, &selectors).unwrap());
+        assert!(!check(&segment, 5, &route, &selectors).unwrap());
         route.capabilities.tool_calls = Some(false);
-        assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
+        assert!(check(&segment, 5, &route, &selectors).is_err());
     }
 
     #[test]
@@ -1046,6 +1136,7 @@ mod snapshot_tests {
         let (mut segment, mut route, selectors) = snapshot_fixture();
         route.kind = ProviderKind::OpenAiResponses;
         segment.protocol = route.kind.format().as_str().into();
+        segment.endpoint_hash = resolved_endpoint_hash(&route).unwrap();
         route.capabilities.subscription_channel = Some(crate::config::SubscriptionChannel::ChatGpt);
         route.capabilities.input_modalities = None;
         segment.capabilities = route.capabilities.clone();
@@ -1053,10 +1144,10 @@ mod snapshot_tests {
             value: vec!["text".into()],
             source: crate::CapabilitySource::ModelList,
         });
-        assert!(!check_route_snapshot("main", &segment, 5, &route, &selectors).unwrap());
+        assert!(!check(&segment, 5, &route, &selectors).unwrap());
 
         route.capabilities.tool_calls = Some(false);
-        assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
+        assert!(check(&segment, 5, &route, &selectors).is_err());
     }
 
     #[test]
@@ -1075,30 +1166,24 @@ mod snapshot_tests {
             route.kind = kind;
             route.options.endpoint_url = Some("https://example.test/v2/generate".into());
             segment.protocol = kind.format().as_str().into();
-            segment
-                .last_request_url
-                .clone_from(&route.options.endpoint_url);
+            segment.endpoint_hash = resolved_endpoint_hash(&route).unwrap();
             route.capabilities.media_adapter = adapter;
-            assert!(!check_route_snapshot("main", &segment, 5, &route, &selectors).unwrap());
+            assert!(!check(&segment, 5, &route, &selectors).unwrap());
 
             route.capabilities.tool_calls = Some(false);
-            assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
+            assert!(check(&segment, 5, &route, &selectors).is_err());
             route.capabilities.tool_calls = None;
             route.options.endpoint_url = Some("https://example.test/v2/other".into());
-            assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
+            assert!(check(&segment, 5, &route, &selectors).is_err());
             route.options.endpoint_url = None;
-            assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
-            route
-                .options
-                .endpoint_url
-                .clone_from(&segment.last_request_url);
-            route.base_url = "https://other.example.test".into();
-            assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
-            route.base_url.clone_from(&segment.endpoint);
+            assert!(check(&segment, 5, &route, &selectors).is_err());
+            route.options.endpoint_url = Some("https://example.test/v2/generate".into());
+            route.base_url = "https://unused.example.test".into();
+            assert!(!check(&segment, 5, &route, &selectors).unwrap());
 
             segment.capabilities = route.capabilities.clone();
             route.capabilities.media_adapter = MediaAdapterSupport::TextOnly;
-            assert!(check_route_snapshot("main", &segment, 5, &route, &selectors).is_err());
+            assert!(check(&segment, 5, &route, &selectors).is_err());
         }
     }
 
@@ -1109,43 +1194,38 @@ mod snapshot_tests {
         resolved.kind = ProviderKind::Anthropic;
         resolved.capabilities.profile = ProviderProfile::Anthropic;
         let selectors = RouteSelectors {
-            query_connection: Some("native".into()),
-            query_model: Some("test-model".into()),
+            connection: Some("native".into()),
+            model: Some("test-model".into()),
         };
-        assert!(
-            check_route_snapshot(
-                "main",
-                &segment,
-                segment.configuration + 1,
-                &resolved,
-                &selectors,
-            )
-            .unwrap()
-        );
+        assert!(check(&segment, segment.configuration + 1, &resolved, &selectors).unwrap());
     }
 
     #[test]
     fn a_configured_boundary_without_route_change_does_not_authorize_drift() {
         let (segment, mut resolved, selectors) = snapshot_fixture();
         resolved.capabilities.profile = ProviderProfile::Anthropic;
-        let error = check_route_snapshot("main", &segment, 6, &resolved, &selectors)
+        let error = check(&segment, 6, &resolved, &selectors)
             .unwrap_err()
             .to_string();
         assert!(error.contains("configure_agent"));
     }
 
     #[test]
-    fn provider_route_snapshot_rejects_missing_capabilities() {
-        let mut value = serde_json::json!({
-            "signature":"fixture", "configuration":0, "handoff":0, "system_prompt":"",
+    fn provider_route_snapshot_requires_capabilities_and_endpoint_hash() {
+        let value = serde_json::json!({
+            "signature":"fixture", "configuration":0, "system_prompt":"",
             "prelude":[], "tools":[], "catalog":crate::prompt::builtin_prompt_catalog(),
             "connection":"fixture", "protocol":"openai-chat", "model":"fixture", "endpoint":"https://example.test",
+            "endpoint_hash":crate::config::request_url_hash("https://example.test/chat/completions"),
             "capabilities":ProviderCapabilities::default(), "route_selectors":{}, "behavior":"",
-            "identity_slot":0, "workspace":"", "project_instruction_sources":[],
+            "identity_slot":0, "workspace":"", "memory":[], "memory_unavailable":[],
             "checkpoint_files": CheckpointFileChanges::default(), "checkpoint_files_omitted":false,
         });
         assert!(serde_json::from_value::<FrozenSegment>(value.clone()).is_ok());
-        value.as_object_mut().unwrap().remove("capabilities");
-        assert!(serde_json::from_value::<FrozenSegment>(value).is_err());
+        for field in ["capabilities", "endpoint_hash"] {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<FrozenSegment>(missing).is_err());
+        }
     }
 }
