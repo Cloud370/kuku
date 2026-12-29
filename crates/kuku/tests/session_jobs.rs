@@ -728,6 +728,59 @@ fn wire_requests(route: &str) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn background_script_rules_arrive_with_the_job_once_even_on_partial_failure() {
+    let server = MockServer::start_async().await;
+    let route = "/delivered-script-rule";
+    let fixture = Fixture::new(&server, route, 20_000);
+    fs::create_dir(fixture.workspace.join("docs")).unwrap();
+    fs::write(fixture.workspace.join("docs/AGENTS.md"), "AFTER_JOB_RULE").unwrap();
+    let command = command_args(false);
+    let code = format!(
+        r#"
+        await tools.run_command({command});
+        await tools.write_file({{path:"docs/work", content:"written"}});
+        throw new Error("late error");
+    "#
+    );
+    let (_start, finish) = model_fixture(
+        &server,
+        route,
+        "run_js",
+        json!({"code":code,"background":true}),
+    )
+    .await;
+    let session = fixture.open().await;
+    submit(&session);
+    wait_until(|| {
+        let agent = session.agent(AGENT).unwrap();
+        agent.usage.model_requests == 2 && agent.status == AgentStatus::Idle
+    })
+    .await;
+    fixture.release();
+    wait_until(|| {
+        let agent = session.agent(AGENT).unwrap();
+        agent.usage.model_requests == 3 && agent.status == AgentStatus::Idle
+    })
+    .await;
+    assert_eq!(
+        "written",
+        fs::read_to_string(fixture.workspace.join("docs/work")).unwrap()
+    );
+    session.close().await.unwrap();
+    finish.assert_hits_async(2).await;
+    let wire = wire_requests(route);
+    assert_eq!(wire.len(), 3);
+    let previous = wire[1]["messages"].as_array().unwrap();
+    assert!(!wire[1].to_string().contains("AFTER_JOB_RULE"));
+    let current = wire[2]["messages"].as_array().unwrap();
+    assert!(current.starts_with(previous));
+    let suffix = json!(&current[previous.len()..]).to_string();
+    assert!(suffix.contains("<kuku_job_result"));
+    assert_eq!(suffix.matches("AFTER_JOB_RULE").count(), 1);
+    assert!(suffix.contains("Review the changes"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn deep_script_return_survives_job_promotion_and_reopen() {
     let server = MockServer::start_async().await;
     let route = "/deep-script-return";
@@ -1351,6 +1404,130 @@ impl ToolAuthorizer for DeferredWrite {
             },
         )
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn interrupted_script_job_delivers_confirmed_write_rules_once_after_cleanup_review() {
+    let server = MockServer::start_async().await;
+    let route = "/interrupted-script-rules";
+    let mut fixture = Fixture::new(&server, route, 20_000);
+    fixture.options.authorizer = Arc::new(DeferredWrite);
+    for (dir, rule) in [
+        ("before", "PRE_JOB_WRITE_RULE"),
+        ("after", "POST_JOB_WRITE_RULE"),
+        ("read", "UNRECORDED_READ_RULE"),
+        ("later", "NOT_DISPATCHED_RULE"),
+    ] {
+        fs::create_dir(fixture.workspace.join(dir)).unwrap();
+        fs::write(fixture.workspace.join(dir).join("AGENTS.md"), rule).unwrap();
+    }
+    fs::write(fixture.workspace.join("read/input"), "text").unwrap();
+    let command = command_args(false);
+    let code = format!(
+        r#"
+        await tools.read_file({{path:"read/input"}});
+        await tools.write_file({{path:"before/file", content:"one"}});
+        await tools.run_command({command});
+        await tools.write_file({{path:"after/file", content:"two"}});
+        await tools.write_file({{path:"guarded.txt", content:"pending"}});
+        await tools.write_file({{path:"later/file", content:"never"}});
+    "#
+    );
+    let (start, finish) = model_fixture(
+        &server,
+        route,
+        "run_js",
+        json!({"code":code, "background":true}),
+    )
+    .await;
+    let session = fixture.open().await;
+    submit(&session);
+    wait_until(|| {
+        let agent = session.agent(AGENT).unwrap();
+        agent.usage.model_requests == 2 && agent.status == AgentStatus::Idle
+    })
+    .await;
+    fixture.release();
+    wait_until(|| !session.pending_approvals().is_empty()).await;
+    let pending = session.pending_approvals().pop().unwrap();
+    let id = pending.job_id.unwrap();
+    assert!(!pending.blocks_turn);
+
+    // Only the journal travels to the new Session directory. The original
+    // worker cannot append its cleanup or final result to this copy.
+    let destination = tempfile::tempdir().unwrap();
+    let mut options = fixture.options.clone();
+    options.data_dir = destination.path().to_owned();
+    options.session_id = Some(session.id().to_owned());
+    let journal =
+        kuku::session::session_events_path(&options.data_dir, &fixture.workspace, session.id())
+            .unwrap();
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    fs::copy(session.events_path(), &journal).unwrap();
+    session.close().await.unwrap();
+    drop(session);
+    fs::remove_file(fixture.workspace.join("before/file")).unwrap();
+
+    let restored = Session::open(options.clone()).await.unwrap();
+    let job = restored.job(AGENT, &id).unwrap();
+    assert_eq!(job.status, JobStatus::Interrupted);
+    let result = job.result.unwrap();
+    assert_eq!(result.stop_source, Some(kuku::StopSource::Unknown));
+    assert!(result.cleanup_incomplete);
+    let facts = result.structured.unwrap();
+    assert!(
+        WorkspaceScriptFacts::from_structured(&facts)
+            .unwrap()
+            .cleanup_incomplete
+    );
+    assert_eq!(
+        facts["instruction_dirs"]["writes"],
+        json!(["before", "after"])
+    );
+    assert_eq!(facts["instruction_dirs"]["reads"], json!([]));
+    assert_eq!(
+        restored.agent(AGENT).unwrap().job_needing_review(),
+        Some(id.as_str())
+    );
+    assert!(restored.pending_approvals().is_empty());
+    assert!(matches!(
+        restored.reply_permission("stale", AGENT, &pending.request.id, true),
+        Err(kuku::Error::PermissionRequestNotPending(_))
+    ));
+    assert_one_completion(&restored, &id);
+    restored.review_job_cleanup("review", AGENT, &id).unwrap();
+    wait_until(|| {
+        let agent = restored.agent(AGENT).unwrap();
+        agent.usage.model_requests == 3 && agent.status == AgentStatus::Idle
+    })
+    .await;
+    restored.close().await.unwrap();
+    drop(restored);
+    let reopened = Session::open(options).await.unwrap();
+    assert_eq!(
+        reopened.job(AGENT, &id).unwrap().finished_at,
+        job.finished_at
+    );
+    assert_eq!(reopened.agent(AGENT).unwrap().pending_inputs, 0);
+    assert_one_completion(&reopened, &id);
+    reopened.close().await.unwrap();
+    assert!(!fixture.workspace.join("before/file").exists());
+    assert!(!fixture.workspace.join("guarded.txt").exists());
+    assert!(!fixture.workspace.join("later/file").exists());
+    start.assert_hits_async(1).await;
+    finish.assert_hits_async(2).await;
+    let wire = wire_requests(route);
+    assert_eq!(wire.len(), 3);
+    let previous = wire[1]["messages"].as_array().unwrap();
+    let current = wire[2]["messages"].as_array().unwrap();
+    assert!(current.starts_with(previous));
+    let suffix = json!(&current[previous.len()..]).to_string();
+    assert!(suffix.contains("<kuku_job_result"));
+    for rule in ["PRE_JOB_WRITE_RULE", "POST_JOB_WRITE_RULE"] {
+        assert_eq!(suffix.matches(rule).count(), 1, "{rule}");
+    }
+    assert!(!suffix.contains("UNRECORDED_READ_RULE"));
+    assert!(!suffix.contains("NOT_DISPATCHED_RULE"));
 }
 
 #[tokio::test]

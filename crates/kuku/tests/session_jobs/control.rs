@@ -19,7 +19,8 @@ async fn explicit_job_control_uses_one_bounded_terminal_receipt() {
     let command = command_args(false);
     let script = format!(
         r#"await tools.run_command({command});
-for (let i = 0; i < {ACTION_COUNT}; i++) await tools.stat_file({{path:"stdout.txt"}});
+await tools.read_file({{path:"local/file.txt"}});
+for (let i = 1; i < {ACTION_COUNT}; i++) await tools.stat_file({{path:"stdout.txt"}});
 return {{proof:"file checks completed"}};"#,
     );
     let large_return = format!(
@@ -74,6 +75,9 @@ return (await command.stdout.text()).repeat(2000);"#,
     ] {
         let mut fixture = Fixture::new(&server, route, 20_000);
         fixture.options.limits.max_request_bytes = Some(PREPARED_LIMIT);
+        std::fs::create_dir(fixture.workspace.join("local")).unwrap();
+        std::fs::write(fixture.workspace.join("local/file.txt"), "sample").unwrap();
+        std::fs::write(fixture.workspace.join("local/AGENTS.md"), "WAIT_RULE").unwrap();
         let path = format!("{route}/chat/completions");
         let responses = [
             tool_response(CALL, tool, args),
@@ -187,6 +191,11 @@ return (await command.stdout.text()).repeat(2000);"#,
         }
         let wire = wire_requests(route);
         assert_eq!(3, wire.len());
+        assert!(!wire[1].to_string().contains("WAIT_RULE"));
+        assert_eq!(
+            usize::from(route == "/bounded-wait-script"),
+            wire[2].to_string().matches("WAIT_RULE").count()
+        );
         let messages = wire[2]["messages"].as_array().unwrap();
         assert_eq!(
             1,

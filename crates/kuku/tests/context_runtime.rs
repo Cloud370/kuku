@@ -2716,3 +2716,6 @@ async fn ambiguous_chat_stream_keeps_partial_reply_out_of_the_reopened_context()
 
 #[path = "context_runtime/context_runtime_channels.rs"]
 mod channels;
+
+#[path = "context_runtime/project_rules.rs"]
+mod project_rules;

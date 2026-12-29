@@ -875,6 +875,130 @@ async fn replay_only_refuses_an_uncommitted_send_without_creating_a_session() {
 }
 
 #[tokio::test]
+async fn image_directories_follow_markers_through_delivery_receipts_and_drafts() {
+    use kuku::config::{ModelCapabilityDeclaration, ModelCapabilityEntry};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+    let mut provider = ControlledProvider::start().await;
+    let mut config = mock_provider::make_test_config(provider.port());
+    let options = &mut config.providers.get_mut("anthropic").unwrap().options;
+    options.model_capabilities.insert(
+        config.default_model.model.clone(),
+        ModelCapabilityEntry {
+            manual: Some(ModelCapabilityDeclaration {
+                input_modalities: Some(vec!["text".into(), "image".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let mut server = TestServer::start(config).await;
+    let id = "image-directories";
+    server
+        .submit(
+            id,
+            json!({"type":"send","command_id":"start","text":"Start","create":{}}),
+        )
+        .await;
+    let held = provider.next().await;
+    let send = json!({
+        "type":"send", "command_id":"pictures", "timing":"next_turn", "text":"[A] [B]",
+        "images":[
+            {"offset":4, "label":"[B]", "data":PNG, "source_dir":"设计/screens"},
+            {"offset":0, "label":"[A]", "data":PNG}
+        ]
+    });
+    let mut invalid = send.clone();
+    invalid["images"][0]["source_dir"] = json!("/private/local");
+    let (status, error) = server.command(id, invalid).await;
+    assert_eq!(400, status);
+    assert!(!error.to_string().contains("/private/local"));
+
+    let original = server.submit(id, send.clone()).await;
+    let queued: Value = server
+        .session_request(id, "queued/pictures/draft", &[("agent", "main")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queued["images"][0]["label"], "[A]");
+    assert!(queued["images"][0].get("source_dir").is_none());
+    assert_eq!(queued["images"][1]["label"], "[B]");
+    assert_eq!(queued["images"][1]["source_dir"], "设计/screens");
+    held.reply(text_response("Ready"));
+    provider.next().await.reply(text_response("Done"));
+    server
+        .wait_for_snapshot(id, "main", |view| view["agent"]["last_output"] == "Done")
+        .await;
+    server.restart().await;
+
+    let event = EventStore::replay(server.events_path(id)).unwrap().into_iter()
+        .find(|event| matches!(&event.payload, EventPayload::MessageUser { images, .. } if !images.is_empty()))
+        .unwrap();
+    let draft: Value = server
+        .session_request(
+            id,
+            &format!("events/{}/draft", event.id),
+            &[("agent", "main")],
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft, queued);
+    assert_eq!(
+        server.submit(id, send.clone()).await["receipt"],
+        original["receipt"]
+    );
+    let mut changed = send;
+    changed["images"][0]["source_dir"] = json!("elsewhere");
+    let (status, error) = server.command(id, changed).await;
+    assert_eq!(409, status);
+    assert_eq!(error["code"], "command_conflict");
+
+    let other = tempfile::tempdir().unwrap();
+    server
+        .submit(
+            id,
+            json!({
+                "type":"configure", "command_id":"switch", "config":{"workspace":other.path()}
+            }),
+        )
+        .await;
+    for closed in [false, true] {
+        if closed {
+            server.restart().await;
+        }
+        let switched: Value = server
+            .session_request(
+                id,
+                &format!("events/{}/draft", event.id),
+                &[("agent", "main")],
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(switched["images"][1]["data"], PNG);
+        assert!(switched["images"][1].get("source_dir").is_none());
+        assert!(!switched.to_string().contains("source_workspace_hash"));
+    }
+    provider.assert_idle();
+}
+
+#[tokio::test]
 async fn busy_delivery_is_durable_and_rejects_conflicting_payload_recipient_timing_and_config() {
     let mut provider = ControlledProvider::start().await;
     let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;

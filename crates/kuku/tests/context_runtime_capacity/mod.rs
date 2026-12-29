@@ -1,7 +1,9 @@
 use std::time::Duration;
 
+mod authorization;
 mod budgets;
 mod retry;
+mod scoped_rules;
 use super::{HttpMockRequest, MockServer, POST, agent, common, facts, idle, options, response};
 use kuku::event::{EventPayload, EventStore};
 use kuku::{Activation, AgentStatus, Input, Session};
