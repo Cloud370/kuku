@@ -12,19 +12,24 @@ use tokio::time::{sleep, timeout};
 
 use kuku::event::{EventPayload, ModelStopReason};
 use kuku::mcp::StdioServer;
+use kuku::permission::PermissionMode;
 use kuku::{
-    AdapterFuture, AgentConfig, AgentStatus, Input, ModelAdapter, ModelEvent, ModelRequest,
-    ModelStream, Session, SessionOptions, ToolAccess,
+    AdapterFuture, AgentConfig, AgentStatus, Input, InputOutcome, ModelAdapter, ModelEvent,
+    ModelRequest, ModelStream, Session, SessionOptions, ToolAccess,
 };
 
 const TOOL: &str = "mcp__repo__Second.echo";
 const SECRET: &str = "test argv & secret";
 
 fn server(root: &Path, mode: &str) -> StdioServer {
+    named_server(root, "repo", mode)
+}
+
+fn named_server(root: &Path, key: &str, mode: &str) -> StdioServer {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mcp_stdio/server.py");
     let python = if cfg!(windows) { "python" } else { "python3" };
     StdioServer::new(
-        "repo",
+        key,
         "team-a",
         python,
         ["-I", "-u", script, mode, SECRET],
@@ -106,11 +111,12 @@ impl ModelAdapter for Model {
             let mut events = vec![ModelEvent::StreamStart {
                 request_id: request.request_id,
             }];
-            let reason = if request.body["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|m| m["role"] == "tool")
+            let reason = if self.0.is_empty()
+                || request.body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "tool")
             {
                 events.push(ModelEvent::TextDelta {
                     text: "done".into(),
@@ -153,12 +159,22 @@ async fn start(root: &Path, server: StdioServer, operations: &'static [&'static 
     start_model(root, server, Model(calls), &[TOOL]).await
 }
 
-async fn start_model(root: &Path, server: StdioServer, model: Model, tools: &[&str]) -> Session {
+fn model_options(root: &Path, model: Model) -> SessionOptions {
     let mut config = common::test_config();
     common::set_test_model(&mut config, "openai", "fixture").think = kuku::config::ThinkLevel::Off;
     let mut options = SessionOptions::new(root, root.join("data"), config);
-    options.mcp_servers.push(server.connect().await.unwrap());
     options.model_adapter = Some(Arc::new(model));
+    options
+}
+
+async fn options(root: &Path, server: StdioServer, model: Model) -> SessionOptions {
+    let mut options = model_options(root, model);
+    options.mcp_servers.push(server.connect().await.unwrap());
+    options
+}
+
+async fn start_model(root: &Path, server: StdioServer, model: Model, tools: &[&str]) -> Session {
+    let mut options = options(root, server, model).await;
     options.limits.max_requests_per_open = Some(2);
     let session = Session::open(options).await.unwrap();
     session
@@ -327,13 +343,7 @@ async fn quickjs_discovers_and_calls_the_exact_stdio_tool_in_one_script() {
 async fn an_idle_list_change_replaces_the_complete_selection_on_the_next_turn() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let mut config = common::test_config();
-    common::set_test_model(&mut config, "openai", "fixture").think = kuku::config::ThinkLevel::Off;
-    let mut options = SessionOptions::new(root, root.join("data"), config);
-    options
-        .mcp_servers
-        .push(server(root, "watch").connect().await.unwrap());
-    options.model_adapter = Some(Arc::new(Model(vec![])));
+    let options = options(root, server(root, "burst"), Model(vec![])).await;
     let session = Session::open(options).await.unwrap();
     session
         .create_agent("create", "main", AgentConfig::default())
@@ -417,6 +427,365 @@ async fn an_idle_list_change_replaces_the_complete_selection_on_the_next_turn() 
 }
 
 #[tokio::test]
+async fn approval_resume_keeps_discovery_but_rechecks_the_live_destination() {
+    for (mode, allow) in [
+        ("watch", false),
+        ("watch", true),
+        ("empty", true),
+        ("growth", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = "mcp__repo__first";
+        let model = Model(vec![
+            (
+                "op",
+                "call_tool",
+                json!({"name":TOOL,"arguments":{"operation":"echo"}}),
+            ),
+            ("search", "tool_search", json!({"names":[first]})),
+            (
+                "script",
+                "run_js",
+                json!({"code":r#"
+                const found = await tools.tool_search({names:['mcp__repo__first']});
+                const status = await tools['mcp__repo__Second.echo']({operation:'echo'})
+                    .then(() => 'ok', error => error.status);
+                return [found.total_count, status];
+            "#}),
+            ),
+        ]);
+        let mut options = options(root, server(root, mode), model).await;
+        options.permission_mode = PermissionMode::Ask;
+        if mode == "growth" {
+            options.mcp_servers.push(
+                named_server(root, "other", "normal")
+                    .connect()
+                    .await
+                    .unwrap(),
+            );
+        }
+        let session = Session::open(options).await.unwrap();
+        session
+            .create_agent("create", "main", AgentConfig::default())
+            .unwrap();
+        session
+            .send(Input::new("first", "main", "propose"))
+            .unwrap();
+        let waiting = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(waiting.status, AgentStatus::Waiting);
+        let turn = waiting.turn.unwrap();
+        let permission = waiting.permission.unwrap();
+        assert_eq!(permission.tool, TOOL);
+        fs::write(root.join("refresh"), "").unwrap();
+        marker(root, "updated").await;
+        let selected = || session.agent_selection("main").unwrap().tools;
+        assert!(selected().iter().any(|t| t.name == first));
+        session
+            .reply_permission("reply", "main", &permission.id, allow)
+            .unwrap();
+        let done = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(
+            done.status,
+            AgentStatus::Idle,
+            "{mode}: {:?}",
+            done.last_error
+        );
+        result(&session, "op", "blocked");
+        assert_eq!(
+            result(&session, "search", "ok").1["tools"][0]["name"],
+            first
+        );
+        assert_eq!(
+            result(&session, "script", "ok").1["value"],
+            json!([1, "blocked"])
+        );
+        assert!(!root.join("calls").exists());
+        assert!(!selected().iter().any(|t| t.name == first));
+        if mode == "growth" {
+            assert!(!selected().iter().any(|t| t.name.starts_with("mcp__repo__")));
+            assert!(
+                selected()
+                    .iter()
+                    .any(|t| t.name == "mcp__other__Second.echo")
+            );
+        }
+        session
+            .send(Input::new("second", "main", "continue"))
+            .unwrap();
+        assert_eq!(
+            session.wait_for_agent("main").await.unwrap().status,
+            AgentStatus::Idle
+        );
+        let mut prepared = Vec::new();
+        for event in session.events(0, 256).unwrap() {
+            if let EventPayload::Unknown(data) = event.payload {
+                assert!(data["kind"] != "runtime.tool_dispatched" || data["tool_call_id"] != "op");
+                if data["kind"] == "runtime.step_prepared" {
+                    prepared.push((
+                        data["turn"].as_u64().unwrap(),
+                        data["catalog_changes"].clone(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(prepared.len(), 3);
+        assert_eq!(&prepared[..2], &[(turn, Value::Null), (turn, Value::Null)]);
+        assert_ne!(prepared[2].0, turn);
+        assert_eq!(prepared[2].1, json!(["tools"]));
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reopening_rechecks_the_stdio_binding_and_permission_before_dispatch() {
+    for (mode, policy, allowed) in [
+        (Some("normal"), PermissionMode::Ask, true),
+        (Some("alternate"), PermissionMode::Ask, false),
+        (Some("normal"), PermissionMode::ReadOnly, false),
+        (None, PermissionMode::Ask, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let model = Model(vec![(
+            "op",
+            "call_tool",
+            json!({"name":TOOL,"arguments":{"operation":"echo"}}),
+        )]);
+        let mut initial = options(root, server(root, "normal"), model).await;
+        initial.permission_mode = PermissionMode::Ask;
+        let session = Session::open(initial).await.unwrap();
+        let id = session.id().to_owned();
+        session
+            .create_agent(
+                "create",
+                "main",
+                AgentConfig {
+                    tools: Some(vec![TOOL.into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        session
+            .send(Input::new("input", "main", "propose"))
+            .unwrap();
+        let request = session
+            .wait_for_agent("main")
+            .await
+            .unwrap()
+            .permission
+            .unwrap();
+        session.close().await.unwrap();
+        drop(session);
+        marker(root, "closed").await;
+
+        let mut reopened = model_options(root, Model(vec![]));
+        if let Some(mode) = mode {
+            reopened
+                .mcp_servers
+                .push(server(root, mode).connect().await.unwrap());
+        }
+        reopened.session_id = Some(id);
+        reopened.permission_mode = policy;
+        let session = Session::open(reopened).await.unwrap();
+        let selection = session.agent_selection("main").unwrap();
+        assert_eq!(
+            selection.tools.iter().any(|t| t.name == TOOL),
+            mode == Some("normal")
+        );
+        assert!(selection.tools.iter().any(|t| t.name == "call_tool"));
+        session
+            .reply_permission("grant", "main", &request.id, true)
+            .unwrap();
+        assert_eq!(
+            session.wait_for_agent("main").await.unwrap().status,
+            AgentStatus::Idle
+        );
+        result(&session, "op", if allowed { "ok" } else { "blocked" });
+        assert_eq!(root.join("calls").exists(), allowed);
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reopening_a_waiting_turn_only_rebinds_unchanged_mcp_tools() {
+    let first = "mcp__repo__first";
+    let added = "mcp__repo__added";
+    for revision in ["added", "changed", "first-connection"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let connected = revision != "first-connection";
+        let proposal = if connected {
+            (
+                "op",
+                "call_tool",
+                json!({"name":TOOL,"arguments":{"operation":"echo"}}),
+            )
+        } else {
+            (
+                "op",
+                "write_file",
+                json!({"path":"never.txt","content":"never"}),
+            )
+        };
+        let mut initial = model_options(
+            root,
+            Model(vec![
+                proposal,
+                (
+                    "search",
+                    "tool_search",
+                    json!({"names":[first, TOOL, added]}),
+                ),
+            ]),
+        );
+        initial.permission_mode = PermissionMode::Ask;
+        if connected {
+            initial
+                .mcp_servers
+                .push(server(root, "rebind").connect().await.unwrap());
+        }
+        let session = Session::open(initial).await.unwrap();
+        let id = session.id().to_owned();
+        session
+            .create_agent("create", "main", AgentConfig::default())
+            .unwrap();
+        session
+            .send(Input::new("first", "main", "propose"))
+            .unwrap();
+        let request = session
+            .wait_for_agent("main")
+            .await
+            .unwrap()
+            .permission
+            .unwrap();
+        session.close().await.unwrap();
+        drop(session);
+        if connected {
+            marker(root, "closed").await;
+        }
+
+        fs::write(root.join("revision"), revision).unwrap();
+        let mut reopened = options(root, server(root, "rebind"), Model(vec![])).await;
+        reopened.session_id = Some(id);
+        reopened.permission_mode = PermissionMode::Ask;
+        let session = Session::open(reopened).await.unwrap();
+        let selected = || session.agent_selection("main").unwrap().tools;
+        let waiting = selected();
+        let active = session.agent("main").unwrap().active_config.unwrap();
+        assert_eq!(
+            session.selection_for_config("main", active).unwrap().tools,
+            waiting
+        );
+        let unchanged = revision == "added";
+        assert_eq!(waiting.iter().any(|t| t.name == first), connected);
+        assert_eq!(waiting.iter().any(|t| t.name == TOOL), unchanged);
+        assert!(!waiting.iter().any(|t| t.name == added));
+        session
+            .reply_permission("reply", "main", &request.id, connected)
+            .unwrap();
+        let done = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(
+            done.status,
+            AgentStatus::Idle,
+            "{revision}: {:?}",
+            done.last_error
+        );
+        assert_eq!(done.turn, Some(request.turn));
+        result(&session, "op", if unchanged { "ok" } else { "blocked" });
+        assert_eq!(root.join("calls").exists(), unchanged);
+        let search = result(&session, "search", "ok").1;
+        let names: Vec<_> = search["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        let expected: &[&str] = match revision {
+            "added" => &[first, TOOL],
+            "changed" => &[first],
+            _ => &[],
+        };
+        assert_eq!(names, expected);
+        assert!(selected().iter().any(|t| t.name == added));
+        session
+            .send(Input::new("next", "main", "continue"))
+            .unwrap();
+        assert_eq!(
+            session.wait_for_agent("main").await.unwrap().status,
+            AgentStatus::Idle
+        );
+        let mut prepared = Vec::new();
+        let mut directories = Vec::new();
+        for event in session.events(0, 256).unwrap() {
+            if let EventPayload::Unknown(data) = event.payload {
+                if data["kind"] == "runtime.step_prepared" {
+                    prepared.push(data);
+                } else if data["kind"] == "runtime.context_admitted"
+                    && data["origin"] == "tool_directory"
+                {
+                    directories.push(data["turn"].as_u64().unwrap());
+                }
+            }
+        }
+        assert_eq!(prepared.len(), 3);
+        assert_eq!(prepared[1]["catalog_changes"], Value::Null, "{revision}");
+        assert_eq!(prepared[2]["catalog_changes"], json!(["tools"]));
+        if revision == "changed" {
+            assert_eq!(prepared[1]["segment"], prepared[0]["segment"]);
+            assert_eq!(
+                prepared[1]["prefix_context_head"],
+                prepared[0]["context_head"]
+            );
+            assert_eq!(prepared[1]["confirmed_tools"], Value::Null);
+            assert_eq!(
+                directories,
+                [request.turn, prepared[2]["turn"].as_u64().unwrap()]
+            );
+        }
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_combined_refresh_does_not_interrupt_unrelated_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut options = options(root, server(root, "growth"), Model(vec![])).await;
+    options.mcp_servers.push(
+        named_server(root, "other", "normal")
+            .connect()
+            .await
+            .unwrap(),
+    );
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent(
+            "create",
+            "main",
+            AgentConfig {
+                tools: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    fs::write(root.join("refresh"), "").unwrap();
+    marker(root, "updated").await;
+    assert!(session.agent_selection("main").unwrap().tools.is_empty());
+    for id in ["first", "second"] {
+        let receipt = session.send(Input::new(id, "main", id)).unwrap();
+        let done = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(done.status, AgentStatus::Idle);
+        assert_eq!(done.pending_inputs, 0);
+        assert!(matches!(
+            session.input_outcome(&receipt).unwrap(),
+            InputOutcome::Completed { .. }
+        ));
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn broken_or_changed_connections_never_replay_or_redirect_a_call() {
     for (ops, expected) in [
         (&["disconnect", "later"], "error"),
@@ -430,7 +799,9 @@ async fn broken_or_changed_connections_never_replay_or_redirect_a_call() {
         result(&session, ops[0], expected);
         let (blocked, _) = result(&session, "later", "blocked");
         if ops[0] == "changed" {
-            assert!(blocked.contains("tool changed"), "{blocked}");
+            // Depending on when the response arrives, either the Session's
+            // dispatch check or the connection can reject the stale call.
+            assert!(blocked.contains("changed"), "{blocked}");
             let selection = session.agent_selection("main").unwrap();
             assert!(
                 selection
@@ -463,6 +834,48 @@ async fn authorization_for_another_workspace_cannot_drive_the_server() {
     session.close().await.unwrap();
     drop(session);
     marker(server_dir.path(), "closed").await;
+}
+
+#[tokio::test]
+async fn stalled_refresh_does_not_own_a_queued_call_or_the_last_server_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let server = server(root, "stall").timeout(Duration::from_secs(120));
+    let model = Model(vec![(
+        "queued",
+        "call_tool",
+        json!({"name":TOOL,"arguments":{"operation":"echo"}}),
+    )]);
+    let options = options(root, server, model).await;
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    fs::write(root.join("refresh"), "").unwrap();
+    marker(root, "refreshing").await;
+    session.send(Input::new("first", "main", "run")).unwrap();
+    timeout(common::SESSION_EVENT_TIMEOUT, async {
+        loop {
+            if session.events(0, 128).unwrap().iter().any(|event| {
+                matches!(&event.payload, EventPayload::Unknown(v) if v["kind"] == "runtime.tool_dispatched")
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    timeout(common::SESSION_EVENT_TIMEOUT, session.cancel("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, facts) = result(&session, "queued", "cancelled");
+    assert_ne!(facts["outcome_unknown"], true);
+    assert!(!root.join("cancelled").exists());
+    assert!(!root.join("calls").exists());
+    session.close().await.unwrap();
+    drop(session);
+    marker(root, "closed").await;
+    assert!(root.join("cancelled").exists());
 }
 
 #[tokio::test]

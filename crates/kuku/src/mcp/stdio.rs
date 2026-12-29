@@ -1,6 +1,6 @@
 use std::io;
 use std::process::Stdio;
-use std::sync::Weak;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -10,7 +10,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::{Call, Client, ToolOutput, ToolStatus, failure, output, write_bounded_json};
+use super::{Call, Directory, ToolOutput, ToolStatus, failure, output, write_bounded_json};
 use crate::util::ProcessTree;
 
 const MAX_MESSAGE: usize = 1024 * 1024;
@@ -161,7 +161,7 @@ impl Connection {
             let mut message = self.read().await?;
             if message.get("method").is_some() {
                 self.handle_method(message).await?;
-                if self.changed && method != "tools/call" {
+                if self.changed && method == "initialize" {
                     return Err(io::Error::other("MCP catalog changed during discovery"));
                 }
                 continue;
@@ -186,35 +186,34 @@ impl Connection {
         Err(io::Error::other("too many interleaved MCP messages"))
     }
 
+    pub(super) fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
     async fn next_call(
         &mut self,
         ready: &mpsc::Sender<oneshot::Sender<Call>>,
-        client: &Weak<Client>,
+        directory: &Directory,
     ) -> Option<Call> {
         let (slot, mut call) = oneshot::channel();
         ready.try_send(slot).ok()?;
         // Long-lived servers can ping indefinitely. The interleaving bound
         // protects a request awaiting its reply, not the connection's lifetime.
         loop {
-            if std::mem::take(&mut self.changed) {
-                let client = client.upgrade()?;
-                if !client.list_changed
-                    || !matches!(
-                        timeout(client.timeout, client.refresh(self)).await,
-                        Ok(Ok(()))
-                    )
-                {
-                    // A caller can already own the idle slot. It has not been dispatched.
-                    call.close();
-                    if let Ok(queued) = call.try_recv() {
-                        let _ = queued.reply.send(super::disconnected());
-                    }
+            if self.take_changed() {
+                if !directory.list_changed {
                     return None;
+                }
+                tokio::select! {
+                    biased;
+                    _ = ready.closed() => return None,
+                    result = timeout(directory.timeout, directory.refresh(self)) => result.ok()?.ok()?,
                 }
             }
             let message = tokio::select! {
                 // Honor an already buffered list change before accepting a queued call.
                 biased;
+                _ = ready.closed() => return None,
                 message = self.read() => message.ok()?,
                 call = &mut call => return call.ok(),
             };
@@ -228,12 +227,10 @@ impl Connection {
     pub(super) async fn serve(
         mut self,
         ready: mpsc::Sender<oneshot::Sender<Call>>,
-        client: Weak<Client>,
+        directory: Arc<Directory>,
     ) {
         let retire = || {
-            if let Some(client) = client.upgrade() {
-                *client.tools.write().unwrap() = Default::default();
-            }
+            *directory.tools.write().unwrap() = Default::default();
         };
         #[derive(Serialize)]
         struct Params {
@@ -241,40 +238,36 @@ impl Connection {
             arguments: Value,
         }
         while let Some(Call {
+            registration,
             expected,
-            name,
             arguments,
             deadline,
             cancellation,
-            mut reply,
-        }) = self.next_call(&ready, &client).await
+            accept,
+        }) = self.next_call(&ready, &directory).await
         {
-            if reply.is_closed() {
+            let (mut reply, response) = oneshot::channel();
+            if accept.send(response).is_err() {
                 continue;
             }
             if cancellation.is_cancelled() || Instant::now() >= deadline {
-                let failure = if cancellation.is_cancelled() {
-                    failure(ToolStatus::Cancelled, "MCP call cancelled before dispatch")
-                } else {
-                    failure(ToolStatus::Error, "MCP call timed out before dispatch")
-                };
-                let _ = reply.send(failure);
+                let _ = reply.send(super::stopped_before_dispatch(cancellation.is_cancelled()));
                 continue;
             }
             // This slot may have been offered before an idle list-change notification.
-            if !client.upgrade().is_some_and(|c| {
-                c.tools
-                    .read()
-                    .unwrap()
-                    .iter()
-                    .any(|tool| tool.spec == expected)
-            }) {
+            if !registration.matches(&expected) {
                 let _ = reply.send(failure(
                     ToolStatus::Blocked,
                     "MCP tool changed. Look up the current definition before retrying.",
                 ));
                 continue;
             }
+            let name = expected
+                .binding
+                .as_ref()
+                .expect("stdio tools have a binding")
+                .tool
+                .clone();
             let params = Params { name, arguments };
             let outcome = tokio::select! {
                 biased;

@@ -580,7 +580,10 @@ pub(crate) struct RegisteredTool {
     pub(crate) fingerprint: String,
     pub(crate) spec: Arc<ToolSpec>,
     pub(crate) adapter: Arc<dyn ToolAdapter>,
+    pub(crate) mcp: Option<crate::mcp::Registration>,
 }
+
+pub(crate) type ToolSnapshot = Arc<std::collections::BTreeMap<String, RegisteredTool>>;
 
 pub(crate) fn protocol(kind: crate::provider::types::ProviderKind) -> ProviderFormat {
     kind.format()

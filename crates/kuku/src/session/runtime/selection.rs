@@ -8,7 +8,14 @@ use crate::provider::types::ResolvedProvider;
 use crate::tool::ToolDefinition;
 use crate::{Error, PromptCatalog, Result};
 
-use super::{AgentConfig, Session, SessionOptions};
+use super::{AgentConfig, Record, Session, SessionOptions};
+
+fn selected(config: &AgentConfig, tool: &RegisteredTool) -> bool {
+    config
+        .tools
+        .as_ref()
+        .is_none_or(|names| names.contains(&tool.spec.name))
+}
 
 fn session_tools(skills_enabled: bool) -> impl Iterator<Item = ToolDefinition> {
     crate::tool::registry::session_registry(skills_enabled)
@@ -49,34 +56,9 @@ pub(super) fn register_tools(options: &SessionOptions) -> Result<BTreeMap<String
                 fingerprint: crate::util::json::fingerprint(&spec)?,
                 spec: Arc::new(spec),
                 adapter: adapter.clone(),
+                mcp: None,
             },
         );
-    }
-    Ok(tools)
-}
-
-pub(super) fn current_tools(
-    options: &SessionOptions,
-    host: &Arc<BTreeMap<String, RegisteredTool>>,
-) -> Result<Arc<BTreeMap<String, RegisteredTool>>> {
-    let mut tools = Arc::clone(host);
-    for server in &options.mcp_servers {
-        for tool in server.snapshot().iter() {
-            if tools.len() >= 128 {
-                return Err(Error::InvalidArgument(
-                    "at most 128 host tools are supported".into(),
-                ));
-            }
-            if Arc::make_mut(&mut tools)
-                .insert(tool.spec.name.clone(), tool.clone())
-                .is_some()
-            {
-                return Err(Error::InvalidArgument(format!(
-                    "duplicate MCP tool '{}'",
-                    tool.spec.name
-                )));
-            }
-        }
     }
     Ok(tools)
 }
@@ -157,9 +139,48 @@ impl SessionOptions {
 }
 
 impl Session {
-    pub(super) fn with_current_tools(&self) -> Result<Self> {
+    pub(super) fn with_current_tools(&self) -> Self {
         let mut session = self.clone();
-        session.tool_adapters = current_tools(&self.inner.options, &self.inner.host_tools)?;
+        if let Some(catalog) = &self.inner.mcp_catalog {
+            session.tool_adapters = catalog.current();
+        }
+        session
+    }
+
+    pub(super) fn with_turn_tools(
+        &self,
+        address: &str,
+        execution: u64,
+        turn: u64,
+        config: &AgentConfig,
+    ) -> Result<Self> {
+        let mut session = self.clone();
+        if let Some(catalog) = &self.inner.mcp_catalog {
+            let mut state = self.inner.state.lock().unwrap();
+            let agent = self.executing_turn(&state, address, execution, turn)?;
+            if let Some(tools) = &agent.turn_tools {
+                session.tool_adapters = Arc::clone(tools);
+                return Ok(session);
+            }
+            let tools = catalog.current();
+            let definitions: BTreeMap<_, _> = tools
+                .values()
+                .filter(|tool| tool.spec.binding.is_some() && selected(config, tool))
+                .map(|tool| (tool.spec.name.clone(), tool.fingerprint.clone()))
+                .collect();
+            if !definitions.is_empty() {
+                self.commit(
+                    &mut state,
+                    Record::McpToolsSelected {
+                        address: address.into(),
+                        turn,
+                        definitions,
+                    },
+                )?;
+            }
+            state.agent_mut(address)?.turn_tools = Some(Arc::clone(&tools));
+            session.tool_adapters = tools;
+        }
         Ok(session)
     }
 
@@ -182,8 +203,7 @@ impl Session {
 
     /// Inspect model settings available locally and final tools without dispatching work.
     pub fn agent_selection(&self, address: &str) -> Result<AgentSelection> {
-        let agent = self.agent(address)?;
-        self.selection_for_config(address, agent.active_config.unwrap_or(agent.config))
+        self.inspect_selection(address, None)
     }
 
     /// Inspect model settings available locally from an Agent snapshot without dispatching work.
@@ -192,12 +212,45 @@ impl Session {
         address: &str,
         config: AgentConfig,
     ) -> Result<AgentSelection> {
+        self.inspect_selection(address, Some(config))
+    }
+
+    fn inspect_selection(
+        &self,
+        address: &str,
+        requested: Option<AgentConfig>,
+    ) -> Result<AgentSelection> {
+        // Snapshot readers can ask about both the active and pending config.
+        // Only the active one is bound to the current Turn's catalog.
+        let (config, tools, already_configured) = {
+            let state = self.inner.state.lock().unwrap();
+            let agent = state.agents.get(address);
+            let active = agent.and_then(|agent| agent.snapshot.active_config.as_ref());
+            let config = match requested {
+                Some(config) => config,
+                None => active
+                    .unwrap_or(&state.agent(address)?.snapshot.config)
+                    .clone(),
+            };
+            let current = active == Some(&config);
+            let tools = agent
+                .filter(|_| current)
+                .and_then(|agent| agent.turn_tools.clone());
+            let configured = current || agent.is_some_and(|agent| agent.snapshot.config == config);
+            (config, tools, configured)
+        };
+        let session = match tools {
+            Some(tool_adapters) => Self {
+                inner: Arc::clone(&self.inner),
+                tool_adapters,
+            },
+            None => self.with_current_tools(),
+        };
         let config = self.resolve_defaults(address, config)?;
         let resolved = self.resolve_model(&config)?;
-        let session = self.with_current_tools()?;
         let tools = crate::query::discovery::selection(
             &session,
-            &session.selected_tools(address, &config, &resolved)?,
+            &session.selected_tools(address, &config, &resolved, already_configured)?,
         );
         Ok(AgentSelection {
             request_url: crate::provider::prepare::request_url(&resolved)
@@ -242,11 +295,12 @@ impl Session {
         })
     }
 
-    pub(crate) fn selected_tools(
+    pub(super) fn selected_tools(
         &self,
         address: &str,
         config: &AgentConfig,
         resolved: &ResolvedProvider,
+        already_configured: bool,
     ) -> Result<Vec<ToolDefinition>> {
         let disabled_collaboration_tool = |name: &str| {
             config.no_agents && matches!(name, "delegate" | "send_message" | "list_agents")
@@ -256,12 +310,7 @@ impl Session {
                 self.tool_adapters
                     .values()
                     // Skip unselected external schemas before cloning their JSON trees.
-                    .filter(|tool| {
-                        config
-                            .tools
-                            .as_ref()
-                            .is_none_or(|names| names.contains(&tool.spec.name))
-                    })
+                    .filter(|tool| selected(config, tool))
                     .map(|tool| tool.spec.definition()),
             )
             .filter(|tool| !disabled_collaboration_tool(tool.name.as_str()))
@@ -282,14 +331,15 @@ impl Session {
                     )));
                 }
                 if !available.iter().any(|tool| tool.name == *name) {
-                    // A live MCP selection is an exact allowlist. Removing the
-                    // last match must leave the Agent usable and its prefix intact.
-                    if self
-                        .inner
-                        .options
-                        .mcp_servers
-                        .iter()
-                        .any(|server| server.owns(name))
+                    // A validated allowlist can outlive the entire connection on
+                    // reopen. Keep discovery without granting a missing tool.
+                    if (already_configured && name.starts_with("mcp__"))
+                        || self
+                            .inner
+                            .options
+                            .mcp_servers
+                            .iter()
+                            .any(|server| server.owns(name))
                     {
                         discovery = true;
                         continue;
@@ -359,8 +409,8 @@ impl Session {
                 .map_err(|_| Error::InvalidWorkspacePath(workspace.display().to_string()))?;
         }
         let resolved = self.resolve_model(&config)?;
-        self.with_current_tools()?
-            .selected_tools(address, &config, &resolved)?;
+        self.with_current_tools()
+            .selected_tools(address, &config, &resolved, false)?;
         Ok(config)
     }
 }

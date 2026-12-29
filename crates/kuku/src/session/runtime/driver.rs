@@ -243,7 +243,10 @@ impl Session {
             let execution = work.execution;
             let turn = work.turn;
             let reply = work.reply.take();
-            let mut setup = self.turn_setup(address, work.config)?;
+            let selection = self.resolve_defaults(address, work.config)?;
+            let mut setup = self
+                .with_turn_tools(address, execution, turn, &selection)?
+                .setup_with_tools(address, selection)?;
             setup.input_sources = work.sources;
             setup.input_skills = work.skills;
             setup.feedback_before_wait = work.feedback_before_wait;
@@ -411,11 +414,15 @@ impl Session {
         selection: super::AgentConfig,
     ) -> Result<TurnSetup> {
         let selection = self.resolve_defaults(address, selection)?;
+        self.with_current_tools()
+            .setup_with_tools(address, selection)
+    }
+
+    fn setup_with_tools(&self, address: &str, selection: super::AgentConfig) -> Result<TurnSetup> {
         let config = Arc::new(self.current_model_config().into_owned());
-        let session = self.with_current_tools()?;
-        let resolved = session.resolve_runtime(address, &selection, &config)?;
+        let resolved = self.resolve_runtime(address, &selection, &config)?;
         Ok(TurnSetup {
-            session,
+            session: self.clone(),
             conversation: crate::conversation::address::ConversationAddress::parse(address)
                 .map_err(Error::InvalidArgument)?,
             workspace: self.workspace_for(&selection).to_owned(),
@@ -441,7 +448,7 @@ impl Session {
             selection,
             self.inner.options.limits.max_output_tokens_per_request,
         )?;
-        let registry = self.selected_tools(address, selection, &config)?;
+        let registry = self.selected_tools(address, selection, &config, true)?;
         let directory = crate::query::discovery::directory(self, &registry)?;
         Ok(ResolvedRuntime {
             config,

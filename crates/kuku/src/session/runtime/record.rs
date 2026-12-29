@@ -203,6 +203,11 @@ pub(super) enum Record {
         address: String,
         config: AgentConfig,
     },
+    McpToolsSelected {
+        address: String,
+        turn: u64,
+        definitions: BTreeMap<String, String>,
+    },
     InputsAccepted {
         address: String,
         input_ids: Vec<String>,
@@ -416,6 +421,11 @@ pub(super) struct AgentState {
     // Only the live Session can still have running Jobs on approval resume.
     #[serde(skip)]
     pub(super) paused_job_waits: crate::query::PausedJobWaits,
+    // Only the selected names and digests survive a reopen. Live handles
+    // stay pinned across worker pauses within this open.
+    pub(super) turn_mcp: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(super) turn_tools: Option<crate::adapter::ToolSnapshot>,
     pub(super) batch: Option<super::recovery::Batch>,
     #[serde(skip)]
     pub(super) active_epoch: Option<u64>,
@@ -487,6 +497,10 @@ impl AgentState {
     }
 
     pub(super) fn set_active_config(&mut self, config: Option<AgentConfig>) {
+        if config.is_none() {
+            self.turn_mcp.clear();
+            self.turn_tools = None;
+        }
         let requested = &self.snapshot.config;
         if self.snapshot.active_config.as_ref().unwrap_or(requested)
             != config.as_ref().unwrap_or(requested)
@@ -747,6 +761,8 @@ impl State {
                         tool_io: HashMap::new(),
                         permission_reply: None,
                         paused_job_waits: Default::default(),
+                        turn_mcp: BTreeMap::new(),
+                        turn_tools: None,
                         batch: None,
                         active_epoch: None,
                         stopped_at: None,
@@ -1012,6 +1028,19 @@ impl State {
             }
             Record::StepConfigured { address, config } => {
                 self.agent_mut(&address)?.set_active_config(Some(config));
+            }
+            Record::McpToolsSelected {
+                address,
+                turn,
+                definitions,
+            } => {
+                let agent = self.agent_mut(&address)?;
+                if agent.snapshot.turn != Some(turn) || !agent.turn_mcp.is_empty() {
+                    return Err(Error::InvalidEventStream(
+                        "unexpected MCP selection for this Turn".into(),
+                    ));
+                }
+                agent.turn_mcp = definitions;
             }
             Record::InputsAccepted {
                 address,

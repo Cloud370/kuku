@@ -5,7 +5,10 @@
 //! immediately. Each returned adapter uses the Session's normal authorization and
 //! output path. No Session starts a server implicitly.
 
+mod catalog;
 mod stdio;
+
+pub(crate) use catalog::{Catalog, Registration};
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -21,7 +24,6 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::{Instant, timeout_at};
 
-use crate::adapter::RegisteredTool;
 use crate::permission::ToolAuthorization;
 use crate::util::json::{fingerprint, write_bounded_json};
 use crate::{
@@ -152,23 +154,25 @@ impl StdioServer {
         let (ready, slots) = mpsc::channel(1);
         let discovery = timeout_at(deadline, async {
             let (scope, list_changed) = initialize(&mut connection, &self.scope, target).await?;
-            let client = Arc::new(Client {
+            let directory = Arc::new(Directory {
                 server: self.server,
                 scope,
                 list_changed,
-                cwd,
                 timeout: self.timeout,
-                slots: Mutex::new(slots),
                 tools: RwLock::default(),
             });
-            client.refresh(&mut connection).await?;
-            Ok(Server(client))
+            directory.refresh(&mut connection).await?;
+            Ok(Server(Arc::new(Client {
+                directory,
+                cwd,
+                slots: Mutex::new(slots),
+            })))
         })
         .await
         .unwrap_or_else(|_| Err(discovery_timeout()));
         match discovery {
             Ok(server) => {
-                tokio::spawn(connection.serve(ready, Arc::downgrade(&server.0)));
+                tokio::spawn(connection.serve(ready, Arc::clone(&server.0.directory)));
                 Ok(server)
             }
             Err(error) => {
@@ -190,7 +194,9 @@ pub struct Server(Arc<Client>);
 
 impl fmt::Debug for Server {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("McpServer").field(&self.0.server).finish()
+        f.debug_tuple("McpServer")
+            .field(&self.0.directory.server)
+            .finish()
     }
 }
 
@@ -207,12 +213,12 @@ impl Server {
         name.strip_prefix("mcp__")
             .and_then(|name| name.split_once("__"))
             .is_some_and(|(key, tool)| {
-                key == self.0.server && crate::adapter::valid_tool_name(tool)
+                key == self.0.directory.server && crate::adapter::valid_tool_name(tool)
             })
     }
 
-    pub(crate) fn snapshot(&self) -> Arc<[RegisteredTool]> {
-        Arc::clone(&self.0.tools.read().unwrap())
+    fn snapshot(&self) -> Arc<[Definition]> {
+        Arc::clone(&self.0.directory.tools.read().unwrap())
     }
 }
 
@@ -268,14 +274,42 @@ async fn initialize(
     Ok((scope, init["capabilities"]["tools"]["listChanged"] == true))
 }
 
-impl Client {
-    async fn refresh(self: &Arc<Self>, connection: &mut stdio::Connection) -> Result<()> {
+struct Definition {
+    spec: Arc<ToolSpec>,
+    fingerprint: String,
+}
+
+// The driver owns discovery data, never the receiver that keeps it alive.
+struct Directory {
+    server: String,
+    scope: String,
+    list_changed: bool,
+    tools: RwLock<Arc<[Definition]>>,
+    timeout: Duration,
+}
+
+impl Directory {
+    async fn refresh(&self, connection: &mut stdio::Connection) -> Result<()> {
         let mut params = json!({});
         let mut seen = BTreeSet::new();
         let mut cursors = BTreeSet::new();
         let mut specs = Vec::new();
         for _ in 0..MAX_PAGES {
-            let page = connection.request("tools/list", &params).await?.result()?;
+            let reply = connection.request("tools/list", &params).await?;
+            // Drain the outstanding reply before restarting. A cursor from a
+            // superseded list cannot be combined with the next revision.
+            // Restarts consume the same page budget and discovery deadline.
+            if connection.take_changed() {
+                if !self.list_changed {
+                    return Err(io::Error::other("unexpected MCP tool list change").into());
+                }
+                params = json!({});
+                seen.clear();
+                cursors.clear();
+                specs.clear();
+                continue;
+            }
+            let page = reply.result()?;
             let tools = page["tools"]
                 .as_array()
                 .ok_or_else(|| io::Error::other("invalid MCP tools/list"))?;
@@ -291,21 +325,12 @@ impl Client {
                     .map_err(|_| io::Error::other("malformed MCP tool definition"))?;
                 let spec = ToolSpec::new(&name, description, input_schema, ToolAccess::Execute)
                     .mcp(&self.server, &name, &self.scope);
-                if !spec.valid()
-                    || spec.input_schema["type"] != "object"
-                    || !seen.insert(name.clone())
-                {
+                if !spec.valid() || spec.input_schema["type"] != "object" || !seen.insert(name) {
                     return Err(io::Error::other("invalid or duplicate MCP tool definition").into());
                 }
-                let spec = Arc::new(spec);
-                specs.push(RegisteredTool {
-                    fingerprint: fingerprint(spec.as_ref())?,
-                    adapter: Arc::new(Tool {
-                        client: Arc::downgrade(self),
-                        name,
-                        spec: Arc::clone(&spec),
-                    }),
-                    spec,
+                specs.push(Definition {
+                    fingerprint: fingerprint(&spec)?,
+                    spec: Arc::new(spec),
                 });
             }
             let Some(cursor) = page.get("nextCursor") else {
@@ -327,27 +352,23 @@ impl Client {
 // The driver offers a single slot only while idle. Waiting for it can be
 // cancelled without dispatching a call or disturbing the active request.
 struct Client {
-    server: String,
-    scope: String,
-    list_changed: bool,
-    tools: RwLock<Arc<[RegisteredTool]>>,
+    directory: Arc<Directory>,
     cwd: PathBuf,
-    timeout: Duration,
     slots: Mutex<mpsc::Receiver<oneshot::Sender<Call>>>,
 }
 
 struct Call {
+    registration: Registration,
     expected: Arc<ToolSpec>,
-    name: String,
     arguments: Value,
     deadline: Instant,
     cancellation: ToolCancellation,
-    reply: oneshot::Sender<ToolOutput>,
+    accept: oneshot::Sender<oneshot::Receiver<ToolOutput>>,
 }
 
 struct Tool {
     client: Weak<Client>,
-    name: String,
+    registration: Registration,
     spec: Arc<ToolSpec>,
 }
 
@@ -383,36 +404,53 @@ impl ToolAdapter for Tool {
                     "MCP authorization does not match the tool, arguments or workspace",
                 ));
             }
-            let deadline = Instant::now() + client.timeout;
+            let deadline = Instant::now() + client.directory.timeout;
             let slot = tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => return Ok(failure(ToolStatus::Cancelled, "MCP call cancelled before dispatch")),
+                _ = cancellation.cancelled() => return Ok(stopped_before_dispatch(true)),
                 result = timeout_at(deadline, async { client.slots.lock().await.recv().await }) => result,
             };
             let slot = match slot {
                 Ok(Some(slot)) => slot,
                 Ok(None) => return Ok(disconnected()),
-                Err(_) => {
-                    return Ok(failure(
-                        ToolStatus::Error,
-                        "MCP call timed out before dispatch",
-                    ));
-                }
+                Err(_) => return Ok(stopped_before_dispatch(false)),
             };
-            let (reply, response) = oneshot::channel();
+            let (accept, mut accepted) = oneshot::channel();
             if slot
                 .send(Call {
+                    registration: self.registration.clone(),
                     expected: Arc::clone(&self.spec),
-                    name: self.name.clone(),
                     arguments: action.args,
                     deadline,
-                    cancellation,
-                    reply,
+                    cancellation: cancellation.clone(),
+                    accept,
                 })
                 .is_err()
             {
                 return Ok(disconnected());
             }
+            // An idle slot may have been offered before a refresh. Until the
+            // driver accepts this call we can retract it without disturbing
+            // discovery. If acceptance raced the stop, await actual cleanup.
+            let admission = tokio::select! {
+                biased;
+                result = &mut accepted => match result {
+                    Ok(response) => Ok(response),
+                    Err(_) => return Ok(disconnected()),
+                },
+                _ = cancellation.cancelled() => Err(stopped_before_dispatch(true)),
+                _ = tokio::time::sleep_until(deadline) => Err(stopped_before_dispatch(false)),
+            };
+            let response = match admission {
+                Ok(response) => response,
+                Err(stop) => {
+                    accepted.close();
+                    let Ok(response) = accepted.try_recv() else {
+                        return Ok(stop);
+                    };
+                    response
+                }
+            };
             // Even an unresponsive driver must not hold a Session permit forever.
             // Allow the driver's cancellation, stdin close and process-tree reap to finish.
             Ok(
@@ -429,6 +467,14 @@ impl ToolAdapter for Tool {
                 },
             )
         })
+    }
+}
+
+fn stopped_before_dispatch(cancelled: bool) -> ToolOutput {
+    if cancelled {
+        failure(ToolStatus::Cancelled, "MCP call cancelled before dispatch")
+    } else {
+        failure(ToolStatus::Error, "MCP call timed out before dispatch")
     }
 }
 
@@ -484,4 +530,67 @@ fn output(mut result: Value) -> io::Result<ToolOutput> {
         output.summary = "MCP tool reported an error".into();
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_retracts_a_call_already_in_the_idle_slot() {
+        // Hold the driver's end of the slot as a stalled discovery would.
+        let (ready, slots) = mpsc::channel(1);
+        let (slot, queued) = oneshot::channel();
+        assert!(ready.try_send(slot).is_ok());
+        let spec = ToolSpec::new("echo", "", json!({"type":"object"}), ToolAccess::Execute)
+            .mcp("repo", "echo", "account");
+        let definition = Definition {
+            fingerprint: fingerprint(&spec).unwrap(),
+            spec: Arc::new(spec.clone()),
+        };
+        let server = Server(Arc::new(Client {
+            directory: Arc::new(Directory {
+                server: "repo".into(),
+                scope: "account".into(),
+                list_changed: true,
+                tools: RwLock::new(Arc::from([definition])),
+                timeout: Duration::from_secs(120),
+            }),
+            cwd: PathBuf::new(),
+            slots: Mutex::new(slots),
+        }));
+        let catalog = Catalog::open(&[server], &Default::default())
+            .unwrap()
+            .unwrap();
+        let tools = catalog.current();
+        let tool = &tools[&spec.name];
+        let action = ToolAuthorization {
+            session_id: "test".into(),
+            agent: "main".into(),
+            sources: Arc::from([crate::InputSource::User]),
+            tool_call_id: "queued".into(),
+            tool: crate::context::ToolSchema {
+                name: spec.name,
+                description: spec.description,
+                input_schema: spec.input_schema,
+            },
+            binding: spec.binding,
+            args: json!({}),
+            workspace: PathBuf::new(),
+        };
+        let (cancel, signal) = tokio::sync::watch::channel(false);
+        let mut result = tool.adapter.execute(action, ToolCancellation(signal));
+        let call = tokio::select! {
+            queued = queued => queued.unwrap(),
+            _ = &mut result => panic!("the driver has not accepted the call"),
+        };
+        cancel.send(true).unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(2), result)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status, ToolStatus::Cancelled);
+        assert!(!output.outcome_unknown);
+        assert!(call.accept.send(oneshot::channel().1).is_err());
+    }
 }

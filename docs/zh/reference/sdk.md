@@ -352,7 +352,7 @@ options.mcp_servers.push(server.connect().await?);
 - `connect().await` 启动进程并获取工具清单。工作目录必须与 Agent 的工作区一致。子进程只继承已设置的 `PATH`、`HOME`、`USERPROFILE`、`SYSTEMROOT`、`TEMP`、`TMP`、`TMPDIR` 和 `LANG`。用 `.env(key, value)` 补充服务专用变量。
 - 同一连接串行执行调用。发现时最多读取 64 页、128 个工具，每条消息最多 1 MiB。清单无效、有重名或不完整时，发现失败。`.timeout(duration)` 分别限制整个发现过程和每次调用，包含排队时间。默认 30 秒，必须大于零且不超过一天。清理另有宽限期。
 - 文本块写入 `ToolOutput.content`，对象形式的 `structuredContent` 写入 `ToolOutput.data`。非文本块会标明已省略。工具报错和 JSON-RPC 错误都会返回错误状态。
-- 如果服务声明了 `tools.listChanged`，收到 `notifications/tools/list_changed` 后，kuku 会在原连接上重新读取完整清单。校验通过后，新一轮才会使用它。旧调用的目标有变化时会被拦截。已执行的调用不会重放。
+- 如果服务声明了 `tools.listChanged`，收到 `notifications/tools/list_changed` 后，kuku 会在原连接上重新读取完整清单。读取期间再次收到通知时，会在原有页数和时间限制内重新读取。等待审批的这一轮仍保留原工具列表，派发前会核对最新定义。刷新后如果某个服务会使 Session 注册的工具超过 128 个，该服务的工具会整体停用，其他服务和宿主工具仍可用。已执行的调用不会重放。重开后，这一轮仅能调用原清单中未变更的工具。新增或修订的工具从下一轮起可用。
 - 最后一个服务句柄释放后，连接关闭。断线、刷新失败或在途调用被中断后，宿主需在重开时重新连接。添加新服务或更换启动参数也由宿主显式处理。
 
 自行实现传输时，用 `spec.mcp(server, tool, scope)` 将公开名称设为 `mcp__<server>__<tool>`，保存 `kuku::McpBinding` 并开启两个选项。适配器仍需实现执行逻辑。服务标识由 1–64 个 ASCII 字母、数字、连字符或下划线组成，不能含 `__` 或以下划线结尾。远端工具原名允许上述字符和点号，长度为 1–128 个字符。不同账号提供同名工具时，请用不同的服务标识。[账号范围](../how-it-works/permissions.md#mcp-服务)不能全为空白、超过 256 字节或含控制字符。

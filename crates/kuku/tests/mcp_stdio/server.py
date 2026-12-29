@@ -72,19 +72,51 @@ if mode == "oversized":
 page = {"tools": [tool("first" if mode == "duplicate" else "Second.echo")]}
 if mode == "cycle":
     page["nextCursor"] = cursor
+if mode == "rebind" and Path("revision").exists():
+    # Keep launch settings and identity unchanged across the two connections.
+    page["tools"].append(tool("added"))
+    if Path("revision").read_text() == "changed":
+        page["tools"][0]["inputSchema"]["properties"]["extra"] = {"type": "string"}
 send(id=second, result=page)
-if mode == "watch":
+if mode in ("watch", "burst", "growth", "stall", "empty"):
     while not Path("refresh").exists():
         time.sleep(0.01)
     send(method="notifications/tools/list_changed")
+    if mode == "burst":
+        send(method="notifications/tools/list_changed")
+        stale, params = request("tools/list")
+        assert params == {}
+        send(id=stale, result={"tools": [tool("stale")]})
+        stale, params = request("tools/list")
+        assert params == {}
+        send(id=stale, result={"tools": [tool("partial")], "nextCursor": cursor})
+        stale, params = request("tools/list")
+        assert params == {"cursor": cursor}
+        send(method="notifications/tools/list_changed")
+        send(id=stale, result={"tools": []})
     request_id, params = request("tools/list")
     assert params == {}
-    send(id=request_id, result={"tools": [tool("added")], "nextCursor": cursor})
-    request_id, params = request("tools/list")
-    assert params == {"cursor": cursor}
-    updated = tool("Second.echo")
-    updated["inputSchema"]["properties"]["extra"] = {"type": "string"}
-    send(id=request_id, result={"tools": [updated]})
+    if mode == "stall":
+        Path("refreshing").touch()
+        cancel = read()
+        assert cancel["method"] == "notifications/cancelled"
+        assert cancel["params"]["requestId"] == request_id
+        Path("cancelled").touch()
+        read()
+        sys.exit(1)
+    if mode == "growth":
+        # Even the unchanged tool must be unavailable when this source is excluded.
+        tools = [tool("Second.echo")] + [tool(f"item{i}") for i in range(126)]
+        send(id=request_id, result={"tools": tools})
+    elif mode == "empty":
+        send(id=request_id, result={"tools": []})
+    else:
+        send(id=request_id, result={"tools": [tool("added")], "nextCursor": cursor})
+        request_id, params = request("tools/list")
+        assert params == {"cursor": cursor}
+        updated = tool("Second.echo")
+        updated["inputSchema"]["properties"]["extra"] = {"type": "string"}
+        send(id=request_id, result={"tools": [updated]})
     # Ping acknowledges that the client returned to the idle loop.
     send(id="updated", method="ping")
     assert read() == {"jsonrpc": "2.0", "id": "updated", "result": {}}

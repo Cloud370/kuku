@@ -31,6 +31,9 @@ const STRUCTURED_HEADER: &[u8] = b"\n\nStructured result:\n";
 const INTEGER_HINT: &str = "A JSON number exceeds JavaScript's safe integer range. If capture_complete, read the output_ref byte range as text. JSON.parse and .json() can round the value.";
 
 pub(super) fn binding_matches(registered: &RegisteredTool) -> bool {
+    if let Some(registration) = &registered.mcp {
+        return registration.matches(&registered.spec);
+    }
     registered.adapter.definition() == *registered.spec
 }
 
