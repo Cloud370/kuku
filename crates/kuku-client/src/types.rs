@@ -86,6 +86,10 @@ pub struct ImageAttachment {
     /// Whether the source includes visible transparency.
     #[serde(default)]
     pub transparent: bool,
+    /// Known workspace-relative parent directory for project instructions.
+    /// Use slash-separated components without the filename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_dir: Option<String>,
 }
 
 impl std::fmt::Debug for ImageAttachment {

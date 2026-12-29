@@ -723,6 +723,10 @@ impl EventStore {
         Self::with_index(path, |facts, _| Ok(facts.latest_agent_turn(address)))
     }
 
+    pub(crate) fn latest_visible_input(path: &Path, address: &str) -> Result<Option<u64>> {
+        Self::with_index(path, |facts, _| Ok(facts.latest_visible_input(address)))
+    }
+
     pub(crate) fn history_marks(path: &Path, include_owners: bool) -> Result<HistoryMarks> {
         Self::with_index(path, |facts, cursor| {
             Ok(facts.history_marks(include_owners, true, cursor))

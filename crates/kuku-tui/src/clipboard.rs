@@ -1,7 +1,7 @@
 use crate::i18n::ui;
 use std::fs::File;
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
@@ -34,6 +34,7 @@ pub(crate) struct ClipboardImage {
     pub(crate) pixels: DynamicImage,
     pub(crate) encoded: Option<Vec<u8>>,
     pub(crate) transparent: bool,
+    pub(crate) source_dir: Option<String>,
 }
 
 impl std::fmt::Debug for ClipboardImage {
@@ -125,7 +126,7 @@ fn image_from_text(workspace: &Path, text: String) -> Result<Pasted, String> {
     };
     let path = resolve_image_path(workspace, path);
     if path.is_file() {
-        read_file(&path).map(Pasted::Image)
+        read_file(workspace, &path).map(Pasted::Image)
     } else {
         Ok(Pasted::Text(text))
     }
@@ -209,7 +210,7 @@ fn read_native_clipboard(workspace: &Path, image_only: bool) -> Result<Pasted, S
             .map(|path| resolve_image_path(workspace, path))
             .find(|path| path.is_file())
     {
-        return read_file(&path).map(Pasted::Image);
+        return read_file(workspace, &path).map(Pasted::Image);
     }
     match clipboard.get_image() {
         Ok(bitmap) => {
@@ -225,6 +226,7 @@ fn read_native_clipboard(workspace: &Path, image_only: bool) -> Result<Pasted, S
                 pixels: DynamicImage::ImageRgba8(rgba),
                 encoded: None,
                 transparent,
+                source_dir: None,
             }))
         }
         Err(arboard::Error::ContentNotAvailable) if image_only => Ok(Pasted::Text(String::new())),
@@ -236,7 +238,15 @@ fn read_native_clipboard(workspace: &Path, image_only: bool) -> Result<Pasted, S
     }
 }
 
-fn read_file(path: &Path) -> Result<ClipboardImage, String> {
+// The service supplies a canonical workspace. Resolve the entire file, including
+// a possible final symlink, and open that same target on the clipboard worker.
+fn read_file(workspace: &Path, path: &Path) -> Result<ClipboardImage, String> {
+    let resolved = if path.components().any(|part| part == Component::ParentDir) {
+        None
+    } else {
+        path.canonicalize().ok()
+    };
+    let path = resolved.as_deref().unwrap_or(path);
     let metadata = path.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
         return Err(ui().service_file().into());
@@ -250,7 +260,32 @@ fn read_file(path: &Path) -> Result<ClipboardImage, String> {
     if bytes.len() as u64 > MAX_SOURCE_BYTES {
         return Err(ui().service_limit().into());
     }
-    decode_image(bytes)
+    let mut image = decode_image(bytes)?;
+    image.source_dir = resolved
+        .as_deref()
+        .and_then(|file| source_directory(file.parent()?.strip_prefix(workspace).ok()?));
+    Ok(image)
+}
+
+fn source_directory(relative: &Path) -> Option<String> {
+    let mut directory = String::new();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        let name = name.to_str()?;
+        if name.contains(['\\', ':']) || name.chars().any(char::is_control) {
+            return None;
+        }
+        if !directory.is_empty() {
+            directory.push('/');
+        }
+        if directory.len() + name.len() > 4096 {
+            return None;
+        }
+        directory.push_str(name);
+    }
+    (!directory.is_empty()).then_some(directory)
 }
 
 pub(crate) fn decode_image(bytes: Vec<u8>) -> Result<ClipboardImage, String> {
@@ -274,12 +309,15 @@ pub(crate) fn decode_image(bytes: Vec<u8>) -> Result<ClipboardImage, String> {
         pixels,
         encoded: Some(bytes),
         transparent,
+        source_dir: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PasteSource, Pasted, image_path_candidate};
+    use std::path::Path;
+
+    use super::{PasteSource, Pasted, image_path_candidate, read_file, source_directory};
 
     #[test]
     fn a_readable_pasted_path_retains_the_original_file() {
@@ -297,6 +335,8 @@ mod tests {
         };
         assert_eq!(image.encoded.as_deref(), Some(original.as_slice()));
         assert!(image.transparent);
+        assert_eq!(image.source_dir, None);
+        assert_eq!(super::decode_image(original).unwrap().source_dir, None);
 
         let prompt = "missing.png";
         let pasted = PasteSource::ImagePath(prompt.into())
@@ -304,5 +344,55 @@ mod tests {
             .unwrap();
         assert!(matches!(pasted, Pasted::Text(text) if text == prompt));
         assert!(image_path_candidate("two lines\nmissing.png").is_none());
+    }
+
+    #[test]
+    fn source_directories_are_unambiguous_relative_utf8_and_bounded_in_bytes() {
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "x/../y",
+            "/absolute",
+            "x:y",
+            "x\ny",
+            "x\u{85}y",
+        ] {
+            assert_eq!(source_directory(Path::new(invalid)), None);
+        }
+        #[cfg(unix)]
+        assert_eq!(source_directory(Path::new(r"x\y")), None);
+        let limit = format!("x/{}ab", "图".repeat(1364));
+        assert_eq!(source_directory(Path::new(&limit)).as_ref(), Some(&limit));
+        assert_eq!(source_directory(Path::new(&format!("{limit}c"))), None);
+    }
+
+    #[test]
+    fn external_images_still_load_without_a_directory_even_through_a_file_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap().join("project");
+        let inside = workspace.join("screens");
+        std::fs::create_dir_all(&inside).unwrap();
+        let outside = root.path().join("outside.png");
+        image::RgbImage::new(1, 1).save(&outside).unwrap();
+        assert_eq!(read_file(&workspace, &outside).unwrap().source_dir, None);
+        #[cfg(unix)]
+        {
+            let link = inside.join("link.png");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert_eq!(read_file(&workspace, &link).unwrap().source_dir, None);
+
+            let target = inside.join("actual.png");
+            std::fs::copy(&outside, &target).unwrap();
+            let traversal = inside.join("../screens/actual.png");
+            assert_eq!(read_file(&workspace, &traversal).unwrap().source_dir, None);
+
+            let alias = workspace.join("alias.png");
+            std::os::unix::fs::symlink(target, &alias).unwrap();
+            assert_eq!(
+                read_file(&workspace, &alias).unwrap().source_dir.as_deref(),
+                Some("screens")
+            );
+        }
     }
 }

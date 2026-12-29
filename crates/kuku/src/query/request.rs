@@ -477,6 +477,8 @@ mod tests {
                 digest: "image".into(),
                 bytes: 1,
                 marker: None,
+                source_dir: None,
+                source_workspace_hash: None,
                 transparency: Some(false),
             },
         )]);

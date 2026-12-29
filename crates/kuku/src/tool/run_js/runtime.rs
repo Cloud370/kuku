@@ -15,13 +15,12 @@ use crate::tool::builtin::common::ExecutorObservation;
 use crate::tool::{ToolDefinition, ToolFaults, ToolResultEnvelope};
 use crate::{OutputReference, WorkspaceExecutionHost};
 
-use super::host::{bound_action_facts, bounded_json, cap_str};
+use super::host::{ActionCounts, bound_action_facts, bounded_json, cap_str};
 use super::recovery::command_program;
 use super::vm::{self, BufferedResponse, Reply, Request};
 use super::{
     ScriptExecution, ScriptHost, ScriptOperation, WorkspaceScriptActionStatus,
-    WorkspaceScriptFacts, WorkspaceScriptLimits, WorkspaceScriptResultKind,
-    append_recovery_evidence,
+    WorkspaceScriptFacts, WorkspaceScriptResultKind, append_recovery_evidence,
 };
 
 const HOST_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,10 +30,11 @@ const MAX_HOST_MESSAGE_BYTES: usize = 2048;
 pub(crate) async fn execute(
     code: String,
     host: Arc<dyn ScriptHost>,
-    limits: WorkspaceScriptLimits,
+    execution: Arc<ScriptExecution>,
     host_capacity: WorkspaceExecutionHost,
     cancellation: Arc<Notify>,
 ) -> ToolResultEnvelope {
+    let limits = &execution.limits;
     if let Err(error) = limits.validate() {
         return ToolResultEnvelope::error("invalid run_js limits", error);
     }
@@ -46,7 +46,6 @@ pub(crate) async fn execute(
     }
     let cancelling = cancellation.notified();
     tokio::pin!(cancelling);
-    let execution = Arc::new(ScriptExecution::new(limits));
     host.waiting_for_capacity();
     let admission = tokio::select! {
         biased;
@@ -403,18 +402,77 @@ fn vm_finish(result: Result<Result<Value, vm::Failure>, oneshot::error::RecvErro
     }
 }
 
+impl ScriptExecution {
+    fn script_facts(&self) -> (WorkspaceScriptFacts, ActionCounts) {
+        let (actions, counts) = self.facts();
+        let facts = WorkspaceScriptFacts {
+            kind: WorkspaceScriptResultKind::WorkspaceScriptResult,
+            value: Value::Null,
+            output_ref: None,
+            console_output_ref: None,
+            console_capture_truncated: false,
+            actions,
+            timed_out: false,
+            cleanup_incomplete: self.cleanup_incomplete.load(Ordering::Acquire),
+            not_dispatched: self
+                .accepted
+                .load(Ordering::Acquire)
+                .saturating_sub(counts.dispatched),
+        };
+        (facts, counts)
+    }
+
+    fn structured(&self, mut facts: WorkspaceScriptFacts) -> Value {
+        let directories = self.instruction_dirs();
+        bound_action_facts(&mut facts.actions);
+        facts
+            .into_structured(directories)
+            .expect("script facts serialize to JSON")
+    }
+
+    /// The Job supervisor can lose the whole worker result on abort or panic.
+    /// Preserve its failure and attach only actions already observed by the host.
+    pub(crate) fn preserve_interrupted_actions(&self, outcome: &mut ToolResultEnvelope) {
+        if !outcome.faults.cleanup_incomplete {
+            return;
+        }
+        let Some(error) = outcome.structured.as_ref() else {
+            return;
+        };
+        let Some(kind @ ("error" | "tool_worker_lost")) = error["kind"].as_str() else {
+            return;
+        };
+        // Aborting a task does not wait for it to drop its cancellation guard.
+        self.stop();
+        let (mut facts, _) = self.script_facts();
+        if facts.actions.is_empty() {
+            return;
+        }
+        facts.cleanup_incomplete = true;
+        facts.timed_out = error["timed_out"] == true;
+        outcome.faults.output_persistence_failed |= self.failed_persistence.load(Ordering::Acquire);
+        append_recovery_evidence(&mut outcome.model_content, &facts.actions, false);
+        let mut structured = self.structured(facts);
+        if kind == "tool_worker_lost" {
+            structured["reason_code"] = kind.into();
+        }
+        if outcome.faults.output_persistence_failed {
+            structured["output_persistence_failed"] = true.into();
+        }
+        outcome.structured = Some(structured);
+    }
+}
+
 fn result(
     finish: Finish,
     execution: &ScriptExecution,
     can_read_output: bool,
 ) -> ToolResultEnvelope {
-    let (mut actions, counts) = execution.facts();
+    let (mut facts, counts) = execution.script_facts();
     let dispatched = counts.dispatched;
-    let not_dispatched = execution
-        .accepted
-        .load(Ordering::Acquire)
-        .saturating_sub(dispatched);
-    let failures = actions
+    let not_dispatched = facts.not_dispatched;
+    let failures = facts
+        .actions
         .iter()
         .filter(|action| {
             action.status != WorkspaceScriptActionStatus::Ok
@@ -425,10 +483,9 @@ fn result(
         .count();
     let faults = ToolFaults {
         output_persistence_failed: execution.failed_persistence.load(Ordering::Acquire),
-        cleanup_incomplete: execution.cleanup_incomplete.load(Ordering::Acquire),
+        cleanup_incomplete: facts.cleanup_incomplete,
     };
-    let timed_out = matches!(finish, Finish::TimedOut);
-    let mut output_ref = None;
+    facts.timed_out = matches!(finish, Finish::TimedOut);
     let outcome = match finish {
         Finish::Returned(value) => {
             let model_content = serde_json::to_string(&value).expect("script result is JSON");
@@ -451,7 +508,7 @@ fn result(
                 "The complete JSON is available to the Session owner."
             };
             let model_content = serde_json::json!({"output_ref":output,"hint":hint}).to_string();
-            output_ref = Some(output);
+            facts.output_ref = Some(output);
             ToolResultEnvelope::ok(
                 format!(
                     "run_js saved its JSON return after {dispatched} host actions ({failures} unsuccessful)"
@@ -474,7 +531,8 @@ fn result(
             result
         }
         Finish::HostStopped
-            if actions
+            if facts
+                .actions
                 .iter()
                 .any(|action| action.status == WorkspaceScriptActionStatus::Unknown) =>
         {
@@ -493,11 +551,9 @@ fn result(
         ),
     };
     let mut result = outcome;
-    let value = if result.status == "ok" {
-        result.structured.take().unwrap_or(Value::Null)
-    } else {
-        Value::Null
-    };
+    if result.status == "ok" {
+        facts.value = result.structured.take().unwrap_or(Value::Null);
+    }
     if faults.output_persistence_failed {
         result.status = "error".into();
         result.summary = "run_js output persistence failed".into();
@@ -512,21 +568,9 @@ fn result(
     }
     if result.status != "ok" && dispatched != 0 {
         result.model_content.push_str(&format!("\nHost action results observed: {dispatched} requested actions ({failures} unsuccessful)."));
-        append_recovery_evidence(&mut result.model_content, &actions, can_read_output);
+        append_recovery_evidence(&mut result.model_content, &facts.actions, can_read_output);
     }
-    bound_action_facts(&mut actions);
-    let facts = WorkspaceScriptFacts {
-        kind: WorkspaceScriptResultKind::WorkspaceScriptResult,
-        value,
-        output_ref,
-        console_output_ref: None,
-        console_capture_truncated: false,
-        actions,
-        timed_out,
-        cleanup_incomplete: faults.cleanup_incomplete,
-        not_dispatched,
-    };
     result.faults = faults;
-    result.structured = Some(serde_json::to_value(facts).expect("script facts serialize to JSON"));
+    result.structured = Some(execution.structured(facts));
     result
 }

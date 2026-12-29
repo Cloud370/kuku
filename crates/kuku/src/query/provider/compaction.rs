@@ -75,9 +75,6 @@ pub(super) async fn compact(
         request: task,
         commit: context,
     } = selection;
-    if !context.can_checkpoint() {
-        return Ok(Outcome::Keep);
-    }
     let (session, execution) = (pending.session.clone(), pending.execution);
     let agent = pending.conversation.as_str().to_owned();
     let input_turns = if closed_turn {
@@ -87,8 +84,11 @@ pub(super) async fn compact(
         turns.insert(pending.turn);
         Some(turns)
     };
-    let (retained, source_end) =
-        context.retained_at_checkpoint(pending, input_turns.as_ref(), manual)?;
+    let Some((retained, source_end, mut recent_instructions)) =
+        context.retained_at_checkpoint(pending, input_turns.as_ref(), manual)?
+    else {
+        return Ok(Outcome::Keep);
+    };
     let headroom = task.context_headroom(resolved);
     let context_limit = headroom.total_budget();
     let budget = headroom.input_budget();
@@ -159,14 +159,15 @@ pub(super) async fn compact(
         wire_limit.is_none_or(|limit| bytes <= limit)
             && (rejected_request.is_none() || before_bytes.is_none_or(|before| bytes < before))
     };
-    // Prefer an unchanged pending batch. Soft pressure can wait for the task
-    // model to consume it. A hard limit may require a bounded result preview.
+    // Release previously delivered directory rules before touching a pending
+    // batch. Only a hard limit can require a bounded result preview.
     let turn = pending.turn;
     let mut limits = EXCERPT_BYTES.into_iter();
     let mut reduce = |candidate: &mut ContextCommit, next: &mut OwnedRequestBase| {
-        !manual
-            && !pressure
-            && limits.any(|limit| candidate.limit_pending_results(next, turn, limit))
+        recent_instructions.release_lowest_priority(candidate, next, turn)
+            || (!manual
+                && !pressure
+                && limits.any(|limit| candidate.limit_pending_results(next, turn, limit)))
     };
     while !fits_tokens(next.estimated_input_tokens(None))
         || (matches!(trigger, Trigger::RequestBytes)
@@ -196,18 +197,21 @@ pub(super) async fn compact(
                 .then_some(prepared)
         };
         // Only an unchanged task prefix can carry its Step estimate forward.
-        // Manual compaction can exclude the interrupted Turn.
+        // The summary excludes project rules and any interrupted manual tail.
         let prefix = (source_end == task.request().history.len())
             .then_some((source_end, context.estimated_input_tokens));
-        let warm = (rejected_request.is_none() && prefix.is_none_or(|(_, tokens)| tokens < budget))
-            .then(|| {
-                task.checkpoint_request(
-                    task.request().history[..source_end].to_vec(),
-                    instruction.clone(),
-                    true,
-                )
-            });
-        match warm.and_then(|checkpoint| prepare_summary(checkpoint, prefix)) {
+        let warm = if rejected_request.is_none() && prefix.is_none_or(|(_, tokens)| tokens < budget)
+        {
+            let history = context.checkpoint_history(&task.request().history[..source_end]);
+            let prefix = prefix.filter(|(count, _)| *count == history.len());
+            prepare_summary(
+                task.checkpoint_request(history, instruction.clone(), true),
+                prefix,
+            )
+        } else {
+            None
+        };
+        match warm {
             Some(prepared) => prepared,
             None => {
                 let Some(prepared) = prepare_isolated_summary(

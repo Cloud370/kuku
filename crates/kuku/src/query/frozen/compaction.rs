@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::admission::ChannelSelection;
 use super::{ContextCommit, MessageOrigin, OwnedRequestBase, model_history};
 use crate::context::runtime::{
-    AdmittedMessage, CheckpointFileChanges, ToolCalls, read_indexed_event,
+    AdmittedMessage, CheckpointFileChanges, RecentDirectory, ToolCalls, read_indexed_event,
 };
 use crate::context::{CanonicalMessage, MessageBlock};
 use crate::event::{EventPayload, EventStore};
@@ -17,6 +17,10 @@ use crate::query::request::estimated_message_tokens;
 use crate::query::types::{FailedCompaction, TurnState};
 use crate::tool::builtin::run_command::output::validate_output_id;
 use crate::{InputSource, Result};
+
+mod instructions;
+
+use instructions::RecentInstructions;
 
 impl ContextCommit {
     pub(in crate::query) fn failed_compaction(&self, material_tokens: u32) -> FailedCompaction {
@@ -54,10 +58,10 @@ impl ContextCommit {
         Ok(true)
     }
 
-    pub(in crate::query) fn can_checkpoint(&self) -> bool {
+    fn can_checkpoint(&self, source_end: usize) -> bool {
         let mut open_calls = HashSet::new();
         let mut has_response = false;
-        for entry in self.messages.iter() {
+        for (index, entry) in self.messages.iter().enumerate() {
             for block in &entry.message.blocks {
                 match block {
                     MessageBlock::ToolUse(call) => {
@@ -73,9 +77,25 @@ impl ContextCommit {
                     _ => {}
                 }
             }
-            has_response |= entry.origin == MessageOrigin::Response;
+            // A tool call in an interrupted Turn still needs a result, but
+            // cannot justify a summary of the empty history before that Turn.
+            has_response |= index < source_end && entry.origin == MessageOrigin::Response;
         }
         has_response && open_calls.is_empty()
+    }
+
+    // Even a current rule can be replaced after this checkpoint. Keep its
+    // text out of both summary paths so it cannot live on in a later summary.
+    pub(in crate::query) fn checkpoint_history(
+        &self,
+        history: &[CanonicalMessage],
+    ) -> Vec<CanonicalMessage> {
+        history
+            .iter()
+            .zip(self.messages.iter())
+            .filter(|(_, entry)| entry.origin != MessageOrigin::ProjectInstructions)
+            .map(|(message, _)| message.clone())
+            .collect()
     }
 
     pub(in crate::query) fn checkpoint_evidence(
@@ -89,11 +109,12 @@ impl ContextCommit {
             .iter()
             .enumerate()
             .filter(|(index, entry)| {
-                !retained.contains(index)
-                    || matches!(
-                        entry.origin,
-                        MessageOrigin::Response | MessageOrigin::ToolResults
-                    )
+                entry.origin != MessageOrigin::ProjectInstructions
+                    && (!retained.contains(index)
+                        || matches!(
+                            entry.origin,
+                            MessageOrigin::Response | MessageOrigin::ToolResults
+                        ))
             })
             .filter_map(|(_, entry)| {
                 if entry.origin == MessageOrigin::Response {
@@ -177,7 +198,15 @@ impl ContextCommit {
         pending: &TurnState,
         input_turns: Option<&HashSet<u64>>,
         manual: bool,
-    ) -> Result<(HashSet<usize>, usize)> {
+    ) -> Result<Option<(HashSet<usize>, usize, RecentInstructions)>> {
+        let end = input_turns
+            .filter(|_| manual)
+            .map_or(self.messages.len(), |turns| {
+                active_history(&self.messages, turns).start
+            });
+        if !self.can_checkpoint(end) {
+            return Ok(None);
+        }
         let mut permission_mode = None;
         let mut directory = None;
         let mut settings = None;
@@ -202,26 +231,22 @@ impl ContextCommit {
         .into_iter()
         .flatten()
         .collect();
-        let Some(input_turns) = input_turns else {
-            return Ok((retained, self.messages.len()));
-        };
-        if manual {
-            // An interrupted Turn is still active. Keep it out of both the
-            // cached summary request and the isolated transcript.
-            let active = active_history(&self.messages, input_turns);
-            let end = active.start;
-            retained.extend(active);
-            return Ok((retained, end));
-        }
+        // Keep an interrupted Turn out of both summaries. Rules still need
+        // to be resolved across the entire visible history.
+        retained
+            .extend((end..self.messages.len()).filter(|&index| {
+                self.messages[index].origin != MessageOrigin::ProjectInstructions
+            }));
 
-        retain_pending(
+        let recent = retain_pending(
             &self.messages,
             self.current_input,
             &pending.events_path,
-            input_turns,
+            input_turns.filter(|_| !manual),
+            &self.recent_dirs,
             &mut retained,
         )?;
-        Ok((retained, self.messages.len()))
+        Ok(Some((retained, end, recent)))
     }
 
     pub(in crate::query) fn record_checkpoint_files(
@@ -348,6 +373,7 @@ impl ContextCommit {
             origin: MessageOrigin::Checkpoint,
             message: CanonicalMessage::user_text(checkpoint),
             admitted_at,
+            instructions: None,
         }];
         let mut current_input = 0;
         let mut updates = super::memory::DiscardedTools::default();
@@ -355,6 +381,17 @@ impl ContextCommit {
         // The original request stays available if compaction fails. Copy
         // only the entries that survive into the successor.
         for (index, entry) in self.messages.iter().enumerate() {
+            if let Some(notice) = &entry.instructions
+                && !notice.scope.is_empty()
+                && notice.scope != "."
+            {
+                // Later admissions supersede earlier ones, including removals.
+                let released = notice.state == crate::context::runtime::InstructionState::Active
+                    && !retained.contains(&index);
+                for dir in Arc::make_mut(&mut self.recent_dirs) {
+                    dir.set_released(&notice.scope, released);
+                }
+            }
             if entry.origin == MessageOrigin::InputChannel {
                 channels.pending = Some(index);
                 self.checkpointed_messages += 1;
@@ -566,19 +603,43 @@ fn retain_pending(
     messages: &[AdmittedMessage],
     current_input: usize,
     events_path: &Path,
-    input_turns: &HashSet<u64>,
+    input_turns: Option<&HashSet<u64>>,
+    recent_dirs: &[RecentDirectory],
     retained: &mut HashSet<usize>,
-) -> Result<()> {
+) -> Result<RecentInstructions> {
+    let active_start = input_turns.map_or(messages.len(), |turns| {
+        active_history(messages, turns).start
+    });
+    let first_rule = messages
+        .iter()
+        .position(|entry| entry.origin == MessageOrigin::ProjectInstructions);
     // A preparation, rejection, or Harness-issued call is not evidence
     // that the task model saw anything. Admissions retain the original
     // event IDs even across a successor segment and a journal-only reopen.
-    let mut sampled = false;
+    let mut last_response = None;
+    let start = first_rule.map_or(active_start, |index| index.min(active_start));
+    for (index, entry) in messages.iter().enumerate().skip(start).rev() {
+        if entry.origin == MessageOrigin::Response
+            && matches!(
+                read_indexed_event(events_path, entry.admitted_at)?.payload,
+                EventPayload::ModelResponse { .. }
+            )
+        {
+            last_response = Some(index);
+            break;
+        }
+    }
+    let recent =
+        RecentInstructions::select(messages, first_rule, last_response, recent_dirs, retained);
+    let Some(input_turns) = input_turns else {
+        return Ok(recent);
+    };
     let mut has_input = false;
-    let active = active_history(messages, input_turns);
     for (index, entry) in messages.iter().enumerate().rev() {
+        let sampled = last_response.is_some_and(|response| index < response);
         // A stop notice can precede the next input. Preserve unseen notices
         // there, but never pull an older task's native batch into this one.
-        if index < active.start && (sampled || entry.origin == MessageOrigin::Response) {
+        if index < active_start && (sampled || entry.origin == MessageOrigin::Response) {
             break;
         }
         match entry.origin {
@@ -591,12 +652,8 @@ fn retain_pending(
                 {
                     retained.insert(index);
                 }
-                sampled = matches!(
-                    read_indexed_event(events_path, entry.admitted_at)?.payload,
-                    EventPayload::ModelResponse { .. }
-                );
             }
-            MessageOrigin::ToolResults if !sampled && index >= active.start => {
+            MessageOrigin::ToolResults if !sampled && index >= active_start => {
                 retained.insert(index);
             }
             origin if origin.is_input() && input_turns.contains(&entry.turn) => {
@@ -624,7 +681,7 @@ fn retain_pending(
     if !has_input {
         retained.insert(current_input);
     }
-    Ok(())
+    Ok(recent)
 }
 
 fn excerpt(text: &mut String, limit: usize) -> bool {
@@ -637,6 +694,76 @@ fn excerpt(text: &mut String, limit: usize) -> bool {
     let tail = text.ceil_char_boundary(text.len() - half);
     text.replace_range(head..tail, notice);
     true
+}
+
+#[cfg(test)]
+fn checkpoint_fixture(messages: Vec<AdmittedMessage>) -> ContextCommit {
+    ContextCommit {
+        segment: Arc::new(super::snapshot_fixture().0),
+        source_head: messages
+            .iter()
+            .map(|entry| entry.admitted_at)
+            .max()
+            .unwrap(),
+        current_input: messages
+            .iter()
+            .rposition(|entry| entry.origin.is_input())
+            .unwrap(),
+        messages: Arc::new(messages),
+        recent_dirs: Default::default(),
+        runtime_date_index: None,
+        prefix_context_head: 0,
+        new_segment: false,
+        memory_reused: true,
+        reason: "initial",
+        checkpointed_messages: 0,
+        checkpoint_file_delta: Default::default(),
+        estimated_input_tokens: 0,
+        context_prepare_us: 0,
+        events_read: 0,
+        input_skills: vec![],
+    }
+}
+
+#[test]
+fn isolated_checkpoint_serializes_the_image_without_its_source_directory_or_workspace() {
+    use crate::context::runtime::ContextCursor;
+    use crate::conversation::address::ConversationAddress;
+    use crate::event::StoredEvent;
+    use crate::execution::InputImage;
+
+    let root = std::env::temp_dir();
+    let identity = serde_json::json!({"mime":"image/png","digest":"fixture","bytes":8});
+    let mut image = serde_json::from_value::<InputImage>(identity.clone())
+        .unwrap()
+        .with_source_dir("private/photos")
+        .unwrap();
+    image.bind_source(&root);
+    let mut cursor = ContextCursor::default();
+    let payload = EventPayload::MessageUser {
+        turn: 1,
+        ts: String::new(),
+        conversation: "main".into(),
+        source: InputSource::User,
+        text: "Describe this image.".into(),
+        delivery: crate::event::types::MessageDelivery {
+            command_id: "input".into(),
+            channel: None,
+            steering: false,
+            values: Vec::new(),
+        },
+        images: vec![image],
+    };
+    cursor
+        .observe(StoredEvent { id: 1, payload }, "main", 4096)
+        .unwrap();
+    assert_eq!(cursor.instruction_dirs(&root).reads, ["private/photos"]);
+    let context = checkpoint_fixture(cursor.history(&ConversationAddress::MAIN));
+    for limit in [None, Some(256)] {
+        let evidence = context.checkpoint_evidence(context.messages.len(), &HashSet::new(), limit);
+        let transcript = serde_json::to_value(evidence).unwrap();
+        assert_eq!(identity, transcript[0]["blocks"][1]["InputImage"]);
+    }
 }
 
 #[test]
@@ -835,7 +962,15 @@ fn only_a_task_response_consumes_job_and_delegation_results() {
     let messages = cursor.history(&ConversationAddress::MAIN);
     assert_eq!(9, messages.len());
     let mut retained = HashSet::new();
-    retain_pending(&messages, 6, &path, &HashSet::from([1, 3]), &mut retained).unwrap();
+    retain_pending(
+        &messages,
+        6,
+        &path,
+        Some(&HashSet::from([1, 3])),
+        &[],
+        &mut retained,
+    )
+    .unwrap();
     // Keep both user constraints, both unsampled outcomes and the Harness batch.
     assert_eq!(HashSet::from([0, 1, 5, 6, 7, 8]), retained);
 }

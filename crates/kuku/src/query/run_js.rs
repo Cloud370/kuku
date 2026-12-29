@@ -85,15 +85,21 @@ pub(super) fn spawn(
         let outcome = match code {
             Some(code) => {
                 let script_stop = stop.clone();
-                job_execution
+                // The Job deadline can abort the worker even while it is
+                // finalizing console output. Keep its host observations alive.
+                let execution = Arc::new(ScriptExecution::new(limits));
+                let worker = execution.clone();
+                let mut outcome = job_execution
                     .run(&stop, async move {
                         let mut outcome =
-                            run_js::execute(code, host.clone(), limits, host_capacity, script_stop)
+                            run_js::execute(code, host.clone(), worker, host_capacity, script_stop)
                                 .await;
                         host.console.finish(&mut outcome).await;
                         outcome
                     })
-                    .await
+                    .await;
+                execution.preserve_interrupted_actions(&mut outcome);
+                outcome
             }
             None => ToolResultEnvelope::error(
                 "missing script code",
@@ -414,6 +420,12 @@ impl WorkspaceHost {
                 execution.stage_observation(&call.id, observation);
             }
         }
+        execution.observe_file(
+            &call,
+            &result,
+            &self.actions.workspace,
+            receipt.target.as_deref(),
+        );
         Ok(result)
     }
 

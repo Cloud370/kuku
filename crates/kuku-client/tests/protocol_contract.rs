@@ -731,6 +731,27 @@ async fn missing_acknowledgement_reopens_exact_command_and_checks_receipt_before
     assert_eq!(vec![missing], store.list().unwrap());
 }
 
+#[test]
+fn image_source_directory_is_optional_attachment_metadata_and_private_in_debug() {
+    let mut wire = json!({
+        "offset": 0, "label": "[Image #1]", "data": "aW1hZ2U=", "transparent": false
+    });
+    let mut image: kuku_client::ImageAttachment = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(image.source_dir, None);
+    assert_eq!(serde_json::to_value(&image).unwrap(), wire);
+
+    image.source_dir = Some("private/screens".into());
+    wire["source_dir"] = json!("private/screens");
+    assert_eq!(serde_json::to_value(&image).unwrap(), wire);
+    assert!(!format!("{image:?}").contains("private/screens"));
+    assert!(
+        serde_json::to_value(&image.marker)
+            .unwrap()
+            .get("source_dir")
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn rejected_queued_replacement_remains_recoverable_after_reopening_the_store() {
     let router = Router::new().route(
@@ -764,6 +785,7 @@ async fn rejected_queued_replacement_remains_recoverable_after_reopening_the_sto
                 marker,
                 data: "saved image bytes".into(),
                 transparent: false,
+                source_dir: Some("screens".into()),
             }],
         },
     };

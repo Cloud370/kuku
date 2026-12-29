@@ -1,4 +1,5 @@
 mod command_output;
+mod instruction_dirs;
 mod js_file_stream;
 mod js_readers;
 mod timers;
@@ -669,7 +670,7 @@ async fn cancellation_waits_for_host_cleanup_and_keeps_the_observed_result() {
         let worker = tokio::spawn(execute(
             code.into(),
             Arc::new(host),
-            WorkspaceScriptLimits::default(),
+            Arc::new(ScriptExecution::new(WorkspaceScriptLimits::default())),
             capacity.clone(),
             cancel.clone(),
         ));
@@ -776,7 +777,7 @@ async fn waiting_for_worker_capacity_does_not_consume_the_javascript_budget() {
     let waiting = execute(
         "return 1;".into(),
         empty_host(),
-        limits,
+        Arc::new(ScriptExecution::new(limits)),
         capacity.clone(),
         Arc::new(Notify::new()),
     );
@@ -808,7 +809,7 @@ async fn the_javascript_budget_interrupts_busy_loops_and_unending_microtasks() {
             execute(
                 code.into(),
                 empty_host(),
-                limits.clone(),
+                Arc::new(ScriptExecution::new(limits.clone())),
                 capacity.clone(),
                 Arc::new(Notify::new()),
             ),
@@ -917,7 +918,7 @@ async fn bounds_heap_stack_results_and_exception_messages() {
         let output = execute(
             script.into(),
             empty_host(),
-            limits.clone(),
+            Arc::new(ScriptExecution::new(limits.clone())),
             capacity.clone(),
             Arc::new(Notify::new()),
         )
@@ -1007,7 +1008,7 @@ where
         execute(
             code.into(),
             Arc::new(host),
-            limits,
+            Arc::new(ScriptExecution::new(limits)),
             WorkspaceExecutionHost::new(1, 2).unwrap(),
             Arc::new(Notify::new()),
         ),

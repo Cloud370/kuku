@@ -10,6 +10,7 @@ use tokio::time::Instant;
 
 use crate::event::tool::{ToolFact, ToolPhase};
 use crate::event::{EventPayload, EventStore, StoredEvent};
+use crate::execution::InstructionDirs;
 use crate::tool::builtin::run_command::output::OutputActivity;
 use crate::tool::{ToolFaults, ToolResultEnvelope};
 use crate::{Error, Result};
@@ -349,6 +350,37 @@ impl Session {
         Ok(page)
     }
 
+    /// Read only the terminal facts for scripts whose notifications were actually
+    /// delivered. The journal read must not hold the Session lock.
+    pub(crate) fn include_delivered_scripts(
+        &self,
+        agent: &str,
+        jobs: &[(u64, String)],
+        workspace: &Path,
+        dirs: &mut InstructionDirs,
+    ) -> Result<()> {
+        let scripts: Vec<_> = {
+            let state = self.inner.state.lock().unwrap();
+            jobs.iter()
+                .filter_map(|(at, id)| {
+                    let job = state.jobs.get(agent, id).ok()?;
+                    (job.tool == "run_js" && job.finished_at.is_some()).then(|| (*at, job.clone()))
+                })
+                .take(InstructionDirs::MAX_DIRECTORIES + 1)
+                .collect()
+        };
+        dirs.omitted |= scripts.len() > InstructionDirs::MAX_DIRECTORIES;
+        for (at, job) in scripts.into_iter().take(InstructionDirs::MAX_DIRECTORIES) {
+            let snapshot = hydrate_job(self.events_path(), job)?.snapshot;
+            if let Some(mut result) = snapshot.result
+                && let Some(script) = result.take_instruction_dirs()
+            {
+                dirs.merge_script(&script, workspace, at);
+            }
+        }
+        Ok(())
+    }
+
     /// Read one Job's status and terminal facts for its owning Agent.
     pub fn job(&self, agent: &str, job_id: &str) -> Result<JobSnapshot> {
         Ok(self.observe_job(agent, job_id)?.snapshot)
@@ -668,22 +700,25 @@ impl Session {
         Ok((id, envelope))
     }
 
-    pub(super) fn recover_jobs(&self) -> Result<()> {
-        let mut state = self.inner.state.lock().unwrap();
-        for job in state.jobs.unsettled() {
+    pub(super) fn recover_jobs(
+        &self,
+        scripts: &mut super::script_permissions::InterruptedScripts,
+    ) -> Result<()> {
+        let jobs = self.inner.state.lock().unwrap().jobs.unsettled();
+        for job in jobs {
             let summary = "Job interrupted before a durable terminal outcome; inspect side effects before rerunning";
             let mut result = JobResult {
                 stop_source: Some(crate::StopSource::Unknown),
                 status: "interrupted".into(),
                 summary: summary.into(),
-                structured: None,
+                structured: scripts.take_job_result(&job)?,
                 truncated: false,
                 output_persistence_failed: false,
                 cleanup_incomplete: true,
             };
             let delivery = self.job_delivery(&job, JobStatus::Interrupted, &mut result, "", None);
             self.commit(
-                &mut state,
+                &mut self.inner.state.lock().unwrap(),
                 Record::JobFinished {
                     job_id: job.id,
                     agent: job.agent,
@@ -1190,7 +1225,7 @@ impl JobIndex {
         self.agents.values().any(|jobs| !jobs.running.is_empty())
     }
 
-    fn running(&self) -> impl Iterator<Item = &JobSnapshot> {
+    pub(super) fn running(&self) -> impl Iterator<Item = &JobSnapshot> {
         self.agents
             .values()
             .flat_map(|jobs| jobs.running.iter().map(|sequence| &jobs.jobs[sequence]))

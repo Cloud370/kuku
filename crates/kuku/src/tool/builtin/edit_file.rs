@@ -95,7 +95,7 @@ fn edit_file_with_evidence(
     }
     let content = match read_file_as_utf8_bounded(&resolved.path, text_bytes, cancelled) {
         Ok(content) => content,
-        Err(err) => return err,
+        Err(error) => return file_read_error(Path::new(&resolved.relative), error),
     };
     let current_hash = content_hash(content.as_bytes());
     if let Err(result) = require_version(&resolved.relative, expected, Some(&current_hash)) {

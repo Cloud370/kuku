@@ -299,6 +299,101 @@ async fn reopening_settles_only_the_interrupted_script_before_its_first_approval
 }
 
 #[tokio::test]
+async fn interrupted_scripts_pair_interleaved_receipts_by_owner_turn_and_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, owner) = active_script(dir.path()).await;
+    let mut options = session_options(dir.path());
+    options.session_id = Some(session.id().into());
+    let path = session.events_path().to_owned();
+    let turn = owner.turn;
+    let original = dir.path().canonicalize().unwrap().join("original");
+    std::fs::create_dir_all(original.join("unknown")).unwrap();
+    std::fs::write(original.join("unknown/file"), "exists").unwrap();
+
+    for call in ["one", "two", "foreground"] {
+        let mut facts = allowed_call("main", turn, call, "run_js");
+        let EventPayload::Unknown(prepared) = &mut facts[1] else {
+            unreachable!()
+        };
+        prepared["workspace"] = json!(original);
+        let dispatched = EventPayload::Unknown(json!({
+            "kind":"runtime.tool_dispatched", "ts":timestamp().unwrap(), "agent":"main",
+            "turn":turn, "tool_call_id":call, "tool":"run_js",
+        }));
+        session
+            .commit_tool_facts("main", turn, turn, facts.into_iter().chain([dispatched]))
+            .unwrap();
+        if call != "foreground" {
+            let mut request = job_request(turn, call);
+            request.tool = "run_js".into();
+            session
+                .register_job(&mut session.inner.state.lock().unwrap(), &request)
+                .unwrap();
+        }
+    }
+    drop(session);
+
+    let mut store = EventStore::open(&path).unwrap();
+    for (agent, at, call, ordinal, target, status) in [
+        ("main", turn, "one", 1, "first/file", "dispatched"),
+        ("main", turn, "two", 1, "second/file", "ok"),
+        ("main", turn, "one", 2, "late/file", "ok"),
+        ("main", turn, "foreground", 1, "third/file", "ok"),
+        ("main", turn, "one", 1, "first/file", "ok"),
+        ("main", turn, "one", 3, "unknown/file", "dispatched"),
+        ("other", turn, "one", 3, "other/file", "ok"),
+        ("main", turn + 1, "one", 3, "another/file", "ok"),
+    ] {
+        let facts = if status == "ok" {
+            json!({"mutation":"file_write", "commit_state":"committed"})
+        } else {
+            json!({})
+        };
+        store
+            .append(EventPayload::Unknown(json!({
+                "kind":"workspace.action", "ts":timestamp().unwrap(), "agent":agent,
+                "turn":at, "tool_call_id":call, "action_id":format!("{call}/action_{ordinal}"),
+                "tool":"write_file", "target":target, "status":status, "facts":facts,
+            })))
+            .unwrap();
+    }
+    drop(store);
+    let reopened = Session::open(options).await.unwrap();
+    let workspace_hash = crate::execution::InstructionDirs::workspace_hash(&original);
+    for (id, writes) in [
+        ("job-1", json!(["first", "late"])),
+        ("job-2", json!(["second"])),
+    ] {
+        let job = reopened.job("main", id).unwrap();
+        assert_eq!(job.status, JobStatus::Interrupted);
+        let result = job.result.unwrap().structured.unwrap();
+        assert_eq!(result["instruction_dirs"]["workspace_hash"], workspace_hash);
+        assert_eq!(result["instruction_dirs"]["writes"], writes);
+        if id == "job-1" {
+            assert_eq!(result["actions"][2]["status"], "unknown");
+        }
+    }
+    let events = reopened.events(0, 128).unwrap();
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::ToolResult {
+                tool_call_id,
+                status,
+                structured: Some(result),
+                ..
+            } => Some((tool_call_id.as_str(), status.as_str(), result)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 3);
+    let (call, status, result) = results[2];
+    assert_eq!((call, status), ("foreground", "cancelled"));
+    assert_eq!(result["instruction_dirs"]["writes"], json!(["third"]));
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn read_view_previews_only_job_controls_that_reopen_can_settle() {
     for (control, with_write, terminal, finished) in [
         ("wait_job", false, false, false),

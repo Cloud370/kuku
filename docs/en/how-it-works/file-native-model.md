@@ -4,7 +4,7 @@ Every Session is backed by an `events.jsonl` journal and a directory of retained
 
 ## What an Agent remembers
 
-When an Agent starts a fresh context, kuku assembles the selected Prompt assets, Agent instructions, project instructions (`AGENTS.md` / `CLAUDE.md`), and Memory, and records exactly what the model received. Subsequent Steps reuse that committed prefix and append only newly admitted inputs and tool results. Editing `AGENTS.md` or `memory.md` later does not break reconstruction of earlier turns. Two Agents working in the same directory still keep completely separate contexts. [Prompt assembly](../architecture/prompt-assembly.md)
+Each Agent keeps its own record of what the model saw. The first request includes Prompt templates, the Agent’s instructions, workspace rules and Memory. Later requests keep earlier messages intact and append new inputs, tool results and [changes to project rules](../reference/config.md#prompt-files-and-project-instructions). Reopening the Session restores the original text even if the files have changed. [Prompt assembly](../architecture/prompt-assembly.md)
 
 ## Reading, ownership, and recovery
 

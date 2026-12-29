@@ -104,7 +104,21 @@ async fn anthropic_live_smoke_reads_a_real_file_via_tool_loop() {
         })
         .collect::<Vec<_>>();
     assert_eq!(1, segments.len());
-    assert!(segments[0]["prelude"].to_string().contains("version one"));
+    let rules: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::Unknown(value)
+                if value["kind"] == "runtime.context_admitted"
+                    && value["origin"] == "project_instructions" =>
+            {
+                Some(value["message"].to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rules.len(), 2);
+    assert!(rules[0].contains("version one"));
+    assert!(rules[1].contains("version two"));
 }
 
 async fn openai_live_smoke(format: ProviderFormat) {

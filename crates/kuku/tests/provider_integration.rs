@@ -62,7 +62,8 @@ fn has_read_and_edit_tool_results(req: &HttpMockRequest) -> bool {
 fn context_conditions(when: When, prompt: &str) -> When {
     when.body_contains(r#""tools""#)
         .body_contains("<kuku_execution_context>")
-        .body_contains("<kuku_project_instructions>")
+        .body_contains("- Workspace root: ")
+        .body_contains("- Platform: ")
         .body_contains("<kuku_tool_guidance>")
         .body_contains(prompt)
         .matches(is_initial_request)

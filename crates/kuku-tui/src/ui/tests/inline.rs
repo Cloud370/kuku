@@ -1619,6 +1619,7 @@ fn a_deleted_queue_image_atom_is_absent_from_the_replacement() {
             marker,
             data: data.into(),
             transparent: false,
+            source_dir: None,
         }],
     };
     load(&mut app, state);

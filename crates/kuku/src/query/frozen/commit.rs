@@ -10,9 +10,13 @@ use super::{ContextCommit, TurnState, now_timestamp};
 
 // The fixed fields, 64-byte Agent address, timestamp, u64s and newline
 // together take less than 512 bytes, including the fragment coordinates.
-const BLOCK_BUDGET: usize = MAX_RECORD_BYTES - 512;
+pub(super) const BLOCK_BUDGET: usize = MAX_RECORD_BYTES - 512;
 
 fn append_large_admission(facts: &mut Vec<EventPayload>, mut value: Value) -> Result<()> {
+    let budget = match value.get("instructions") {
+        Some(notice) => BLOCK_BUDGET.saturating_sub(serde_json::to_vec(notice)?.len()),
+        None => BLOCK_BUDGET,
+    };
     let blocks = value["message"]["blocks"].take();
     let Value::Array(blocks) = blocks else {
         unreachable!("canonical messages contain an array of blocks")
@@ -23,7 +27,7 @@ fn append_large_admission(facts: &mut Vec<EventPayload>, mut value: Value) -> Re
     let mut bytes = 0;
     for block in blocks {
         let size = serde_json::to_vec(&block)?.len() + 1;
-        if !group.is_empty() && bytes + size > BLOCK_BUDGET {
+        if !group.is_empty() && bytes + size > budget {
             let mut part = value.clone();
             part["block_offset"] = offset.into();
             offset += group.len();
@@ -63,7 +67,6 @@ fn context_batch(
             "system_prompt":context.segment.system_prompt,"prelude":context.segment.prelude,"tools":context.segment.tools,"catalog":context.segment.catalog,
             "behavior":context.segment.behavior,"identity_slot":context.segment.identity_slot,
             "policy_date":context.segment.policy_date,"workspace":context.segment.workspace,
-            "project_instruction_sources":context.segment.project_instruction_sources,
             "memory":context.segment.memory, "memory_unavailable":context.segment.memory_unavailable, "memory_reused":context.memory_reused,
             "checkpoint_files":context.segment.checkpoint_files,
             "checkpoint_files_omitted":context.segment.checkpoint_files_omitted})));
@@ -80,8 +83,11 @@ fn context_batch(
         .enumerate()
         .skip(context.prefix_context_head)
     {
-        let value = json!({"kind":"runtime.context_admitted","ts":now_timestamp()?,"agent":pending.conversation.as_str(),"segment":context.segment.id,
+        let mut value = json!({"kind":"runtime.context_admitted","ts":now_timestamp()?,"agent":pending.conversation.as_str(),"segment":context.segment.id,
             "ordinal":ordinal,"turn":admitted.turn,"origin":admitted.origin,"source_head":context.source_head,"admitted_at":admitted.admitted_at,"message":admitted.message});
+        if let Some(notice) = &admitted.instructions {
+            value["instructions"] = serde_json::to_value(notice)?;
+        }
         if large.contains(&ordinal) {
             append_large_admission(&mut facts, value)?;
         } else {
@@ -91,6 +97,11 @@ fn context_batch(
     confirmation["segment"] = context.segment.id.into();
     confirmation["context_head"] = context.messages.len().into();
     confirmation["source_head"] = context.source_head.into();
+    if (context.new_segment && !context.recent_dirs.is_empty())
+        || context.recent_dirs != cursor.recent_dirs
+    {
+        confirmation["recent_dirs"] = json!(context.recent_dirs);
+    }
     facts.push(EventPayload::Unknown(confirmation));
     Ok(facts)
 }
@@ -121,12 +132,7 @@ pub(super) fn commit_context(
     }
     if context.messages.len() < frozen_head
         || (!Arc::ptr_eq(&context.messages, &cursor.admitted)
-            && context
-                .messages
-                .iter()
-                .zip(cursor.admitted.iter())
-                .take(frozen_head)
-                .any(|(selected, frozen)| selected.message != frozen.message))
+            && context.messages[..frozen_head] != cursor.admitted[..frozen_head])
     {
         return Err(Error::InvalidEventStream(
             "prepared context would change its committed prefix without a successor segment".into(),
@@ -172,6 +178,7 @@ pub(super) fn commit_context(
         encoding,
         request_id.map(|id| (pending.turn, id)),
     )?;
+    cursor.recent_dirs = Arc::clone(&context.recent_dirs);
     // commit installs the confirmed segment, admissions
     // and source watermark. Never skip an intervening write from another task.
     if cursor.after == context.source_head && first - 1 == cursor.after {

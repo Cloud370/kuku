@@ -3,9 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 mod file;
+mod instruction_dirs;
 mod media;
 mod receipt;
 
+pub(crate) use instruction_dirs::InstructionDirs;
 pub use receipt::{WorkspaceActionDetails, WorkspaceActionReceipt, WorkspaceActionState};
 
 pub use media::{ImageMarker, InputImage, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES};

@@ -8,7 +8,8 @@ use crate::WorkspaceExecutionHost;
 use crate::tool::ToolResultEnvelope;
 
 use super::{
-    ScriptCall, ScriptOperation, TestHost, WorkspaceScriptLimits, empty_host, execute, facts, run,
+    ScriptCall, ScriptExecution, ScriptOperation, TestHost, WorkspaceScriptLimits, empty_host,
+    execute, facts, run,
 };
 
 #[tokio::test]
@@ -100,11 +101,11 @@ async fn timers_handle_exceptions_queue_bounds_and_script_deadlines() {
         let output = execute(
             code.into(),
             empty_host(),
-            WorkspaceScriptLimits {
+            Arc::new(ScriptExecution::new(WorkspaceScriptLimits {
                 active_operations: 1,
                 queued_operations: 1,
                 ..Default::default()
-            },
+            })),
             WorkspaceExecutionHost::new(1, 1).unwrap(),
             Arc::new(Notify::new()),
         )
@@ -138,7 +139,7 @@ async fn cancelling_a_timer_wait_releases_the_worker() {
     let worker = tokio::spawn(execute(
         "await new Promise(resolve => setTimeout(resolve, 60000))".into(),
         empty_host(),
-        WorkspaceScriptLimits::default(),
+        Arc::new(ScriptExecution::new(WorkspaceScriptLimits::default())),
         capacity.clone(),
         cancel.clone(),
     ));

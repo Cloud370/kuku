@@ -1,7 +1,10 @@
 use std::borrow::Cow;
+use std::ops::Range;
 
 use rpds::{HashTrieMapSync, VectorSync};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::event::history::hidden_range;
 
 /// A user message that can be reopened as a draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +61,18 @@ impl MessageIndex {
         self.ordered
             .binary_search_by_key(&id, |message| message.id)
             .is_ok()
+    }
+
+    pub(super) fn latest_visible(&self, hidden: &[Range<u64>]) -> Option<u64> {
+        let mut messages = self.ordered.as_slice();
+        loop {
+            let id = messages.last()?.id;
+            let Some(range) = hidden_range(hidden, id) else {
+                return Some(id);
+            };
+            // Skip the whole discarded branch, even for a long conversation.
+            messages = &messages[..messages.partition_point(|message| message.id < range.start)];
+        }
     }
 }
 

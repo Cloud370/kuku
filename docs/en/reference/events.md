@@ -65,6 +65,8 @@ A `tool_directory` message lists deferred tools or groups them by source. A chan
 
 To see what the model received, read the confirmed `runtime.context_admitted` message with `origin: "tool_results"`. The [batch budget](sdk.md#limits-and-accounting) can shorten previews even when `tool.result.truncated` is false. The original `tool.result` stays intact. Shortened JSON previews carry `batch_truncated: true`.
 
+A confirmed `runtime.context_admitted` with `origin: "project_instructions"` records the rendered message and `instructions` with its directory, state and source hashes. The latest visible entry for that directory takes precedence. A confirmation can also record `recent_dirs` for later checks, including directories that previously had no rules.
+
 A Step can return more tool results than fit on one journal line. Read the `block_offset` parts in order for the same Agent, `segment` and `ordinal`. Together they contain `block_count` blocks and count as one message in `context_head`. A new part at offset zero restarts that message. Only a matching `runtime.step_prepared` or successful `runtime.compaction_finished` confirms it. The SDK handles this when you reopen a Session.
 
 ## Input sources

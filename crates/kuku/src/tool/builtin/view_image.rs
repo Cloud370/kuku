@@ -61,6 +61,7 @@ pub(crate) fn read_image(
     let source = ImageInfo::new(&pixels, mime, bytes.len());
     if bytes.len() <= MAX_MODEL_IMAGE_BYTES {
         return Ok(ImageView {
+            canonical_path: resolved.path,
             bytes,
             source,
             view: source,
@@ -92,6 +93,7 @@ pub(crate) fn read_image(
             check()?;
             let view = ImageInfo::new(&pixels, mime, bytes.len());
             return Ok(ImageView {
+                canonical_path: resolved.path,
                 bytes,
                 source,
                 view,
@@ -123,6 +125,7 @@ impl ImageInfo {
 
 /// Only the verified original or its bounded preview can enter retained storage.
 pub(crate) struct ImageView {
+    canonical_path: std::path::PathBuf,
     bytes: Vec<u8>,
     source: ImageInfo,
     view: ImageInfo,
@@ -153,6 +156,7 @@ impl ImageView {
         }
         let text = format!("{summary}. If no image is attached, use a smaller copy.");
         let mut facts = image.model_facts();
+        facts["canonical_path"] = json!(self.canonical_path.to_str());
         facts["preview"] = json!(preview);
         facts["source"] = json!(self.source);
         facts["view"] = json!(self.view);

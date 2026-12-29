@@ -8,12 +8,14 @@ fn midnight_date_change_does_not_reorder_admitted_tool_turn_input() {
     let user_input = CanonicalMessage::user_text("continue after tool result");
     let mut messages = vec![
         AdmittedMessage {
+            instructions: None,
             turn: 3,
             origin: MessageOrigin::Runtime,
             message: old_date,
             admitted_at: 1,
         },
         AdmittedMessage {
+            instructions: None,
             turn: 3,
             origin: MessageOrigin::Input,
             message: user_input,
@@ -51,6 +53,7 @@ fn midnight_date_change_does_not_reorder_admitted_tool_turn_input() {
 #[test]
 fn changed_facts_follow_prior_steps_and_belong_to_the_first_affected_input() {
     let input = |at| AdmittedMessage {
+        instructions: None,
         turn: 1,
         origin: MessageOrigin::Input,
         message: CanonicalMessage::user_text(format!("input {at}")),

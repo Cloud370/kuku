@@ -15,9 +15,12 @@ use crate::{Error, Result};
 
 mod evidence;
 mod file_changes;
+mod instructions;
 mod startup;
 pub(crate) use evidence::{ToolCalls, budget_new_evidence};
 pub(crate) use file_changes::CheckpointFileChanges;
+use instructions::TailSource;
+pub(crate) use instructions::{RECENT_SCOPES, RecentDirectory};
 pub(crate) use startup::StartupCache;
 #[cfg(test)]
 use startup::read_agent_events;
@@ -50,7 +53,6 @@ pub(crate) struct FrozenSegment {
     pub(crate) identity_slot: usize,
     pub(crate) policy_date: Option<String>,
     pub(crate) workspace: String,
-    pub(crate) project_instruction_sources: Vec<crate::context::FileSource>,
     pub(crate) memory: Arc<Vec<crate::memory::MemoryDocument>>,
     pub(crate) memory_unavailable: Vec<crate::memory::MemoryScope>,
     pub(crate) checkpoint_files: CheckpointFileChanges,
@@ -94,6 +96,7 @@ pub(crate) enum MessageOrigin {
     Response,
     ToolResults,
     Memory,
+    ProjectInstructions,
     Runtime,
     ToolDirectory,
     PermissionMode,
@@ -106,10 +109,27 @@ impl MessageOrigin {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InstructionNotice {
+    pub(crate) scope: String,
+    pub(crate) sources: Vec<crate::context::FileSource>,
+    pub(crate) state: InstructionState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InstructionState {
+    Active,
+    Removed,
+    Unavailable,
+    Omitted,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AdmittedMessage {
     pub(crate) turn: u64,
     pub(crate) origin: MessageOrigin,
+    pub(crate) instructions: Option<Arc<InstructionNotice>>,
     pub(crate) message: CanonicalMessage,
     pub(crate) admitted_at: u64,
 }
@@ -119,6 +139,7 @@ pub(crate) struct PrefixEncoding {
     // Index the trusted fact as the prefix is encoded, including on reopen
     // and rewind. Neither the Session tail nor input text identifies it.
     channel_notice: Option<usize>,
+    instruction_indices: Arc<Vec<usize>>,
     hasher: Sha256,
     bytes: usize,
 }
@@ -129,6 +150,7 @@ impl Default for PrefixEncoding {
         hasher.update(b"[");
         Self {
             channel_notice: None,
+            instruction_indices: Arc::default(),
             hasher,
             bytes: 0,
         }
@@ -137,7 +159,21 @@ impl Default for PrefixEncoding {
 
 impl PrefixEncoding {
     pub(crate) fn append(&mut self, index: usize, entry: &AdmittedMessage) -> Result<usize> {
+        if (entry.origin == MessageOrigin::ProjectInstructions) != entry.instructions.is_some() {
+            return Err(Error::InvalidEventStream(
+                "project instruction provenance does not match the admission origin".into(),
+            ));
+        }
         let encoded = serde_json::to_vec(&entry.message)?;
+        // Charge provenance to the cursor and journal, but hash only model-visible bytes.
+        let bytes = match &entry.instructions {
+            Some(notice) => {
+                let bytes = encoded.len() + serde_json::to_vec(notice)?.len();
+                Arc::make_mut(&mut self.instruction_indices).push(index);
+                bytes
+            }
+            None => encoded.len(),
+        };
         if entry.origin == MessageOrigin::InputChannel {
             self.channel_notice = Some(index);
         }
@@ -145,8 +181,8 @@ impl PrefixEncoding {
             self.hasher.update(b",");
         }
         self.hasher.update(&encoded);
-        self.bytes = self.bytes.saturating_add(encoded.len());
-        Ok(encoded.len())
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(bytes)
     }
 
     fn fingerprint(&self) -> String {
@@ -202,6 +238,9 @@ pub(crate) struct ContextCursor {
     pub(crate) after: u64,
     pub(crate) segment: Option<Arc<FrozenSegment>>,
     pub(crate) admitted: Arc<Vec<AdmittedMessage>>,
+    // Recent *accesses* include directories which had no rules when visited.
+    // They carry no model text and change only on confirmed requests.
+    pub(crate) recent_dirs: Arc<Vec<RecentDirectory>>,
     agent: String,
     prepared_head: usize,
     // Ordinals of result batches in the current Step prefix, ordered by the
@@ -214,7 +253,7 @@ pub(crate) struct ContextCursor {
     successor_routes: BTreeMap<u64, Arc<ReplayRoute>>,
     pub(crate) events_read: u64,
     latest_turn: Option<u64>,
-    tail: Vec<StoredEvent>,
+    tail: Vec<TailSource>,
     selection_receipts: Option<Box<evidence::SelectionReceipts>>,
     pending_admissions: Vec<StoredEvent>,
     pending_source_head: Option<u64>,
@@ -230,6 +269,9 @@ impl ContextCursor {
         let bytes = self
             .retained_bytes()
             .saturating_add(self.admitted.capacity() * size_of::<AdmittedMessage>())
+            .saturating_add(
+                self.admitted_encoding.instruction_indices.capacity() * size_of::<usize>(),
+            )
             .saturating_add(self.prepared_results.capacity() * size_of::<usize>())
             .saturating_add(segment.endpoint_hash.len());
         if self.latest_turn != Some(turn)
@@ -384,10 +426,10 @@ impl ContextCursor {
                 }
                 // A hidden tool result no longer informs its own Agent, so
                 // recover the committed change for that Agent as well.
-                self.push_source(read_indexed_event(path, id)?, max_bytes)?;
+                self.push_source(TailSource::new(read_indexed_event(path, id)?), max_bytes)?;
                 self.events_read += 1;
             }
-            self.tail.sort_unstable_by_key(|event| event.id);
+            self.tail.sort_unstable_by_key(|source| source.event.id);
         }
         Ok(())
     }
@@ -410,8 +452,17 @@ impl ContextCursor {
                 });
                 self.pending_admissions
                     .retain(|admission| admission.id < target_event_id || admission.id >= event.id);
-                self.tail
-                    .retain(|source| source.id < target_event_id || source.id >= event.id);
+                self.tail.retain(|source| {
+                    source.event.id < target_event_id || source.event.id >= event.id
+                });
+                if self
+                    .recent_dirs
+                    .iter()
+                    .any(|dir| (target_event_id..event.id).contains(&dir.event))
+                {
+                    Arc::make_mut(&mut self.recent_dirs)
+                        .retain(|dir| !(target_event_id..event.id).contains(&dir.event));
+                }
                 self.successor_routes
                     .retain(|id, _| *id < target_event_id || *id >= event.id);
                 if self
@@ -511,27 +562,28 @@ impl ContextCursor {
             if let Some((turn, output)) = super::replay::delivered_answer(&event.payload, agent) {
                 // The usual delivery already has its complete response in the
                 // unadmitted tail. Avoid retaining and charging its text twice.
-                if matches!(self.tail.last().map(|event| &event.payload),
+                if matches!(self.tail.last().map(|source| &source.event.payload),
                 Some(EventPayload::ModelResponse {
                     turn: previous, text, stop_reason: crate::event::ModelStopReason::EndTurn, ..
                 }) if *previous == turn && text == output)
                 {
                     return Ok(());
                 }
-                Some(event)
+                Some(TailSource::new(event))
             } else {
                 project_source(event, agent)
             };
-        if let Some(event) = source {
-            self.push_source(event, max_bytes)?;
+        if let Some(source) = source {
+            self.push_source(source, max_bytes)?;
         }
         Ok(())
     }
 
-    fn push_source(&mut self, mut event: StoredEvent, max_bytes: usize) -> Result<()> {
-        let bytes = self.charge_event(&mut event, max_bytes)?;
+    fn push_source(&mut self, mut source: TailSource, max_bytes: usize) -> Result<()> {
+        let extra = source.access_bytes();
+        let bytes = self.charge_event(&mut source.event, max_bytes, extra)?;
         self.tail_bytes += bytes;
-        self.tail.push(event);
+        self.tail.push(source);
         Ok(())
     }
 
@@ -548,7 +600,28 @@ impl ContextCursor {
             let source_head = value["source_head"].as_u64().ok_or_else(|| {
                 Error::InvalidEventStream("prepared context has no source boundary".into())
             })?;
-            self.confirm_admissions(value, source_head, rewind.map(|(_, skipped)| &*skipped))?;
+            self.confirm_admissions(
+                value,
+                source_head,
+                rewind.as_ref().map(|(_, skipped)| &**skipped),
+            )?;
+            if let Some(dirs) = value.get("recent_dirs") {
+                let mut recent = Vec::<RecentDirectory>::deserialize(dirs)?;
+                if recent.len() > RECENT_SCOPES
+                    || recent
+                        .iter()
+                        .any(|dir| dir.event == 0 || dir.event > source_head)
+                {
+                    return Err(Error::InvalidEventStream(
+                        "invalid recent directory evidence".into(),
+                    ));
+                }
+                if let Some((cut, _)) = rewind {
+                    recent.retain(|dir| dir.event < cut);
+                    RecentDirectory::fill(&mut recent, &self.recent_dirs);
+                }
+                self.recent_dirs = Arc::new(recent);
+            }
             self.index_prepared_results(value["kind"] == "runtime.step_prepared");
             return self.drop_consumed_tail(source_head);
         }
@@ -562,11 +635,16 @@ impl ContextCursor {
         let offset = value["block_offset"].as_u64().unwrap_or(0) as usize;
         if ordinal < self.admitted.len() {
             let message = CanonicalMessage::deserialize(&value["message"])?;
-            let frozen = &self.admitted[ordinal].message;
+            let entry = &self.admitted[ordinal];
+            let frozen = &entry.message;
             let total = value["block_count"]
                 .as_u64()
                 .unwrap_or(message.blocks.len() as u64);
-            if frozen.role != message.role
+            if value["turn"] != entry.turn
+                || value["admitted_at"] != entry.admitted_at
+                || entry.origin != MessageOrigin::deserialize(&value["origin"])?
+                || entry.instructions != admission_instructions(value)?
+                || frozen.role != message.role
                 || frozen.blocks.len() as u64 != total
                 || frozen
                     .blocks
@@ -600,7 +678,7 @@ impl ContextCursor {
             skipped.insert(ordinal);
             return Ok(());
         }
-        let bytes = self.charge_event(&mut event, max_bytes)?;
+        let bytes = self.charge_event(&mut event, max_bytes, 0)?;
         self.pending_bytes += bytes;
         self.pending_admissions.push(event);
         Ok(())
@@ -609,7 +687,8 @@ impl ContextCursor {
     /// A confirmed Step consumes these records with the same source watermark
     /// as messages and tool results, including when replaying after reopen.
     pub(crate) fn memory_updates(&self) -> impl Iterator<Item = (u64, &serde_json::Value)> {
-        self.tail.iter().flat_map(|event| {
+        self.tail.iter().flat_map(|source| {
+            let event = &source.event;
             let updates = match &event.payload {
                 EventPayload::Unknown(value) if value["kind"] == "runtime.operation" => {
                     value["record"]["updates"].as_array()
@@ -625,15 +704,24 @@ impl ContextCursor {
 
     pub(crate) fn pending_source(&self, id: u64) -> Option<&EventPayload> {
         self.tail
-            .binary_search_by_key(&id, |event| event.id)
+            .binary_search_by_key(&id, |source| source.event.id)
             .ok()
-            .map(|i| &self.tail[i].payload)
+            .map(|i| &self.tail[i].event.payload)
+    }
+
+    pub(crate) fn instruction_history(&self) -> impl Iterator<Item = &Arc<InstructionNotice>> {
+        self.admitted_encoding
+            .instruction_indices
+            .iter()
+            .rev()
+            .filter_map(|&index| self.admitted[index].instructions.as_ref())
     }
 
     pub(crate) fn history(&self, conversation: &ConversationAddress) -> Vec<AdmittedMessage> {
         let mut result = self.admitted.as_ref().clone();
         let mut turns = BTreeMap::<u64, Vec<&StoredEvent>>::new();
-        for event in &self.tail {
+        for source in &self.tail {
+            let event = &source.event;
             if let Some(turn) = source_turn(&event.payload) {
                 turns.entry(turn).or_default().push(event);
             }
@@ -649,6 +737,7 @@ impl ContextCursor {
                     .map(|(message, admitted_at, origin)| AdmittedMessage {
                         turn,
                         origin,
+                        instructions: None,
                         message,
                         admitted_at,
                     }),
@@ -751,6 +840,7 @@ impl ContextCursor {
             let entry = AdmittedMessage {
                 turn,
                 origin,
+                instructions: admission_instructions(&value)?,
                 message,
                 admitted_at,
             };
@@ -859,16 +949,27 @@ impl ContextCursor {
     fn retained_bytes(&self) -> usize {
         self.admitted_encoding
             .bytes
+            .saturating_add(
+                self.recent_dirs
+                    .iter()
+                    .map(|dir| size_of::<RecentDirectory>() + dir.path.len())
+                    .sum::<usize>(),
+            )
             .saturating_add(self.tail_bytes)
             .saturating_add(self.pending_bytes)
     }
 
-    fn charge_event(&mut self, event: &mut StoredEvent, max_bytes: usize) -> Result<usize> {
+    fn charge_event(
+        &mut self,
+        event: &mut StoredEvent,
+        max_bytes: usize,
+        extra: usize,
+    ) -> Result<usize> {
         let limit = max_bytes.saturating_mul(MAX_SELECTION_BYTES_FACTOR);
         if let Some(receipts) = &mut self.selection_receipts {
             receipts.project(event, max_bytes);
         }
-        let mut bytes = serde_json::to_vec(event)?.len();
+        let mut bytes = serde_json::to_vec(event)?.len() + extra;
         if self.retained_bytes().saturating_add(bytes) > limit && self.selection_receipts.is_none()
         {
             // A first batch can exceed selection before admission. During
@@ -877,11 +978,11 @@ impl ContextCursor {
             // Confirmation always installs the exact journaled views.
             let mut receipts = Box::<evidence::SelectionReceipts>::default();
             for source in &mut self.tail {
-                receipts.project(source, max_bytes);
+                receipts.project(&mut source.event, max_bytes);
             }
-            self.tail_bytes = encoded_events_size(&self.tail)?;
+            self.recount_tail()?;
             receipts.project(event, max_bytes);
-            bytes = serde_json::to_vec(event)?.len();
+            bytes = serde_json::to_vec(event)?.len() + extra;
             self.selection_receipts = Some(receipts);
         }
         if self.retained_bytes().saturating_add(bytes) > limit {
@@ -893,10 +994,17 @@ impl ContextCursor {
     }
 
     fn drop_consumed_tail(&mut self, source_head: u64) -> Result<()> {
-        self.tail.retain(|event| event.id > source_head);
+        self.tail.retain(|source| source.event.id > source_head);
         self.successor_routes.retain(|id, _| *id > source_head);
-        self.tail_bytes = encoded_events_size(&self.tail)?;
         self.selection_receipts = None;
+        self.recount_tail()
+    }
+
+    fn recount_tail(&mut self) -> Result<()> {
+        self.tail_bytes = 0;
+        for source in &self.tail {
+            self.tail_bytes += serde_json::to_vec(&source.event)?.len() + source.access_bytes();
+        }
         Ok(())
     }
 
@@ -909,10 +1017,17 @@ impl ContextCursor {
         for (index, admitted) in self.admitted.iter().enumerate() {
             self.admitted_encoding.append(index, admitted)?;
         }
-        self.tail_bytes = encoded_events_size(&self.tail)?;
+        self.recount_tail()?;
         self.pending_bytes = encoded_events_size(&self.pending_admissions)?;
         Ok(())
     }
+}
+
+fn admission_instructions(value: &serde_json::Value) -> Result<Option<Arc<InstructionNotice>>> {
+    Ok(value
+        .get("instructions")
+        .map(Arc::deserialize)
+        .transpose()?)
 }
 
 // A single logical ordinal can span multiple journal records. Consume only
@@ -942,6 +1057,7 @@ fn admission_message(
             || part["ordinal"] != value["ordinal"]
             || part["turn"] != value["turn"]
             || part["origin"] != value["origin"]
+            || part.get("instructions") != value.get("instructions")
             || part["admitted_at"] != value["admitted_at"]
         {
             return Err(invalid());
@@ -1001,7 +1117,7 @@ fn source_turn(payload: &EventPayload) -> Option<u64> {
     }
 }
 
-fn project_source(mut event: StoredEvent, agent: &str) -> Option<StoredEvent> {
+fn project_source(mut event: StoredEvent, agent: &str) -> Option<TailSource> {
     let selected = match &event.payload {
         EventPayload::MessageUser { conversation, .. }
         | EventPayload::TurnCancelled { conversation, .. }
@@ -1031,10 +1147,7 @@ fn project_source(mut event: StoredEvent, agent: &str) -> Option<StoredEvent> {
         *reason = String::new();
         *partial_reply = None;
     }
-    if let EventPayload::ToolResult { structured, .. } = &mut event.payload {
-        *structured = structured.take().and_then(evidence::project_result);
-    }
-    Some(event)
+    Some(TailSource::new(event))
 }
 
 pub(crate) fn read_frozen_catalog(path: &Path, agent: &str) -> Result<Option<PromptCatalog>> {

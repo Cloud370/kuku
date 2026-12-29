@@ -890,6 +890,7 @@ fn paste_fixture_image(app: &mut App) {
                 pixels: image::DynamicImage::ImageRgba8(rgba),
                 encoded: None,
                 transparent: true,
+                source_dir: None,
             },
         )),
     ));

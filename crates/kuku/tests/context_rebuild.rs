@@ -178,7 +178,7 @@ fn assemble_context_keeps_stable_empty_placeholders() {
     match &assembly.prelude_messages[0].blocks[..] {
         [MessageBlock::Text(text)] => {
             assert!(text.contains("<kuku_project_context>"));
-            assert!(text.contains("No project instructions found."));
+            assert!(!text.contains("<kuku_project_instructions"));
             assert!(!text.contains("<kuku_current_task>"));
         }
         other => panic!("expected project-policy text block, got {other:?}"),
@@ -426,8 +426,7 @@ fn rebuilding_the_conversation_ignores_frozen_assets_and_admission_copies() {
     let segment = store
         .append(EventPayload::Unknown(json!({
             "kind":"runtime.context_segment", "agent":"main",
-            "prelude":[CanonicalMessage::user_text("review instructions")],
-            "project_instruction_sources":[{"path":"AGENTS.md","hash":"sha256:one"}]
+            "prelude":[CanonicalMessage::user_text("review instructions")]
         })))
         .unwrap();
     store

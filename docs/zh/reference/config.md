@@ -44,7 +44,8 @@ api_key = "$MY_GATEWAY_KEY"
 | 会话或 Agent 的输入上限，同一接口和模型的容量 | 下次准备新请求时。[上下文限制](#handoff) |
 | Skill 文件、Skill 查找路径或 `plugin.enabled` | 新的一轮对话。正在进行或中断后恢复的同一轮仍用[已记录的 Skill 目录](skill-format.md#运行时快照)。 |
 | Agent 预设 | 用更新后的预设创建 Agent。已有 Agent 保留原来的指令和工具。预设搜索路径在服务打开会话时读取。只重连 TUI，服务可能仍在用已打开的会话。 |
-| 项目指令、Prompt 模板或直接编辑的记忆文件 | 新建会话即可使用新内容。重新打开原来的 Agent 会复用它已记录的上下文。[Prompt 文件](#prompt-文件与项目指令) |
+| [项目指令](#prompt-文件与项目指令) | 下一轮复查根目录和近期使用的目录。其他目录等下次访问时更新。 |
+| Prompt 模板或直接编辑的记忆文件 | 新建会话即可使用新内容。重新打开原来的 Agent 会复用它已记录的上下文。 |
 | 服务进程的环境变量或配置文件路径 | 等本地受管服务空闲后重启。要切换文件，运行 `kuku server restart --config PATH`。[运行服务](../guides/run-the-server.md) |
 
 嵌入 SDK 时由宿主提供配置。宿主可以通过 `SessionOptions::model_config_updates` 发布更新。[SDK 参考](sdk.md)
@@ -261,9 +262,13 @@ cache_control = { type = "ephemeral", ttl = "1h" }
 
 ## Prompt 文件与项目指令
 
-项目约定写在工作区根目录的 `AGENTS.md` 里。如果还有 `CLAUDE.md`，kuku 会按这个顺序读取两者。同一目录下的 `AGENTS.override.md` 可读且内容非空白时，kuku 只读取该文件。需要给某个角色单独设置指令、工具或初始模型时，用 [Agent 预设](agent-format.md)。
+通用约定写在工作区根目录的 `AGENTS.md`。只对部分文件生效的约定，写在对应子目录里。例如，Agent 打开 `src/auth/login.rs` 时，kuku 会沿途检查 `src/` 和 `src/auth/`。规则适用于所在目录及其子目录，冲突时以离目标文件最近的为准。每层先读 `AGENTS.md`，再读 `CLAUDE.md`。如果这一层有可读且非空白的 `AGENTS.override.md`，只读这一个文件。
 
-用 [`kuku prompts show project-policy`](cli.md#kuku-prompts) 可以查看内置的项目指令模板。要改措辞，先把模板导出到一个新目录。编辑相关文件后，再运行第二条命令。
+第一次请求就会带上根目录规则。Agent 通过原生工具或 QuickJS 读取或修改文件后，新发现的规则随下一次请求送达。如果第一次操作就是写入，kuku 会提醒 Agent 按规则复核刚才的改动。必须强制执行的限制请放在权限策略里。搜索命中和 Shell 命令不会触发目录规则加载。
+
+每轮开始时，kuku 会复查根目录、最近使用的最多四个目录及其上级目录。规则新增、修改或删除时会追加通知。其他目录等下次访问时再检查。参见[容量限制和压缩处理](../architecture/prompt-assembly.md#项目规则)。需要为某个角色单独设置指令、工具或初始模型时，用 [Agent 预设](agent-format.md)。
+
+用 [`kuku prompts show project-policy`](cli.md#kuku-prompts) 查看工作区和平台信息的模板。目录规则和变更提示由 `runtime/project-instructions.md` 控制。要自定义模板，先导出到一个新目录，编辑后再新建会话。
 
 ```bash
 kuku prompts export ./my-prompts

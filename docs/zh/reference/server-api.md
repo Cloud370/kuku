@@ -56,6 +56,8 @@
 
 `send` 可携带 `images` 数组。每个元素包含 `label`、`offset` 和 `data`。`label` 必须出现在 `text` 的指定 UTF-8 字节偏移处，`data` 是 PNG 或 JPEG 的 Base64 数据。每条消息最多四张，编码前每张最多 1 MiB。图片保存在 Session 下，归接收 Agent 所有，只允许有图像输入能力的路由接纳。命令身份校验同时覆盖文本和图片内容。
 
+图片可以带上 `source_dir`，例如 `"source_dir": "docs/screens"`。使用相对工作区的目录路径，以正斜杠分隔，UTF-8 编码后最多 4,096 字节。图片位于根目录或来源不明时，省略此字段。该目录参与命令身份校验，用于查找提交时工作区中的[项目指令](config.md#prompt-文件与项目指令)。图片内容始终取自 `data`。
+
 `set_context_limit` 使用同一个命令与回执接口。`tokens` 为正整数时设置上限，为 null 时恢复默认。`session: true` 修改跟随会话的 Agent 共用的设置。`agent` 仍应指向已有 Agent，用来关联回执。
 
 ```json

@@ -535,7 +535,10 @@ async fn reopen_replays_frozen_assets_and_exact_admitted_inputs_after_source_cha
             assert_eq!(1, description.matches(method).count(), "{description}");
         }
         assert!(!description.contains("tools.tool_search("));
-        assert!(!encoded.contains("CHANGED_POLICY"));
+        assert_eq!(
+            usize::from(index > 0),
+            encoded.matches("CHANGED_POLICY").count()
+        );
         assert!(!encoded.contains("CHANGED_MEMORY"));
         if index > 0 {
             assert_wire_prefix(&bodies[index - 1], body);
@@ -1519,12 +1522,7 @@ async fn rendered_policy_boundary_survives_behavior_reconfiguration() {
         let data = tempfile::tempdir().unwrap();
         let prompts = tempfile::tempdir().unwrap();
         std::fs::create_dir(prompts.path().join("blocks")).unwrap();
-        std::fs::write(
-            prompts.path().join("blocks/project-policy.md"),
-            "{{project_instructions_rendered}}",
-        )
-        .unwrap();
-        std::fs::write(workspace.path().join("AGENTS.md"), policy).unwrap();
+        std::fs::write(prompts.path().join("blocks/project-policy.md"), policy).unwrap();
         let (mut original, path) = options(&server, workspace.path(), data.path());
         original.prompts_dir = Some(prompts.path().into());
         let model = server

@@ -703,12 +703,14 @@ fn only_a_single_discovery_result_can_exceed_the_batch_budget_for_one_schema() {
             turn: 3,
             admitted_at: 10,
             origin: MessageOrigin::Response,
+            instructions: None,
             message: CanonicalMessage::assistant(vec![call("first")]),
         },
         AdmittedMessage {
             turn: 3,
             admitted_at: 11,
             origin: MessageOrigin::ToolResults,
+            instructions: None,
             message: CanonicalMessage::user(vec![result("first")]),
         },
     ];
@@ -797,12 +799,14 @@ fn optional_actions_fit_after_the_receipt_and_yield_under_request_pressure() {
             turn: 1,
             admitted_at: 2,
             origin: MessageOrigin::Response,
+            instructions: None,
             message: CanonicalMessage::assistant(blocks.clone()),
         },
         AdmittedMessage {
             turn: 1,
             admitted_at: 3,
             origin: MessageOrigin::ToolResults,
+            instructions: None,
             message: CanonicalMessage::user(vec![MessageBlock::ToolResult(result)]),
         },
     ];

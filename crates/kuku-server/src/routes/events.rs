@@ -159,7 +159,7 @@ pub(super) async fn message_draft(
                 "the selected message belongs to another Agent",
             ));
         }
-        encode_draft(&target.path, &agent, session.as_ref(), text, &images).map(Json)
+        encode_draft(&target, &agent, session.as_ref(), text, &images).map(Json)
     })
     .await
 }
@@ -183,40 +183,38 @@ pub(super) async fn queued_draft(
             .find(|entry| entry.input.command_id == input_id && entry.input.source.is_user())
             .ok_or(kuku::Error::InputNotQueued(input_id))?
             .input;
-        encode_draft(
-            &target.path,
-            &agent,
-            session.as_ref(),
-            input.text,
-            &input.images,
-        )
-        .map(Json)
+        encode_draft(&target, &agent, session.as_ref(), input.text, &input.images).map(Json)
     })
     .await
 }
 
 fn encode_draft(
-    events_path: &FsPath,
+    target: &SessionTarget,
     agent: &str,
     session: Option<&Session>,
     text: String,
     images: &[kuku::execution::InputImage],
 ) -> Result<MessageDraft> {
-    let bytes = if images.is_empty() {
+    let attachments = if images.is_empty() {
         Vec::new()
     } else if let Some(session) = session {
+        let snapshot = session.agent(agent)?;
         images
             .iter()
-            .map(|image| session.read_input_image(agent, image))
+            .map(|image| {
+                let bytes = session.read_input_image(agent, image)?;
+                let source = snapshot.draft_image_source(&target.workspace, image);
+                Ok((bytes, source.map(str::to_owned)))
+            })
             .collect::<kuku::Result<Vec<_>>>()?
     } else {
-        Session::read_saved_input_images(events_path, agent, images)?
+        Session::read_saved_input_images(&target.path, &target.workspace, agent, images)?
     };
     let mut next_label = 0;
     let images = images
         .iter()
-        .zip(bytes)
-        .map(|(image, bytes)| {
+        .zip(attachments)
+        .map(|(image, (bytes, source_dir))| {
             let marker = image.marker().cloned().unwrap_or_else(|| {
                 let label = loop {
                     next_label += 1;
@@ -232,6 +230,7 @@ fn encode_draft(
             });
             ImageAttachment {
                 marker,
+                source_dir,
                 data: base64::engine::general_purpose::STANDARD.encode(bytes),
                 transparent: image.is_transparent(),
             }

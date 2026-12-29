@@ -136,6 +136,15 @@ pub struct JobResult {
 }
 
 impl JobResult {
+    pub(crate) fn take_instruction_dirs(&mut self) -> Option<crate::execution::InstructionDirs> {
+        let facts = self.structured.as_mut()?;
+        if facts["kind"] != "workspace_script_result" {
+            return None;
+        }
+        crate::execution::InstructionDirs::deserialize(facts.get_mut("instruction_dirs")?.take())
+            .ok()
+    }
+
     pub(crate) fn output_references(
         &self,
     ) -> impl Iterator<Item = (&'static str, OutputReference)> {

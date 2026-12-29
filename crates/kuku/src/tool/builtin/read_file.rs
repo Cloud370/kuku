@@ -90,12 +90,15 @@ fn read_file_impl(
         };
         let count = tail.text.lines().count();
         let summary = format!("read end of {}, {count} lines", resolved.relative);
-        let structured = serde_json::json!({
+        let mut structured = serde_json::json!({
             "kind": "file_tail", "path": resolved.relative, "read_by": read_by,
             "start_byte": tail.size - tail.text.len() as u64, "end_byte": tail.size,
             "size_bytes": tail.size, "line_count": count, "raw_text": tail.text,
             "line_numbered": false, "is_full_file_snapshot": false,
         });
+        if matches!(read_by, ReadBy::Model) {
+            structured["canonical_path"] = serde_json::json!(resolved.path);
+        }
         let content = match read_by {
             ReadBy::Executor => summary.clone(),
             ReadBy::Model if tail.truncated => {

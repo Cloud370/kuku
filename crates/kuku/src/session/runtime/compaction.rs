@@ -1,6 +1,7 @@
 use tokio::sync::watch;
 
-use crate::{Error, Result};
+use crate::event::{EventPayload, EventStore};
+use crate::{Error, InputSource, Result};
 
 use super::controls::command;
 use super::driver::Work;
@@ -91,22 +92,61 @@ impl Session {
         )
     }
 
+    async fn compaction_source(&self, address: &str, epoch: u64) -> Result<InputSource> {
+        {
+            let state = self.inner.state.lock().unwrap();
+            let agent = self.executing_agent(&state, address, epoch)?;
+            // An interrupted Turn may have admitted inputs whose message
+            // records were never written. Use the same source as resume.
+            if let Some(latest) = agent.accepted.last() {
+                return Ok(latest.input.source.clone());
+            }
+        }
+
+        // Settlement clears accepted inputs. Resolve the visible branch
+        // outside the Session lock, as a rewind can leave the Turn ID intact.
+        let path = self.events_path().to_owned();
+        let address = address.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let id = EventStore::latest_visible_input(&path, &address)?.ok_or_else(|| {
+                Error::InvalidArgument(
+                    "there is no remaining conversation history to compact".into(),
+                )
+            })?;
+            match crate::context::runtime::read_indexed_event(&path, id)?.payload {
+                EventPayload::MessageUser {
+                    conversation,
+                    source,
+                    ..
+                } if conversation == address => Ok(source),
+                _ => Err(Error::InvalidEventStream(format!(
+                    "input event {id} does not belong to agent '{address}'"
+                ))),
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
     pub(super) async fn drive_compaction(
         &self,
         address: &str,
         epoch: u64,
-        setup: crate::query::TurnSetup,
+        mut setup: crate::query::TurnSetup,
         status: AgentStatus,
         turn: u64,
         cancel: watch::Receiver<Option<crate::StopSource>>,
     ) -> Result<()> {
-        let outcome = if cancel.borrow().is_some() {
-            Ok(())
-        } else {
+        let outcome = async {
+            if cancel.borrow().is_some() {
+                return Ok(());
+            }
+            setup.input_source = self.compaction_source(address, epoch).await?;
             setup
                 .compact_context(epoch, turn, status == AgentStatus::Idle, &cancel)
                 .await
-        };
+        }
+        .await;
         let mut state = self.inner.state.lock().unwrap();
         let agent = state.agent(address)?;
         if agent.active_epoch == Some(epoch) {

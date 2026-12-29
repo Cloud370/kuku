@@ -1,4 +1,5 @@
 mod actions;
+mod directories;
 mod facts;
 pub(crate) mod file_stream;
 mod host;
@@ -26,7 +27,7 @@ pub(crate) use recovery::{
 };
 pub(crate) use runtime::execute;
 
-const MAX_SCRIPT_ACTIONS: usize = 2048;
+pub(crate) const MAX_SCRIPT_ACTIONS: usize = 2048;
 pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << f64::MANTISSA_DIGITS) - 1;
 const MAX_SCRIPT_RESULT_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_OUTPUT_TEXT_BYTES: usize = 1024 * 1024;

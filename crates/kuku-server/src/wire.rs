@@ -6,10 +6,11 @@ use base64::Engine;
 use kuku::UiEvent;
 use kuku::event::{EventPayload, StoredEvent};
 use kuku::execution::OutputReference;
-use kuku::execution::{ImageMarker, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES};
+use kuku::execution::{ImageMarker, InputImage, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES};
 use kuku::session::{
     AgentConfig, AgentSnapshot, Input, InputStatus, InputTiming, Receipt, ReplyPreview,
 };
+use kuku_client::ImageAttachment;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -37,7 +38,7 @@ pub(crate) enum Command {
         #[serde(default)]
         values: Vec<OutputReference>,
         #[serde(default)]
-        images: Vec<SendImage>,
+        images: Vec<ImageAttachment>,
         bootstrap_skill: Option<String>,
         create: Option<Box<AgentConfig>>,
         config_patch: Option<Box<AgentConfig>>,
@@ -110,13 +111,6 @@ pub(crate) enum Command {
     },
 }
 
-#[derive(Deserialize)]
-pub(crate) struct SendImage {
-    #[serde(flatten)]
-    marker: ImageMarker,
-    data: String,
-}
-
 impl Command {
     pub(crate) fn creation(&self) -> Option<&AgentConfig> {
         if let Self::Send { create, .. } = self {
@@ -134,7 +128,7 @@ impl Command {
         }
     }
 
-    pub(crate) fn decode_images(&self) -> kuku::Result<Vec<(&ImageMarker, Vec<u8>)>> {
+    pub(crate) fn decode_images(&self) -> kuku::Result<Vec<(InputImage, Vec<u8>)>> {
         let Self::Send { images, text, .. } = self else {
             return Ok(Vec::new());
         };
@@ -154,10 +148,14 @@ impl Command {
                         "each encoded image must be at most 1 MiB before base64".into(),
                     ));
                 }
-                base64::engine::general_purpose::STANDARD
+                let bytes = base64::engine::general_purpose::STANDARD
                     .decode(&image.data)
-                    .map(|bytes| (&image.marker, bytes))
-                    .map_err(|_| kuku::Error::InvalidArgument("invalid base64 image".into()))
+                    .map_err(|_| kuku::Error::InvalidArgument("invalid base64 image".into()))?;
+                let mut input = InputImage::from_bytes(&bytes)?.with_marker(image.marker.clone());
+                if let Some(directory) = &image.source_dir {
+                    input = input.with_source_dir(directory)?;
+                }
+                Ok((input, bytes))
             })
             .collect()
     }

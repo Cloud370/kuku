@@ -268,6 +268,8 @@ async fn respond(
 
 调用 `Session::save_input_image(agent, bytes).await` 为接收 Agent 保存 PNG 或 JPEG，再把返回的引用加入 `Input.images`。内置 Session 传输在选中的路由通过 `AgentSelection.image_input` 报告支持时接收图片。SDK 会校验图片内容。每张最多 1 MiB 和 32 Mi 像素，每条输入最多四张。可依次保存多张图片再提交。新暂存的附件保留一分钟，之后适用普通输出的保留策略。接近请求字节上限时，运行时优先保留本次发送的附件，再按剩余空间带上历史图片。Agent 可在队列中的附件被接纳或撤回后切换到纯文本路线。
 
+如果知道图片来自工作区的哪个子目录，提交前可调用 `image.with_source_dir("docs/screens")?`，让 Agent 随图片收到适用的[项目指令](config.md#prompt-文件与项目指令)。来自剪贴板的图片无需指定目录。切换工作区后，旧目录线索失效，SDK 仍使用原先保存的图片内容。
+
 通过传输接口提供可重试的创建时，`open_for_creation` 会按持久认领核对初始输入、配置和可选 Prompt 目录。宿主仍须使用稳定的命令标识创建 Agent 和提交输入。该 Session 已打开时，使用 `verify_creation(&input, &config, prompts_dir)`。
 
 `Session::read_agents` 从日志重建离线恢复状态，将没有终结事实的 `Running` 映射为 `Interrupted`，即使另一个运行时仍然活跃。查询当前活状态应使用已打开 Session 的 `agent` 或 `agents`。

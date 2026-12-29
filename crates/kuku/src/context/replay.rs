@@ -93,7 +93,7 @@ pub(crate) fn input_model_text<'a>(text: &'a str, values: &[OutputReference]) ->
 
 // Match only complete envelope names. Pasted code can contain both a forged
 // envelope and unrelated elements that happen to share its prefix.
-fn escape_user_tags(text: &str) -> Cow<'_, str> {
+pub(crate) fn escape_user_tags(text: &str) -> Cow<'_, str> {
     let mut escaped = String::new();
     let mut start = 0;
     for (index, _) in text.match_indices('<') {
@@ -123,6 +123,7 @@ fn escape_user_tags(text: &str) -> Cow<'_, str> {
                     | "kuku_channel"
                     | "kuku_question_reply"
                     | "kuku_memory_update"
+                    | "kuku_project_instructions"
                     | "kuku_agent_message"
                     | "kuku_host_message"
                     | "kuku_external_event"
@@ -142,19 +143,20 @@ fn escape_user_tags(text: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
+fn escaped(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;")
+}
+
+pub(crate) fn attribute(text: &str) -> String {
+    escaped(text).replace('"', "&quot;")
+}
+
 /// Escape untrusted text before adding the runtime's typed attachments.
 pub(crate) fn render_input(
     text: &str,
     source: &InputSource,
     delivery: Option<&MessageDelivery>,
 ) -> String {
-    fn escaped(text: &str) -> String {
-        text.replace('&', "&amp;").replace('<', "&lt;")
-    }
-    fn attribute(text: &str) -> String {
-        escaped(text).replace('"', "&quot;")
-    }
-
     let values = delivery.map_or(&[][..], |delivery| delivery.values.as_slice());
     let (tag, attributes) = match source {
         InputSource::User => {
@@ -349,9 +351,11 @@ pub(super) fn rebuild_history_with_provenance<'a>(
                 };
                 let mut message =
                     CanonicalMessage::user_text(render_input(text, source, Some(delivery)));
-                message
-                    .blocks
-                    .extend(images.iter().cloned().map(MessageBlock::InputImage));
+                message.blocks.extend(
+                    images
+                        .iter()
+                        .map(|image| MessageBlock::InputImage(image.for_model())),
+                );
                 messages.push((message, event.id, origin));
             }
             EventPayload::ModelResponse {

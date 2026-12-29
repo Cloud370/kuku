@@ -150,11 +150,7 @@ fn segment_facts(input: &ContextInput, agent: minijinja::Value) -> minijinja::Va
         .iter()
         .map(|source| source.content.as_str())
         .collect();
-    let project_instructions_rendered = if project_instructions.is_empty() {
-        "No project instructions found.".to_owned()
-    } else {
-        project_instructions.join("\n\n")
-    };
+    let project_instructions_rendered = project_instructions.join("\n\n");
     minijinja::context! {
         agent => agent,
         tools => minijinja::value::Serde(&tools),

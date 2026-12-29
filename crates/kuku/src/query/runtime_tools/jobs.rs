@@ -106,13 +106,16 @@ pub(in crate::query) async fn control(
         let truncated = result.truncated;
         // This control consumes the automatic delivery. Keep its attachments,
         // without copying the returned value or the script's action history.
-        let mut retained = json!({});
+        let mut retained = serde_json::Map::new();
         let mut outputs = Vec::new();
         for (key, reference) in result.output_references() {
-            retained[key] = json!(reference);
+            retained.insert(key.to_owned(), json!(reference));
             outputs.push(reference);
         }
-        result.structured = (!outputs.is_empty()).then_some(retained);
+        if job.tool == "run_js" && let Some(dirs) = result.take_instruction_dirs() {
+            retained.insert("instruction_dirs".into(), json!(dirs));
+        }
+        result.structured = (!retained.is_empty()).then(|| retained.into());
         let model_content = crate::context::replay::input_model_text(&model_content, &outputs);
         job.command = None;
         let mut value = serde_json::to_value(&job)?;

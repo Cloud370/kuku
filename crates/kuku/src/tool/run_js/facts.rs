@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::execution::InstructionDirs;
+
 /// A named host action available to workspace JavaScript.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(from = "String")]
@@ -179,6 +181,15 @@ pub struct WorkspaceScriptFacts {
 }
 
 impl WorkspaceScriptFacts {
+    /// Keep host-only access evidence outside the public script and action values.
+    pub(crate) fn into_structured(self, dirs: InstructionDirs) -> serde_json::Result<Value> {
+        let mut facts = serde_json::to_value(self)?;
+        if !dirs.is_empty() {
+            facts["instruction_dirs"] = serde_json::to_value(dirs)?;
+        }
+        Ok(facts)
+    }
+
     /// Decode a structured workspace script result produced by the SDK.
     pub fn from_structured(value: &Value) -> serde_json::Result<Self> {
         serde_json::from_value(value.clone())

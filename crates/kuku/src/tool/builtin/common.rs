@@ -16,8 +16,8 @@ pub(crate) use file_io::{
     FILE_BUFFER_BYTES, FILE_SCAN_BYTES, FileCancellation, IoLimit, LimitedReader, ScanDeadline,
     StableFile, Utf8Reader, WorkspaceFiles, append_text, charge_entry, content_hash, ensure_active,
     file_read_error, file_version, file_version_with_text, format_content_hash, invalid_utf8,
-    is_cancellation, is_io_limit, mutation_preview, publish_file, read_context_file,
-    read_file_as_utf8_bounded, remove_observed_file, valid_utf8_prefix, write_atomically,
+    is_cancellation, is_io_limit, mutation_preview, publish_file, read_file_as_utf8_bounded,
+    remove_observed_file, valid_utf8_prefix, write_atomically,
 };
 pub(crate) use file_io::{Publication, WorkspaceCommitError};
 pub(crate) use snapshot::{ExecutorObservation, ExecutorObservationSource};
@@ -208,6 +208,52 @@ pub(super) fn resolve_stat_path(
     let (workspace, joined) = workspace_path(workspace, path, true)?;
     let resolved = resolve_with_missing_tail(&joined).map_err(|error| path_error(path, error))?;
     checked_resolved_path(workspace, resolved, path)
+}
+
+/// Automatic context reads never have the explicit external-path access of a file tool.
+/// Keep the logical directory for provenance, including any in-workspace aliases.
+pub(crate) fn context_directory(workspace: &Path, scope: &str) -> io::Result<Option<PathBuf>> {
+    if scope.is_empty()
+        || Path::new(scope)
+            .components()
+            .any(|part| !matches!(part, Component::CurDir | Component::Normal(_)))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let resolved =
+        resolve_stat_path(workspace, scope).map_err(|_| io::ErrorKind::PermissionDenied)?;
+    // Session setup has already bound the canonical workspace. Reject a retargeted root.
+    if resolved.external || resolved.workspace != workspace {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    match fs::symlink_metadata(resolved.path) {
+        Ok(metadata) if metadata.is_dir() => {
+            Ok(Some(normalize_existing_components(workspace.join(scope))))
+        }
+        Ok(_) => Err(io::ErrorKind::NotADirectory.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Return the exact workspace-relative target to authorize. A dangling link is
+/// an unavailable source, even though opening its target would report NotFound.
+pub(crate) fn context_file_target(workspace: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+    // Most scopes have no rules. Only resolve a link chain for an existing entry.
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let target = path.canonicalize()?;
+    let relative = target
+        .strip_prefix(workspace)
+        .map_err(|_| io::ErrorKind::PermissionDenied)?;
+    let name = relative.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    if workspace_path_blocked(name) || !fs::symlink_metadata(&target)?.is_file() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(Some(relative.to_owned()))
 }
 
 pub(super) fn resolve_remove_path(

@@ -1,81 +1,122 @@
+fn assert_project_prefix(bodies: &[serde_json::Value], history: &str) {
+    assert_eq!(bodies[0]["tools"], bodies[1]["tools"]);
+    let before = bodies[0][history].as_array().unwrap();
+    let after = bodies[1][history].as_array().unwrap();
+    assert!(after.starts_with(before));
+    assert!(!bodies[0].to_string().contains("version two"));
+    for (messages, version) in [
+        (before.as_slice(), "version one"),
+        (&after[before.len()..], "version two"),
+    ] {
+        let mut rules = messages
+            .iter()
+            .filter_map(|message| message["content"][0]["text"].as_str())
+            .filter(|text| text.starts_with("<kuku_project_instructions "));
+        assert!(rules.next().unwrap().contains(version));
+        assert!(rules.next().is_none());
+        assert_eq!(bodies[1][history].to_string().matches(version).count(), 1);
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn anthropic_reopen_keeps_project_instructions_and_the_admitted_prefix() {
+async fn anthropic_and_responses_append_changed_project_instructions_on_reopen() {
     let Some(env) = TestEnv::enter(
         module_path!(),
-        stringify!(anthropic_reopen_keeps_project_instructions_and_the_admitted_prefix),
+        stringify!(anthropic_and_responses_append_changed_project_instructions_on_reopen),
     ) else {
         return;
     };
     let server = MockServer::start();
     let instructions = env.workspace.join("AGENTS.md");
-    std::fs::write(&instructions, "version one").unwrap();
-    let mut options = anthropic_options(&env, &server);
-    options
+    let mut anthropic = anthropic_options(&env, &server);
+    anthropic
         .config
         .providers
         .get_mut("anthropic")
         .unwrap()
         .options
         .request = Some(toml::from_str("[body.metadata]\nuser_id = \"{{session_id}}\"").unwrap());
-    let bootstrap = server.mock(|when, then| {
-        when.method(POST)
-            .path("/v1/messages")
-            .body_contains("version one")
-            .body_contains("bootstrap turn")
-            .matches(common::capture_http_request);
-        then.status(200)
-            .body(anthropic_sse_response(serde_json::json!({
-                "id": "msg_first",
-                "content": [{"type": "text", "text": "bootstrap ok"}],
-                "stop_reason": "end_turn"
-            })));
-    });
-    let session = open_main(options.clone()).await;
-    let first = send_and_wait(&session, "bootstrap", "bootstrap turn", AgentStatus::Idle).await;
-    assert_eq!(first.last_output.as_deref(), Some("bootstrap ok"));
-    options.session_id = Some(session.id().into());
-    session.close().await.unwrap();
-    bootstrap.assert();
-    bootstrap.delete_async().await;
-
-    std::fs::write(instructions, "version two").unwrap();
-    let follow_up = server.mock(|when, then| {
-        when.method(POST)
-            .path("/v1/messages")
-            .body_contains("next turn")
-            .matches(common::capture_http_request);
-        then.status(200)
-            .body(anthropic_sse_response(serde_json::json!({
-                "id": "msg_second",
-                "content": [{"type": "text", "text": "continued"}],
-                "stop_reason": "end_turn"
-            })));
-    });
-    let reopened = Session::open(options).await.unwrap();
-    let second = send_and_wait(&reopened, "next", "next turn", AgentStatus::Idle).await;
-    assert_eq!(second.last_output.as_deref(), Some("continued"));
-    reopened.close().await.unwrap();
-
-    follow_up.assert();
-    let bodies = common::take_http_requests("/v1/messages");
-    assert_eq!(2, bodies.len());
-    let correlation = bodies[0]["metadata"]["user_id"].as_str().unwrap();
-    assert!(correlation.starts_with("kuku-"));
-    assert!(!correlation.contains(session.id()));
-    assert_eq!(bodies[0]["metadata"], bodies[1]["metadata"]);
-    assert_eq!(bodies[0]["system"], bodies[1]["system"]);
-    assert_eq!(bodies[0]["tools"], bodies[1]["tools"]);
-    let messages = bodies[1]["messages"].as_array().unwrap();
-    assert!(messages.starts_with(bodies[0]["messages"].as_array().unwrap()));
-    assert!(!bodies[1].to_string().contains("version two"));
-    let events = EventStore::replay(reopened.events_path()).unwrap();
-    assert_eq!(
-        1,
-        events
-            .iter()
-            .filter(|event| event.payload.kind_name() == "runtime.context_segment")
-            .count()
+    let responses = SessionOptions::new(
+        &env.workspace,
+        &env.home,
+        provider_config(
+            ProviderFormat::OpenAiResponses,
+            "test-responses",
+            server.base_url(),
+            ApiKey::Plaintext("responses-key".into()),
+        ),
     );
+    for (mut options, path, history) in [
+        (anthropic, "/v1/messages", "messages"),
+        (responses, "/responses", "input"),
+    ] {
+        for (command, version, prompt, answer) in [
+            ("bootstrap", "version one", "bootstrap turn", "bootstrap ok"),
+            ("next", "version two", "next turn", "continued"),
+        ] {
+            std::fs::write(&instructions, version).unwrap();
+            let response = if history == "messages" {
+                anthropic_sse_response(serde_json::json!({
+                    "id": format!("msg_{command}"),
+                    "content": [{"type": "text", "text": answer}],
+                    "stop_reason": "end_turn"
+                }))
+            } else {
+                let id = format!("resp_{command}");
+                responses_sse(
+                    &id,
+                    answer,
+                    &format!(
+                        "event: response.completed\ndata: {}\n\n",
+                        serde_json::json!({"type":"response.completed","response":{
+                            "id":id,"status":"completed","output":[]
+                        }})
+                    ),
+                )
+            };
+            let request = server.mock(|when, then| {
+                when.method(POST)
+                    .path(path)
+                    .body_contains(version)
+                    .body_contains(prompt)
+                    .matches(common::capture_http_request);
+                then.status(200).body(response);
+            });
+            let session = if options.session_id.is_none() {
+                open_main(options.clone()).await
+            } else {
+                Session::open(options.clone()).await.unwrap()
+            };
+            let snapshot = send_and_wait(&session, command, prompt, AgentStatus::Idle).await;
+            assert_eq!(snapshot.last_output.as_deref(), Some(answer));
+            options.session_id = Some(session.id().into());
+            session.close().await.unwrap();
+            request.assert();
+            request.delete_async().await;
+            if command == "next" {
+                let events = EventStore::replay(session.events_path()).unwrap();
+                assert_eq!(
+                    1,
+                    events
+                        .iter()
+                        .filter(|event| event.payload.kind_name() == "runtime.context_segment")
+                        .count()
+                );
+            }
+        }
+
+        let bodies = common::take_http_requests(path);
+        assert_eq!(2, bodies.len());
+        if history == "messages" {
+            let correlation = bodies[0]["metadata"]["user_id"].as_str().unwrap();
+            assert!(correlation.starts_with("kuku-"));
+            assert!(!correlation.contains(options.session_id.as_deref().unwrap()));
+            assert_eq!(bodies[0]["metadata"], bodies[1]["metadata"]);
+            assert_eq!(bodies[0]["system"], bodies[1]["system"]);
+            assert_eq!(bodies[0]["cache_control"], bodies[1]["cache_control"]);
+        }
+        assert_project_prefix(&bodies, history);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

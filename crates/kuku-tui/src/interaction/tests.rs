@@ -1234,6 +1234,7 @@ fn editing_a_message_preserves_the_attachment_and_the_prior_draft() {
                 marker: marker.clone(),
                 data: "encoded-fixture".into(),
                 transparent: false,
+                source_dir: None,
             }],
         }),
     ));

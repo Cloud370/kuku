@@ -124,12 +124,16 @@ async fn large_workspace_image_replays_the_same_transparent_preview_after_reopen
     assert_eq!(facts["image"]["output"]["bytes"], bytes.len());
 }
 
+fn is_authorized_result(item: &Value) -> bool {
+    item["type"] == "function_call_output" && item["call_id"] == "allowed"
+}
+
 fn authorized_output(body: &Value) -> &Value {
     let item = body["input"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "allowed")
+        .find(|item| is_authorized_result(item))
         .unwrap();
     &item["output"]
 }
@@ -252,6 +256,32 @@ async fn replay_authorized_image(base: &str, png: &[u8]) -> (Value, Vec<Value>) 
 
     let bodies = common::take_http_requests(&endpoint);
     assert_eq!(3, bodies.len());
+    for turn in [2, 3] {
+        let before = &bodies[turn - 2];
+        let after = &bodies[turn - 1];
+        assert_eq!(before["model"], after["model"]);
+        assert!(
+            serde_json::to_vec(&before["tools"]).unwrap()
+                == serde_json::to_vec(&after["tools"]).unwrap()
+        );
+        let mut expected = before["input"].as_array().unwrap().clone();
+        if turn == 3 {
+            // On the third Turn only the tool image leaves the replay window.
+            let item = expected
+                .iter_mut()
+                .find(|item| is_authorized_result(item))
+                .unwrap();
+            item["output"] = item["output"][0]["text"].clone();
+            assert!(item["output"].is_string());
+        }
+        let actual = after["input"].as_array().unwrap();
+        assert!(actual.len() > expected.len());
+        assert!(
+            serde_json::to_vec(&expected).unwrap()
+                == serde_json::to_vec(&actual[..expected.len()]).unwrap(),
+            "unexpected change to the Responses input prefix on Turn {turn}"
+        );
+    }
     (facts, bodies)
 }
 
@@ -1133,10 +1163,17 @@ async fn user_image_reopens_and_reaches_only_an_image_capable_route() {
     session.close().await.unwrap();
 
     let saved =
-        Session::read_saved_input_images(session.events_path(), "main", &input.images).unwrap();
-    assert_eq!(saved, vec![STANDARD.decode(PNG).unwrap()]);
+        Session::read_saved_input_images(session.events_path(), work.path(), "main", &input.images)
+            .unwrap();
+    assert_eq!(saved, vec![(STANDARD.decode(PNG).unwrap(), None)]);
     assert!(
-        Session::read_saved_input_images(session.events_path(), "other", &input.images).is_err()
+        Session::read_saved_input_images(
+            session.events_path(),
+            work.path(),
+            "other",
+            &input.images
+        )
+        .is_err()
     );
     let reopened = Session::open(options).await.unwrap();
     assert_eq!(reopened.send(input).unwrap().command_id, "pasted");
@@ -1641,4 +1678,206 @@ async fn current_images_can_trigger_compaction_before_inference() {
     );
     mock.assert_hits_async(3).await;
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn user_image_source_rules_precede_the_first_image_and_replay_with_the_prefix() {
+    const PATH: &str = "/user-image-rules/responses";
+    let server = MockServer::start_async().await;
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(PATH)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(IMAGE_DONE);
+        })
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let album = work.path().join("pics/album");
+    std::fs::create_dir_all(&album).unwrap();
+    std::fs::write(work.path().join("pics/AGENTS.md"), "PICTURE_PARENT_RULE").unwrap();
+    std::fs::write(album.join("AGENTS.md"), "PICTURE_ALBUM_RULE").unwrap();
+    let file = album.join("private-photo-name.png");
+    std::fs::write(&file, STANDARD.decode(PNG).unwrap()).unwrap();
+    let mut options = SessionOptions::new(
+        work.path(),
+        data.path(),
+        media_config(&server, "/user-image-rules"),
+    );
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", tool_free_agent())
+        .unwrap();
+    run(&session, "start", "Ready for a picture?").await;
+    let image = session
+        .save_input_image("main", &std::fs::read(&file).unwrap())
+        .await
+        .unwrap()
+        .with_source_dir("pics/album")
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
+    let mut input = Input::new("image", "main", "Describe [Image #1]");
+    input.images.push(image);
+    session.send(input).unwrap();
+    assert_eq!(
+        session.wait_for_agent("main").await.unwrap().last_error,
+        None
+    );
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    let reopened = Session::open(options).await.unwrap();
+    run(&reopened, "continue", "Check the same picture again.").await;
+    reopened.close().await.unwrap();
+    mock.assert_hits_async(3).await;
+
+    let requests = common::take_http_requests(PATH);
+    assert_eq!(requests.len(), 3);
+    for pair in requests.windows(2) {
+        let prior = pair[0]["input"].as_array().unwrap();
+        assert!(pair[1]["input"].as_array().unwrap().starts_with(prior));
+    }
+    assert!(!requests[0]["input"].to_string().contains("PICTURE_"));
+    for body in &requests[1..] {
+        let items = body["input"].to_string();
+        assert_eq!(items.matches("PICTURE_PARENT_RULE").count(), 1);
+        assert_eq!(items.matches("PICTURE_ALBUM_RULE").count(), 1);
+        let parent = items.find("PICTURE_PARENT_RULE").unwrap();
+        let nested = items.find("PICTURE_ALBUM_RULE").unwrap();
+        assert!(parent < nested && nested < items.find(PNG).unwrap());
+        assert!(!items.contains("private-photo-name.png"));
+        assert!(!items.contains("source_dir"));
+    }
+    let journal = std::fs::read_to_string(reopened.events_path()).unwrap();
+    assert!(journal.contains(r#""source_dir":"pics/album""#));
+    assert!(!journal.contains("private-photo-name.png"));
+}
+
+#[tokio::test]
+async fn image_rules_follow_the_submission_workspace_across_queue_edits_and_reopen() {
+    const PATH: &str = "/image-workspace-binding/responses";
+    let server = MockServer::start_async().await;
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(PATH)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(IMAGE_DONE);
+        })
+        .await;
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let a = first.path().canonicalize().unwrap();
+    let b = second.path().canonicalize().unwrap();
+    for (root, rule) in [(&a, "PHOTO_RULE_A"), (&b, "PHOTO_RULE_B")] {
+        std::fs::create_dir(root.join("pics")).unwrap();
+        std::fs::write(root.join("pics/AGENTS.md"), rule).unwrap();
+    }
+    let mut options = SessionOptions::new(
+        &a,
+        data.path(),
+        media_config(&server, "/image-workspace-binding"),
+    );
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", tool_free_agent())
+        .unwrap();
+    let marker = kuku::execution::ImageMarker {
+        offset: 0,
+        label: "[photo]".into(),
+    };
+    let image = session
+        .save_input_image("main", &STANDARD.decode(PNG).unwrap())
+        .await
+        .unwrap()
+        .with_marker(marker.clone())
+        .with_source_dir("pics")
+        .unwrap();
+    let mut queued = Input::new("queued", "main", "[photo]");
+    queued.activation = kuku::Activation::Enqueue;
+    queued.images.push(image);
+    let receipt = session.send(queued.clone()).unwrap();
+    let saved = session.pending_inputs("main").unwrap().remove(0).input;
+    assert_eq!(saved.images[0].source_dir_in(&a), Some("pics"));
+    assert_eq!(saved.images[0].source_dir_in(&b), None);
+    assert_eq!(
+        session.input_receipt(&saved).unwrap(),
+        Some(receipt.clone())
+    );
+
+    let in_b = AgentConfig {
+        workspace: Some(b.clone()),
+        ..tool_free_agent()
+    };
+    session
+        .configure_agent("switch", "main", in_b.clone())
+        .unwrap();
+    session
+        .replace_queued_input(
+            "edit",
+            "main",
+            "queued",
+            kuku::session::QueuedEdit {
+                text: "[photo] edited",
+                source: &queued.source,
+                channel: None,
+                image_markers: &[marker],
+            },
+        )
+        .unwrap();
+    options.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+    let reopened = Session::open(options).await.unwrap();
+    assert_eq!(reopened.send(queued).unwrap(), receipt);
+    let edited = reopened.pending_inputs("main").unwrap().remove(0).input;
+    assert_eq!(edited.images[0].source_dir_in(&a), Some("pics"));
+    assert_eq!(
+        reopened
+            .agent("main")
+            .unwrap()
+            .draft_image_source(&a, &edited.images[0]),
+        None
+    );
+    reopened.advance("main").unwrap();
+    assert_eq!(
+        reopened.wait_for_agent("main").await.unwrap().last_error,
+        None
+    );
+
+    reopened
+        .configure_agent("back", "main", tool_free_agent())
+        .unwrap();
+    run(&reopened, "prior", "Ready?").await;
+    // Even a valid binding copied from the previous workspace must be
+    // overwritten for a new delivery. Here B is configured atomically.
+    let mut fresh = Input::new("new", "main", "[photo] again");
+    fresh.correlation = Some("configure-b".into());
+    fresh.images = saved.images;
+    reopened.send_configured(fresh, in_b).unwrap();
+    assert_eq!(
+        reopened.wait_for_agent("main").await.unwrap().last_error,
+        None
+    );
+    reopened.close().await.unwrap();
+    mock.assert_hits_async(3).await;
+    let requests = common::take_http_requests(PATH);
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        let wire = request.to_string();
+        assert!(!wire.contains("source_workspace_hash"));
+        assert!(!wire.contains("source_dir"));
+        assert!(!wire.contains("PHOTO_RULE_A"));
+    }
+    let stale = requests[0]["input"].to_string();
+    assert!(stale.contains(PNG) && stale.contains("[photo] edited"));
+    assert!(!stale.contains("PHOTO_RULE_B"));
+    let fresh = requests[2]["input"].to_string();
+    assert_eq!(fresh.matches("PHOTO_RULE_B").count(), 1);
+    assert!(fresh.find("PHOTO_RULE_B").unwrap() < fresh.find("[photo] again").unwrap());
+    assert!(fresh.contains(PNG));
 }

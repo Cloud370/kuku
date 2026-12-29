@@ -348,9 +348,10 @@ impl Session {
         };
         session.recover_memory_publication()?;
         session.recover_inline_results()?;
-        session.recover_jobs()?;
+        let mut scripts = session.read_interrupted_scripts()?;
+        session.recover_jobs(&mut scripts)?;
         jobs.settle_unanswered_controls(&session)?;
-        session.recover_script_permissions()?;
+        session.recover_script_permissions(scripts)?;
         {
             let mut state = session.inner.state.lock().unwrap();
             for (address, agent) in &mut state.agents {
@@ -679,7 +680,7 @@ impl Session {
 
     fn send_input(
         &self,
-        input: Input,
+        mut input: Input,
         config: Option<AgentConfig>,
         values: &[OutputReference],
         original_message: Option<u64>,
@@ -767,9 +768,9 @@ impl Session {
                 "skills are disabled for agent '{target}'"
             )));
         }
-        self.validate_input_images(
+        self.prepare_input_images(
             &state,
-            &input,
+            &mut input,
             config
                 .as_ref()
                 .unwrap_or(&state.agent(&target)?.snapshot.config),

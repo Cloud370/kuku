@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -8,9 +9,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use crate::execution::InstructionDirs;
 use crate::tool::builtin::common::ExecutorObservation;
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
 
+use super::directories::{ScriptDirectories, file_access};
 use super::{
     ScriptOperation, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptLimits,
 };
@@ -27,6 +30,7 @@ pub(crate) type ScriptFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptCall {
     pub(crate) id: String,
+    ordinal: usize,
     pub(crate) op: ScriptOperation,
     pub(crate) args: Value,
 }
@@ -69,6 +73,7 @@ pub(crate) struct ScriptExecution {
     stopped: OnceLock<StopReason>,
     cancelling: Arc<Notify>,
     facts: Mutex<BTreeMap<usize, WorkspaceScriptActionFacts>>,
+    directories: Mutex<ScriptDirectories>,
     staged_observations: Mutex<BTreeMap<String, ExecutorObservation>>,
     observations: Mutex<Vec<ExecutorObservation>>,
     pub(super) outputs: super::outputs::DerivedOutputs,
@@ -113,6 +118,7 @@ impl ScriptExecution {
             accepted: AtomicUsize::new(0),
             cancelling: Arc::new(Notify::new()),
             facts: Mutex::new(BTreeMap::new()),
+            directories: Mutex::default(),
             staged_observations: Mutex::new(BTreeMap::new()),
             observations: Mutex::new(Vec::new()),
         }
@@ -151,6 +157,7 @@ impl ScriptExecution {
         }
         let call = ScriptCall {
             id: action_id(ordinal),
+            ordinal,
             op,
             args,
         };
@@ -209,6 +216,29 @@ impl ScriptExecution {
             self.stop();
         }
         result
+    }
+
+    pub(crate) fn observe_file(
+        &self,
+        call: &ScriptCall,
+        result: &ToolResultEnvelope,
+        workspace: &Path,
+        prepared_target: Option<&str>,
+    ) {
+        if result.status == "ok"
+            && let Some(facts) = &result.structured
+            && let Some((directory, written)) =
+                file_access(&call.op, facts, workspace, prepared_target)
+        {
+            self.directories
+                .lock()
+                .unwrap()
+                .insert(workspace, call.ordinal, directory, written);
+        }
+    }
+
+    pub(super) fn instruction_dirs(&self) -> InstructionDirs {
+        self.directories.lock().unwrap().snapshot()
     }
 
     pub(crate) fn remember_observation(&self, observation: ExecutorObservation) {

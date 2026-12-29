@@ -112,6 +112,10 @@ pub fn builtin_prompt_catalog() -> PromptCatalog {
         runtime: {
             let mut m = BTreeMap::new();
             m.insert("context".into(), p!("runtime", "context"));
+            m.insert(
+                "project-instructions".into(),
+                p!("runtime", "project-instructions"),
+            );
             m.insert("current-date".into(), p!("runtime", "current-date"));
             m.insert("question-pending".into(), p!("runtime", "question-pending"));
             m.insert("permission-mode".into(), p!("runtime", "permission-mode"));

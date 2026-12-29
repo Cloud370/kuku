@@ -491,6 +491,22 @@ pub(super) fn input_fingerprint_with_values(
             "input source or correlation exceeds 256 bytes".into(),
         ));
     }
+    // The binding is a Session fact, not part of the caller's original
+    // delivery. A draft read from the journal can already carry one.
+    let mut original;
+    let input = if input
+        .images
+        .iter()
+        .any(|image| image.source_workspace_hash.is_some())
+    {
+        original = input.clone();
+        for image in &mut original.images {
+            image.source_workspace_hash = None;
+        }
+        &original
+    } else {
+        input
+    };
     if values.is_empty() {
         return fingerprint(&("send", input));
     }

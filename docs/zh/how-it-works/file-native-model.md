@@ -4,7 +4,7 @@
 
 ## Agent 记住了什么
 
-Agent 起新上下文时，kuku 会把选定的 Prompt 资源、Agent 指令、项目指令（`AGENTS.md` / `CLAUDE.md`）和 Memory 装配进来，并如实记录模型实际收到的内容。后续 Step 直接复用已提交的前缀，只追加新接纳的输入和工具结果。事后修改 `AGENTS.md` 或 `memory.md` 也不会影响还原之前的对话。哪怕两个 Agent 同时在同一个目录里干活，各自的上下文也是完全隔离的。[Prompt 装配](../architecture/prompt-assembly.md)
+每个 Agent 都有自己的一份记录，能还原模型当时看到的内容。第一次请求包含 Prompt 模板、Agent 指令、工作区规则和记忆。后续请求保留前面的消息，追加新输入、工具结果和[项目规则的变化](../reference/config.md#prompt-文件与项目指令)。即使磁盘上的文件后来改过，重新打开会话也能还原原文。参见 [Prompt 装配](../architecture/prompt-assembly.md)。
 
 ## 读取、所有权与恢复
 

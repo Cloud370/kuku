@@ -56,6 +56,8 @@ Choose a unique Session ID and command ID before the initial send. The body incl
 
 Each entry in the optional `images` array on `send` contains `label`, `offset`, and `data`. The label must match `text` at the given UTF-8 byte offset. `data` contains base64-encoded PNG or JPEG bytes. Send at most four images of 1 MiB each before base64 encoding. Images are stored under the recipient in the Session and admitted only by an image-capable route. The command identity covers the image contents as well as the text.
 
+An image may include `source_dir`, for example `"source_dir": "docs/screens"`. Supply a workspace-relative directory with forward slashes, at most 4,096 UTF-8 bytes. Omit the field for the root or an unknown source. The directory participates in command identity and selects [project instructions](config.md#prompt-files-and-project-instructions) in the workspace at submission. Image bytes always come from `data`.
+
 `set_context_limit` uses the same command and receipt endpoint. A positive `tokens` value sets the limit. A null value resets it. Set `session: true` to change the shared setting for Agents that inherit it. The `agent` field still addresses an existing Agent for the receipt.
 
 ```json

@@ -3,12 +3,15 @@ use std::sync::OnceLock;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::context::{InstructionSource, MemorySource};
+use crate::context::MemorySource;
 use crate::error::Result;
 use crate::event::EventPayload;
 use crate::session::{global_memory_path, project_memory_path};
 
 use super::types::{PermissionRequest, ToolCall, TurnState};
+
+mod instructions;
+pub(super) use instructions::{InstructionError, InstructionReader};
 
 /// Keep data in runtime notices and Agent tool results from introducing markup.
 pub(super) fn model_json(value: &serde_json::Value) -> String {
@@ -213,32 +216,6 @@ pub(super) fn now_timestamp() -> Result<String> {
     Ok(OffsetDateTime::now_utc().format(&Rfc3339)?)
 }
 
-pub(super) fn load_project_instruction_sources(
-    workspace: &std::path::Path,
-    max_bytes: usize,
-) -> Result<Vec<InstructionSource>> {
-    let load = |name, kind: &str| -> Result<_> {
-        let path = workspace.join(name);
-        Ok(
-            load_context_text(&path, max_bytes)?.map(|content| InstructionSource {
-                path: path.display().to_string(),
-                kind: kind.to_owned(),
-                hash: crate::tool::builtin::common::content_hash(content.as_bytes()),
-                content,
-            }),
-        )
-    };
-    if let Some(source) =
-        load("AGENTS.override.md", "agents")?.filter(|source| !source.content.trim().is_empty())
-    {
-        return Ok(vec![source]);
-    }
-    Ok([load("AGENTS.md", "agents")?, load("CLAUDE.md", "claude")?]
-        .into_iter()
-        .flatten()
-        .collect())
-}
-
 pub(super) struct Notes {
     pub global: Option<MemorySource>,
     pub project: Option<MemorySource>,
@@ -311,19 +288,6 @@ pub(super) fn load_memory_sources(
         })
         .await
         .map_err(std::io::Error::other)?
-    }
-}
-
-fn load_context_text(path: &std::path::Path, max_bytes: usize) -> Result<Option<String>> {
-    use crate::tool::builtin::common::{is_io_limit, read_context_file};
-
-    match read_context_file(path, max_bytes) {
-        Ok(content) => Ok(Some(content)),
-        Err(error) if is_io_limit(&error) => Err(crate::Error::InvalidArgument(format!(
-            "context file {} exceeds its {max_bytes}-byte budget",
-            path.display(),
-        ))),
-        Err(_) => Ok(None),
     }
 }
 
@@ -404,33 +368,6 @@ mod tests {
             ("macos", "aarch64", None, "macos (aarch64)"),
         ] {
             assert_eq!(super::format_platform(os, arch, release), expected);
-        }
-    }
-
-    #[test]
-    fn missing_blank_or_unreadable_override_restores_base_files() {
-        let workspace = tempfile::tempdir().unwrap();
-        let agents = workspace.path().join("AGENTS.md");
-        let claude = workspace.path().join("CLAUDE.md");
-        let override_path = workspace.path().join("AGENTS.override.md");
-        std::fs::write(agents, "agents baseline").unwrap();
-        std::fs::write(claude, "claude baseline").unwrap();
-        for override_body in [None, Some(b" \n".as_slice()), Some(b"\xff".as_slice())] {
-            if let Some(body) = override_body {
-                std::fs::write(&override_path, body).unwrap();
-            }
-            let sources = super::load_project_instruction_sources(
-                workspace.path(),
-                crate::WorkspaceIoLimits::default().context_file_bytes,
-            )
-            .unwrap();
-            assert_eq!(
-                sources
-                    .iter()
-                    .map(|source| source.content.as_str())
-                    .collect::<Vec<_>>(),
-                ["agents baseline", "claude baseline"]
-            );
         }
     }
 

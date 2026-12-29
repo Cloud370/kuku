@@ -84,6 +84,6 @@ kuku config test --connection work --model your-model-id --check tools
 
 ## 其他配置分区
 
-- 项目约定写在工作区根目录的 `AGENTS.md`。要改内置提示的措辞，可以[自定义分层 Prompt 文件](../reference/config.md#prompt-文件与项目指令)。改完新建会话试一下。
+- 通用约定写在根目录的 `AGENTS.md`，局部规则可以放在 `src/` 或 `docs/` 等子目录里。参见[规则何时更新、如何自定义模板](../reference/config.md#prompt-文件与项目指令)。
 - 用[发现路径](../reference/config.md#discovery)指定本地 Agent 预设和 Skill 目录。设置 `plugin.enabled = true` 可以启用[包里的 Skill](../reference/config.md#plugin)，用 `kuku skills list` 检查。Skill 改动会在新的一轮对话中生效。
 - 还可以调整[上下文压缩](../reference/config.md#handoff)、[日志保留](../reference/config.md#logs)、[更新通道](../reference/config.md#update)和[终端偏好](../reference/config.md#终端偏好)。

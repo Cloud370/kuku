@@ -1054,6 +1054,7 @@ mod tests {
             marker: marker.clone(),
             data: "saved image bytes".into(),
             transparent: false,
+            source_dir: None,
         };
         app.issue(
             app.active.clone(),

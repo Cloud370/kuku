@@ -28,6 +28,23 @@ pub(super) struct RetainedModelImage {
     pub(super) staged: bool,
 }
 
+impl super::AgentSnapshot {
+    /// Resolve a draft's source only when steering and a new Turn agree on its workspace.
+    pub fn draft_image_source<'a>(
+        &self,
+        workspace: &Path,
+        image: &'a InputImage,
+    ) -> Option<&'a str> {
+        let requested = self.config.workspace.as_deref().unwrap_or(workspace);
+        if let Some(active) = &self.active_config
+            && active.workspace.as_deref().unwrap_or(workspace) != requested
+        {
+            return None;
+        }
+        image.source_dir_in(requested)
+    }
+}
+
 impl Session {
     /// Save an encoded image for a later input to this Agent.
     pub async fn save_input_image(&self, agent: &str, bytes: &[u8]) -> Result<InputImage> {
@@ -37,10 +54,10 @@ impl Session {
         Ok(image)
     }
 
-    pub(super) fn validate_input_images(
+    pub(super) fn prepare_input_images(
         &self,
         state: &super::record::State,
-        input: &super::Input,
+        input: &mut super::Input,
         config: &super::AgentConfig,
     ) -> Result<()> {
         if input.images.is_empty() {
@@ -56,8 +73,21 @@ impl Session {
             &input.text,
             input.images.iter().filter_map(InputImage::marker),
         )?;
-        for image in &input.images {
+        // Steering can join the active Turn, whose workspace is frozen even
+        // when the requested configuration changes at the next Step.
+        let source_config = match input.timing {
+            super::InputTiming::NextStep => state
+                .agent(&input.target)?
+                .snapshot
+                .active_config
+                .as_ref()
+                .unwrap_or(config),
+            super::InputTiming::NextTurn => config,
+        };
+        let workspace = self.workspace_for(source_config);
+        for image in &mut input.images {
             input_image_output(state, &input.target, image)?;
+            image.bind_source(workspace);
         }
         Ok(())
     }
@@ -98,12 +128,14 @@ impl Session {
         Ok(bytes)
     }
 
-    /// Read stored images without opening a runtime writer.
+    /// Read stored images and their workspace-checked draft directories from
+    /// the same snapshot without opening a runtime writer.
     pub fn read_saved_input_images(
         events_path: &Path,
+        workspace: &Path,
         agent: &str,
         images: &[InputImage],
-    ) -> Result<Vec<Vec<u8>>> {
+    ) -> Result<Vec<(Vec<u8>, Option<String>)>> {
         let dir = output_dir(events_path)?;
         let (state, _, _) = read_state(
             events_path,
@@ -112,6 +144,7 @@ impl Session {
                 ..Default::default()
             },
         )?;
+        let snapshot = &state.agent(agent)?.snapshot;
         images
             .iter()
             .map(|image| {
@@ -125,7 +158,12 @@ impl Session {
                         "input image content changed".into(),
                     ));
                 }
-                Ok(bytes)
+                Ok((
+                    bytes,
+                    snapshot
+                        .draft_image_source(workspace, image)
+                        .map(str::to_owned),
+                ))
             })
             .collect()
     }
@@ -294,4 +332,76 @@ fn image_digest(agent: &str, bytes: &[u8]) -> String {
     hash.update([0]);
     hash.update(bytes);
     format!("{:x}", hash.finalize())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn steering_and_next_turn_images_bind_to_their_respective_workspaces() {
+    use super::{Activation, AgentConfig, Input, InputTiming, SessionOptions};
+    use crate::config::ModelCapabilityDeclaration;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let next = workspace.join("next");
+    std::fs::create_dir(&next).unwrap();
+    let mut config = crate::config::test_config();
+    config
+        .providers
+        .get_mut("test")
+        .unwrap()
+        .options
+        .model_capabilities
+        .entry("fixture".into())
+        .or_default()
+        .manual = Some(ModelCapabilityDeclaration {
+        input_modalities: Some(vec!["text".into(), "image".into()]),
+        ..Default::default()
+    });
+    let session = Session::open(SessionOptions::new(
+        &workspace,
+        workspace.join("data"),
+        config,
+    ))
+    .await
+    .unwrap();
+    session.begin_test_turn("main");
+    session
+        .configure_agent(
+            "switch",
+            "main",
+            AgentConfig {
+                workspace: Some(next.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let image = session
+        .save_input_image("main", bytes.get_ref())
+        .await
+        .unwrap()
+        .with_source_dir("pics")
+        .unwrap();
+    for (id, timing, expected) in [
+        ("steer", InputTiming::NextStep, &workspace),
+        ("later", InputTiming::NextTurn, &next),
+    ] {
+        let mut input = Input::new(id, "main", "Look");
+        input.activation = Activation::Enqueue;
+        input.timing = timing;
+        input.images.push(image.clone());
+        session.send(input).unwrap();
+        let saved = session.pending_inputs("main").unwrap().pop().unwrap().input;
+        assert_eq!(saved.images[0].source_dir_in(expected), Some("pics"));
+        assert_eq!(
+            session
+                .agent("main")
+                .unwrap()
+                .draft_image_source(&workspace, &saved.images[0]),
+            None
+        );
+    }
 }

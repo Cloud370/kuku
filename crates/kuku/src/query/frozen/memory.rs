@@ -94,6 +94,7 @@ pub(super) async fn append_updates(
             continue;
         }
         changes.push(AdmittedMessage {
+            instructions: None,
             turn: pending.turn,
             origin: MessageOrigin::Memory,
             message: CanonicalMessage::user(vec![notice(
@@ -160,6 +161,7 @@ impl DiscardedTools {
             }
         }
         (!changes.is_empty()).then(|| AdmittedMessage {
+            instructions: None,
             turn: entry.turn,
             origin: MessageOrigin::Memory,
             message: CanonicalMessage::user(changes),

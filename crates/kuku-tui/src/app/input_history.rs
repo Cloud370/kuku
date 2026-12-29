@@ -53,7 +53,7 @@ fn trim(records: &mut Vec<InputRecord>) {
         if kept.len() == MAX_ENTRIES {
             break;
         }
-        // Bound serialized text and marker escaping. Base64 payloads are already ASCII.
+        // Bound text, marker and directory escaping. Base64 payloads are already ASCII.
         let cost = 512
             + record.command_id.len() * 6
             + record.draft.text.len() * 6
@@ -61,7 +61,10 @@ fn trim(records: &mut Vec<InputRecord>) {
                 .draft
                 .images
                 .iter()
-                .map(|image| 128 + image.marker.label.len() * 6 + image.data.len())
+                .map(|image| {
+                    let directory = image.source_dir.as_ref().map_or(0, String::len);
+                    128 + (image.marker.label.len() + directory) * 6 + image.data.len()
+                })
                 .sum::<usize>();
         if cost > available
             || kept
@@ -413,6 +416,7 @@ mod tests {
                 },
                 data: "aW1hZ2U=".into(),
                 transparent: false,
+                source_dir: Some("设计/screens".into()),
             });
         save(&file, second.clone()).unwrap();
         save(&file, record(3, &text)).unwrap();

@@ -21,6 +21,7 @@ fn route_change_keeps_whole_recent_turns_and_all_active_input_turns() {
     ]
     .into_iter()
     .map(|(turn, origin, text)| AdmittedMessage {
+        instructions: None,
         turn,
         origin,
         message: CanonicalMessage::user_text(text),
@@ -61,6 +62,7 @@ fn handoff_and_checkpoint_keep_channels_next_to_surviving_user_messages() {
     ]
     .into_iter()
     .map(|(turn, origin, text)| AdmittedMessage {
+        instructions: None,
         turn,
         origin,
         message: CanonicalMessage::user_text(text),
@@ -92,6 +94,7 @@ fn handoff_and_checkpoint_keep_channels_next_to_surviving_user_messages() {
     )
     .unwrap();
     let mut commit = ContextCommit {
+        recent_dirs: Default::default(),
         segment,
         messages: Arc::new(messages.clone()),
         source_head: 15,

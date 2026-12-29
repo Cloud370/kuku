@@ -1,9 +1,14 @@
+use std::path::Path;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::execution::{CommandTermination, OutputReference, WorkspaceActionDetails};
+use crate::execution::{
+    CommandTermination, InstructionDirs, OutputReference, WorkspaceActionDetails,
+};
 use crate::tool::builtin::run_command::output::validate_output_id;
 
+use super::directories::{ScriptDirectories, file_access};
 use super::host::{bound_action_facts, bounded_json, cap_str};
 use super::{
     MAX_SCRIPT_ACTIONS, ScriptOperation, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus,
@@ -15,7 +20,10 @@ const MAX_RECOVERY_ROW_BYTES: usize = 1024;
 const MAX_PROGRAM_LABEL_BYTES: usize = 128;
 
 impl WorkspaceScriptFacts {
-    pub(crate) fn recovered(mut actions: Vec<WorkspaceScriptActionFacts>) -> crate::Result<Self> {
+    pub(crate) fn recovered(
+        mut actions: Vec<WorkspaceScriptActionFacts>,
+        workspace: Option<&Path>,
+    ) -> crate::Result<(Self, InstructionDirs)> {
         if actions.len() > MAX_SCRIPT_ACTIONS {
             return Err(crate::Error::InvalidEventStream(
                 "too many actions for one script".into(),
@@ -24,8 +32,21 @@ impl WorkspaceScriptFacts {
         let cleanup_incomplete = actions
             .iter()
             .any(|action| action.result["cleanup_incomplete"] == true);
+        // Receipts are in request order. Read-only actions have no durable
+        // receipt, so never infer a read from a dispatched action or a path.
+        let mut directories = ScriptDirectories::default();
+        if let Some(workspace) = workspace {
+            for (ordinal, action) in actions.iter().enumerate() {
+                if action.status == WorkspaceScriptActionStatus::Ok
+                    && let Some((directory, true)) =
+                        file_access(&action.tool, &action.result, workspace, None)
+                {
+                    directories.insert(workspace, ordinal, directory, true);
+                }
+            }
+        }
         bound_action_facts(&mut actions);
-        Ok(Self {
+        let facts = Self {
             kind: WorkspaceScriptResultKind::WorkspaceScriptResult,
             value: Value::Null,
             output_ref: None,
@@ -35,7 +56,8 @@ impl WorkspaceScriptFacts {
             timed_out: false,
             cleanup_incomplete,
             not_dispatched: 0,
-        })
+        };
+        Ok((facts, directories.snapshot()))
     }
 }
 
@@ -241,10 +263,58 @@ fn output_reference(value: &Value) -> Option<OutputReference> {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{MAX_RECOVERY_ROW_BYTES, append_recovery_evidence};
+    use super::{MAX_RECOVERY_ROW_BYTES, WorkspaceScriptFacts, append_recovery_evidence};
     use crate::{
         WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptOperation,
     };
+
+    #[test]
+    fn recovered_instruction_dirs_only_include_confirmed_mutations_before_batch_shortening() {
+        use WorkspaceScriptActionStatus::{Cancelled, Error, Ok, Unknown};
+        use WorkspaceScriptOperation::{EditFile, External, ReadFile, RemoveFile, WriteFile};
+
+        let root = std::env::temp_dir().join("workspace");
+        let directory = "nested/".repeat(90) + "changed";
+        let actions = [
+            (ReadFile, Ok, "file_content", "read"),
+            (WriteFile, Unknown, "file_write", "unsettled"),
+            (WriteFile, Cancelled, "file_write", "cancelled"),
+            (EditFile, Error, "file_edit", "error"),
+            (External("remote".into()), Ok, "file_write", "external"),
+            (EditFile, Ok, "file_edit", "changed"),
+            (WriteFile, Ok, "file_write", "unconfirmed"),
+            (RemoveFile, Ok, "file_remove", directory.as_str()),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(n, (tool, status, kind, dir))| {
+            let mut result = json!({
+                "kind":kind, "canonical_path":root.join(dir).join("file"), "read_by":"executor",
+                "commit_state":if dir == "unconfirmed" { "published_unconfirmed" } else { "committed" }
+            });
+            if dir == directory {
+                result["padding"] = "x".repeat(700 * 1024).into();
+            }
+            WorkspaceScriptActionFacts {
+                id: format!("action_{n}"),
+                tool,
+                status,
+                summary: String::new(),
+                truncated: false,
+                result,
+            }
+        })
+        .collect();
+        let (recovered, directories) =
+            WorkspaceScriptFacts::recovered(actions, Some(&root)).unwrap();
+        let last = &recovered.actions.last().unwrap().result;
+        assert_eq!(last["details_omitted"], true);
+        assert!(last.get("canonical_path").is_none());
+        assert_eq!(
+            recovered.into_structured(directories).unwrap()["instruction_dirs"],
+            json!({"workspace_hash":crate::execution::InstructionDirs::workspace_hash(&root),"writes":["changed",directory],"reads":[],"omitted":false})
+        );
+    }
 
     #[test]
     fn command_receipts_bound_process_fields_and_only_report_started_timeouts() {

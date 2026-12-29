@@ -65,6 +65,8 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 
 要核实模型实际看到了什么，查看已确认的 `runtime.context_admitted` 消息，找出 `origin: "tool_results"` 的记录。即使 `tool.result.truncated` 为 false，[整批额度](sdk.md#限额与用量)也可能缩短预览。原始 `tool.result` 保持不变。缩短后的 JSON 预览带有 `batch_truncated: true`。
 
+已确认的 `runtime.context_admitted` 中，`origin: "project_instructions"` 表示目录规则。消息记录实际送达的文字，`instructions` 记录目录、状态和来源哈希。同一目录以当前可见的最新记录为准。确认事件还可携带 `recent_dirs`，便于下次复查近期访问过的目录，包括上次没有规则的目录。
+
 同一批工具结果有时一行写不下。按 Agent、`segment` 和 `ordinal` 找到同一条消息的各部分，再按 `block_offset` 拼起来。凑齐 `block_count` 个内容块后，`context_head` 只算一条消息。如果再次看到偏移为零，从那里重新拼。只有后面匹配的 `runtime.step_prepared` 或成功的 `runtime.compaction_finished` 才能确认这条消息。用 SDK 重开 Session 时，kuku 会自动处理这些细节。
 
 ## 输入来源

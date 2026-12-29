@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::conversation::address::ConversationAddress;
@@ -12,7 +13,7 @@ use crate::execution::{WorkspaceActionReceipt, WorkspaceActionState};
 use crate::permission::DispatchAccess;
 use crate::query::PermissionRequest;
 use crate::tool::ToolResultEnvelope;
-use crate::tool::run_js::append_recovery_evidence;
+use crate::tool::run_js::{MAX_SCRIPT_ACTIONS, append_recovery_evidence};
 use crate::{Error, Result};
 use crate::{
     WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptFacts,
@@ -20,7 +21,7 @@ use crate::{
 };
 
 use super::record::{AgentState, Record, State};
-use super::{AgentStatus, Receipt, Session, ensure_open};
+use super::{AgentStatus, JobSnapshot, Receipt, Session, ensure_open};
 
 const MAX_PENDING_SCRIPT_APPROVALS: usize = 64;
 pub(super) const RESTARTED_SCRIPT: &str = "The service restarted before the script settled. Verify host effects first. Restart the remaining script steps only if needed.";
@@ -39,6 +40,123 @@ pub(crate) struct ScriptOwner {
 pub(super) struct ScriptWaiter {
     owner: Arc<ScriptOwner>,
     reply: oneshot::Sender<bool>,
+}
+
+/// Temporary, shared by Job and foreground settlement on open. Only interrupted
+/// calls need a second look at the journal, including work before Job promotion.
+#[derive(Default)]
+pub(super) struct InterruptedScripts {
+    turns: BTreeMap<(u64, String), ScriptTurn>,
+}
+
+#[derive(Default)]
+struct ScriptTurn {
+    stop_source: Option<crate::StopSource>,
+    calls: BTreeMap<String, InterruptedScript>,
+}
+
+#[derive(Default)]
+struct InterruptedScript {
+    workspace: Option<PathBuf>,
+    actions: BTreeMap<usize, (WorkspaceActionReceipt, bool)>,
+}
+
+impl InterruptedScript {
+    fn into_actions(self) -> Result<(Vec<WorkspaceScriptActionFacts>, Option<PathBuf>)> {
+        let actions = self
+            .actions
+            .into_values()
+            .map(|(receipt, truncated)| {
+                recovered_action(receipt, truncated, self.workspace.as_deref())
+            })
+            .collect::<Result<_>>()?;
+        Ok((actions, self.workspace))
+    }
+}
+
+impl InterruptedScripts {
+    fn track(&mut self, turn: u64, agent: &str, id: &str) {
+        self.turns
+            .entry((turn, agent.into()))
+            .or_default()
+            .calls
+            .entry(id.into())
+            .or_default();
+    }
+
+    fn observe(&mut self, payload: &EventPayload) -> Result<()> {
+        let EventPayload::Unknown(value) = payload else {
+            return Ok(());
+        };
+        if value["kind"] == "runtime.operation" {
+            let record = &value["record"];
+            if let Some(turn) = record["interruption"]["turn"].as_u64()
+                && let Some(agent) = record["address"].as_str()
+                && let Some(group) = self.turns.get_mut(&(turn, agent.into()))
+            {
+                group.stop_source = group
+                    .stop_source
+                    .or_else(|| payload.explicit_stop(agent, turn));
+            }
+            return Ok(());
+        }
+        let Some(kind @ (crate::event::tool::PREPARED | "workspace.action")) =
+            value["kind"].as_str()
+        else {
+            return Ok(());
+        };
+        let (Some(turn), Some(agent), Some(id)) = (
+            value["turn"].as_u64(),
+            value["agent"].as_str(),
+            value["tool_call_id"].as_str(),
+        ) else {
+            return Ok(());
+        };
+        let Some(script) = self
+            .turns
+            .get_mut(&(turn, agent.into()))
+            .and_then(|group| group.calls.get_mut(id))
+        else {
+            return Ok(());
+        };
+        if kind == crate::event::tool::PREPARED {
+            script.workspace = value["workspace"].as_str().map(PathBuf::from);
+            return Ok(());
+        }
+        let mut action = WorkspaceActionReceipt::deserialize(value)?;
+        let ordinal = action
+            .action_id
+            .strip_prefix(id)
+            .and_then(|suffix| suffix.strip_prefix("/action_"))
+            .and_then(|number| number.parse::<usize>().ok())
+            .filter(|n| (1..=MAX_SCRIPT_ACTIONS).contains(n))
+            .ok_or_else(|| Error::InvalidEventStream("invalid script action ID".into()))?;
+        action.action_id = format!("action_{ordinal}");
+        // A terminal receipt replaces its dispatch marker. Unmatched dispatches
+        // stay Unknown regardless of the current contents of the workspace.
+        let truncated = value["facts"]["truncated"] == true;
+        script.actions.insert(ordinal, (action, truncated));
+        Ok(())
+    }
+
+    pub(super) fn take_job_result(&mut self, job: &JobSnapshot) -> Result<Option<Value>> {
+        if job.tool != "run_js" {
+            return Ok(None);
+        }
+        let script = self
+            .turns
+            .get_mut(&(job.turn, job.agent.clone()))
+            .and_then(|group| group.calls.remove(&job.tool_call_id))
+            .ok_or_else(|| Error::InvalidEventStream("missing interrupted script Job".into()))?;
+        let (actions, workspace) = script.into_actions()?;
+        let (mut facts, dirs) = WorkspaceScriptFacts::recovered(actions, workspace.as_deref())?;
+        if dirs.is_empty() {
+            return Ok(None);
+        }
+        // Acknowledged writes establish access, never completion of the Job.
+        facts.cleanup_incomplete = true;
+        Ok(Some(facts.into_structured(dirs)?))
+    }
 }
 
 /// A live approval and its effect on the originating Turn.
@@ -178,54 +296,47 @@ impl Session {
         self.append_execution_fact(&mut state, payload).map(drop)
     }
 
-    pub(super) fn recover_script_permissions(&self) -> Result<()> {
-        let scripts = self.inner.state.lock().unwrap().recoverable_scripts.clone();
-        for (turn, agent, id) in scripts {
-            self.recover_paused_script(turn, &agent, &id)?;
+    pub(super) fn read_interrupted_scripts(&self) -> Result<InterruptedScripts> {
+        let mut scripts = InterruptedScripts::default();
+        {
+            let state = self.inner.state.lock().unwrap();
+            for (turn, agent, id) in &state.recoverable_scripts {
+                scripts.track(*turn, agent, id);
+            }
+            for job in state.jobs.running().filter(|job| job.tool == "run_js") {
+                scripts.track(job.turn, &job.agent, &job.tool_call_id);
+            }
+        }
+        if let Some((&(first, _), _)) = scripts.turns.first_key_value() {
+            EventStore::visit_after_path(self.events_path(), first.saturating_sub(1), |event| {
+                scripts.observe(&event.payload)
+            })?;
+        }
+        Ok(scripts)
+    }
+
+    pub(super) fn recover_script_permissions(&self, scripts: InterruptedScripts) -> Result<()> {
+        // Jobs already have a parent ToolResult. Only unpaired calls remain.
+        for ((turn, agent), group) in scripts.turns {
+            for (id, script) in group.calls {
+                self.recover_paused_script(turn, &agent, &id, script, group.stop_source)?;
+            }
         }
         self.expire_script_permissions(RESTARTED_SCRIPT)
     }
 
     // The VM cannot resume. Other calls in its batch keep their own dispatch
     // and result evidence for the normal interrupted-Turn check.
-    fn recover_paused_script(&self, turn: u64, agent: &str, id: &str) -> Result<()> {
-        let mut actions = BTreeMap::new();
-        let mut workspace = None;
-        let mut stop_source = None;
-        EventStore::visit_after_path(self.events_path(), turn.saturating_sub(1), |event| {
-            stop_source = stop_source.or_else(|| event.payload.explicit_stop(agent, turn));
-            let EventPayload::Unknown(value) = &event.payload else {
-                return Ok(());
-            };
-            if value["kind"] == crate::event::tool::PREPARED
-                && value["agent"] == agent
-                && value["turn"] == turn
-                && value["tool_call_id"] == id
-            {
-                workspace = value["workspace"].as_str().map(PathBuf::from);
-            }
-            if let Some(mut action) = WorkspaceActionReceipt::from_event(&event)?
-                && action.agent == agent
-                && action.turn == turn
-                && action.tool_call_id == id
-            {
-                let ordinal = action
-                    .action_id
-                    .strip_prefix(id)
-                    .and_then(|suffix| suffix.strip_prefix("/action_"))
-                    .and_then(|number| number.parse::<usize>().ok())
-                    .ok_or_else(|| Error::InvalidEventStream("invalid script action ID".into()))?;
-                action.action_id = format!("action_{ordinal}");
-                let truncated = value["facts"]["truncated"] == true;
-                actions.insert(ordinal, (action, truncated));
-            }
-            Ok(())
-        })?;
+    fn recover_paused_script(
+        &self,
+        turn: u64,
+        agent: &str,
+        id: &str,
+        script: InterruptedScript,
+        stop_source: Option<crate::StopSource>,
+    ) -> Result<()> {
         let mut outcome = ToolResultEnvelope::cancelled("run_js interrupted before settlement");
-        let actions: Vec<_> = actions
-            .into_values()
-            .map(|(receipt, truncated)| recovered_action(receipt, truncated, workspace.as_deref()))
-            .collect::<Result<_>>()?;
+        let (actions, workspace) = script.into_actions()?;
         outcome.model_content = RESTARTED_SCRIPT.into();
         if actions
             .iter()
@@ -236,9 +347,9 @@ impl Session {
             );
         }
         append_recovery_evidence(&mut outcome.model_content, &actions, false);
-        let facts = WorkspaceScriptFacts::recovered(actions)?;
+        let (facts, directories) = WorkspaceScriptFacts::recovered(actions, workspace.as_deref())?;
         outcome.faults.cleanup_incomplete = facts.cleanup_incomplete;
-        outcome.structured = Some(serde_json::to_value(facts)?);
+        outcome.structured = Some(facts.into_structured(directories)?);
         let result = super::controls::cancelled_tool_result(agent, turn, id, outcome, stop_source)?;
         let mut state = self.inner.state.lock().unwrap();
         self.ensure_journal_healthy()?;

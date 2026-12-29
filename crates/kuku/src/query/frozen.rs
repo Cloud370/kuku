@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::config::MediaAdapterSupport;
 use crate::context::assembly::assemble_segment_context;
 use crate::context::runtime::{
-    AdmittedMessage, CheckpointFileChanges, FrozenSegment, MessageOrigin, RouteSelectors,
-    budget_new_evidence,
+    AdmittedMessage, CheckpointFileChanges, FrozenSegment, MessageOrigin, RecentDirectory,
+    RouteSelectors, budget_new_evidence,
 };
 use crate::context::{CanonicalMessage, ContextInput, EnvironmentSource};
 use crate::prompt::PromptCatalog;
@@ -19,16 +19,14 @@ use crate::provider::types::{
 };
 use crate::{Error, Result};
 
-use super::helpers::{
-    current_date_string, load_memory_sources, load_project_instruction_sources, now_timestamp,
-    platform_label,
-};
+use super::helpers::{current_date_string, load_memory_sources, now_timestamp, platform_label};
 use super::request::OwnedRequestBase;
 use super::types::TurnState;
 
 mod admission;
 mod commit;
 mod compaction;
+mod instructions;
 mod memory;
 mod skill_catalog;
 
@@ -44,6 +42,7 @@ pub(super) struct PreparedContext {
 pub(super) struct ContextCommit {
     segment: Arc<FrozenSegment>,
     messages: Arc<Vec<AdmittedMessage>>,
+    recent_dirs: Arc<Vec<RecentDirectory>>,
     source_head: u64,
     current_input: usize,
     runtime_date_index: Option<usize>,
@@ -187,6 +186,9 @@ pub(super) async fn prepare(
     } else {
         Default::default()
     };
+    if workspace_changed {
+        messages.retain(|entry| entry.instructions.is_none());
+    }
     if handoff {
         select_turns(
             &mut messages,
@@ -230,6 +232,16 @@ pub(super) async fn prepare(
     if memory_reused {
         memory::append_updates(pending, &cursor, &mut messages, frozen_head).await?;
     }
+    let recent_dirs = instructions::append(
+        pending,
+        &cursor,
+        &segment.catalog,
+        &mut messages,
+        frozen_head,
+        workspace_changed,
+        compact_only || new_segment,
+    )
+    .await?;
     append_dynamic(
         pending,
         &mut messages,
@@ -310,6 +322,7 @@ pub(super) async fn prepare(
             entry.origin == MessageOrigin::Runtime && entry.message == date_message
         }),
         messages: Arc::new(messages),
+        recent_dirs,
         source_head: cursor.after,
         current_input,
         prefix_context_head: frozen_head,
@@ -396,14 +409,6 @@ async fn initial_segment(
     current_date: &str,
 ) -> Result<FrozenSegment> {
     let notes = load_memory_sources(pending).await?;
-    let max_bytes = pending
-        .session
-        .inner
-        .options
-        .limits
-        .workspace_io
-        .context_file_bytes;
-    let project_instructions = load_project_instruction_sources(&pending.workspace, max_bytes)?;
     let super::helpers::Notes {
         global: global_memory,
         project: project_memory,
@@ -416,7 +421,7 @@ async fn initial_segment(
             platform: platform_label().into(),
             current_date: current_date.into(),
         },
-        project_instructions,
+        project_instructions: Vec::new(),
         global_memory,
         project_memory,
         history: Vec::new(),
@@ -459,14 +464,6 @@ async fn initial_segment(
         behavior: behavior.into(),
         memory: Arc::new(supplied),
         memory_unavailable: unavailable,
-        project_instruction_sources: assembly
-            .project_instruction_sources
-            .into_iter()
-            .map(|source| crate::context::FileSource {
-                path: source.path,
-                hash: source.hash,
-            })
-            .collect(),
         identity_slot: slot,
         policy_date,
         checkpoint_files: Default::default(),
@@ -675,6 +672,7 @@ fn append_dynamic(
         messages.insert(
             index,
             AdmittedMessage {
+                instructions: None,
                 turn: pending.turn,
                 origin: MessageOrigin::Runtime,
                 message: CanonicalMessage::user_text(text),
@@ -759,6 +757,7 @@ fn insert_runtime_notice(
     messages.insert(
         insertion_index,
         AdmittedMessage {
+            instructions: None,
             turn,
             origin,
             message: message.clone(),
@@ -808,7 +807,6 @@ pub(super) fn snapshot_fixture() -> (FrozenSegment, ResolvedProvider, RouteSelec
         behavior: String::new(),
         identity_slot: 1,
         policy_date: None,
-        project_instruction_sources: Vec::new(),
         checkpoint_files: Default::default(),
         checkpoint_files_omitted: false,
         workspace: String::new(),
@@ -1013,7 +1011,7 @@ mod snapshot_tests {
             "connection":"fixture", "protocol":"openai-chat", "model":"fixture", "endpoint":"https://example.test",
             "endpoint_hash":crate::config::request_url_hash("https://example.test/chat/completions"),
             "capabilities":ProviderCapabilities::default(), "route_selectors":{}, "behavior":"",
-            "identity_slot":0, "workspace":"", "project_instruction_sources":[], "memory":[], "memory_unavailable":[],
+            "identity_slot":0, "workspace":"", "memory":[], "memory_unavailable":[],
             "checkpoint_files": CheckpointFileChanges::default(), "checkpoint_files_omitted":false,
         });
         assert!(serde_json::from_value::<FrozenSegment>(value.clone()).is_ok());

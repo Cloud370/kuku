@@ -52,12 +52,26 @@ pub(super) fn select_turns(
             retained.pop_first();
         }
     }
+    // Resolve replacements before filtering Turns. Keeping a retry's original
+    // input must never revive a rule withdrawn in a later, discarded Turn.
+    let mut scopes = HashSet::new();
+    let mut latest = HashSet::new();
+    for (index, entry) in messages.iter().enumerate().rev() {
+        if let Some(rule) = &entry.instructions
+            && scopes.insert(&rule.scope)
+        {
+            latest.insert(index);
+        }
+    }
     // Filter in place. A discarded Turn may have introduced the channel of
     // a later retained input, possibly with unrelated deliveries in between.
     let mut channels = ChannelSelection::default();
     let mut write = 0;
     for index in 0..messages.len() {
         let entry = &messages[index];
+        if entry.instructions.is_some() && !latest.contains(&index) {
+            continue;
+        }
         if entry.origin == MessageOrigin::InputChannel {
             channels.pending = Some(index);
             continue;
@@ -168,6 +182,7 @@ pub(super) fn append_input_skills(
             origin: MessageOrigin::Runtime,
             message: CanonicalMessage::user_text(body),
             admitted_at,
+            instructions: None,
         });
     }
     Ok(admitted)

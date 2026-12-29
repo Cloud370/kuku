@@ -315,6 +315,11 @@ impl JournalIndex {
         self.agents.get(address)?.turn
     }
 
+    pub(super) fn latest_visible_input(&self, address: &str) -> Option<u64> {
+        let messages = &self.agents.get(address)?.messages;
+        messages.latest_visible(&hidden_history(self.rewinds.iter(), address))
+    }
+
     pub(super) fn turn_terminal(&self, address: &str, turn: u64) -> (bool, Option<u64>) {
         self.agents
             .get(address)

@@ -84,6 +84,6 @@ Press `Alt+X` to review removing a model or its entire connection. Switch the de
 
 ## Other sections
 
-- Put project instructions in `AGENTS.md` at the workspace root. To change the built-in wording, [customize the Prompt files](../reference/config.md#prompt-files-and-project-instructions). Start a new Session to try your edits.
+- Put shared instructions in the root `AGENTS.md` and add local rules under directories such as `src/` or `docs/`. See [when changes take effect and how to customize templates](../reference/config.md#prompt-files-and-project-instructions).
 - Set [discovery paths](../reference/config.md#discovery) for local Agent presets and Skills. Enable [packaged Skills](../reference/config.md#plugin) with `plugin.enabled = true` and check `kuku skills list`. A fresh Turn picks up Skill changes.
 - Adjust [context compaction](../reference/config.md#handoff), [log retention](../reference/config.md#logs), [update channels](../reference/config.md#update) or [terminal preferences](../reference/config.md#terminal-preferences).

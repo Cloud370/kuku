@@ -44,7 +44,8 @@ The service checks its file about every three seconds. If loading fails, it keep
 | Session or Agent input limit, or updated capacity for the same route | The next request kuku prepares. [Context limits](#handoff) |
 | Skill files, Skill discovery paths or `plugin.enabled` | The next fresh Turn. A running or resumed Turn keeps its [recorded Skill catalog](skill-format.md#runtime-snapshotting). |
 | Agent preset | Create an Agent with the updated preset. Existing Agents keep the instructions and tools they received. The service reads preset search paths when it opens the Session. Reconnecting the TUI can reuse an already open Session. |
-| Project instructions, Prompt templates or direct edits to Memory files | Use a new Session to see fresh content. Reopening an Agent reuses its recorded context. [Prompt files](#prompt-files-and-project-instructions) |
+| [Project instructions](#prompt-files-and-project-instructions) | The next Turn checks the root and recently used directories. Other directories refresh on access. |
+| Prompt templates or direct edits to Memory files | Start a new Session to see fresh content. Reopening an Agent reuses its recorded context. |
 | Service environment or config path | Restart the managed service when idle. Use `kuku server restart --config PATH` to switch files. [Server guide](../guides/run-the-server.md) |
 
 For an embedded SDK, the host supplies the configuration. It can publish updates through `SessionOptions::model_config_updates`. [SDK](sdk.md)
@@ -261,9 +262,13 @@ A subscription connection uses its saved account in place of `api_key`. `channel
 
 ## Prompt files and project instructions
 
-For project conventions, put `AGENTS.md` at the workspace root. kuku reads it followed by `CLAUDE.md` when present. A readable, nonblank `AGENTS.override.md` there replaces both. For a role with its own instructions, tools or starting model, use an [Agent preset](agent-format.md).
+Put shared rules in `AGENTS.md` at the workspace root. Put narrower rules next to the files they govern. For example, when an Agent opens `src/auth/login.rs`, kuku checks `src/` and `src/auth/`. Rules apply to each directory and its descendants. The closest directory wins on conflicts. In each directory, kuku reads `AGENTS.md` followed by `CLAUDE.md`. A readable, nonblank `AGENTS.override.md` replaces both there.
 
-Inspect a built-in template with [`kuku prompts show project-policy`](cli.md#kuku-prompts). To change the wording, export the templates to an unused directory. Edit the relevant files before running the second command.
+The first request includes root rules. A file read or change through a built-in tool or QuickJS brings new local rules into the next request. If the first action was a write, the Agent is asked to check its edit. Put mandatory restrictions in your permission policy. Search hits and shell commands do not trigger directory discovery.
+
+Each new Turn checks the root and up to four recently used directories, including their parents. Edits, additions and removals appear as updates. Other directories are checked on the next visit. See [how kuku handles limits and compaction](../architecture/prompt-assembly.md#project-instructions). To give a role its own instructions, tools or starting model, use an [Agent preset](agent-format.md).
+
+Use [`kuku prompts show project-policy`](cli.md#kuku-prompts) to inspect the workspace and platform template. The file `runtime/project-instructions.md` controls how directory rules and changes are presented. To customize a template, export the files to an unused directory, edit them and start a new Session.
 
 ```bash
 kuku prompts export ./my-prompts
