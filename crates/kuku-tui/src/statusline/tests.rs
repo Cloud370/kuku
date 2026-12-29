@@ -528,6 +528,29 @@ fn default_model_field_keeps_the_resolved_identifier_first_at_every_width() {
 }
 
 #[test]
+fn model_name_uses_spare_effort_padding_before_it_is_shortened() {
+    let id = "claude-sonnet-4-6";
+    for effort in ["low", "high", "none"] {
+        let model = Segment::model(
+            id.into(),
+            None,
+            Some(effort.into()),
+            Some("turbo".into()),
+            "Default".width(),
+        );
+        let label = format!("{id} {effort}");
+        let slot = id.width() + 1 + "Default".width();
+        for width in label.width()..=slot {
+            let fitted = model.fit(width);
+            assert_eq!(fitted.trim_end(), label, "width {width}");
+            assert_eq!(fitted.width(), width);
+        }
+        let narrow = model.fit(label.width() - 1);
+        assert!(narrow.contains('…') && narrow.ends_with(effort), "{narrow}");
+    }
+}
+
+#[test]
 fn configured_status_line_can_show_full_metrics_and_connection_state() {
     let mut app = connected_app();
     load_agent(&mut app, "running", 0, Value::Null, measured_usage());

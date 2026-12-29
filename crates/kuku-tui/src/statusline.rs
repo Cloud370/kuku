@@ -625,26 +625,22 @@ impl Segment {
                 let mut suffix = effort
                     .as_ref()
                     .map_or_else(String::new, |effort| format!(" {effort}"));
-                let service_tier = service_tier
-                    .as_ref()
-                    .filter(|tier| id.width() + suffix.width() + 1 + tier.width() <= width);
-                if let Some(tier) = service_tier {
+                let id_width = id.width();
+                if let Some(tier) = service_tier
+                    && id_width + suffix.width() + 1 + tier.width() <= width
+                {
                     suffix.push(' ');
                     suffix.push_str(tier);
                 }
-                let id_min = if service_tier.is_some() {
-                    id.width()
-                } else {
-                    1
-                };
+                // Keep adjacent fields stable only with space left after the full label.
                 let pad = effort.as_ref().map_or(0, |effort| {
                     effort_slot
                         .saturating_sub(effort.width())
-                        .min(width.saturating_sub(suffix.width() + id_min))
+                        .min(width.saturating_sub(id_width + suffix.width()))
                 });
                 let available = width - pad;
                 let mut text = if let Some(connection) = connection.as_ref().filter(|connection| {
-                    id.width() + suffix.width() + 3 + connection.width() <= available
+                    id_width + suffix.width() + 3 + connection.width() <= available
                 }) {
                     format!("{id}{suffix} ({connection})")
                 } else if available > suffix.width() {
