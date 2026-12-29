@@ -84,8 +84,12 @@ pub(super) async fn skills(
 ) -> Result<Json<Value>> {
     let workspace = resolve_workspace(&query.workspace)?;
     let config = state.config.load();
-    let registry =
-        kuku::skill::build_registry_snapshot_for_host(&state.kuku_home, &workspace, &config)?;
+    let registry = kuku::skill::build_registry_snapshot_for_host(
+        &state.kuku_home,
+        &workspace,
+        &config.discovery,
+        &config.plugin,
+    )?;
     let query = query.query.to_lowercase();
     let skills = registry
         .definitions()

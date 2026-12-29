@@ -72,11 +72,10 @@ fn discovery_uses_the_selected_home_and_keeps_compatible_neighbors() {
             .unwrap()
     };
     for enabled in [true, false] {
-        fs::write(
-            &config,
-            format!("{FIXTURE_CONFIG}\n[discovery]\nauto_discover = {enabled}\n"),
-        )
-        .unwrap();
+        // The default case has neither a config file nor a model.
+        if !enabled {
+            fs::write(&config, "[discovery]\nauto_discover = false\n").unwrap();
+        }
         for command in ["agents", "skills"] {
             let output = run(&[command, "list"]);
             assert!(
@@ -107,7 +106,9 @@ fn discovery_uses_the_selected_home_and_keeps_compatible_neighbors() {
         }
     }
     fs::write(&config, "[discovery]\nauto_discover = 'invalid'").unwrap();
-    assert!(!run(&["agents", "list"]).status.success());
+    for command in ["agents", "skills"] {
+        assert!(!run(&[command, "list"]).status.success());
+    }
 }
 
 #[track_caller]

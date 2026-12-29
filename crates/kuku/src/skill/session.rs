@@ -10,15 +10,16 @@ use crate::event::{EventPayload, EventStore, StoredEvent};
 
 use super::registry::SkillRegistry;
 
-/// Discover Skills for a fresh Turn, including enabled user and project packages.
+/// Discover standalone Skills, enabled packages and bundled help without resolving a model.
 pub fn build_registry_snapshot_for_host(
     kuku_home: &Path,
     workspace: &Path,
-    config: &crate::config::Config,
+    discovery: &crate::config::DiscoveryConfig,
+    plugin: &crate::config::PluginConfig,
 ) -> crate::error::Result<SkillRegistry> {
     let mut builder =
-        SkillRegistry::builder().build_with_discovery(kuku_home, workspace, &config.discovery);
-    if config.plugin.enabled {
+        SkillRegistry::builder().build_with_discovery(kuku_home, workspace, discovery);
+    if plugin.enabled {
         for dir in super::package::discover(kuku_home, workspace)? {
             builder = builder.load_from_dir(&dir.path, dir.scope.into())?;
         }

@@ -199,7 +199,12 @@ impl TurnState {
         let (mut registry, catalog_id) = match snapshot {
             Some(snapshot) => (snapshot.registry, Some(snapshot.catalog_id)),
             None => (
-                build_registry_snapshot_for_host(&self.kuku_home, &self.workspace, &self.config)?,
+                build_registry_snapshot_for_host(
+                    &self.kuku_home,
+                    &self.workspace,
+                    &self.config.discovery,
+                    &self.config.plugin,
+                )?,
                 None,
             ),
         };
