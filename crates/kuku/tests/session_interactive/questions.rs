@@ -238,9 +238,9 @@ async fn immediate_reply_before_paused_worker_exit_settles_once_without_a_live_o
         let done = session.wait_for_agent("main").await.unwrap();
         assert_eq!(done.status, AgentStatus::Idle);
         assert!(done.questions.is_empty());
-        for receipt in [task, reply] {
+        for receipt in [&task, &reply] {
             assert_eq!(
-                session.input_outcome(&receipt).unwrap(),
+                session.input_outcome(receipt).unwrap(),
                 InputOutcome::Completed {
                     turn,
                     output: Some("finished".into()),
@@ -256,7 +256,7 @@ async fn immediate_reply_before_paused_worker_exit_settles_once_without_a_live_o
             if let EventPayload::Unknown(value) = &event.payload {
                 let record = &value["record"];
                 match record["operation"].as_str() {
-                    Some("inputs_accepted") => admissions.push(record["input_ids"].clone()),
+                    Some("inputs_accepted") => admissions.push(record["receipt_ids"].clone()),
                     Some("turn_settled") => {
                         assert_eq!(event.payload.completed_turn(), Some(("main", turn)));
                         assert_eq!(record["output"], "finished");
@@ -267,7 +267,10 @@ async fn immediate_reply_before_paused_worker_exit_settles_once_without_a_live_o
                 }
             }
         }
-        assert_eq!(admissions, [json!(["task"]), json!(["answer"])]);
+        assert_eq!(
+            admissions,
+            [json!([task.event_id]), json!([reply.event_id])]
+        );
         assert_eq!(
             settlements,
             [session.history_points("main", u64::MAX, 1)[0].event_id]

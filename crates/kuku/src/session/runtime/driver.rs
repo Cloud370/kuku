@@ -70,7 +70,11 @@ impl AgentState {
             }
             (_, Trigger::Delivery(receipt)) => self.queued_wake(receipt).is_some(),
             (AgentStatus::Idle, _) => {
-                !self.inbox.is_empty() || self.has_resumable_work(&state.turns)
+                // After a crash the triggering delivery may have been withdrawn.
+                // Let admission restore the original wait and its execution ID.
+                !self.inbox.is_empty()
+                    || self.waiting_for.is_some()
+                    || self.has_resumable_work(&state.turns)
             }
             (AgentStatus::Running, _) => !self.inbox.is_empty(),
         }

@@ -286,12 +286,27 @@ impl State {
                     *status == AgentStatus::Interrupted,
                 )
             }
-            Record::HistoryJump { address, .. }
-            | Record::MessageRewind {
+            // Steering can be rewound without ending the assignment. Removing
+            // the request itself ends it even if a torn admission has survivors.
+            Record::MessageRewind {
                 address,
-                abandoned_turn: Some(_),
+                removed_receipt_ids,
+                abandoned_turn: None,
                 ..
-            } => (
+            } if self
+                .agent(address)?
+                .snapshot
+                .assignment
+                .as_ref()
+                .is_none_or(|assignment| {
+                    self.commands
+                        .get(&assignment.request)
+                        .is_none_or(|(_, receipt)| !removed_receipt_ids.contains(&receipt.event_id))
+                }) =>
+            {
+                return Ok(wake);
+            }
+            Record::HistoryJump { address, .. } | Record::MessageRewind { address, .. } => (
                 address,
                 DelegationStatus::Cancelled,
                 "Execution abandoned by a history change.",
@@ -358,7 +373,10 @@ impl State {
         }
         let mut released = Vec::new();
         owner.inbox.retain(|entry| {
-            if !keep_stopped && matches!(entry.input.source, InputSource::Result { .. }) {
+            if !keep_stopped
+                && entry.accepted_turn.is_none()
+                && matches!(entry.input.source, InputSource::Result { .. })
+            {
                 released.push(entry.input.command_id.clone());
                 return false;
             }

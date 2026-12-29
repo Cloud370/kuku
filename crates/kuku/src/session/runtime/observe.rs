@@ -859,8 +859,9 @@ mod tests {
             let event = if let Some((address, turn)) = input {
                 Record::InputsAccepted {
                     address: address.to_owned(),
-                    input_ids: vec![format!("send-{id}")],
-                    message_input_ids: Vec::new(),
+                    receipt_ids: vec![id - 1],
+                    message_indices: Vec::new(),
+                    result_request_ids: Vec::new(),
                     turn,
                 }
                 .payload()

@@ -1,5 +1,5 @@
 use crate::i18n::ui;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use kuku_client::{
     Acknowledgement, Action, AgentStatus, InputDelivery, InputSource, InputStatus, InputTiming,
@@ -14,6 +14,8 @@ use super::{Address, App, KeyboardFocus, Modal, PendingStage, SnapshotRefresh, S
 
 const MAX_PREVIEW_BYTES: usize = 8 * 1024;
 const MAX_SETTLED: usize = 256;
+// Cover a full SDK queue even when the stream overtakes the HTTP responses.
+const MAX_ADMITTED: usize = 4096;
 const MAX_TERMINAL_ROWS: usize = 3;
 
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +51,7 @@ pub(crate) struct Deliveries {
     // a snapshot's execution identity can distinguish that from a true queue.
     starting: HashMap<String, Option<u64>>,
     settled: VecDeque<String>,
+    admitted: BTreeSet<u64>,
     snapshot_cursor: u64,
     observed_cursor: u64,
 }
@@ -77,6 +80,7 @@ impl Deliveries {
             .filter(|entry| {
                 is_question_reply(entry)
                     || self.starting.contains_key(&entry.receipt.command_id)
+                    || self.admitted.contains(&entry.receipt.event_id)
                     || self.settled.contains(&entry.receipt.command_id)
             })
             .count()
@@ -111,6 +115,10 @@ impl Deliveries {
         replacement: bool,
     ) {
         let id = &ack.receipt.command_id;
+        if self.admitted.contains(&ack.receipt.event_id) {
+            self.settle(id);
+            return;
+        }
         match ack.status {
             Some(InputStatus::Accepted | InputStatus::Withdrawn) => self.settle(id),
             Some(InputStatus::Queued) | None => {
@@ -157,6 +165,7 @@ impl Deliveries {
             return;
         }
         self.snapshot_cursor = snapshot.cursor;
+        self.admitted.clear();
         for entry in &snapshot.pending {
             let id = &entry.receipt.command_id;
             if let Some(starting) = self.starting.get_mut(id) {
@@ -235,9 +244,26 @@ impl Deliveries {
     pub(super) fn committed(&mut self, cursor: u64, delivery: InputDelivery) {
         self.observed_cursor = self.observed_cursor.max(cursor);
         match delivery {
-            InputDelivery::Accepted { input_ids } => {
-                for id in input_ids {
-                    self.settle(&id);
+            InputDelivery::Accepted { receipt_ids } => {
+                self.admitted.extend(receipt_ids);
+                // Stopping a worker can return several delegation results in
+                // one event. A wait can admit just one of them. Let the fresh
+                // queue snapshot resolve those rows without hiding a sibling.
+                let mut results = BTreeSet::new();
+                for row in &self.rows {
+                    if matches!(row.source, InputSource::Result { .. })
+                        && let Some(id) = row.receipt
+                        && !results.insert(id)
+                    {
+                        self.admitted.remove(&id);
+                    }
+                }
+                self.rows
+                    .retain(|row| row.receipt.is_none_or(|id| !self.admitted.contains(&id)));
+                self.starting
+                    .retain(|_, receipt| receipt.is_none_or(|id| !self.admitted.contains(&id)));
+                while self.admitted.len() > MAX_ADMITTED {
+                    self.admitted.pop_first();
                 }
             }
             InputDelivery::Withdrawn { input_id } => self.settle(&input_id),
@@ -264,7 +290,7 @@ impl Deliveries {
     pub(super) fn replace(&mut self, original: &str, replacement: &str, receipt: u64) {
         let original_position = self.rows.iter().position(|row| row.id == original);
         self.settle(original);
-        if self.settled.iter().any(|id| id == replacement) {
+        if receipt <= self.snapshot_cursor || self.settled.iter().any(|id| id == replacement) {
             return;
         }
         if let Some(index) = self.rows.iter().position(|row| row.id == replacement) {

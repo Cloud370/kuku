@@ -24,8 +24,8 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 pub enum InputDelivery {
     /// Inputs admitted together at an execution boundary.
     Accepted {
-        /// Original command identities in admission order.
-        input_ids: Vec<String>,
+        /// Receipt event IDs in admission order, including replacements.
+        receipt_ids: Vec<u64>,
     },
     /// A previously queued input that was withdrawn.
     Withdrawn {

@@ -29,13 +29,13 @@ kuku show SESSION_ID --agent reviewer
 
 使用 SDK 时，如果没收到回执，用同一个 `command_id` 和相同内容重试。复用 ID 提交不同内容会失败。`Activation::Wake` 唤醒符合条件的空闲 Agent，`Activation::Enqueue` 把激活时机交给宿主。运行中的 Agent 仍可接纳排队输入。每个 Agent 一次只推进一个 Turn，不同 Agent 可并发工作。
 
-定向取消会暂停队列。显式推进，或由用户或宿主发送新的唤醒输入，即可恢复。定向打断会在清理完成后继续处理符合条件的排队任务。[未确认的副作用](permissions.md#恢复与副作用)可能阻止这两种恢复方式。
+定向取消会暂停队列。显式推进，或由用户或宿主发送新的唤醒输入，即可恢复。定向打断会在清理完成后继续处理符合条件的排队任务。停止重试后，旧输入不会再次唤醒 Agent，新消息仍按原顺序排队。[未确认的副作用](permissions.md#恢复与副作用)可能阻止这两种恢复方式。
 
 没有观察者时工作也会继续。实时更新中断后，从最后一个[已提交游标](../reference/events.md)续读。如果 `session.needs_harness(address)?` 为真，可以查看 Agent，但无法推进它。重开时要[为该地址提供 Harness](../reference/sdk.md#不调用模型的委派)。Agent 创建后才开始使用的外部 Harness 也适用这一规则。
 
 ## 委派的工作
 
-每次[委派](../reference/tools.md#session-协作工具)成功，发起方都会获得请求 ID。接收方在自己的 Turn 中工作，即使没有工具也能答复。Harness 直接发起委派失败时，发起方的 Turn 会中断并记录原因。
+每次[委派](../reference/tools.md#session-协作工具)成功，发起方都会获得请求 ID。接收方在自己的 Turn 中工作，即使没有工具也能答复。回退到委派前会取消这项任务，之后的其他答复不会发给原委派方。Harness 直接发起委派失败时，发起方的 Turn 会中断并记录原因。
 
 即使把多项审查交给同一个 Agent，`WaitFor(request)` 也只选指定请求的结果。回信已到可以立即使用，否则发起方等待，不调用模型。用户、宿主或其他 Agent 的普通 `NextStep` 消息，以及问题的答复，仍可让 Harness 重新决策。原审查请求继续有效。插话在接纳前被撤回时，原等待也会保留。
 

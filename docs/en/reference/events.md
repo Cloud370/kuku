@@ -19,9 +19,13 @@ After a disconnect, pass the last committed `id` to `--after`. Use `--before` fo
 kuku events SESSION_ID --kind runtime.operation --all --json
 ```
 
-1. Find the first `inputs_accepted` operation whose `record.input_ids` contains the input's `command_id`. Use `record.turn` if present. Otherwise the acceptance event's `id` names the new Turn. Several receipts can share it.
+1. Find the first `inputs_accepted` operation whose `record.receipt_ids` contains your `receipt.event_id`. Use `record.turn` if present. Otherwise the acceptance event’s `id` names the new Turn. Several receipts can share it.
 2. Match `record.address` and the Turn on `turn_settled`. Read `status`, `output`, `error` and `usage`. A successful settlement has status `idle`. The delivered answer can differ from the last `model.response`. For a stopped execution also check `agent_stopped` and `record.interruption.turn`.
 3. For an open Turn, inspect `delegation_waiting`, `question_waiting`, `permission_waiting` or `script_permission_waiting` and the corresponding replies. Use the [SDK receipt API](sdk.md#follow-an-input) to resolve the current outcome.
+
+The receipt ID is the event that queued the input or its replacement. A single operation admits the batch in order, even with long command IDs. `message_indices` gives the zero-based positions in `receipt_ids` that still need a message on this admission. A `message_rewind` lists withdrawn receipts in `removed_receipt_ids`.
+
+A single cancellation can produce several delegation results with the same receipt ID. For just those result entries, `result_request_ids` and `removed_result_request_ids` list the original delegation receipt IDs in the same order. Match the request when following a specific result.
 
 ## Trace a tool call
 
@@ -46,8 +50,8 @@ Check `outcome_unknown`, `cleanup_incomplete` and `output_persistence_failed` se
 | `turn.started`, `message.user` | A new Turn and individual admitted messages with [trusted sources](#input-sources). These also exist for Turns without a model request. |
 | `turn.interrupted`, `turn.cancelled` | Interruption reason and optional bounded `partial_reply`, or cancellation with `stop_source` and an optional `stop_event_id`. |
 | `runtime.skill_catalog`, `context.skills` | Each new [Skill snapshot](skill-format.md#runtime-snapshotting) is split into `data` chunks numbered by `part` from zero. The following `context.skills` associates `catalog_id` with a Turn. Later Turns can reference it without repeating the chunks. |
-| `runtime.context_segment`, `runtime.context_admitted`, `runtime.step_prepared` | Frozen static context, appended messages and prepared Step bounds. `body_hash` identifies the encoded request. `input_skills` lists input selections. The first `runtime.step_prepared` or `runtime.compaction_finished` confirming a catalog update includes `catalog_changes` (`tools`, `skills`). |
-| `runtime.model_dispatched`, `model.response`, `model.error` | Dispatch marker, response text and `stop_reason`, or request failure. Match by Agent, `turn` and `request_id`. |
+| `runtime.context_segment`, `runtime.context_admitted`, `runtime.step_prepared` | Frozen static context, appended messages and prepared Step bounds. `body_hash` identifies the encoded request. `input_skills` lists input selections. The first `runtime.step_prepared` or `runtime.compaction_finished` confirming a catalog update includes `catalog_changes` (`tools`, `skills`). | When present, `tool_image_count` counts tool images attached to this request after deduplication.
+| `runtime.model_dispatched`, `model.response`, `model.error` | For built-in HTTP providers, dispatch starts after local authentication and request construction. A marker alone cannot confirm receipt by the provider. Match the response or failure by Agent, `turn` and `request_id`. |
 | `runtime.provider_report`, `runtime.model_usage`, `runtime.provider_replay` | Provider metadata, accounting and protocol-native continuation data when available. |
 | `runtime.model_retry`, `runtime.tool_arguments_rejected` | [Retry phases](#runtimemodel_retry-payload) and invalid tool arguments discarded before execution. |
 | `runtime.model_rejected` | Provider rejection for context size before a [compaction attempt](../how-it-works/sessions.md#model-context-and-compaction). |
@@ -87,9 +91,13 @@ Restoring `events.jsonl` alone recovers receipts, [named value](sdk.md#named-val
 
 For example, `{"kind":"result","identity":{"agent":"reviewer","request":"r1","status":"completed"}}` identifies the answer to `r1`. Verify the actual work separately.
 
-Question operations in `runtime.operation` include `question_requested`, `question_waiting` and `question_replied`. The subsequent `message.user` admission retains the source. Render a linked answer once. Memory uses `memory_updated` and `memory_mode`. Inspect `record.updates` in a `memory_updated` operation for saved changes and suggestions. Inspect the `update_memory` tool result for a failed tool action.
+Question operations in `runtime.operation` include `question_requested`, `question_waiting` and `question_replied`. The subsequent `message.user` admission retains the source. Render a linked answer once. `memory_publishing` and `memory_mode_publishing` record intent. Refresh the view on `memory_updated` or `memory_mode`. Inspect `record.updates` in a `memory_updated` operation for saved changes and suggestions. Inspect the `update_memory` tool result for a failed tool action.
+
+For a Turn with selected MCP tools, `mcp_tools_selected` records their names and definition fingerprints. On reopen, only matching tools from connections supplied by the host can run in that Turn.
 
 ## `runtime.model_retry` payload
+
+Count reported usage once per Agent, `turn`, `request_id` and one-based `attempt`. A failed attempt can report tokens or a charge before the retry succeeds. Only successful attempts contribute to TTFT and TPS.
 
 Use these fields to follow provider retries of a prepared request.
 

@@ -330,7 +330,7 @@ fn shared_protocol_preserves_the_command_id_for_each_queue_transition() {
                 input_id: "other-example".into()
             },
             InputDelivery::Accepted {
-                input_ids: vec!["edited-example".into()]
+                receipt_ids: vec![25]
             },
         ],
         delivery

@@ -46,6 +46,7 @@ impl Projection {
         &mut self,
         replay: Replay<'_>,
         required_startup_limit: Option<usize>,
+        pending: Option<&mut super::boundary::PendingAdmissions>,
     ) -> Result<bool> {
         match replay {
             Replay::Checkpoint(bytes) => {
@@ -66,7 +67,10 @@ impl Projection {
             }
             Replay::Event(event) => {
                 self.startup.observe(&event);
-                reduce_event(&mut self.state, &mut self.jobs, event)?;
+                reduce_event(&mut self.state, &mut self.jobs, &event)?;
+                if let Some(pending) = pending {
+                    pending.observe(&self.state, &event)?;
+                }
             }
         }
         Ok(true)
@@ -89,10 +93,7 @@ pub(super) fn open(
             Some(checkpoint) => checkpoint,
             slot => slot.insert(recover()?),
         };
-        if let Replay::Event(event) = &replay {
-            pending.observe(event);
-        }
-        checkpoint.observe(replay, None)
+        checkpoint.observe(replay, None, Some(&mut pending))
     })?;
     let mut checkpoint = projection.map_or_else(recover, Ok)?;
     checkpoint.state.restore_memory_views(events)?;
@@ -103,7 +104,7 @@ pub(super) fn open(
 pub(super) fn pack(writer: EventStore, events: &Path, id: &str, max_bytes: usize) -> Result<()> {
     let output_dir = retention::output_dir(events)?;
     let mut checkpoint = Projection::new(&output_dir, id, max_bytes)?;
-    let head = writer.visit_recovery(|replay| checkpoint.observe(replay, Some(max_bytes)))?;
+    let head = writer.visit_recovery(|replay| checkpoint.observe(replay, Some(max_bytes), None))?;
     checkpoint.state.restore_memory_views(events)?;
     writer.pack_closed(head, &checkpoint)?;
     Ok(())
@@ -187,7 +188,7 @@ fn recover_state(
                 state = saved.state;
                 job_replay = saved.jobs;
             }
-            Replay::Event(event) => reduce_event(&mut state, &mut job_replay, event)?,
+            Replay::Event(event) => reduce_event(&mut state, &mut job_replay, &event)?,
         }
         Ok(true)
     };
@@ -519,7 +520,7 @@ impl State {
         Ok(())
     }
 
-    fn finish_tool_calls(&mut self, address: &str, turn: u64) {
+    pub(super) fn finish_tool_calls(&mut self, address: &str, turn: u64) {
         if let Some(agent) = self.agents.get_mut(address)
             && agent.snapshot.turn == Some(turn)
         {
@@ -702,7 +703,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
         for event in &created {
-            saved.observe(Replay::Event(event.clone()), None).unwrap();
+            saved
+                .observe(Replay::Event(event.clone()), None, None)
+                .unwrap();
         }
         let mut old = serde_json::to_value(&saved).unwrap();
         for agent in old["state"]["agents"].as_object_mut().unwrap().values_mut() {
@@ -715,12 +718,12 @@ mod tests {
         let mut recovered = Projection::new(&outputs, "session", 4096).unwrap();
         assert!(
             !recovered
-                .observe(Replay::Checkpoint(&checkpoint), None)
+                .observe(Replay::Checkpoint(&checkpoint), None, None)
                 .unwrap()
         );
         assert!(super::decode_listing(Default::default(), &checkpoint).is_none());
         for event in created {
-            recovered.observe(Replay::Event(event), None).unwrap();
+            recovered.observe(Replay::Event(event), None, None).unwrap();
         }
         let mut agents = recovered.state.snapshots();
         agents.sort_by_key(|agent| agent.creation_event_id);
@@ -778,12 +781,15 @@ mod tests {
             .unwrap();
         let mut saved = Projection::new(&outputs, "session", original_limit).unwrap();
         for event in [created, started, pending.clone()] {
-            saved.observe(Replay::Event(event), None).unwrap();
+            saved.observe(Replay::Event(event), None, None).unwrap();
         }
         assert!(saved.startup.read(&events, "main").is_err());
         let checkpoint = serde_json::value::to_raw_value(&saved).unwrap();
         let mut live = Projection::new(&outputs, "session", new_limit).unwrap();
-        assert!(live.observe(Replay::Checkpoint(&checkpoint), None).unwrap());
+        assert!(
+            live.observe(Replay::Checkpoint(&checkpoint), None, None)
+                .unwrap()
+        );
         assert_eq!(
             live.state
                 .retry("create", "fingerprint")
@@ -804,7 +810,7 @@ mod tests {
         let mut packing = Projection::new(&outputs, "session", new_limit).unwrap();
         assert!(
             !packing
-                .observe(Replay::Checkpoint(&checkpoint), Some(new_limit))
+                .observe(Replay::Checkpoint(&checkpoint), Some(new_limit), None)
                 .unwrap()
         );
     }

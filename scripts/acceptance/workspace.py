@@ -521,7 +521,7 @@ def reviewer_delivery(operations):
         if record.get("operation") == "agent_created" and (task := record.get("task"))
         and task["input"]["target"] == REVIEWER
     ]
-    accepted = [record["input_ids"] for _, record in operations
+    accepted = [record["receipt_ids"] for _, record in operations
                 if record.get("operation") == "inputs_accepted" and record["address"] == REVIEWER]
     return deliveries, accepted
 
@@ -585,7 +585,7 @@ def verify_handoff(turn, sdk, entries, seed, workspace, evidence):
     actual = read_artifact(workspace, evidence, REVIEW_FILE)
     expected = review_report(seed)
     turn["handoff"] = {
-        "reference": reference, "deliveries": deliveries, "accepted_commands": accepted,
+        "reference": reference, "deliveries": deliveries, "accepted_receipts": accepted,
         "reviewer": reviewer, "reviewer_tools": reviewer_tools, "delegation_attempts": len(delegations),
         "results": results, "status_checks": len(polls),
         "reviewer_model_requests": len(requests), "expected_review": expected, "file_review": actual,
@@ -602,7 +602,7 @@ def verify_handoff(turn, sdk, entries, seed, workspace, evidence):
             and deliveries[0]["values"] == [reference]
             and deliveries[0]["input"]["source"] == {"kind": "delegation", "identity": {"agent": "main", "request": request}}
             and request and receipt.get("event_id") == deliveries[0]["event_id"]
-            and accepted == [[deliveries[0]["input"]["command_id"]]],
+            and accepted == [[deliveries[0]["event_id"]]],
         "independent_context_received_reference": reference_only,
         "reviewer_read_shared_report": read_shared_report(reviewer_tools, reference, seed),
         "reviewer_wrote_verified_review": actual == expected and review_was_written(tool_actions(reviewer_tools))

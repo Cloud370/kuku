@@ -1599,7 +1599,7 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
     let mut pending = Input::new("candidate", "main", "retry-input");
     pending.activation = kuku::Activation::Enqueue;
     pending.bootstrap_skill = Some(CATALOG_SKILL.into());
-    session.send(pending).unwrap();
+    let candidate = session.send(pending).unwrap();
     original.session_id = Some(session.id().into());
     let events_path = session.events_path().to_path_buf();
     let initial_events = session.events(0, 256).unwrap();
@@ -1635,8 +1635,8 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
         let turn = writer
             .append(EventPayload::Unknown(
                 json!({"kind":"runtime.operation", "ts":"fixture", "record":{
-                    "operation":"inputs_accepted", "address":"main", "input_ids":["candidate"],
-                    "message_input_ids":["candidate"]
+                    "operation":"inputs_accepted", "address":"main", "receipt_ids":[candidate.event_id],
+                    "message_indices":[0]
                 }}),
             ))
             .unwrap()

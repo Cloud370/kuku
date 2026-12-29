@@ -19,9 +19,13 @@ kuku events SESSION_ID --kind tool.result --all --json
 kuku events SESSION_ID --kind runtime.operation --all --json
 ```
 
-1. 在 `inputs_accepted` 操作的 `record.input_ids` 中找到输入的 `command_id` 首次出现的位置。若有 `record.turn`，按它查找 Turn。否则，接纳事件的 `id` 就是新 Turn 的编号。多张回执可对应同一 Turn。
+1. 在 `inputs_accepted` 操作的 `record.receipt_ids` 中找到首次包含 `receipt.event_id` 的记录。若有 `record.turn`，按它查找 Turn。否则，接纳事件的 `id` 就是新 Turn 的编号。多张回执可对应同一 Turn。
 2. 在 `turn_settled` 中匹配 `record.address` 和 Turn，读取 `status`、`output`、`error` 和 `usage`。成功结算时状态为 `idle`。最终交付的答复可能与最后一条 `model.response` 不同。执行被停止时，还要看 `agent_stopped` 和 `record.interruption.turn`。
 3. 如果 Turn 尚未结束，查看 `delegation_waiting`、`question_waiting`、`permission_waiting` 或 `script_permission_waiting` 和对应的回复。也可用 [SDK 回执接口](sdk.md#跟踪一次输入)查询当前结果。
+
+回执事件号指向输入入队或被替换时的事件。即使命令标识很长，整批输入也由一次操作按顺序接纳。`message_indices` 从零开始标出 `receipt_ids` 中本次仍需写入消息的位置。`message_rewind` 用 `removed_receipt_ids` 列出撤回的输入回执。
+
+一次取消可以产生多条共用同一回执事件号的委派结果。`result_request_ids` 和 `removed_result_request_ids` 只列出结果对应的原委派回执事件号，顺序与各自的接纳或撤回列表一致。跟踪某一条结果时，还要核对原委派请求。
 
 ## 跟踪一次工具调用
 
@@ -46,8 +50,8 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 | `turn.started`、`message.user` | 新 Turn 和逐条接纳的消息，含[可信来源](#输入来源)。没有请求模型的 Turn 也有这些记录。 |
 | `turn.interrupted`、`turn.cancelled` | 中断原因和可选的限长 `partial_reply`，或取消时的 `stop_source` 和可选的 `stop_event_id`。 |
 | `runtime.skill_catalog`、`context.skills` | 每份新 [Skill 快照](skill-format.md#运行时快照)按 `part` 从零开始分块，内容存入 `data`。接下来的 `context.skills` 把 `catalog_id` 与 Turn 关联。后续 Turn 可直接引用，无需重写分块。 |
-| `runtime.context_segment`、`runtime.context_admitted`、`runtime.step_prepared` | 冻结的静态上下文、追加的消息和已准备的 Step 边界。`body_hash` 标识编码后的请求，`input_skills` 列出输入选中的 Skill。 首次确认清单变更的 `runtime.step_prepared` 或 `runtime.compaction_finished` 带有 `catalog_changes`（`tools`、`skills`）。 |
-| `runtime.model_dispatched`、`model.response`、`model.error` | 派发标记、响应正文与 `stop_reason`，或请求失败信息。按 Agent、`turn` 和 `request_id` 匹配。 |
+| `runtime.context_segment`、`runtime.context_admitted`、`runtime.step_prepared` | 冻结的静态上下文、追加的消息和已准备的 Step 边界。`body_hash` 标识编码后的请求，`input_skills` 列出输入选中的 Skill。首次确认清单变更的 `runtime.step_prepared` 或 `runtime.compaction_finished` 带有 `catalog_changes`（`tools`、`skills`）。 |可选的 `tool_image_count` 记录去重后实际附在本次请求中的工具图片数量。
+| `runtime.model_dispatched`、`model.response`、`model.error` | 内置 HTTP 连接完成本地鉴权并构造请求后才记录派发。仅凭此标记无法确认服务商已收到请求。按 Agent、`turn` 和 `request_id` 匹配响应或错误。 |
 | `runtime.provider_report`、`runtime.model_usage`、`runtime.provider_replay` | Provider 元数据、用量与可用的协议原生续接数据。 |
 | `runtime.model_retry`、`runtime.tool_arguments_rejected` | [重试阶段](#runtimemodel_retry-载荷)和执行前丢弃的无效工具参数。 |
 | `runtime.model_rejected` | Provider 因上下文超限拒绝请求，随后[尝试压缩](../how-it-works/sessions.md#模型上下文与压缩)。 |
@@ -87,9 +91,13 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 
 例如，`{"kind":"result","identity":{"agent":"reviewer","request":"r1","status":"completed"}}` 表示对 `r1` 的答复。Turn 完成后仍需核对实际工作。
 
-`runtime.operation` 中的提问操作包括 `question_requested`、`question_waiting` 和 `question_replied`。后续 `message.user` 接纳时保留来源。关联答复只展示一次。Memory 使用 `memory_updated` 和 `memory_mode`。从 `memory_updated` 操作的 `record.updates` 查看已保存的改动和建议，从 `update_memory` 的工具结果查看操作失败。
+`runtime.operation` 中的提问操作包括 `question_requested`、`question_waiting` 和 `question_replied`。后续 `message.user` 接纳时保留来源。关联答复只展示一次。`memory_publishing` 和 `memory_mode_publishing` 记录写入意图。收到 `memory_updated` 或 `memory_mode` 时再刷新界面。从 `memory_updated` 操作的 `record.updates` 查看已保存的改动和建议，从 `update_memory` 的工具结果查看操作失败。
+
+当 Turn 选中了 MCP 工具时，`mcp_tools_selected` 记录工具名称和定义指纹。重开后，该轮只能调用宿主提供的连接中名称和指纹都匹配的工具。
 
 ## `runtime.model_retry` 载荷
+
+按 Agent、`turn`、`request_id` 和从 1 开始的 `attempt` 区分用量，每次尝试只计一次。即使重试成功，之前失败的尝试也可能上报用量或费用。TTFT 和 TPS 只采样成功的尝试。
 
 用下列字段跟踪已准备请求的 Provider 重试。
 

@@ -575,11 +575,10 @@ fn query_session_type_filter_permission_allow_and_deny() {
 fn permission_queries_follow_the_admitted_agent_across_rewind_and_jump() {
     let dir = tempdir().unwrap();
     let admission = |turn: u64, agent: &str| {
-        let command_id = format!("input-{turn}");
         EventPayload::Unknown(json!({
             "kind":"runtime.operation", "ts":"t", "record":{
                 "operation":"inputs_accepted", "address":agent,
-                "input_ids":[command_id], "message_input_ids":[command_id]
+                "receipt_ids":[turn], "message_indices":[0]
             }
         }))
     };

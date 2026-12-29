@@ -833,8 +833,9 @@ mod tests {
             .append(
                 Record::InputsAccepted {
                     address: address.into(),
-                    input_ids: Vec::new(),
-                    message_input_ids: Vec::new(),
+                    receipt_ids: Vec::new(),
+                    message_indices: Vec::new(),
+                    result_request_ids: Vec::new(),
                     turn: None,
                 }
                 .payload()

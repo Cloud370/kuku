@@ -31,6 +31,18 @@ impl AgentState {
             .find(|question| question.required)
     }
 
+    // A reply removes the question immediately, but it still has to reach
+    // the waiting Turn before the Harness can deliver an answer.
+    pub(super) fn has_required_question_or_reply(&self) -> bool {
+        self.required_question().is_some()
+            || self.inbox.iter().any(|entry| {
+                matches!(
+                    entry.input.source,
+                    InputSource::QuestionReply { required: true, .. }
+                )
+            })
+    }
+
     // The delivery that requests activation must itself satisfy the current wait.
     // An offline view has no bindings for Agents that require an external Harness.
     pub(super) fn pending_wake(
@@ -201,13 +213,7 @@ impl Session {
         // Only a required decision can make this text provisional. An optional
         // reply that arrived in flight wakes its own Turn after delivery, so
         // its acknowledgement cannot replace the result owed to a delegator.
-        if agent.inbox.iter().any(|entry| {
-            matches!(
-                entry.input.source,
-                InputSource::QuestionReply { required: true, .. }
-            )
-        }) || agent.required_question().is_some()
-        {
+        if agent.has_required_question_or_reply() {
             let input =
                 self.admit_or_pause(&mut state, address, turn, Some(skills), InputWait::Question)?;
             return Ok(TextBoundary::Wait(input));

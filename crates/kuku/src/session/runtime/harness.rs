@@ -314,7 +314,7 @@ impl Turn<'_> {
 }
 
 impl super::record::State {
-    fn delegation_receipt(&self, id: &str) -> Result<&Receipt> {
+    pub(super) fn delegation_receipt(&self, id: &str) -> Result<&Receipt> {
         self.commands
             .get(id)
             .map(|(_, receipt)| receipt)

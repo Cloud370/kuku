@@ -501,7 +501,11 @@ impl JournalIndex {
                 // A retry inherits messages written by the previous Turn. Keep
                 // their batch open until dispatch. A wholly fresh Turn starts
                 // a new batch even when a Harness never contacted a model.
-                if record["input_ids"] == record["message_input_ids"] {
+                if let Some(ids) = record["receipt_ids"].as_array()
+                    && record["message_indices"]
+                        .as_array()
+                        .is_some_and(|indices| indices.len() == ids.len())
+                {
                     self.agent(address).input_batch = id;
                 }
             }
@@ -574,7 +578,7 @@ mod tests {
             id,
             &json!({
                 "operation":"inputs_accepted", "address":"main", "turn":turn,
-                "input_ids":[command_id], "message_input_ids":[command_id]
+                "receipt_ids":[id], "message_indices":[0]
             }),
         );
         let message_id = if turn.is_some() { id + 1 } else { id + 2 };
@@ -659,7 +663,7 @@ mod tests {
             11,
             &json!({
                 "operation":"inputs_accepted", "address":"peer",
-                "input_ids":["peer-input"], "message_input_ids":["peer-input"]
+                "receipt_ids":[10], "message_indices":[0]
             }),
         );
         let current = index.history_marks(true, true, 11);

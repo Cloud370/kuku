@@ -74,8 +74,8 @@ class Fixture:
         self.add("session.created", session_id="fixture")
         self.config = {"connection": "fixture", "max_output_tokens": 4096, "no_agents": True}
         self.operation("agent_created", address="main", config=self.config)
-        self.operation("input_delivered", input={"command_id": "input", "target": "main"})
-        self.turn = self.operation("inputs_accepted", address="main", input_ids=["input"])["id"]
+        delivery = self.operation("input_delivered", input={"command_id": "input", "target": "main"})
+        self.turn = self.operation("inputs_accepted", address="main", receipt_ids=[delivery["id"]])["id"]
         self.add("turn.started", conversation="main", turn=self.turn)
         self.segment = self.add("runtime.context_segment", agent="main")["id"]
         self.admit(0, {"role": "User", "blocks": [{"Text": "private workload must stay in original facts"}]})
@@ -138,7 +138,7 @@ class Fixture:
         self.add("runtime.tool_batch_submitted", agent="main", turn=self.turn, request_id="request-1",
                  origin="model", tool_call_ids=["call-1"], definitions={"run_command": "b" * 64})
         self.add("runtime.tool_prepared", agent="main", turn=self.turn, tool_call_id="call-1",
-                 args=self.args, source={"kind": "user"}, workspace="/project")
+                 args=self.args, source_fingerprint="c" * 64, workspace="/project")
         self.add("runtime.tool_dispatched", agent="main", turn=self.turn, tool_call_id="call-1", tool="run_command")
 
     def model(self, request, stop_reason, text):
@@ -216,8 +216,8 @@ class Fixture:
 
     def repeat_turn(self):
         self.records.pop()
-        self.operation("input_delivered", input={"command_id": "input-2", "target": "main"})
-        self.turn = self.operation("inputs_accepted", address="main", input_ids=["input-2"])["id"]
+        delivery = self.operation("input_delivered", input={"command_id": "input-2", "target": "main"})
+        self.turn = self.operation("inputs_accepted", address="main", receipt_ids=[delivery["id"]])["id"]
         self.add("turn.started", conversation="main", turn=self.turn)
         self.admit(3, {"role": "Assistant", "blocks": [{"Text": "done"}]})
         self.admit(4, {"role": "User", "blocks": [{"Text": "second turn"}]})
@@ -335,7 +335,8 @@ class EvidenceTests(unittest.TestCase):
             ("runtime.tool_batch_submitted", "tool_call_ids", [], "complete model proposal"),
             ("runtime.tool_batch_submitted", "definitions", {"unknown": "a" * 64}, "submitted definitions"),
             ("runtime.tool_batch_submitted", "definitions", {"run_command": None}, "submitted call"),
-            ("runtime.tool_prepared", "source", None, "review context"),
+            ("runtime.tool_prepared", "source_fingerprint", None, "review context"),
+            ("runtime.tool_prepared", "source_fingerprint", "x" * 64, "review context"),
             ("runtime.tool_dispatched", "tool", "write_file", "matching preparation"),
         ):
             with self.subTest(field=field):

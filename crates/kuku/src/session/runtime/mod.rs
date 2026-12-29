@@ -792,8 +792,7 @@ impl Session {
         self.validate_steering_skill(state.agent(&target)?, &input)?;
         let key = input.command_id.clone();
         let record = if let Some(target_event_id) = original_message {
-            let (target_turn, removed_input_ids, abandoned_turn) =
-                self.validate_message_rewind(&state, &target, target_event_id, None)?;
+            let selection = self.validate_message_rewind(&state, &target, target_event_id, None)?;
             Record::MessageRewind {
                 command: record::Command {
                     command_id: key.clone(),
@@ -801,10 +800,11 @@ impl Session {
                 },
                 address: target.clone(),
                 target_event_id,
-                target_turn,
+                target_turn: selection.target_turn,
                 restore_files: false,
-                removed_input_ids: removed_input_ids.into_iter().collect(),
-                abandoned_turn,
+                removed_receipt_ids: selection.removed_receipt_ids,
+                removed_result_request_ids: selection.removed_result_request_ids,
+                abandoned_turn: selection.abandoned_turn,
                 warnings: Vec::new(),
                 replacement: Some(Box::new(record::InputWithValues {
                     input,
@@ -1409,16 +1409,16 @@ fn load_state(events_path: &Path) -> Result<(State, u64)> {
 fn reduce_event(
     state: &mut State,
     job_replay: &mut jobs::JobReplay,
-    event: StoredEvent,
+    event: &StoredEvent,
 ) -> Result<()> {
     if let crate::event::EventPayload::SessionCreated { default_model, .. } = &event.payload {
         state.default_model.clone_from(default_model);
     }
-    let record = Record::from_event(&event)?;
-    state.turns.observe(&event, record.as_ref());
+    let record = Record::from_event(event)?;
+    state.turns.observe(event, record.as_ref());
     if let Some(record) = record {
-        state.reduce_stored(&event, record)?;
+        state.reduce_stored(event, record)?;
     }
-    usage::reduce_execution_fact(state, &event)?;
-    job_replay.observe(state, &event)
+    usage::reduce_execution_fact(state, event)?;
+    job_replay.observe(state, event)
 }

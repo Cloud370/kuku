@@ -227,12 +227,15 @@ async fn a_single_cancel_before_cleanup_never_readmits_the_stopped_input() {
         .iter()
         .filter_map(|event| match &event.payload {
             EventPayload::Unknown(data) if data["record"]["operation"] == "inputs_accepted" => {
-                Some(&data["record"]["input_ids"])
+                Some(&data["record"]["receipt_ids"])
             }
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(admissions, [&json!(["task"]), &json!(["later"])]);
+    assert_eq!(
+        admissions,
+        [&json!([task.event_id]), &json!([later.event_id])]
+    );
     let cancellations = events
         .iter()
         .filter_map(|event| match &event.payload {

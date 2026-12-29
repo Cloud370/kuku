@@ -158,7 +158,9 @@ pub(super) enum Record {
         target_turn: u64,
         restore_files: bool,
         #[serde(default)]
-        removed_input_ids: Vec<String>,
+        removed_receipt_ids: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_result_request_ids: Vec<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         abandoned_turn: Option<u64>,
         #[serde(default)]
@@ -210,9 +212,13 @@ pub(super) enum Record {
     },
     InputsAccepted {
         address: String,
-        input_ids: Vec<String>,
+        receipt_ids: Vec<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        message_input_ids: Vec<String>,
+        message_indices: Vec<usize>,
+        // A single stop can deliver several results to the same Agent.
+        // In admission order, identify each result by its original request.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        result_request_ids: Vec<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<u64>,
     },
@@ -403,6 +409,9 @@ pub(super) struct PendingWait {
 pub(super) struct AgentState {
     pub(super) external_harness: bool,
     pub(super) waiting_for: Option<PendingWait>,
+    // Keep the request position until the answer is admitted. A steering
+    // message can split questions asked in the same Turn.
+    question_events: HashMap<String, u64>,
     // Replaying a wait restores its correlation, not a Host activation grant.
     #[serde(skip)]
     pub(super) wake_on_result: bool,
@@ -437,6 +446,13 @@ pub(super) struct AgentState {
 }
 
 impl AgentState {
+    fn clear_pending_actions(&mut self) {
+        self.snapshot.permission = None;
+        self.permission_reply = None;
+        self.paused_job_waits = Default::default();
+        self.batch = None;
+    }
+
     pub(super) fn continuing_turn(&self) -> bool {
         !self.accepted.is_empty()
     }
@@ -719,6 +735,7 @@ impl State {
                     AgentState {
                         external_harness,
                         waiting_for: None,
+                        question_events: HashMap::new(),
                         wake_on_result: false,
                         memory_versions: Default::default(),
                         memory_origin: None,
@@ -898,16 +915,33 @@ impl State {
             Record::MessageRewind {
                 command,
                 address,
-                target_turn,
-                removed_input_ids,
+                target_event_id,
+                removed_receipt_ids,
+                removed_result_request_ids,
                 abandoned_turn,
                 warnings,
                 replacement,
                 ..
             } => {
+                // Admission cannot run during approval. Removing even the last
+                // input discards that approval, but a surviving earlier batch
+                // (e.g. a completed delegation before steering) can still resume.
+                let approval = self
+                    .agent(&address)?
+                    .snapshot
+                    .permission
+                    .as_ref()
+                    .filter(|_| !removed_receipt_ids.is_empty())
+                    .map(|request| request.turn);
+                if let Some(turn) = abandoned_turn.or(approval) {
+                    self.finish_tool_calls(&address, turn);
+                    self.agent_mut(&address)?.clear_pending_actions();
+                }
                 let removed = {
-                    let agent = self.agent_mut(&address)?;
-                    agent.snapshot.questions.retain(|q| q.turn < target_turn);
+                    let agent = self
+                        .agents
+                        .get_mut(&address)
+                        .expect("validated rewind target");
                     agent.snapshot.last_output = None;
                     agent.snapshot.usage.latest_context = None;
                     if abandoned_turn.is_some() {
@@ -919,25 +953,45 @@ impl State {
                         agent.set_active_config(None);
                         agent.model_usage.settle(abandoned_turn);
                     }
-                    let mut ids: HashSet<_> = removed_input_ids.into_iter().collect();
-                    let mut removed = Vec::new();
-                    if !ids.is_empty() {
+                    let mut removed = Vec::with_capacity(removed_receipt_ids.len());
+                    if !removed_receipt_ids.is_empty() {
+                        let ids: HashSet<_> = removed_receipt_ids.into_iter().collect();
+                        let requests: HashSet<_> = removed_result_request_ids.into_iter().collect();
                         let mut keep = |delivery: &QueuedDelivery| {
-                            let Some(id) = ids.take(&delivery.input.command_id) else {
+                            if delivery.accepted_turn.is_none()
+                                || !ids.contains(&delivery.receipt.event_id)
+                            {
                                 return true;
-                            };
-                            removed.push(id);
+                            }
+                            if let InputSource::Result { request, .. } = &delivery.input.source
+                                && !self.commands.get(request).is_some_and(|(_, receipt)| {
+                                    requests.contains(&receipt.event_id)
+                                })
+                            {
+                                return true;
+                            }
+                            removed.push(delivery.input.command_id.clone());
                             false
                         };
                         agent.accepted.retain(&mut keep);
                         agent.inbox.retain(keep);
                         if !removed.is_empty() {
                             agent.snapshot.admitted_task = None;
+                            // A saved approval can leave the worker idle before
+                            // its next start. Retry any surviving inputs without it.
+                            if approval.is_some()
+                                && agent.continuing_turn()
+                                && agent.snapshot.status == AgentStatus::Idle
+                            {
+                                agent.snapshot.status = AgentStatus::Interrupted;
+                                agent.snapshot.execution_id = None;
+                            }
                         }
                         agent.update_inbox();
                     }
                     removed
                 };
+                self.rewind_requests(&address, target_event_id);
                 self.values.release_turn(&address, abandoned_turn);
                 for id in removed {
                     self.deliveries.insert(id, InputStatus::Withdrawn);
@@ -964,14 +1018,26 @@ impl State {
             } => {
                 let turn = self.agent(&address)?.snapshot.turn;
                 self.values.release_turn(&address, turn);
+                if let Some(turn) = turn {
+                    self.finish_tool_calls(&address, turn);
+                }
                 let agent = self.agent_mut(&address)?;
+                agent.clear_pending_actions();
+                agent.set_active_config(None);
+                agent.snapshot.execution_id = None;
                 // A history switch abandons the previous work even if AgentResumed
                 // staged it for re-admission. Keep deliveries that never had a Turn.
                 agent.accepted.clear();
                 agent.inbox.retain(|entry| entry.accepted_turn.is_none());
                 agent.update_inbox();
                 let snapshot = &mut agent.snapshot;
-                snapshot.questions.retain(|q| q.turn <= target_turn);
+                snapshot.questions.retain(|q| {
+                    if q.turn > target_turn {
+                        agent.question_events.remove(&q.id);
+                        return false;
+                    }
+                    true
+                });
                 snapshot.turn = Some(target_turn);
                 snapshot.last_output = None;
                 snapshot.usage.latest_context = None;
@@ -1044,8 +1110,9 @@ impl State {
             }
             Record::InputsAccepted {
                 address,
-                input_ids,
-                message_input_ids,
+                receipt_ids,
+                message_indices,
+                result_request_ids,
                 turn,
             } => {
                 let admitted_turn = turn.unwrap_or(event_id);
@@ -1054,17 +1121,30 @@ impl State {
                     self.values.release_turn(&address, previous_turn);
                 }
                 let mut turn_preview = None;
-                for id in input_ids {
-                    let agent = self.agent_mut(&address)?;
-                    let index = agent
+                let mut messages = message_indices.into_iter().peekable();
+                let mut requests = result_request_ids.into_iter().peekable();
+                for (position, id) in receipt_ids.into_iter().enumerate() {
+                    let index = self
+                        .agent(&address)?
                         .inbox
                         .iter()
-                        .position(|entry| entry.input.command_id == id)
+                        .position(|entry| {
+                            entry.receipt.event_id == id
+                                && match &entry.input.source {
+                                    InputSource::Result { request, .. } => {
+                                        self.commands.get(request).is_some_and(|(_, receipt)| {
+                                            requests.peek() == Some(&receipt.event_id)
+                                        })
+                                    }
+                                    _ => true,
+                                }
+                        })
                         .ok_or_else(|| {
                             Error::InvalidEventStream(format!(
-                                "agent {address}: accepted input {id} was not pending"
+                                "agent {address}: accepted receipt {id} was not pending"
                             ))
                         })?;
+                    let agent = self.agent_mut(&address)?;
                     let mut input = agent.inbox.remove(index).expect("input position exists");
                     let first_admission = input.accepted_turn.is_none();
                     if agent
@@ -1074,7 +1154,7 @@ impl State {
                     {
                         agent.waiting_for = None;
                     }
-                    if message_input_ids.contains(&id) {
+                    if messages.next_if_eq(&position).is_some() {
                         input.accepted_turn = Some(admitted_turn);
                     } else {
                         input.accepted_turn.get_or_insert(admitted_turn);
@@ -1101,7 +1181,11 @@ impl State {
                         }
                     }
                     if let InputSource::Result { request, .. } = &input.input.source {
+                        requests.next();
                         agent.snapshot.pending_delegations.remove(request);
+                    }
+                    if let InputSource::QuestionReply { request, .. } = &input.input.source {
+                        agent.question_events.remove(request);
                     }
                     let image_keys: Vec<_> = input
                         .input
@@ -1109,8 +1193,9 @@ impl State {
                         .iter()
                         .map(|image| image.key(&address))
                         .collect();
+                    let command = input.receipt.command_id.clone();
                     agent.accepted.push(input);
-                    self.accept_delivery(id, admitted_turn);
+                    self.accept_delivery(command, admitted_turn);
                     for key in image_keys {
                         if let Some(id) = self.model_image_ids.get(&key)
                             && let Some(retained) = self.model_images.get_mut(id)
@@ -1118,6 +1203,11 @@ impl State {
                             retained.referenced = true;
                         }
                     }
+                }
+                if messages.next().is_some() || requests.next().is_some() {
+                    return Err(Error::InvalidEventStream(format!(
+                        "agent {address}: unmatched admission receipts"
+                    )));
                 }
                 let agent = self.agent_mut(&address)?;
                 agent.update_inbox();
@@ -1171,10 +1261,7 @@ impl State {
                 if status != AgentStatus::Interrupted {
                     agent.accepted.clear();
                 }
-                agent.snapshot.permission = None;
-                agent.permission_reply = None;
-                agent.paused_job_waits = Default::default();
-                agent.batch = None;
+                agent.clear_pending_actions();
             }
             Record::AgentStopped {
                 address,
@@ -1199,23 +1286,22 @@ impl State {
                     agent.accepted.clear();
                 }
                 agent.snapshot.questions.clear();
+                agent.question_events.clear();
                 let mut withdrawn = Vec::new();
                 agent.inbox.retain(|entry| {
-                    // A retry may be queued but not yet readmitted. Its earlier
-                    // answers are already part of that task.
-                    if entry.accepted_turn.is_none()
-                        && matches!(entry.input.source, InputSource::QuestionReply { .. })
-                    {
+                    // A retry staged for readmission belongs to the stopped task.
+                    // Retire it without changing its original admission receipt.
+                    if entry.accepted_turn.is_some() {
+                        return false;
+                    }
+                    if matches!(entry.input.source, InputSource::QuestionReply { .. }) {
                         withdrawn.push(entry.input.command_id.clone());
                         return false;
                     }
                     true
                 });
                 agent.update_inbox();
-                agent.snapshot.permission = None;
-                agent.permission_reply = None;
-                agent.paused_job_waits = Default::default();
-                agent.batch = None;
+                agent.clear_pending_actions();
                 agent.stopped_at = Some(event_id);
                 agent.continue_queued = mode == StopMode::Interrupt;
                 for id in withdrawn {
@@ -1392,7 +1478,9 @@ impl State {
                     request.turn,
                     &request.tool_call_id,
                 );
-                self.agent_mut(&address)?.snapshot.questions.push(request);
+                let agent = self.agent_mut(&address)?;
+                agent.question_events.insert(request.id.clone(), event_id);
+                agent.snapshot.questions.push(request);
             }
             Record::DelegationWaiting {
                 address,
@@ -1452,6 +1540,61 @@ impl State {
             }
         }
         Ok(wake)
+    }
+
+    // A surviving input or incoming assignment keeps the Turn alive, but an
+    // outgoing request only survives if it precedes the hidden user message.
+    fn rewind_requests(&mut self, address: &str, target: u64) {
+        let agent = self
+            .agents
+            .get_mut(address)
+            .expect("validated rewind target");
+        let visible_delegation = |id: &str| {
+            self.commands
+                .get(id)
+                .is_some_and(|(_, receipt)| receipt.event_id < target)
+        };
+        agent
+            .snapshot
+            .pending_delegations
+            .retain(|id, _| visible_delegation(id));
+        agent.question_events.retain(|_, event| *event < target);
+        agent
+            .snapshot
+            .questions
+            .retain(|q| agent.question_events.contains_key(&q.id));
+
+        // An outcome may already be queued when the history changes. Previously
+        // admitted deliveries are handled by their own visible message positions.
+        let before = agent.inbox.len();
+        agent.inbox.retain(|entry| {
+            if entry.accepted_turn.is_some() {
+                return true;
+            }
+            let keep = match &entry.input.source {
+                InputSource::Result { request, .. } => visible_delegation(request),
+                InputSource::QuestionReply { request, .. } => {
+                    agent.question_events.contains_key(request)
+                }
+                _ => true,
+            };
+            if !keep {
+                self.deliveries
+                    .insert(entry.input.command_id.clone(), InputStatus::Withdrawn);
+            }
+            keep
+        });
+        if agent.inbox.len() != before {
+            agent.update_inbox();
+        }
+        let waiting = match agent.waiting_for.as_ref().map(|wait| &wait.reason) {
+            Some(InputWait::Delegation(id)) => agent.snapshot.pending_delegations.contains_key(id),
+            Some(InputWait::Question) => agent.has_required_question_or_reply(),
+            None => return,
+        };
+        if !waiting {
+            agent.waiting_for = None;
+        }
     }
 
     pub(super) fn agent_mut(&mut self, address: &str) -> Result<&mut AgentState> {

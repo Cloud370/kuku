@@ -587,7 +587,8 @@ class SessionFacts:
         elif kind == "runtime.tool_prepared":
             require(key in self.submitted and self.calls[key]["known"] and key not in self.tool_prepared
                     and key not in self.results, "tool preparation has no unique submitted call")
-            require(isinstance(event.get("args"), dict) and isinstance(event.get("source"), dict)
+            source = event.get("source_fingerprint")
+            require(isinstance(event.get("args"), dict) and isinstance(source, str) and re.fullmatch("[a-f0-9]{64}", source)
                     and isinstance(event.get("workspace"), str), "prepared action is missing its review context")
             self.tool_prepared[key] = True
         elif kind == "runtime.tool_dispatched":
@@ -653,7 +654,7 @@ class SessionFacts:
             self.created.add(record.get("address"))
         if record.get("address") == self.agent:
             if operation == "inputs_accepted":
-                self.pending.difference_update(record.get("input_ids", []))
+                self.pending.difference_update(record["receipt_ids"])
             elif operation == "turn_settled":
                 if record.get("status") == "idle" and record.get("turn") is None:
                     return
@@ -661,7 +662,7 @@ class SessionFacts:
                 if is_completed_turn(record):
                     self.counts["turns_completed"] += 1
         if operation == "input_delivered" and record.get("input", {}).get("target") == self.agent:
-            self.pending.add(record["input"]["command_id"])
+            self.pending.add(event["id"])
 
     def discard_context(self, segment):
         candidate = self.context_candidates.pop(segment, None)

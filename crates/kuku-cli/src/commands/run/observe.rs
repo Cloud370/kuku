@@ -197,8 +197,8 @@ impl<'a> InputObservation<'a> {
                 if self.turn.is_none() {
                     let input = &self.receipt.command_id;
                     match delivery.as_deref() {
-                        Some(InputDelivery::Accepted { input_ids })
-                            if input_ids.contains(input) =>
+                        Some(InputDelivery::Accepted { receipt_ids })
+                            if receipt_ids.contains(&self.receipt.event_id) =>
                         {
                             self.turn = Some(turn.ok_or("input admission has no Turn")?);
                             self.start = Some(id);
@@ -757,11 +757,11 @@ mod tests {
         serde_json::from_value(data).unwrap()
     }
 
-    fn admission(id: u64, turn: u64, inputs: &[&str]) -> Observation {
+    fn admission(id: u64, turn: u64, receipts: &[u64]) -> Observation {
         committed(
             id,
             json!({"operation":"inputs_accepted","turn":turn,
-            "delivery":{"status":"accepted","input_ids":inputs}}),
+            "delivery":{"status":"accepted","receipt_ids":receipts}}),
         )
     }
 
@@ -793,11 +793,9 @@ mod tests {
         let mut original = InputObservation::new(&original, None);
         let mut queued = InputObservation::new(&queued, None);
         let mut steering = InputObservation::new(&steering, None);
-        original
-            .observe(admission(6, 6, &["other", "original"]), None)
-            .unwrap();
+        original.observe(admission(6, 6, &[3, 4]), None).unwrap();
         for frame in [
-            admission(11, 6, &["steering"]),
+            admission(11, 6, &[10]),
             Observation::Lagged { skipped: 0 },
             committed(
                 12,
@@ -809,7 +807,7 @@ mod tests {
                 json!({"settlement":{"turn":6,"status":"idle","output":"combined",
                 "usage":{"model_requests":2,"unreported_requests":0}}}),
             ),
-            admission(16, 16, &["queued"]),
+            admission(16, 16, &[9]),
             committed(
                 18,
                 json!({"settlement":{"turn":16,"status":"idle","output":"second"}}),
@@ -881,11 +879,9 @@ mod tests {
             (json!({"operation":"agent_resumed"}), RunOutcome::Failed),
         ] {
             let mut observed = InputObservation::new(&receipt, None);
-            observed.observe(admission(6, 6, &["input"]), None).unwrap();
+            observed.observe(admission(6, 6, &[4]), None).unwrap();
             observed.observe(committed(8, end), None).unwrap();
-            observed
-                .observe(admission(10, 10, &["input", "new"]), None)
-                .unwrap();
+            observed.observe(admission(10, 10, &[4, 9]), None).unwrap();
             observed
                 .observe(
                     committed(
@@ -911,7 +907,7 @@ mod tests {
         let receipt = receipt("input", 4);
         let mut observed = InputObservation::new(&receipt, None);
         let mut snapshot = snapshot(6, AgentStatus::Running);
-        observed.observe(admission(6, 6, &["input"]), None).unwrap();
+        observed.observe(admission(6, 6, &[4]), None).unwrap();
         snapshot.agent.execution_id = Some(5);
         assert_eq!(Some(5), observed.cancellable_execution(&snapshot));
         observed
@@ -931,16 +927,14 @@ mod tests {
         observed
             .observe(Observation::Lagged { skipped: 0 }, None)
             .unwrap();
-        observed
-            .observe(admission(11, 6, &["result"]), None)
-            .unwrap();
+        observed.observe(admission(11, 6, &[10]), None).unwrap();
         assert_eq!(Some(10), observed.cancellable_execution(&snapshot));
         assert_eq!(Some(6), observed.start);
 
         // A new execution may start while the snapshot still shows the previous Turn.
         snapshot.agent.execution_id = Some(12);
         assert_eq!(None, observed.cancellable_execution(&snapshot));
-        observed.observe(admission(13, 13, &["new"]), None).unwrap();
+        observed.observe(admission(13, 13, &[12]), None).unwrap();
         snapshot.agent.turn = Some(13);
         assert_eq!(None, observed.cancellable_execution(&snapshot));
     }
@@ -977,9 +971,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        observed
-            .observe(admission(15, 6, &["steer"]), None)
-            .unwrap();
+        observed.observe(admission(15, 6, &[14]), None).unwrap();
         snapshot.agent.execution_id = Some(14);
         assert_eq!(None, observed.cancellable_execution(&snapshot));
         let result = result_without_lookup(&mut observed, &snapshot)
@@ -994,7 +986,7 @@ mod tests {
     async fn only_user_input_for_the_matching_assignment_ends_a_delegation_wait() {
         let receipt = receipt("input", 4);
         let mut observed = InputObservation::new(&receipt, None);
-        observed.observe(admission(6, 6, &["input"]), None).unwrap();
+        observed.observe(admission(6, 6, &[4]), None).unwrap();
         let mut snapshot = snapshot(6, AgentStatus::Waiting);
         snapshot
             .agent
@@ -1073,7 +1065,7 @@ mod tests {
     async fn delegated_script_approval_follows_the_foreground_job_only() {
         let receipt = receipt("input", 4);
         let mut observed = InputObservation::new(&receipt, None);
-        observed.observe(admission(6, 6, &["input"]), None).unwrap();
+        observed.observe(admission(6, 6, &[4]), None).unwrap();
         let mut snapshot = snapshot(6, AgentStatus::Waiting);
         snapshot
             .agent
@@ -1147,9 +1139,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        observed
-            .observe(admission(10, 6, &["input"]), None)
-            .unwrap();
+        observed.observe(admission(10, 6, &[4]), None).unwrap();
         assert!(
             result_with_approvals(&mut observed, &snapshot, &approvals)
                 .await
@@ -1178,7 +1168,7 @@ mod tests {
     async fn a_queued_delegation_reports_the_blocker_without_disclosing_the_other_task() {
         let receipt = receipt("input", 4);
         let mut observed = InputObservation::new(&receipt, None);
-        observed.observe(admission(6, 6, &["input"]), None).unwrap();
+        observed.observe(admission(6, 6, &[4]), None).unwrap();
         let mut snapshot = snapshot(6, AgentStatus::Waiting);
         snapshot
             .agent

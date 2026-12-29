@@ -651,7 +651,10 @@ impl Session {
             }
         }
         let fresh = unwritten_messages(self.events_path(), address, &inputs)?;
-        if fresh.iter().any(|entry| !entry.input.images.is_empty()) {
+        if fresh
+            .iter()
+            .any(|&index| !inputs[index].input.images.is_empty())
+        {
             self.validate_image_route(&config)?;
         }
         let turn = self.accept(&mut state, address, &inputs, None, &fresh)?;
@@ -781,18 +784,23 @@ impl Session {
         address: &str,
         entries: &[QueuedDelivery],
         turn: Option<u64>,
-        fresh: &[&QueuedDelivery],
+        fresh: &[usize],
     ) -> Result<u64> {
         let record = Record::InputsAccepted {
             address: address.into(),
-            input_ids: entries
+            receipt_ids: entries.iter().map(|entry| entry.receipt.event_id).collect(),
+            message_indices: fresh.to_vec(),
+            result_request_ids: entries
                 .iter()
-                .map(|entry| entry.input.command_id.clone())
-                .collect(),
-            message_input_ids: fresh
-                .iter()
-                .map(|entry| entry.input.command_id.clone())
-                .collect(),
+                .filter_map(|entry| match &entry.input.source {
+                    InputSource::Result { request, .. } => Some(
+                        state
+                            .delegation_receipt(request)
+                            .map(|receipt| receipt.event_id),
+                    ),
+                    _ => None,
+                })
+                .collect::<Result<_>>()?,
             turn,
         };
         self.ensure_journal_healthy()?;
@@ -809,21 +817,20 @@ impl Session {
 
         // The acceptance ID names a new Turn. Keep its start and individual
         // messages behind the same durability barrier, even without a model.
-        let events =
-            writer.append_batch(|id| {
-                let admitted_turn = turn.unwrap_or(id);
-                if turn.is_none() {
-                    payloads.push(EventPayload::TurnStarted {
-                        turn: admitted_turn,
-                        ts: ts.clone(),
-                        conversation: address.into(),
-                    });
-                }
-                payloads.extend(fresh.iter().map(|entry| {
-                    admitted_message(address, admitted_turn, turn.is_some(), entry, &ts)
-                }));
-                Ok(payloads)
-            })?;
+        let events = writer.append_batch(|id| {
+            let admitted_turn = turn.unwrap_or(id);
+            if turn.is_none() {
+                payloads.push(EventPayload::TurnStarted {
+                    turn: admitted_turn,
+                    ts: ts.clone(),
+                    conversation: address.into(),
+                });
+            }
+            payloads.extend(fresh.iter().map(|&index| {
+                admitted_message(address, admitted_turn, turn.is_some(), &entries[index], &ts)
+            }));
+            Ok(payloads)
+        })?;
         let (accepted, messages) = events.split_first().expect("batch starts with acceptance");
         state.turns.observe(accepted, Some(&record));
         let wake = state.reduce_stored(accepted, record).map_err(|error| {
@@ -942,7 +949,11 @@ pub(super) struct PendingAdmissions {
 }
 
 impl PendingAdmissions {
-    pub(super) fn observe(&mut self, event: &crate::event::StoredEvent) {
+    pub(super) fn observe(
+        &mut self,
+        state: &State,
+        event: &crate::event::StoredEvent,
+    ) -> Result<()> {
         match &event.payload {
             EventPayload::Unknown(value)
                 if value["kind"] == "runtime.operation"
@@ -950,10 +961,23 @@ impl PendingAdmissions {
             {
                 let record = &value["record"];
                 let turn = record["turn"].as_u64();
-                if let Some(ids) = record["message_input_ids"].as_array() {
-                    for id in ids.iter().filter_map(|id| id.as_str()) {
-                        self.messages
-                            .insert(id.into(), (turn.unwrap_or(event.id), turn.is_some()));
+                if let Some(indices) = record["message_indices"].as_array() {
+                    // Reduction has already resolved results sharing one receipt.
+                    // Only this admission's suffix can have missing messages.
+                    let address = record["address"].as_str().expect("decoded admission");
+                    let agent = state.agent(address)?;
+                    let count = record["receipt_ids"]
+                        .as_array()
+                        .expect("decoded admission")
+                        .len();
+                    let batch = &agent.accepted[agent.accepted.len() - count..];
+                    for index in indices {
+                        let entry =
+                            &batch[index.as_u64().expect("validated message index") as usize];
+                        self.messages.insert(
+                            entry.input.command_id.clone(),
+                            (turn.unwrap_or(event.id), turn.is_some()),
+                        );
                     }
                 }
             }
@@ -967,6 +991,7 @@ impl PendingAdmissions {
             }
             _ => {}
         }
+        Ok(())
     }
 
     pub(super) fn recover(
@@ -1036,11 +1061,11 @@ fn input_text(input: &Input) -> String {
 // An interrupted write may have committed only a prefix of a batch. A retry
 // can also split an assignment and its steering across separate boundaries.
 // Match each delivery to its original Turn, even when the text is identical.
-fn unwritten_messages<'a>(
+fn unwritten_messages(
     events_path: &std::path::Path,
     address: &str,
-    inputs: &'a [QueuedDelivery],
-) -> Result<Vec<&'a QueuedDelivery>> {
+    inputs: &[QueuedDelivery],
+) -> Result<Vec<usize>> {
     let mut missing = inputs
         .iter()
         .filter_map(|entry| Some((entry.input.command_id.as_str(), entry.accepted_turn?)))
@@ -1063,8 +1088,10 @@ fn unwritten_messages<'a>(
     }
     Ok(inputs
         .iter()
-        .filter(|entry| {
-            entry.accepted_turn.is_none() || missing.contains_key(entry.input.command_id.as_str())
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            (entry.accepted_turn.is_none() || missing.contains_key(entry.input.command_id.as_str()))
+                .then_some(index)
         })
         .collect())
 }
@@ -1700,7 +1727,7 @@ mod tests {
         session
             .create_agent("peer-create", "peer", AgentConfig::default())
             .unwrap();
-        session
+        let peer = session
             .send(Input {
                 activation: Activation::Enqueue,
                 ..Input::new("peer-task", "peer", "same text")
@@ -1755,8 +1782,9 @@ mod tests {
             },
             Record::InputsAccepted {
                 address: "peer".into(),
-                input_ids: vec!["peer-task".into()],
-                message_input_ids: vec!["peer-task".into()],
+                receipt_ids: vec![peer.event_id],
+                message_indices: vec![0],
+                result_request_ids: Vec::new(),
                 turn: None,
             },
         ] {
@@ -1904,6 +1932,291 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["torn", "queued"]
         );
+    }
+
+    async fn escaped_id_batch(
+        root: &std::path::Path,
+        count: usize,
+    ) -> (Session, SessionOptions, TurnWork, Vec<String>, Vec<u64>) {
+        let mut options =
+            SessionOptions::new(root, root.join("data"), crate::config::test_config());
+        options.limits.max_pending_inputs = count;
+        options.limits.max_input_bytes = 262_144;
+        let session = Session::open(options.clone()).await.unwrap();
+        session
+            .create_agent("create", "main", AgentConfig::default())
+            .unwrap();
+        options.session_id = Some(session.id().into());
+        let ids: Vec<_> = (0..count)
+            .map(|index| format!("{index:04}{}", "\u{1}".repeat(124)))
+            .collect();
+        let mut receipts = Vec::with_capacity(count);
+        for (i, id) in ids.iter().enumerate() {
+            let source = if i % 2 == 0 {
+                InputSource::User
+            } else {
+                InputSource::Host("fixture".into())
+            };
+            let receipt = session
+                .send(Input {
+                    activation: Activation::Enqueue,
+                    timing: InputTiming::NextTurn,
+                    source,
+                    ..Input::new(id, "main", "same text")
+                })
+                .unwrap();
+            receipts.push(receipt.event_id);
+        }
+        let epoch = begin_execution(&session);
+        let work = session.accept_turn("main", epoch).unwrap().unwrap();
+        assert_eq!(work.sources.len(), ids.len());
+        assert_eq!(session.agent("main").unwrap().pending_inputs, 0);
+        (session, options, work, ids, receipts)
+    }
+
+    fn record_at(session: &Session, id: u64) -> Record {
+        Record::from_event(&session.events(id - 1, 1).unwrap()[0])
+            .unwrap()
+            .unwrap()
+    }
+
+    fn message_id(session: &Session, after: u64, command: &str) -> u64 {
+        session
+            .events(after, 10)
+            .unwrap()
+            .into_iter()
+            .find(|event| {
+                matches!(&event.payload, EventPayload::MessageUser { delivery, .. }
+                    if delivery.command_id == command)
+            })
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn cancelled_results_share_a_receipt_but_retry_and_rewind_independently() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, options) = open_session(root.path()).await;
+        session
+            .create_agent("peer-create", "peer", AgentConfig::default())
+            .unwrap();
+        enqueue(&session, "task", InputSource::User);
+        let task = session.receipt("task").unwrap().unwrap().event_id;
+        let epoch = begin_execution(&session);
+        let turn = session.accept_turn("main", epoch).unwrap().unwrap().turn;
+        // Keep both assignments queued without starting a worker.
+        let [r1, r2] = ["r1", "r2"].map(|request| {
+            session
+                .commit(
+                    &mut session.inner.state.lock().unwrap(),
+                    Record::InputDelivered {
+                        fingerprint: String::new(),
+                        input: Input {
+                            source: InputSource::Delegation {
+                                agent: "main".into(),
+                                request: request.into(),
+                            },
+                            timing: InputTiming::NextTurn,
+                            ..Input::new(request, "peer", "same text")
+                        },
+                        config: None,
+                        values: Vec::new(),
+                    },
+                )
+                .unwrap()
+        });
+        session.cancel("peer").await.unwrap();
+        let results = session.pending_inputs("main").unwrap();
+        assert_eq!(results.len(), 2);
+        let shared = results[0].receipt.event_id;
+        assert_eq!(results[1].receipt.event_id, shared);
+        enqueue(&session, "cut", InputSource::User);
+        let cut = session.receipt("cut").unwrap().unwrap().event_id;
+        session
+            .wait_for_delegation("main", epoch, turn, "r2".into(), &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.pending_inputs("main").unwrap(), results[..1]);
+        let target = message_id(&session, cut, "cut");
+        session
+            .wait_for_delegation("main", epoch, turn, "r1".into(), &[])
+            .unwrap()
+            .unwrap();
+
+        // Interrupt after admission with only the last result message missing.
+        let path = session.events_path().to_owned();
+        drop(session);
+        tear_last_message(&path);
+        let interrupted = Record::TurnSettled {
+            address: "main".into(),
+            delegated_preview: None,
+            status: AgentStatus::Interrupted,
+            output: None,
+            error: Some("interrupted".into()),
+            resume_blocked: false,
+            turn: Some(turn),
+            usage: Default::default(),
+        };
+        EventStore::open(&path)
+            .unwrap()
+            .append(interrupted.payload().unwrap())
+            .unwrap();
+        let session = Session::open(options.clone()).await.unwrap();
+        let epoch = begin_execution(&session);
+        let retry = session.accept_turn("main", epoch).unwrap().unwrap().turn;
+        assert_ne!(retry, turn);
+        assert!(matches!(record_at(&session, retry),
+            Record::InputsAccepted { receipt_ids, result_request_ids, message_indices, .. }
+                if receipt_ids == [task, shared, cut, shared]
+                    && result_request_ids == [r2, r1] && message_indices == [3]));
+        drop(session);
+
+        // Tear the retry as well. Recovery must repair only the second result
+        // in this batch, even though the first one has the same event ID.
+        tear_last_message(&path);
+        let session = Session::open(options.clone()).await.unwrap();
+        let messages: Vec<_> = session
+            .events(turn, 64)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                EventPayload::MessageUser {
+                    source: InputSource::Result { request, .. },
+                    turn,
+                    ..
+                } => Some((request, turn)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [("r2".to_owned(), turn), ("r1".to_owned(), retry)]
+        );
+        let (rewind, _) = session
+            .rewind_message("rewind", "main", target, "same text", false)
+            .unwrap();
+        assert!(matches!(record_at(&session, rewind.event_id),
+            Record::MessageRewind { removed_receipt_ids, removed_result_request_ids, .. }
+                if removed_receipt_ids == [cut, shared] && removed_result_request_ids == [r1]));
+        drop(session);
+        let session = Session::open(options).await.unwrap();
+        for (result, status) in results
+            .iter()
+            .zip([InputStatus::Withdrawn, InputStatus::Accepted])
+        {
+            assert_eq!(
+                session
+                    .input_status("main", &result.receipt.command_id)
+                    .unwrap(),
+                status
+            );
+        }
+        assert!(session.pending_inputs("main").unwrap().is_empty());
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_escaped_id_batch_keeps_one_turn_and_recovers_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        // Even one array of these escaped IDs exceeds the journal record limit.
+        let (session, options, work, ids, receipts) = escaped_id_batch(root.path(), 1400).await;
+        let path = session.events_path().to_owned();
+        assert!(matches!(record_at(&session, work.turn),
+            Record::InputsAccepted { receipt_ids, message_indices, .. }
+                if receipt_ids == receipts && message_indices == (0..ids.len()).collect::<Vec<_>>()));
+        drop(session);
+        let (index, _) = crate::session::TurnIndex::read(&path).unwrap();
+        assert_eq!(index.number("main", work.turn), Some(1));
+        let (_, index) = crate::session::SessionHistory::read_with_turns(&path).unwrap();
+        assert_eq!(index.number("main", work.turn), Some(1));
+        tear_last_message(&path);
+        let session = Session::open(options.clone()).await.unwrap();
+        let epoch = begin_execution(&session);
+        let retried = session.accept_turn("main", epoch).unwrap().unwrap();
+        assert!(matches!(record_at(&session, retried.turn),
+            Record::InputsAccepted { receipt_ids, message_indices, .. }
+                if receipt_ids == receipts && message_indices == [ids.len() - 1]));
+        assert_eq!(retried.sources.as_ref(), work.sources.as_ref());
+        let mut messages = Vec::new();
+        EventStore::visit_committed(&path, work.turn, |event| {
+            if let EventPayload::MessageUser { turn, delivery, .. } = event.payload {
+                assert_eq!(
+                    turn,
+                    if messages.len() == ids.len() - 1 {
+                        retried.turn
+                    } else {
+                        work.turn
+                    }
+                );
+                assert!(!delivery.steering, "initial batch at {}", messages.len());
+                messages.push(delivery.command_id);
+            }
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(messages, ids);
+        let target = message_id(&session, work.turn, &ids[2]);
+        drop(session);
+        let session = Session::open(options.clone()).await.unwrap();
+        let (rewind, _) = session
+            .rewind_message("rewind", "main", target, "same text", false)
+            .unwrap();
+        assert!(matches!(record_at(&session, rewind.event_id),
+            Record::MessageRewind { removed_receipt_ids, .. }
+                if removed_receipt_ids == receipts[2..]));
+        drop(session);
+        let session = Session::open(options).await.unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(
+                session.input_status("main", id).unwrap(),
+                if i < 2 {
+                    InputStatus::Accepted
+                } else {
+                    InputStatus::Withdrawn
+                }
+            );
+        }
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_edit_keeps_the_replacement_and_rewind_in_one_record() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, options, work, ids, receipts) = escaped_id_batch(root.path(), 302).await;
+        let target = message_id(&session, work.turn, &ids[2]);
+        drop(session);
+        // Each part fits on its own. Repeating 300 escaped command IDs with
+        // the escaped replacement would exceed the record limit.
+        let session = Session::open(options.clone()).await.unwrap();
+        let edit = session
+            .send_edited(
+                Input {
+                    activation: Activation::Enqueue,
+                    ..Input::new("edit", "main", "\u{1}".repeat(150_000))
+                },
+                &[],
+                target,
+            )
+            .unwrap();
+        assert!(matches!(record_at(&session, edit.event_id),
+            Record::MessageRewind { removed_receipt_ids, replacement: Some(_), .. }
+                if removed_receipt_ids == receipts[2..]));
+        drop(session);
+        let session = Session::open(options).await.unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(
+                session.input_status("main", id).unwrap(),
+                if i < 2 {
+                    InputStatus::Accepted
+                } else {
+                    InputStatus::Withdrawn
+                }
+            );
+        }
+        let queued = session.pending_inputs("main").unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].receipt, edit);
+        session.close().await.unwrap();
     }
 
     #[tokio::test]

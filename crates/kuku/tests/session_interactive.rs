@@ -651,6 +651,9 @@ async fn an_edited_input_preserves_its_order_and_admitted_text_when_retried() {
 
     session.advance("main").unwrap();
     let attempt = next_call(&mut calls).await;
+    let admission = session.events(attempt.request.turn - 1, 1).unwrap();
+    assert!(matches!(&admission[0].payload, EventPayload::Unknown(data)
+        if data["record"]["receipt_ids"] == serde_json::json!([replacement.event_id])));
     let body = attempt.request.body.to_string();
     assert!(body.contains("edited first input"));
     assert!(!body.contains("subsequent input"));
@@ -869,6 +872,52 @@ async fn stopped_execution_retains_pending_inputs_and_deduplicates_cancel_and_ad
     next.response.send(Reply::Text("continued")).unwrap();
     ready(&session, AgentStatus::Idle).await;
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupt_before_retry_admission_advances_only_new_work() {
+    for queued in [false, true] {
+        let (_root, session, mut calls, _) = open_model().await;
+        let original = session
+            .send(Input::new("first", "main", "Retry me."))
+            .unwrap();
+        let attempt = next_call(&mut calls).await;
+        let later = queued.then(|| session.send(next_turn("later", "Separate task.")).unwrap());
+        attempt
+            .response
+            .send(Reply::TemporaryFailure(ProviderFailureKind::InvalidRequest))
+            .unwrap();
+        ready(&session, AgentStatus::Interrupted).await;
+        let failure = session.input_outcome(&original).unwrap();
+        assert!(matches!(failure, kuku::InputOutcome::Interrupted { .. }));
+
+        // On the current thread, stop the new execution before it can readmit
+        // the failed input that advance just returned to the inbox.
+        session.advance("main").unwrap();
+        let execution = session.agent("main").unwrap().execution_id.unwrap();
+        session
+            .interrupt_execution("escape", "main", execution, kuku::StopRequester::User)
+            .await
+            .unwrap();
+        if let Some(later) = later {
+            let fresh = next_call(&mut calls).await;
+            assert_eq!(
+                session.input_outcome(&later).unwrap(),
+                kuku::InputOutcome::Accepted {
+                    turn: fresh.request.turn
+                }
+            );
+            fresh.response.send(Reply::Text("Done.")).unwrap();
+            ready(&session, AgentStatus::Idle).await;
+        } else {
+            assert_eq!(session.agent("main").unwrap().status, AgentStatus::Stopped);
+            assert!(session.active_executions().is_empty());
+        }
+        assert_eq!(session.input_outcome(&original).unwrap(), failure);
+        assert_eq!(session.agent("main").unwrap().pending_inputs, 0);
+        assert!(calls.try_recv().is_err());
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1102,7 +1151,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
         session
             .create_agent("create", "main", AgentConfig::default())
             .unwrap();
-        session
+        let first = session
             .send(Input {
                 activation: Activation::Enqueue,
                 ..Input::new("first", "main", "old interrupted input")
@@ -1138,8 +1187,8 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
         let turn = operation(
             &mut writer,
             serde_json::json!({
-                "operation":"inputs_accepted","address":"main","input_ids":["first"],
-                "message_input_ids":["first"],"turn":null,
+                "operation":"inputs_accepted","address":"main","receipt_ids":[first.event_id],
+                "message_indices":[0],"turn":null,
             }),
         );
         writer
@@ -1157,7 +1206,7 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
                 text: "old interrupted input".into(),
                 source: kuku::InputSource::User,
                 delivery: kuku::event::types::MessageDelivery {
-                    command_id: "input".into(),
+                    command_id: first.command_id.clone(),
                     channel: None,
                     steering: false,
                     values: Vec::new(),
@@ -1327,8 +1376,8 @@ async fn interrupted_cleanup_recovery(stop_after_interrupt: bool, retain_queue: 
                     .filter(
                         |event| matches!(&event.payload, EventPayload::Unknown(value)
                         if value["record"]["operation"] == "inputs_accepted"
-                            && value["record"]["input_ids"].as_array().is_some_and(|inputs|
-                                inputs.iter().any(|input| input == "first")))
+                            && value["record"]["receipt_ids"].as_array().is_some_and(|inputs|
+                                inputs.iter().any(|input| input == first.event_id)))
                     )
                     .count(),
                 "the cancelled original input must never be admitted again"

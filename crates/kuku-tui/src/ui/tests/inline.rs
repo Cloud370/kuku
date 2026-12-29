@@ -48,6 +48,38 @@ fn load(app: &mut App, state: Box<kuku_client::Snapshot>) {
 }
 
 #[test]
+fn admitting_one_of_two_results_from_the_same_stop_keeps_the_other_visible() {
+    let mut live = app();
+    let mut state = queued_state(&live, 2);
+    state.agent.pending_inputs = 2;
+    for (i, entry) in state.pending.iter_mut().enumerate() {
+        entry.receipt.event_id = 60;
+        entry.input.source = InputSource::Result {
+            agent: "reviewer".into(),
+            request: format!("review-{i}"),
+            status: kuku_client::DelegationStatus::Cancelled,
+        };
+    }
+    load(&mut live, state.clone());
+    let active = live.selection();
+    live.update(Update::Observation(
+        active.clone(),
+        serde_json::from_value(json!({
+            "type":"committed", "agent":"main", "id":63,"kind":"runtime.operation",
+            "state_changed":true,"operation":"inputs_accepted",
+            "delivery":{"status":"accepted","receipt_ids":[60]}
+        }))
+        .unwrap(),
+    ));
+    assert!(live.queue_input_ids().any(|id| id == "queue-0"));
+    state.cursor = 63;
+    state.pending.pop();
+    state.agent.pending_inputs = 1;
+    live.update(Update::Refreshed(active, Ok(state)));
+    assert_eq!(live.queue_input_ids().collect::<Vec<_>>(), ["queue-0"]);
+}
+
+#[test]
 fn queued_job_results_use_one_line_each_without_repeating_the_sender() {
     let mut live = app();
     let mut state = queued_state(&live, 2);
@@ -146,7 +178,7 @@ fn queue_observation_and_reopen_share_trusted_input_labels_and_edit_permissions(
         }
         for event in [
             json!({"type":"committed", "agent":"main", "id":63,"kind":"runtime.operation",
-                "operation":"inputs_accepted","delivery":{"status":"accepted","input_ids":["queue-0"]}}),
+                "operation":"inputs_accepted","delivery":{"status":"accepted","receipt_ids":[60]}}),
             json!({"type":"committed", "agent":"main", "id":64,"kind":"message.user","entry":message}),
         ] {
             live.update(Update::Observation(

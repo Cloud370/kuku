@@ -14,6 +14,13 @@ use super::record::{
 };
 use super::{AgentStatus, InputStatus, Receipt, Session, Withdrawal, ensure_open};
 
+pub(super) struct RewindSelection {
+    pub(super) target_turn: u64,
+    pub(super) removed_receipt_ids: Vec<u64>,
+    pub(super) removed_result_request_ids: Vec<u64>,
+    pub(super) abandoned_turn: Option<u64>,
+}
+
 struct CancelledTurn {
     cancellable: Vec<(String, &'static str)>,
     blocked: Option<(String, String)>,
@@ -205,13 +212,13 @@ impl Session {
                     .unwrap_or_default(),
             ));
         }
-        let (target_turn, removed_input_ids, abandoned_turn) =
+        let selection =
             self.validate_message_rewind(&state, address, target_event_id, expected_text)?;
         if restore_files
             && (state.jobs.has_active()
                 || state.agents.iter().any(|(candidate, agent)| {
                     if candidate == address {
-                        rewind_blocked_except(agent, &removed_input_ids)
+                        rewind_blocked_except(agent, selection.removed_receipt_ids.len())
                     } else {
                         rewind_blocked(agent)
                     }
@@ -257,10 +264,11 @@ impl Session {
                     command,
                     address: address.into(),
                     target_event_id,
-                    target_turn,
+                    target_turn: selection.target_turn,
                     restore_files,
-                    removed_input_ids: removed_input_ids.into_iter().collect(),
-                    abandoned_turn,
+                    removed_receipt_ids: selection.removed_receipt_ids,
+                    removed_result_request_ids: selection.removed_result_request_ids,
+                    abandoned_turn: selection.abandoned_turn,
                     warnings: warnings.clone(),
                     replacement: None,
                 },
@@ -282,7 +290,7 @@ impl Session {
         address: &str,
         target_event_id: u64,
         expected_text: Option<&str>,
-    ) -> Result<(u64, BTreeSet<String>, Option<u64>)> {
+    ) -> Result<RewindSelection> {
         let (target_turn, hidden) =
             rewind_target(self.events_path(), address, target_event_id, expected_text)?;
         let agent = state.agent(address)?;
@@ -298,7 +306,7 @@ impl Session {
         }
         // Between AgentResumed and the next admission, retries are back in
         // the inbox alongside new deliveries that have never had a Turn.
-        let mut remaining: BTreeSet<_> = agent
+        let mut remaining: BTreeMap<_, _> = agent
             .accepted
             .iter()
             .chain(
@@ -307,9 +315,10 @@ impl Session {
                     .iter()
                     .filter(|entry| entry.accepted_turn.is_some()),
             )
-            .map(|entry| entry.input.command_id.as_str())
+            .map(|entry| (entry.input.command_id.as_str(), entry))
             .collect();
-        let mut removed_input_ids = BTreeSet::new();
+        let mut removed_receipt_ids = Vec::new();
+        let mut removed_result_request_ids = Vec::new();
         if !remaining.is_empty() {
             // A torn admission can include inputs with no committed message yet.
             EventStore::visit_committed(
@@ -323,26 +332,36 @@ impl Session {
                     } = event.payload
                         && conversation == address
                         && hidden_range(&hidden, event.id).is_none()
-                        && remaining.remove(delivery.command_id.as_str())
+                        && let Some(entry) = remaining.remove(delivery.command_id.as_str())
                     {
-                        removed_input_ids.insert(delivery.command_id);
+                        removed_receipt_ids.push(entry.receipt.event_id);
+                        if let super::InputSource::Result { request, .. } = &entry.input.source {
+                            removed_result_request_ids
+                                .push(state.delegation_receipt(request)?.event_id);
+                        }
                     }
                     Ok(!remaining.is_empty())
                 },
             )?;
         }
-        // A partial rewind still needs resume to re-admit the surviving inputs,
-        // including any messages missing from a torn batch.
+        // A partial rewind keeps the surviving inputs, including any messages
+        // missing from a torn batch. A saved approval belongs to the discarded
+        // work even if the process stopped before starting its next execution.
         let abandoned_turn = agent.snapshot.turn.filter(|_| {
-            agent.snapshot.status == AgentStatus::Interrupted
-                && !removed_input_ids.is_empty()
+            matches!(
+                agent.snapshot.status,
+                AgentStatus::Interrupted | AgentStatus::Idle
+            ) && !removed_receipt_ids.is_empty()
                 && remaining.is_empty()
-                && agent.snapshot.permission.is_none()
-                && agent.permission_reply.is_none()
                 && agent.stopped_at.is_none()
                 && !state.cleanup_failures.contains_key(address)
         });
-        Ok((target_turn, removed_input_ids, abandoned_turn))
+        Ok(RewindSelection {
+            target_turn,
+            removed_receipt_ids,
+            removed_result_request_ids,
+            abandoned_turn,
+        })
     }
 
     /// Explicitly authorize advancement of pending or interrupted work.
@@ -1028,21 +1047,18 @@ fn rewind_target(
 }
 
 pub(super) fn rewind_blocked(agent: &AgentState) -> bool {
-    rewind_blocked_except(agent, &BTreeSet::new())
+    rewind_blocked_except(agent, 0)
 }
 
-fn rewind_blocked_except(agent: &AgentState, allowed_input_ids: &BTreeSet<String>) -> bool {
+fn rewind_blocked_except(agent: &AgentState, removed: usize) -> bool {
     agent.active_epoch.is_some()
         || matches!(
             agent.snapshot.status,
             AgentStatus::Running | AgentStatus::Waiting
         )
         || (agent.snapshot.pending_inputs > 0 && agent.inbox.is_empty())
-        || agent
-            .accepted
-            .iter()
-            .chain(&agent.inbox)
-            .any(|delivery| !allowed_input_ids.contains(&delivery.input.command_id))
+        // Each removed entry was matched once against this Agent's live queue.
+        || agent.accepted.len() + agent.inbox.len() != removed
 }
 
 pub(super) fn commit_with_file_revert<T>(

@@ -795,6 +795,287 @@ async fn a_review_during_a_required_question_is_admitted_once_without_resolving_
 }
 
 #[tokio::test]
+async fn reopening_after_withdrawing_the_wake_restores_the_review_wait() {
+    for activation in [Activation::Wake, Activation::Enqueue] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut options, mut calls) = options(&root);
+        options.background_activation = activation;
+        let options = options.with_harness("main", Arc::new(DraftBeforeWait::default()));
+        let session = Session::open(options.clone()).await.unwrap();
+        create_agents(&session);
+        let task = session.send(Input::new("review", "main", TASK)).unwrap();
+        let ((draft, finish), (_, held)) = concurrent_calls(&mut calls, "main", "reviewer").await;
+        let turn = draft.turn;
+        finish.send(Reply::Text("Draft pending review.")).unwrap();
+        assert_eq!(wait(&session, &task).await, InputOutcome::Waiting { turn });
+
+        // Crash with the new execution recorded, before it can pause again.
+        session
+            .send(Input::new("steer", "main", "Check the header."))
+            .unwrap();
+        assert_eq!(session.agent("main").unwrap().status, AgentStatus::Running);
+        let undo = session.withdraw_input("undo", "main", "steer").unwrap();
+        assert_eq!(undo.status, InputStatus::Withdrawn);
+        settlement::cut_before_settlement(session, turn, |event| event.id == undo.receipt.event_id)
+            .await;
+        assert!(held.is_closed());
+
+        let session = Session::open(options).await.unwrap();
+        assert_eq!(
+            session.agent("main").unwrap().status,
+            AgentStatus::Interrupted
+        );
+        session.advance("main").unwrap();
+        assert_eq!(wait(&session, &task).await, InputOutcome::Waiting { turn });
+        assert!(session.active_executions().is_empty());
+        session.advance("reviewer").unwrap();
+        next(&mut calls, "reviewer")
+            .await
+            .1
+            .send(Reply::Text(FINDING))
+            .unwrap();
+        session.wait_for_agent("reviewer").await.unwrap();
+        if activation == Activation::Enqueue {
+            let wakes = session.pending_wakes();
+            assert_eq!(wakes.len(), 1);
+            assert_eq!(wakes[0].agent, "main");
+            assert!(session.wake_input(&wakes[0]).unwrap());
+            assert!(!session.wake_input(&wakes[0]).unwrap());
+        }
+        assert_eq!(wait(&session, &task).await, completed(turn, FINDING));
+        assert!(session.pending_wakes().is_empty());
+        assert!(calls.try_recv().is_err());
+        session.close().await.unwrap();
+    }
+}
+
+// Put the request on either side of a user message in the same Turn. Lose
+// the worker after withdrawing its wake, while the original wait is durable.
+async fn interrupt_wait_for_rewind(
+    options: &SessionOptions,
+    calls: &mut mpsc::UnboundedReceiver<Call>,
+    request_first: bool,
+    tool: &'static str,
+    args: serde_json::Value,
+) -> Session {
+    let session = Session::open(options.clone()).await.unwrap();
+    create_agents(&session);
+    let keep = session
+        .send(Input {
+            activation: Activation::Enqueue,
+            ..Input::new("keep", "main", TASK)
+        })
+        .unwrap();
+    let cut = Input::new("cut", "main", "Discard this instruction.");
+    if request_first {
+        session.advance("main").unwrap();
+    } else {
+        session.send(cut.clone()).unwrap();
+    }
+    let (initial, propose) = next(calls, "main").await;
+    let turn = initial.turn;
+    propose
+        .send(Reply::Batch(vec![("request", tool, args)]))
+        .unwrap();
+    let (draft, held) = if tool == "delegate" {
+        let (draft, (_, review)) = concurrent_calls(calls, "main", "reviewer").await;
+        (draft, Some(review))
+    } else {
+        (next(calls, "main").await, None)
+    };
+    draft.1.send(Reply::Text("Pending.")).unwrap();
+    assert_eq!(wait(&session, &keep).await, InputOutcome::Waiting { turn });
+    if request_first {
+        session.send(cut).unwrap();
+        let (steered, finish) = next(calls, "main").await;
+        assert_eq!(steered.turn, turn);
+        finish.send(Reply::Text("Still pending.")).unwrap();
+        assert_eq!(wait(&session, &keep).await, InputOutcome::Waiting { turn });
+    }
+    session
+        .send(Input::new("wake", "main", "Wake up."))
+        .unwrap();
+    let undo = session.withdraw_input("undo", "main", "wake").unwrap();
+    assert_eq!(undo.status, InputStatus::Withdrawn);
+    settlement::cut_before_settlement(session, turn, |event| event.id == undo.receipt.event_id)
+        .await;
+    assert!(held.is_none_or(|reply| reply.is_closed()));
+    let session = Session::open(options.clone()).await.unwrap();
+    assert_eq!(
+        session.agent("main").unwrap().status,
+        AgentStatus::Interrupted
+    );
+    session
+}
+
+async fn rewind_and_reopen(session: Session, options: SessionOptions) -> Session {
+    let event = session
+        .events(0, 256)
+        .unwrap()
+        .into_iter()
+        .find(|event| {
+            matches!(&event.payload, EventPayload::MessageUser { delivery, .. }
+                if delivery.command_id == "cut")
+        })
+        .unwrap();
+    session
+        .rewind_message(
+            "rewind",
+            "main",
+            event.id,
+            "Discard this instruction.",
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        session.input_status("main", "keep").unwrap(),
+        InputStatus::Accepted
+    );
+    assert_eq!(
+        session.input_status("main", "cut").unwrap(),
+        InputStatus::Withdrawn
+    );
+    session.close().await.unwrap();
+    Session::open(options).await.unwrap()
+}
+
+#[tokio::test]
+async fn partial_rewind_only_waits_for_reviews_requested_before_the_cut() {
+    async fn finish_review(session: &Session, calls: &mut mpsc::UnboundedReceiver<Call>) {
+        session.advance("reviewer").unwrap();
+        next(calls, "reviewer")
+            .await
+            .1
+            .send(Reply::Text(FINDING))
+            .unwrap();
+        session.wait_for_agent("reviewer").await.unwrap();
+    }
+
+    for (visible, queued) in [(false, false), (false, true), (true, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let (options, mut calls) = options(&root);
+        let session = interrupt_wait_for_rewind(
+            &options,
+            &mut calls,
+            visible,
+            "delegate",
+            json!({"to":"reviewer","task":TASK}),
+        )
+        .await;
+        let main = session.agent("main").unwrap();
+        assert_eq!(main.pending_delegations.len(), 1);
+        let result = if queued {
+            finish_review(&session, &mut calls).await;
+            Some(
+                session
+                    .pending_inputs("main")
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .receipt,
+            )
+        } else {
+            None
+        };
+        let session = rewind_and_reopen(session, options).await;
+        let rewound = session.agent("main").unwrap();
+        if visible {
+            assert_eq!(rewound.pending_delegations, main.pending_delegations);
+        } else {
+            assert!(rewound.pending_delegations.is_empty());
+            if let Some(result) = result {
+                assert_eq!(
+                    session.input_outcome(&result).unwrap(),
+                    InputOutcome::Withdrawn
+                );
+                assert!(!session.wake_input(&result).unwrap());
+            }
+        }
+        if visible && !queued {
+            session.advance("main").unwrap();
+            let waiting = session.wait_for_agent("main").await.unwrap();
+            assert_eq!(waiting.status, AgentStatus::Waiting);
+            assert_eq!(waiting.turn, main.turn);
+        }
+        if !queued {
+            finish_review(&session, &mut calls).await;
+        }
+        if !visible || queued {
+            assert_eq!(
+                session.pending_inputs("main").unwrap().len(),
+                usize::from(visible)
+            );
+            session.advance("main").unwrap();
+        }
+        let (resumed, finish) = next(&mut calls, "main").await;
+        assert_eq!(resumed.body.to_string().contains(FINDING), visible);
+        finish.send(Reply::Text("Done.")).unwrap();
+        let done = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(done.status, AgentStatus::Idle);
+        assert!(calls.try_recv().is_err());
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn partial_rewind_only_waits_for_questions_asked_before_the_cut() {
+    const ANSWER: &str = "Chosen output: plain text.";
+    for (visible, queued) in [(false, false), (false, true), (true, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let (options, mut calls) = options(&root);
+        let session = interrupt_wait_for_rewind(
+            &options,
+            &mut calls,
+            visible,
+            "ask_user",
+            json!({"question":"Which format?", "options":["csv","txt"], "required":true}),
+        )
+        .await;
+        let question = session.agent("main").unwrap().questions.pop().unwrap();
+        let reply =
+            |session: &Session| session.reply_question("answer", "main", &question.id, ANSWER);
+        let answer = queued.then(|| reply(&session).unwrap());
+        let session = rewind_and_reopen(session, options).await;
+        let rewound = session.agent("main").unwrap();
+        if !visible {
+            assert!(rewound.questions.is_empty());
+            if let Some(answer) = answer {
+                assert_eq!(
+                    session.input_outcome(&answer).unwrap(),
+                    InputOutcome::Withdrawn
+                );
+                assert!(!session.wake_input(&answer).unwrap());
+            } else {
+                assert!(matches!(
+                    reply(&session),
+                    Err(kuku::Error::QuestionRequestNotPending(_))
+                ));
+            }
+        }
+        session.advance("main").unwrap();
+        if visible && !queued {
+            let waiting = session.wait_for_agent("main").await.unwrap();
+            assert_eq!(waiting.status, AgentStatus::Waiting);
+            assert!(matches!(
+                session.foreground_wait("main").unwrap(),
+                Some(kuku::ForegroundWait::Question { request, .. }) if request == question
+            ));
+            reply(&session).unwrap();
+        }
+        let (resumed, finish) = next(&mut calls, "main").await;
+        if visible {
+            assert_eq!(resumed.turn, question.turn);
+        }
+        assert_eq!(resumed.body.to_string().contains(ANSWER), visible);
+        finish.send(Reply::Text("Done.")).unwrap();
+        let done = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(done.status, AgentStatus::Idle);
+        assert!(calls.try_recv().is_err());
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn reopening_between_review_wake_and_admission_preserves_the_original_next_turn() {
     recover_review(false).await;
 }
@@ -923,7 +1204,7 @@ async fn recover_review(after_admission: bool) {
                 let record = &value["record"];
                 Some((
                     record["turn"].as_u64().unwrap_or(event.id),
-                    record["input_ids"].clone(),
+                    record["receipt_ids"].clone(),
                 ))
             }
             _ => None,
@@ -932,9 +1213,12 @@ async fn recover_review(after_admission: bool) {
     assert_eq!(
         admissions,
         [
-            (turn, json!([task.command_id])),
-            (review.turn, json!([request])),
-            (turn, json!([result.command_id])),
+            (turn, json!([task.event_id])),
+            (
+                review.turn,
+                json!([reopened.receipt(&request).unwrap().unwrap().event_id])
+            ),
+            (turn, json!([result.event_id])),
         ]
     );
     let settlements: Vec<_> = events

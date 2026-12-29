@@ -29,13 +29,13 @@ Before the next request, kuku delivers the ready messages for that Agent togethe
 
 In the SDK, retry a lost acknowledgement with the same `command_id` and payload. Conflicting reuse fails. `Activation::Wake` wakes an eligible idle Agent. `Activation::Enqueue` leaves activation to the host. A running Agent can still accept queued input. Each Agent works on one Turn at a time. Different Agents can run concurrently.
 
-Targeted cancellation pauses the queue. Resume explicitly or send a new waking input from the user or host. Targeted interruption lets eligible queued work continue after cleanup. [Unconfirmed effects](permissions.md#recovery-and-side-effects) can block both paths.
+Targeted cancellation pauses the queue. Resume explicitly or send a new waking input from the user or host. Targeted interruption lets eligible queued work continue after cleanup. Stopping a retry retires its old inputs. New messages keep their place in the queue. [Unconfirmed effects](permissions.md#recovery-and-side-effects) can block both paths.
 
 Work continues without observers. If you lose live updates, resume from the last [committed cursor](../reference/events.md). If `session.needs_harness(address)?` is true, the Agent is available for inspection but cannot advance. [Supply its Harness](../reference/sdk.md#delegate-without-calling-a-model) when reopening. This also applies to a Harness first used after Agent creation.
 
 ## Delegated work
 
-Each successful [delegation](../reference/tools.md#session-coordination-tools) gives the sender a request ID. The recipient works in its own Turn and can reply even with no tools. If the Harness cannot delegate, the sender's Turn is interrupted with the reason.
+Each successful [delegation](../reference/tools.md#session-coordination-tools) gives the sender a request ID. The recipient works in its own Turn and can reply even with no tools. Rewinding the assignment cancels it. A later answer to unrelated work stays with the recipient. If the Harness cannot delegate, the sender's Turn is interrupted with the reason.
 
 `WaitFor(request)` selects that request's result, even if several reviews went to the same Agent. A ready reply can be used immediately. Otherwise the sender waits without calling a model. The Harness can still respond to an ordinary `NextStep` message from a user, host or Agent, or to a question reply. The review remains outstanding. Withdrawing the message before admission preserves the wait.
 

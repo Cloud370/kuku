@@ -1260,7 +1260,7 @@ async fn queued_replacement_replays_and_observes_exact_delivery_ids_after_restar
         vec![
             json!({"status":"replaced", "input_id":"first", "replacement_id":"replacement"}),
             json!({"status":"withdrawn", "input_id":"second"}),
-            json!({"status":"accepted", "input_ids":["replacement"]}),
+            json!({"status":"accepted", "receipt_ids":[receipt["event_id"]]}),
         ],
         deliveries
     );

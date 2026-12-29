@@ -260,7 +260,7 @@ fn identical_inputs_render_only_when_queued_and_admission_wins_over_a_late_recei
         |value| Update::Observation(active.clone(), serde_json::from_value(value).unwrap());
     app.update(committed(json!({
         "type":"committed", "id":55, "agent":"main", "kind":"runtime.operation",
-        "operation":"inputs_accepted", "delivery":{"status":"accepted","input_ids":[first.command_id, second.command_id]},
+        "operation":"inputs_accepted", "delivery":{"status":"accepted","receipt_ids":[53,54]},
     })));
     app.update(committed(json!({
         "type":"committed", "id":56, "agent":"main", "kind":"message.user",
@@ -386,10 +386,14 @@ fn an_idle_send_queued_receipt_only_displays_a_queue_when_bound_to_other_work_or
         let shown = screen(&mut app, 92, 24);
         assert_eq!(true_queue, shown.contains("Pending inputs"), "{shown}");
         assert_eq!(if true_queue { 1 } else { 0 }, app.input_status().queued);
-        app.update(Update::Observation(app.selection(), serde_json::from_value(json!({
-            "type":"committed","id":56,"agent":"main","kind":"runtime.operation",
-            "operation":"inputs_accepted","delivery":{"status":"accepted","input_ids":[command.command_id]}
-        })).unwrap()));
+        app.update(Update::Observation(
+            app.selection(),
+            serde_json::from_value(json!({
+                "type":"committed","id":56,"agent":"main","kind":"runtime.operation",
+                "operation":"inputs_accepted","delivery":{"status":"accepted","receipt_ids":[53]}
+            }))
+            .unwrap(),
+        ));
         assert!(app.pane().deliveries.rows().is_empty());
         assert_eq!(0, app.input_status().queued);
     }

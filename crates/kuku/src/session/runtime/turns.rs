@@ -562,8 +562,9 @@ mod tests {
             second,
             Record::InputsAccepted {
                 address: address.into(),
-                input_ids: vec!["test".into()],
-                message_input_ids: Vec::new(),
+                receipt_ids: vec![u64::from(second)],
+                message_indices: Vec::new(),
+                result_request_ids: Vec::new(),
                 turn,
             },
         )

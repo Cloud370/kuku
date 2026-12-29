@@ -602,7 +602,7 @@ pub(crate) fn committed_frame(
                     }
                     Some("inputs_accepted") => {
                         value["delivery"] =
-                            json!({"status":"accepted","input_ids":record["input_ids"]});
+                            json!({"status":"accepted","receipt_ids":record["receipt_ids"]});
                         let turn = record["turn"].as_u64().unwrap_or(event.id);
                         value["turn"] = json!(turn);
                         if turn == event.id {
