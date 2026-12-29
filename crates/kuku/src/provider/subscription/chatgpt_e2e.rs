@@ -170,7 +170,7 @@ async fn subscription_login_refresh_catalog_tools_and_revocation_share_the_proxy
                     ImageInputSupport::Supported,
                     capabilities.image_input_support(true)
                 );
-                assert!(!capabilities.media_adapter.supports_tool_images());
+                assert!(capabilities.media_adapter.supports_tool_images());
 
                 let mut direct = configured.clone();
                 direct.options.subscription = None;

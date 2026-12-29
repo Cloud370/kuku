@@ -379,9 +379,13 @@ async fn switching_to_text_only_reports_modalities_and_omits_a_recent_image() {
 }
 
 fn media_config(server: &MockServer, path: &str) -> kuku::config::Config {
+    responses_config(server.url(path))
+}
+
+fn responses_config(base_url: String) -> kuku::config::Config {
     let mut config = common::test_config();
     let provider = config.providers.get_mut("openai").unwrap();
-    provider.base_url = server.url(path);
+    provider.base_url = base_url;
     provider.format = ProviderFormat::OpenAiResponses;
     provider.options.profile = ProviderProfile::DeepSeek;
     for (model, input) in [
@@ -724,6 +728,52 @@ async fn image_only_chat_route_does_not_offer_view_image_but_sends_input_images(
     assert_eq!(state.last_output.as_deref(), Some("image check complete"));
     session.close().await.unwrap();
     request.assert_hits_async(1).await;
+}
+
+#[tokio::test]
+async fn chatgpt_catalog_exposes_view_image_only_to_vision_models() {
+    use kuku::config::{ApiKey, SubscriptionAccount, SubscriptionChannel};
+
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut config = responses_config("https://api.openai.com/v1".into());
+    for model in config.models.values_mut() {
+        model.max_output_tokens = None;
+    }
+    let provider = config.providers.get_mut("openai").unwrap();
+    provider.options.profile = ProviderProfile::Auto;
+    provider.options.subscription = Some(
+        SubscriptionAccount::new(data.path(), SubscriptionChannel::ChatGpt, "fixture").unwrap(),
+    );
+    provider.api_key = ApiKey::Plaintext(String::new());
+    for entry in provider.options.model_capabilities.values_mut() {
+        entry.discovered = entry.manual.take();
+    }
+
+    // Inspect the actual Agent tool catalog without sending a live request.
+    let options = SessionOptions::new(work.path(), data.path(), config);
+    let session = Session::open(options).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    for (model, expected) in [("vision-fixture", true), ("text-fixture", false)] {
+        let selected = session
+            .selection_for_config(
+                "main",
+                AgentConfig {
+                    connection: Some("openai".into()),
+                    model: Some(model.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            expected,
+            selected.tools.iter().any(|tool| tool.name == "view_image"),
+            "{model}"
+        );
+    }
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

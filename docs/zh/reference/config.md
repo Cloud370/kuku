@@ -203,7 +203,7 @@ reasoning_effort = "high"
 
 解析思考和服务档位列表时，优先用模型的手动声明，其次用连接级列表，再看自动发现的结果。手动声明和自动发现各自都优先用对应协议的值，再用模型通用值。
 
-- **图片输入。** 手动声明的输入类型优先于成功的图片测试。ChatGPT 使用账号的模型列表。兼容 Responses 的服务可在设置中保存成功的图片测试结果，也可在 `[provider.work.model_capabilities."your-model-id".manual.protocols.responses]` 下写 `input_modalities = ["text", "image"]`。用户上传图片和[工具返回图片](tools.md)分别取决于适配器是否支持。
+- **图片输入。** 手动声明的输入类型优先于成功的图片测试。如果 ChatGPT 账号的模型列表声明支持图片输入，kuku 就为该模型启用图片附件和 `view_image`。兼容 Responses 的服务可在设置中保存成功的图片测试结果，也可在 `[provider.work.model_capabilities."your-model-id".manual.protocols.responses]` 下写 `input_modalities = ["text", "image"]`。用户上传图片和[工具返回图片](tools.md)分别取决于适配器是否支持。
 - **DeepSeek。** `think = "medium"` 映射为 `high`。该 Profile 默认没有声明服务档位。Messages 使用 `thinking.type`，不自动添加缓存标记。Responses 使用无状态请求。
 - **OpenRouter。** `routing.order` 和 `routing.only` 填上游端点标签列表。`allow_fallbacks` 决定是否允许改用其他上游，`require_parameters` 默认为 `true`。`routing.max_price.prompt` 和 `routing.max_price.completion` 分别限制输入和输出的单价，单位为美元／百万 token。[上游选择规则](https://openrouter.ai/docs/guides/routing/provider-selection)
 

@@ -590,6 +590,14 @@ fn input_modality_metadata_changed(old: &ProviderCapabilities, new: &ProviderCap
 fn builtin_media_adapter_upgraded(old: &ProviderCapabilities, resolved: &ResolvedProvider) -> bool {
     let new = &resolved.capabilities;
     let adapter = new.media_adapter;
+    if old.media_adapter == MediaAdapterSupport::ResponsesImageInput {
+        return resolved.kind == ProviderKind::OpenAiResponses
+            && adapter == MediaAdapterSupport::ResponsesImageToolResults
+            && (ProviderCapabilities {
+                media_adapter: adapter,
+                ..old.clone()
+            }) == *new;
+    }
     if old.media_adapter != MediaAdapterSupport::TextOnly
         || !matches!(
             (resolved.kind, adapter),
@@ -905,6 +913,23 @@ mod snapshot_tests {
             .value
             .pop();
         route.options.endpoint_url = Some("https://another.example.test/responses".into());
+        assert!(check(&segment, 5, &route, &selectors).is_err());
+    }
+
+    #[test]
+    fn adding_tool_images_to_a_frozen_responses_route_preserves_the_session() {
+        let (mut segment, mut route, selectors) = snapshot_fixture();
+        route.kind = ProviderKind::OpenAiResponses;
+        segment.protocol = route.kind.format().as_str().into();
+        segment.endpoint_hash = resolved_endpoint_hash(&route).unwrap();
+        segment.capabilities.media_adapter = MediaAdapterSupport::ResponsesImageInput;
+        route.capabilities.media_adapter = MediaAdapterSupport::ResponsesImageToolResults;
+        assert!(!check(&segment, 5, &route, &selectors).unwrap());
+
+        route.options.endpoint_url = Some("https://other.example.test/responses".into());
+        assert!(check(&segment, 5, &route, &selectors).is_err());
+        route.options.endpoint_url = None;
+        route.capabilities.tool_calls = Some(false);
         assert!(check(&segment, 5, &route, &selectors).is_err());
     }
 

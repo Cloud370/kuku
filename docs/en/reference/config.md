@@ -203,7 +203,7 @@ If a table exists, merge the fields into it. Declaring a choice makes it selecta
 
 For thinking and tier lists, a manual model declaration wins over a connection-wide list, which wins over discovery. Within manual or discovered data, a protocol-specific value wins over the model-wide value.
 
-- **Images.** Manual modalities take precedence over a successful image test. ChatGPT uses the account catalog. For a compatible Responses service, save a successful image test or set `input_modalities = ["text", "image"]` under `[provider.work.model_capabilities."your-model-id".manual.protocols.responses]`. User attachments and [images from tools](tools.md) require separate adapter support.
+- **Images.** Manual modalities take precedence over a successful image test. When the ChatGPT account catalog lists image input, kuku enables both user attachments and `view_image` for that model. For a compatible Responses service, save a successful image test or set `input_modalities = ["text", "image"]` under `[provider.work.model_capabilities."your-model-id".manual.protocols.responses]`. User attachments and [images from tools](tools.md) require separate adapter support.
 - **DeepSeek.** Portable `think = "medium"` maps to `high`. The profile declares no service tiers. Messages uses `thinking.type` and omits the automatic cache marker. Responses is stateless.
 - **OpenRouter.** `routing.order` and `routing.only` list upstream endpoint tags. `allow_fallbacks` controls fallback and `require_parameters` defaults to `true`. `routing.max_price.prompt` and `routing.max_price.completion` cap USD per million tokens. These limits apply to unit prices. [Provider routing](https://openrouter.ai/docs/guides/routing/provider-selection)
 

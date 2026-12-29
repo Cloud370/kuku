@@ -207,7 +207,13 @@ pub(crate) fn resolve_capabilities(
                                 && input.source == CapabilitySource::ModelList)
                     }) =>
             {
-                MediaAdapterSupport::ResponsesImageInput
+                // A successful attachment probe on a compatible gateway does not
+                // establish support for images inside function_call_output.
+                if base_url == SubscriptionChannel::ChatGpt.inference_url() {
+                    MediaAdapterSupport::ResponsesImageToolResults
+                } else {
+                    MediaAdapterSupport::ResponsesImageInput
+                }
             }
             _ => MediaAdapterSupport::TextOnly,
         }
