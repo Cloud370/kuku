@@ -71,37 +71,67 @@ pub(super) async fn resolve(Params(query): Params<WorkspaceQuery>) -> Result<Jso
     Ok(Json(json!({"ok":true,"workspace":workspace})))
 }
 
-pub(super) async fn files(Params(query): Params<CompletionQuery>) -> Result<Json<Value>> {
-    let workspace = resolve_workspace(&query.workspace)?;
-    let paths =
-        kuku::util::path::visible_workspace_paths(&workspace, &query.query, COMPLETION_LIMIT)?;
-    Ok(Json(json!({"ok":true,"paths":paths})))
+pub(super) async fn files(
+    State(state): State<Arc<AppState>>,
+    Params(query): Params<CompletionQuery>,
+) -> Result<Json<Value>> {
+    let permit = super::manager(&state).await.catalog_permit().await;
+    super::journal_task(move || {
+        let _permit = permit;
+        let workspace = resolve_workspace(&query.workspace)?;
+        let paths =
+            kuku::util::path::visible_workspace_paths(&workspace, &query.query, COMPLETION_LIMIT)?;
+        Ok(Json(json!({"ok":true,"paths":paths})))
+    })
+    .await
 }
 
 pub(super) async fn skills(
     State(state): State<Arc<AppState>>,
     Params(query): Params<CompletionQuery>,
 ) -> Result<Json<Value>> {
-    let workspace = resolve_workspace(&query.workspace)?;
-    let config = state.config.load();
-    let registry = kuku::skill::build_registry_snapshot_for_host(
-        &state.kuku_home,
-        &workspace,
-        &config.discovery,
-        &config.plugin,
-    )?;
-    let query = query.query.to_lowercase();
-    let skills = registry
-        .definitions()
-        .into_iter()
-        .filter(|skill| {
-            skill.name.to_lowercase().contains(&query)
-                || skill.description.to_lowercase().contains(&query)
-        })
-        .take(COMPLETION_LIMIT)
-        .map(|skill| json!({"name":skill.name,"description":skill.description}))
-        .collect::<Vec<_>>();
-    Ok(Json(json!({"ok":true,"skills":skills})))
+    let permit = super::manager(&state).await.catalog_permit().await;
+    super::journal_task(move || {
+        let _permit = permit;
+        let workspace = resolve_workspace(&query.workspace)?;
+        let config = state.config.load();
+        let registry = kuku::skill::build_registry_snapshot_for_host(
+            &state.kuku_home,
+            &workspace,
+            &config.discovery,
+            &config.plugin,
+        )?;
+        let query = kuku::util::search::Query::new(&query.query);
+        // Match the picker's name-first ordering before cutting the page.
+        // A description must never crowd out a matching Skill name.
+        let mut hits = BTreeSet::new();
+        for name in registry.names() {
+            let key = if let Some(rank) = query.rank(name) {
+                (false, rank)
+            } else if let Some(rank) = registry
+                .get(name)
+                .and_then(|skill| query.rank(&skill.description))
+            {
+                (true, rank)
+            } else {
+                continue;
+            };
+            hits.insert((key, name));
+            if query.is_empty() && hits.len() == COMPLETION_LIMIT {
+                break; // Registry names are already sorted.
+            }
+            if hits.len() > COMPLETION_LIMIT {
+                hits.pop_last();
+            }
+        }
+        let skills = hits
+            .into_iter()
+            .filter_map(|(_, name)| registry.get(name))
+            .map(|skill| json!({"name":skill.name,"description":skill.description}))
+            .collect::<Vec<_>>();
+        Ok(Json(json!({"ok":true,"skills":skills})))
+    })
+    .await
 }
 
 pub(super) fn resolve_workspace(path: &FsPath) -> Result<PathBuf> {

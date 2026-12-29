@@ -1,12 +1,15 @@
-use super::{App, Modal};
+use super::{App, Modal, ServiceStatus};
 use crate::{
     feedback,
     i18n::ui,
     jobs::{
         Job, Selection,
-        background::{Key, KnownOutput, Preview, Range, Request, Response, console},
+        background::{
+            Key, KnownOutput, Preview, Range, Request, Response, console, selected_output,
+        },
     },
 };
+use kuku::util::search::{Query, Rank};
 use kuku_client::{Action, Error, JobPage, JobSnapshot, JobStatus, OutputChunk};
 use ratatui::{layout::Rect, text::Line};
 use std::time::{Duration, Instant};
@@ -81,14 +84,15 @@ pub(crate) enum Control {
 }
 
 impl Browser {
+    fn rank(query: &Query, job: &JobSnapshot) -> Option<Rank> {
+        [&job.id, &job.agent, &job.title, &job.summary, &job.tool]
+            .into_iter()
+            .filter_map(|field| query.rank(field))
+            .min()
+    }
+
     pub(crate) fn matching(&self) -> impl Iterator<Item = &JobSnapshot> {
-        let query = self.query.to_lowercase();
-        self.page.iter().filter(move |job| {
-            query.is_empty()
-                || [&job.id, &job.agent, &job.title, &job.summary, &job.tool]
-                    .into_iter()
-                    .any(|s| s.to_lowercase().contains(&query))
-        })
+        Query::new(&self.query).ranked(&self.page, Self::rank)
     }
 
     pub(crate) fn selected(&self) -> Option<&JobSnapshot> {
@@ -101,6 +105,21 @@ impl Browser {
 
     pub(crate) fn previous(&self) -> bool {
         !self.cursors.is_empty()
+    }
+
+    pub(crate) fn page_step(&self) -> isize {
+        self.height.saturating_sub(1).max(1) as isize
+    }
+
+    pub(super) fn invalidate_review(&mut self) {
+        if self
+            .confirm
+            .as_ref()
+            .is_some_and(|c| c.action == Operation::Review)
+        {
+            self.confirm = None;
+            self.hits.clear();
+        }
     }
 
     fn confirmation_visible(&self) -> bool {
@@ -135,40 +154,44 @@ impl Browser {
         self.hits.clear();
     }
 
-    fn apply(&mut self, preview: Preview) {
+    fn apply(&mut self, preview: Preview) -> Option<Range> {
         self.problem = None;
         self.observed_at = Some(Instant::now());
-        let output_id = if self.console {
-            console(&preview.job)
-        } else {
-            preview.job.output_id.as_deref()
-        };
+        // A measurement or a page offset still refers to the original output,
+        // even if the reader reached the bottom while the request was in flight.
+        let retained = self
+            .chunk
+            .as_ref()
+            .filter(|_| !self.follow || !matches!(preview.range, Range::Tail))
+            .map(|c| c.output_id.as_str());
+        let output_id = selected_output(&preview.job, self.console, retained);
+        self.console = output_id != preview.job.output_id.as_deref();
         // A tail read may already be in flight when the reader scrolls up.
         // Update the terminal state, but keep their page and line anchor.
-        let held = matches!(preview.range, Range::Tail)
-            && !self.follow
-            && self
-                .chunk
-                .as_ref()
-                .is_some_and(|c| Some(c.output_id.as_str()) == output_id);
+        let held =
+            matches!(preview.range, Range::Tail) && retained.is_some() && retained == output_id;
         self.detail = Some(preview.job);
         if preview.unchanged {
-            return;
+            return None;
         }
         if held || matches!(preview.range, Range::Measure) {
             match preview.output {
                 Ok(Some(latest)) => {
-                    if let Some(chunk) = &mut self.chunk {
-                        chunk.total_bytes = latest.total_bytes;
-                        chunk.complete = latest.complete;
-                        chunk.has_more = latest.total_bytes > chunk.next_offset;
-                        self.follow &= !chunk.has_more;
+                    let chunk = self.chunk.as_mut()?;
+                    if chunk.output_id != latest.output_id {
+                        // The tail read fetched a new return value, but the user
+                        // paused on the console. Measure that log once in place.
+                        return held.then_some(Range::Measure);
                     }
+                    chunk.total_bytes = latest.total_bytes;
+                    chunk.complete = latest.complete;
+                    chunk.has_more = latest.total_bytes > chunk.next_offset;
+                    self.follow &= !chunk.has_more;
                 }
                 Err(error) => self.problem = Some(error),
                 Ok(None) => {}
             }
-            return;
+            return None;
         }
         self.chunk = match preview.output {
             Ok(value) => value,
@@ -177,12 +200,41 @@ impl Browser {
                 None
             }
         };
+        // Only the returned page can determine its wrapped height. Keep the
+        // current viewport stable while the read is outstanding.
+        if self.chunk.is_some() {
+            match preview.range {
+                Range::Before(_) => {
+                    self.top = usize::MAX;
+                    self.follow = false;
+                }
+                Range::From(_) => {
+                    self.top = 0;
+                    self.follow = false;
+                }
+                Range::Tail | Range::Measure => {}
+            }
+        }
         self.output_width = 0;
         self.rows.clear();
+        None
     }
 }
 
 impl App {
+    pub(crate) fn can_review_job(&self) -> bool {
+        let Some(key) = &self.background.selected else {
+            return false;
+        };
+        self.service_status() == ServiceStatus::Connected
+            && !self.pane().request_state_unconfirmed()
+            && key.agent == self.active.agent
+            && self.job_needing_review() == Some(key.id.as_str())
+            && self.background.detail.as_ref().is_some_and(|job| {
+                key.matches(job) && job.result.as_ref().is_some_and(|r| r.cleanup_incomplete)
+            })
+    }
+
     pub(crate) fn open_jobs(&mut self) {
         if !self.require_service() {
             return;
@@ -224,6 +276,9 @@ impl App {
             return;
         }
         let focused = matches!(self.modal, Some(Modal::Jobs));
+        if focused && !self.can_review_job() {
+            self.background.invalidate_review();
+        }
         let visible = visible || focused;
         if self.background.binding.as_ref().is_some_and(|s| {
             s.generation != self.generation
@@ -316,9 +371,7 @@ impl App {
             .background
             .chunk
             .as_ref()
-            .filter(|chunk| {
-                matches!(range, Range::Tail) && (!chunk.has_more || !self.background.follow)
-            })
+            .filter(|chunk| !chunk.has_more || !self.background.follow)
             .map(|chunk| KnownOutput {
                 id: chunk.output_id.clone(),
                 bytes: chunk.total_bytes,
@@ -372,7 +425,9 @@ impl App {
                             && j.finished_at != data.job.finished_at
                     });
                     let running = data.job.status == JobStatus::Running;
-                    self.background.apply(*data);
+                    if let Some(range) = self.background.apply(*data) {
+                        self.preview(range);
+                    }
                     if !running
                         && self
                             .background
@@ -406,6 +461,12 @@ impl App {
         b.next_before = page.next_before;
         if let Some(selected) = &b.selected {
             if let Some(job) = b.page.iter().find(|job| selected.matches(job)) {
+                // Completion replaces the running summary, which may have been
+                // the only matching field for the selected Job.
+                if !b.query.is_empty() && Browser::rank(&Query::new(&b.query), job).is_none() {
+                    self.filter_jobs();
+                    return;
+                }
                 if job.status != JobStatus::Running
                     && b.confirm
                         .as_ref()
@@ -425,24 +486,18 @@ impl App {
             // A deep link (e.g. cleanup review) can be outside the displayed page.
             return;
         }
-        let first = b.matching().next().map(Key::of);
-        if let Some(key) = first {
-            if focused {
-                self.select_job(key);
-            } else {
-                b.clear_preview();
-                b.selected = Some(key);
-            }
-        }
+        self.filter_jobs();
     }
 
     pub(crate) fn filter_jobs(&mut self) {
         let match_key = self.background.matching().next().map(Key::of);
-        if match_key != self.background.selected {
-            if let Some(key) = match_key {
-                self.select_job(key);
-            } else {
-                self.background.selected = None;
+        if match_key == self.background.selected {
+            return;
+        }
+        match match_key {
+            Some(key) if matches!(self.modal, Some(Modal::Jobs)) => self.select_job(key),
+            key => {
+                self.background.selected = key;
                 self.background.clear_preview();
             }
         }
@@ -517,6 +572,9 @@ impl App {
             Control::Search => self.background.searching = true,
             Control::Details => self.background.diagnostics = !self.background.diagnostics,
             Control::Output => {
+                if self.background.selected().and_then(console).is_none() {
+                    return;
+                }
                 self.background.console = !self.background.console;
                 self.background.chunk = None;
                 self.background.rows.clear();
@@ -539,9 +597,7 @@ impl App {
                 let Some(key) = key.filter(|k| k.agent == self.active.agent) else {
                     return;
                 };
-                let action = if matches!(control, Control::Review)
-                    && self.job_needing_review() == Some(&key.id)
-                {
+                let action = if matches!(control, Control::Review) && self.can_review_job() {
                     Operation::Review
                 } else if matches!(control, Control::Cancel)
                     && self.background.cancelling.is_none()
@@ -583,7 +639,7 @@ impl App {
             return;
         }
         match c.action {
-            Operation::Review if self.job_needing_review() == Some(&c.key.id) => {
+            Operation::Review if self.can_review_job() => {
                 self.modal = None;
                 self.issue(
                     self.active.clone(),
@@ -643,13 +699,12 @@ impl App {
             if amount < 0 && b.top == 0 && chunk.offset > 0 {
                 let end = chunk.offset;
                 b.follow = false;
-                b.top = usize::MAX;
                 self.preview(Range::Before(end));
                 return;
             }
             if amount > 0 && b.top == bottom && chunk.has_more {
                 let next = chunk.next_offset;
-                b.top = 0;
+                b.follow = false;
                 self.preview(Range::From(next));
                 return;
             }

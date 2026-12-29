@@ -200,7 +200,7 @@ fn narrow_composer_preserves_the_distinguishing_end_of_the_agent_address() {
     let rows = screen(&mut app, 71, 25);
     let recipient = rows.lines().nth(20).unwrap();
     assert!(
-        recipient.contains("To review")
+        recipient.contains("to reviewer")
             && recipient.contains("-92 ▾")
             && recipient.contains("Ready"),
         "{recipient}"
@@ -1091,4 +1091,57 @@ fn stopped_queue_guidance_uses_the_existing_receipt_and_preserves_continue_on_na
     );
     assert!(!narrow.contains("Send message"));
     assert!(app.queue_input_available("original-receipt"));
+}
+
+#[test]
+fn recipient_uses_available_columns_and_a_second_click_closes_the_picker() {
+    use super::{Modal, PickerKind, click, render};
+    let mut app = app();
+    let target = Address::new(app.active.session.clone(), "reviewer".into());
+    app.select(target.clone(), true, String::new());
+    let title = "QJS 实际使用与工具测试审查";
+    let mut state = snapshot(&app, "idle", json!(null), json!(null));
+    state.agent.title = Some(title.into());
+    app.update(Update::Loaded(
+        app.selection(),
+        state,
+        HistoryPage {
+            entries: Vec::new(),
+            rewind_groups: Vec::new(),
+            next_before: None,
+        },
+    ));
+    app.pane_mut().draft.set_text("keep this".into());
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    for open in [false, true] {
+        let buffer = terminal
+            .draw(|frame| render(frame, &mut app))
+            .unwrap()
+            .buffer;
+        let hit = app.recipient_area;
+        let text = (hit.left()..hit.right())
+            .map(|x| buffer.cell((x, hit.y)).unwrap().symbol())
+            .collect::<String>();
+        assert_eq!(
+            text.replace(' ', ""),
+            format!(
+                "SendtoQJS实际使用与工具测试审查{}",
+                if open { '▴' } else { '▾' }
+            )
+        );
+        click(&mut app, buffer, (hit.right() - 1, hit.y));
+        assert_eq!(
+            matches!(&app.modal, Some(Modal::Picker(p)) if p.kind == PickerKind::Agents),
+            !open
+        );
+    }
+    assert!(app.modal.is_none());
+    assert_eq!(app.active, target);
+    assert_eq!(app.pane().draft.text(), "keep this");
+    let narrow = screen(&mut app, 36, 24);
+    let heading = narrow.lines().nth(app.recipient_area.y as usize).unwrap();
+    assert!(
+        heading.contains("…") && heading.contains("▾") && heading.contains("Connecting"),
+        "{heading}"
+    );
 }

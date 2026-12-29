@@ -352,15 +352,24 @@ fn message(
         emphasis(MUTED)
     };
     let sender = crate::text::input_label(&row.source, ui().shell_you());
+    let job = row.source.is_job_delivery();
+    let body = if job {
+        row.text
+            .strip_prefix(&sender)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .unwrap_or(&row.text)
+    } else {
+        &row.text
+    };
     let heading = if stale {
         ui().shell_queue_expired(sender)
     } else {
         format!("{}{sender} · {label}", if selected { "› " } else { "  " })
     };
     let heading_style = if selected { focused_row() } else { style };
-    if height == 1 {
+    if height == 1 || job && !selected {
         return vec![Line::styled(
-            shorten(&format!("{heading} · {}", single_line(&row.text)), width),
+            shorten(&format!("{heading} · {}", single_line(body)), width),
             heading_style,
         )];
     }
@@ -368,11 +377,7 @@ fn message(
         shorten(&heading, width),
         heading_style,
     ))];
-    let content = wrap_bounded(
-        render_literal(&row.text, Style::default()),
-        width,
-        height - 1,
-    );
+    let content = wrap_bounded(render_literal(body, Style::default()), width, height - 1);
     let clipped = content.len() + 1 > height;
     lines.extend(content.into_iter().take(height - 1));
     if clipped {

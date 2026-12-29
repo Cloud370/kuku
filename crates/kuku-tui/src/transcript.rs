@@ -413,6 +413,15 @@ impl Transcript {
         width: usize,
         height: usize,
     ) -> Option<HistoryRequest> {
+        self.navigate(ReadingTarget::Rows(amount), width, height)
+    }
+
+    pub(crate) fn navigate(
+        &mut self,
+        target: ReadingTarget,
+        width: usize,
+        height: usize,
+    ) -> Option<HistoryRequest> {
         self.link_recent_agent_cards();
         if let Some(notes) = &mut self.notes {
             notes.fit(width);
@@ -426,7 +435,7 @@ impl Transcript {
             notes: self.notes.as_ref(),
         };
         if self.reading.is_none() {
-            if amount > 0
+            if !matches!(target, ReadingTarget::Rows(amount) if amount <= 0)
                 || (self.recent.records.is_empty() && self.recent.rewind_groups.is_empty())
             {
                 return None;
@@ -445,7 +454,7 @@ impl Transcript {
                 manual: true,
             });
         }
-        if amount == 0 {
+        if matches!(target, ReadingTarget::Rows(0)) {
             return None;
         }
         let reading = self.reading.as_mut().expect("read window");
@@ -456,20 +465,29 @@ impl Transcript {
         }
         let start = Block::position_of(&blocks, &reading.anchor);
         let bottom = Block::row_count(&blocks).saturating_sub(height);
-        let next = if amount < 0 {
-            start.saturating_add_signed(amount)
-        } else {
-            start.saturating_add_signed(amount).min(bottom.max(start))
+        let (next, older, at_edge) = match target {
+            ReadingTarget::Rows(amount) => (
+                start.saturating_add_signed(amount).min(bottom.max(start)),
+                amount < 0,
+                true,
+            ),
+            ReadingTarget::Turn(edge) => {
+                let (row, at_edge) = edge.locate(&blocks, height)?;
+                (row, !edge.bottom, at_edge)
+            }
         };
         if let Some(anchor) = Block::anchor_at(&blocks, next) {
             reading.anchor = anchor;
         }
-        reading.visible_through = history::last_visible_card(&blocks, next, height);
+        reading.visible_through = history::viewport(&blocks, next, height).through;
         drop(blocks);
-        if amount.is_negative() && next == 0 {
+        if !at_edge {
+            return None;
+        }
+        if older && next == 0 {
             return reading.window.older.map(HistoryRequest::Older);
         }
-        if amount > 0 {
+        if !older {
             let lookahead = (height / 4).max(3);
             if next.saturating_add(lookahead) >= bottom {
                 if reading.newer.is_none() && reading.unseen {
@@ -491,7 +509,20 @@ impl Transcript {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TurnEdge {
+    pub(crate) turn: u64,
+    bottom: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReadingTarget {
+    Rows(isize),
+    Turn(TurnEdge),
+}
+
 pub(crate) struct TranscriptView {
+    pub(crate) edges: [Option<TurnEdge>; 2],
     pub(crate) thinking_row: Option<usize>,
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) row_insets: Vec<crate::selection::TextInsets>,

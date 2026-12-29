@@ -1,5 +1,7 @@
 service-url = Expected an HTTP or HTTPS URL
 service-browser = Could not launch the system browser
+service-link = Link address
+service-copy-link = Copy link
 service-large = Original image exceeds 1 MiB
 service-pixels = Clipboard image exceeds the pixel limit
 service-dimensions = Clipboard image has invalid dimensions

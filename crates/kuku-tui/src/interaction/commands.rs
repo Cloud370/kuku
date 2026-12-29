@@ -1,5 +1,6 @@
 use crate::i18n::ui;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use kuku::util::search::Rank;
 use kuku_client::Timing;
 
 use crate::app::{App, Modal, Notice};
@@ -124,6 +125,12 @@ impl App {
         let Some(Modal::Picker(picker)) = &mut self.modal else {
             return;
         };
+        if command == CommandMenu::Quit && !picker.quit_selected(Rank::Exact) {
+            if !picker.loading && picker.problem.is_none() {
+                picker.problem = Some(ui().actions_use(command.name()));
+            }
+            return;
+        }
         let input = CommandInput::query(picker.query.text());
         match Invocation::parse(command, input.arguments_for(command)) {
             Ok(invocation) => {
@@ -139,6 +146,14 @@ impl App {
         let Some(Modal::Picker(picker)) = &mut self.modal else {
             return;
         };
+        // Keep immediate /qui completion without expanding a weak match
+        // while an exact Skill may still be missing.
+        if command == CommandMenu::Quit
+            && (picker.loading || picker.problem.is_some())
+            && !picker.quit_selected(Rank::Prefix)
+        {
+            return;
+        }
         let completed = CommandInput::query(picker.query.text()).complete(command);
         if insert_in_draft {
             self.pane_mut().draft.set_text(completed);

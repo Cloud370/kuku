@@ -399,10 +399,13 @@ def reading_activity_history(client):
                 if re.search(rf"\bTurn {turn}\b", row) and re.search(rf"\b{count} tools?\b", row)]
 
     def prompt_row(screen):
-        row = next((index for index, row in enumerate(screen.splitlines())
+        # Short screens reclaim the blank row above the session heading.
+        rows = screen.splitlines()
+        heading = next((index for index, row in enumerate(rows) if "↑ Turn 1" in row), None)
+        row = next((index for index, row in enumerate(rows)
                     if row.lstrip().startswith("▎ ") and first_prompt in row), None)
-        assert row is not None, screen
-        return row
+        assert heading is not None and row is not None and heading < row, screen
+        return row - heading
 
     with client.terminal(workspace) as terminal:
         terminal.request("resize", cols=140, rows=44)
@@ -510,6 +513,12 @@ def targeted_delegation(client):
     identity = f"{title} · @writer"
     task = "Generate a Markdown sample in your reply."
     result = "# Proof of delivery"
+
+    def agent_header(screen):
+        rows = screen.splitlines()
+        assert not rows[0].partition("│")[0].strip() and "kuku" in rows[1], screen
+        return rows[2]
+
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
         terminal.submit(prompt)
@@ -565,10 +574,14 @@ def targeted_delegation(client):
             scene = terminal.expect(action, state="Agent writer")["screen"]
             terminal.click_text(scene, action)
             back = terminal.expect(recipient, state="Proof of delivery", also=(identity,))["screen"]
-            assert f"↳  Subagent {identity}" in back.splitlines()[1], back
+            assert f"↳  Subagent {identity}" in agent_header(back), back
             writer_heading = next(row for row in back.splitlines() if recipient in row)
             assert is_composer_heading(writer_heading), back
             if columns == 100:
+                terminal.click_text(back, recipient)
+                menu = terminal.expect("Switch Agent", also=(f"{title} ▴",))["screen"]
+                terminal.click_text(menu, f"{title} ▴")
+                back = terminal.expect(recipient, absent=("Switch Agent",))["screen"]
                 terminal.click_text(back, recipient)
                 menu = terminal.expect("Switch Agent", also=("Create Agent", "Rename conversation", "/previous"))["screen"]
                 assert "/previous" in menu.partition("Switch Agent")[2]
@@ -579,7 +592,7 @@ def targeted_delegation(client):
                 terminal.expect(recipient, absent=("Switch Agent",))
             terminal.press("/previous\r")
             main = terminal.expect("main ▾", state="Received the delegated document.")["screen"]
-            assert "Agent main" in main.splitlines()[1], main
+            assert "Agent main" in agent_header(main), main
             main_heading = next(row for row in main.splitlines() if "main ▾" in row)
             assert is_composer_heading(main_heading), main
             for heading, name in [(main_heading, "main"), (writer_heading, title)]:
@@ -762,9 +775,9 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         assert "partial" not in closed_rows[title_row], display
         terminal.click_text(display, title)
         display = terminal.expect("program missing", also=(
-            "    │ Status · partial", "Actions · 5/7 completed",
-            "Added    summary.txt", "Edited   summary.txt", "Output · 1 field",
-            "verified · 2 fields", "Input · JavaScript",
+            "    Status · partial", "Actions · 5/7 completed",
+            "Added    summary.txt", "Edited   summary.txt", "▸ Output · 1 field",
+            "verified · 2 fields", "▸ Input · JavaScript",
         ), absent=("const chunk =", "return {verified:", '"verified": {'))["screen"]
         positions = display.splitlines()
         assert closed_rows[title_row] == positions[title_row], display
@@ -773,23 +786,35 @@ return {{verified: {{path: "summary.txt", ok: true}}}};""",
         source = next(i for i, line in enumerate(positions) if "Input · JavaScript" in line)
         host = next(i for i, line in enumerate(positions) if "Actions ·" in line)
         assert source < host < first_action < returned, display
-        assert positions[source].index("Input ·") == positions[host].index("Actions ·"), display
-        assert positions[host].index("Actions ·") == positions[returned].index("Output ·"), display
-        assert positions[first_action].index("Added ") > positions[host].index("Actions ·"), display
-        assert "    │   │ verified · 2 fields" in positions[returned + 1], display
+
+        def indent(line, label):
+            prefix = line[:line.index(label)]
+            assert not prefix.strip(), line
+            return len(prefix)
+
+        section = indent(positions[host], "Actions ·")
+        status = next(line for line in positions if "Status · partial" in line)
+        assert indent(status, "Status · partial") == section, display
+        assert indent(positions[source], "▸ Input ·") == section, display
+        assert indent(positions[returned], "▸ Output ·") == section, display
+        assert positions[first_action].index("Added ") > section, display
+        value = indent(positions[returned + 1], "verified · 2 fields")
+        assert value > section, display
         closed_row = returned
         terminal.click_text(display, "Output · 1 field")
-        display = terminal.expect('"verified": {', also=('"path": "summary.txt"', "Output · 1 field"),
+        display = terminal.expect('"verified": {', also=('"path": "summary.txt"', "▾ Output · 1 field"),
                                   absent=("return {verified:",))["screen"]
         rows = display.splitlines()
         returned = next(i for i, line in enumerate(rows) if "Output · 1 field" in line)
-        assert returned == closed_row and "    │ Output" in rows[returned], display
-        assert "    │   │ 1 {" in rows[returned + 1], display
+        assert returned == closed_row and indent(rows[returned], "▾ Output ·") == section, display
+        assert indent(rows[returned + 1], "1 {") == value, display
         terminal.click_text(display, "Input · JavaScript")
-        display = terminal.expect("return {verified:", also=("Input · JavaScript",),
+        display = terminal.expect("return {verified:", also=("▾ Input · JavaScript",),
                                   absent=('"verified": {',))["screen"]
+        opened = next(line for line in display.splitlines() if "▾ Input · JavaScript" in line)
+        assert indent(opened, "▾ Input ·") == section, display
         terminal.click_text(display, "Input · JavaScript")
-        terminal.expect("Input · JavaScript", absent=("const chunk =", "return {verified:"))
+        terminal.expect("▸ Input · JavaScript", absent=("const chunk =", "return {verified:"))
         read_row = "output bytes 9..15"
         display = terminal.expect(read_row, also=("Output · 1 field",))["screen"]
         terminal.click_text(display, read_row)
@@ -1315,8 +1340,9 @@ def scroll_mixed_table(client):
             if any("Before table 01" in line for line in frame):
                 break
         assert "preserve draft" in frame[editor_row], frame
-        floating = next(row for row in frame if "Turn 1" in row and any(hint in row for hint in ("History", "Alt+↑", "New", "Ctrl+End")))
-        assert floating.index("Turn 1") == frame[editor_row].index("preserve draft"), frame
+        floating = next(row for row in frame if "↓ Turn 1" in row and "Ctrl+End" in row)
+        start = floating.index("↓ Turn 1")
+        assert start == frame[editor_row].index("preserve draft") and not floating[:start].strip(), frame
         assert saw_border and saw_paragraph_break and any("preserve draft" in line for line in frame)
         terminal.press("\x1b[1;5F")
         terminal.expect("After table 15", state="preserve draft")

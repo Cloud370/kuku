@@ -357,6 +357,7 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
             "structured":{
                 "kind":"workspace_script_result",
                 "value":{"verified":true,"agentsAndSkills":"Line one\nLine two","cliFiles":["main.rs","lib.rs"]},
+                "console_output_ref":{"id":"saved-log","offset":0,"bytes":9},
                 "timed_out":false,"cleanup_incomplete":true,"not_dispatched":1,
                 "actions":[
                     {"id":"write","tool":"write_file","status":"ok","summary":"written","truncated":false,
@@ -393,9 +394,9 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
         .collect::<Vec<_>>()
         .join("\n");
     for evidence in [
-        "    │ Status · partial",
+        "    Status · partial",
         "Actions · 9/11 completed",
-        "    │   │ Find crates/kuku-cli/src · **/*.rs · 2 entries",
+        "      Find crates/kuku-cli/src · **/*.rs · 2 entries",
         "Output · 3 fields",
         "verified · true",
         "agentsAndSkills · Text · 2 lines",
@@ -473,7 +474,8 @@ fn script_card_reports_completed_effects_and_unknown_actions_from_host_facts() {
             "main",
         )
         .unwrap();
-    assert_eq!(4, message.outputs.len());
+    assert_eq!(5, message.outputs.len());
+    assert_eq!(Some("saved-log"), message.outputs[4].output_id.as_deref());
     assert_eq!(
         Some("retained-report"),
         message.outputs[2].output_id.as_deref()
@@ -592,14 +594,21 @@ fn script_details_show_source_inside_the_tool_card() {
     assert!(
         view.lines[index + 1]
             .to_string()
-            .contains("    │ Status · ok")
+            .contains("    Status · ok")
     );
     let source = view
         .lines
         .iter()
-        .position(|line| line.to_string().contains("Input · JavaScript"))
+        .position(|line| line.to_string().contains("▸ Input · JavaScript"))
         .unwrap();
     assert_eq!(source, index + 2);
+    assert!(
+        !view.lines[source]
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    );
+    assert!(!view.lines[source].to_string().contains('│'));
     assert!(view.lines[source].to_string().contains("4 lines"));
     assert!(
         !view
@@ -620,11 +629,11 @@ fn script_details_show_source_inside_the_tool_card() {
     assert!(text[index].contains(label));
     let source = text
         .iter()
-        .position(|line| line.contains("    │ Input · JavaScript"))
+        .position(|line| line.contains("    ▾ Input · JavaScript"))
         .unwrap();
     assert_eq!(source, index + 2);
     assert!(view.lines[source].to_string().contains("4 lines"));
-    assert!(text[source + 1].contains("    │   │ const marker"));
+    assert!(text[source + 1].starts_with("        const marker"));
     assert!(transcript.detail_at(source + 1).is_none());
     assert_eq!(
         view.lines[index].spans[0].style.bg,
@@ -633,7 +642,7 @@ fn script_details_show_source_inside_the_tool_card() {
     assert_eq!(
         1,
         text.iter()
-            .filter(|line| line.contains("    │ Input · JavaScript"))
+            .filter(|line| line.contains("    ▾ Input · JavaScript"))
             .count()
     );
     assert!(
@@ -1315,4 +1324,25 @@ fn command_facts(program: &str, id: &str, bytes: u64, preview: &str) -> Value {
         "output_preview":preview,
         "output_preview_truncated":false
     })
+}
+
+#[test]
+fn failed_script_console_is_listed_once_even_when_it_is_the_primary_output() {
+    let mut transcript = Transcript::default();
+    transcript.apply(
+        serde_json::from_value(json!({
+            "id":1, "agent":"main", "turn":1, "type":"tool_result",
+            "tool_call_id":"script", "output_id":"saved-log", "status":"error", "summary":"error",
+            "structured":{"kind":"workspace_script_result","value":null,"not_dispatched":0,
+            "console_output_ref":{"id":"saved-log","offset":0,"bytes":9},
+            "timed_out":false, "cleanup_incomplete":false,"actions":[]}
+        }))
+        .unwrap(),
+        None,
+    );
+    let id = transcript.message_entries("main").next().unwrap().id;
+    let info = transcript.message_info(&id, "main").unwrap();
+    assert_eq!(info.outputs.len(), 1, "{:?}", info.outputs);
+    assert_eq!(info.outputs[0].name, "console.log");
+    assert_eq!(info.outputs[0].output_id.as_deref(), Some("saved-log"));
 }

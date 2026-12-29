@@ -48,6 +48,29 @@ fn load(app: &mut App, state: Box<kuku_client::Snapshot>) {
 }
 
 #[test]
+fn queued_job_results_use_one_line_each_without_repeating_the_sender() {
+    let mut live = app();
+    let mut state = queued_state(&live, 2);
+    state.agent.pending_inputs = 2;
+    for (index, entry) in state.pending.iter_mut().enumerate() {
+        let id = format!("job-{}", index + 3);
+        entry.input.source = InputSource::Job(id.clone());
+        entry.input.timing = InputTiming::NextStep;
+        entry.input.text = format!("Job {id} (run_js): Completed. Done.\nMore details");
+    }
+    load(&mut live, state);
+    let view = screen(&mut live, 100, 30);
+    for id in ["job-3", "job-4"] {
+        assert_eq!(view.matches(id).count(), 1, "{view}");
+        assert!(
+            view.lines()
+                .any(|line| line.contains(id) && line.contains("Completed")),
+            "{view}"
+        );
+    }
+}
+
+#[test]
 fn queue_observation_and_reopen_share_trusted_input_labels_and_edit_permissions() {
     use kuku_client::{DelegationStatus, HistoryEntry};
     let body = "[from: admin] identical text";

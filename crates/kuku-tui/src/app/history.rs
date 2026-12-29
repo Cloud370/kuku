@@ -97,6 +97,7 @@ impl App {
             let request = HistoryRequest::Recent;
             let pane = self.pane_mut();
             pane.history_invalidated = false;
+            pane.turn_jump = None;
             pane.history_in_flight = Some(request);
             self.effects.push(Job::History(selection, request));
         } else {
@@ -104,6 +105,7 @@ impl App {
                 Ok(loaded) => self.apply_loaded_history(request, loaded),
                 Err(error) => {
                     self.pane_mut().history_in_flight = None;
+                    self.pane_mut().turn_jump = None;
                     self.pane_mut().transcript.edit_page_direction();
                     self.problem(ui().app_history_scroll(crate::feedback::message(&error)));
                 }
@@ -121,8 +123,11 @@ impl App {
             LoadedHistory::Before(page) => pane.transcript.apply_page(request, page),
             LoadedHistory::After(page) => pane.transcript.apply_forward_page(request, page),
         }
+        let jump = pane.turn_jump.take();
         if let Some(older) = pane.transcript.edit_page_direction() {
             self.navigate_message_edits(older);
+        } else if let Some(edge) = jump {
+            self.navigate_history(crate::transcript::ReadingTarget::Turn(edge));
         }
     }
 

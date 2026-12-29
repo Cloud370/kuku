@@ -15,52 +15,56 @@ use crate::text::shorten;
 impl Transcript {
     #[cfg(test)]
     pub(crate) fn turn_dock(&self, width: usize) -> Option<Line<'static>> {
-        self.turn_dock_unless_visible(width, &[])
+        let turn = if let Some(reading) = &self.reading {
+            reading
+                .window
+                .records
+                .iter()
+                .find(|record| record.key == reading.anchor.key)?
+                .turn?
+        } else {
+            self.recent
+                .records
+                .iter()
+                .rev()
+                .find_map(|record| record.turn)?
+        };
+        Some(self.turn_label(turn, "", width, true))
     }
 
-    pub(crate) fn turn_dock_unless_visible(
+    pub(crate) fn turn_label(
         &self,
+        turn: u64,
+        arrow: &str,
         width: usize,
-        visible_turn_summaries: &[u64],
-    ) -> Option<Line<'static>> {
-        let (window, record) = if let Some(reading) = &self.reading {
-            (
-                &reading.window,
-                reading
-                    .window
-                    .records
-                    .iter()
-                    .find(|record| record.key == reading.anchor.key)?,
-            )
-        } else {
-            (
-                &self.recent,
-                self.recent
-                    .records
-                    .iter()
-                    .rev()
-                    .find(|record| record.turn.is_some())?,
-            )
-        };
-        let turn = record.turn?;
-        if visible_turn_summaries.contains(&turn) {
-            return None;
-        }
+        metrics: bool,
+    ) -> Line<'static> {
+        let window = self
+            .reading
+            .as_ref()
+            .map_or(&self.recent, |reading| &reading.window);
         let records = window
             .records
             .iter()
             .rev()
             .chain(self.recent.records.iter().rev())
             .filter(|record| record.turn == Some(turn));
-        let number = record
-            .turn_number
-            .or_else(|| records.clone().find_map(|record| record.turn_number));
+        let number = records.clone().find_map(|record| record.turn_number);
         let title = number.map_or_else(|| ui().history_turn().into(), |n| ui().shell_turn(n));
+        let title = format!("{arrow}{title}");
+        let title = if title.width() > width
+            && let Some(n) = number
+        {
+            format!("{}{n}", arrow.trim())
+        } else {
+            title
+        };
         let mut line = Line::from(Span::styled(shorten(&title, width), emphasis(USAGE)));
         line.style = Style::new().bg(TURN_CARD);
-        if let Some(summary) = records
-            .filter_map(|record| record.turn_summary.as_ref())
-            .next()
+        if metrics
+            && let Some(summary) = records
+                .filter_map(|record| record.turn_summary.as_ref())
+                .next()
         {
             let metrics = render_metrics(summary, width.saturating_sub(line.width() + 3));
             if metrics.width() > 0 {
@@ -68,7 +72,7 @@ impl Transcript {
                 line.extend(metrics.spans);
             }
         }
-        Some(line)
+        line
     }
 }
 

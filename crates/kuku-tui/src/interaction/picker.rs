@@ -96,10 +96,13 @@ impl App {
             key if Shortcut::PAGE_UP.matches(key) => picker.move_by(-page),
             key if Shortcut::PAGE_DOWN.matches(key) => picker.move_by(page),
             _ if let Some(offset) = offset => picker.cycle_by(offset),
-            _ if picker.kind.searchable()
-                && super::edit(&mut picker.query, key, self.modal_editor_width, false) =>
-            {
-                self.picker_query_changed();
+            _ if picker.kind.searchable() => {
+                let revision = picker.query.content_revision();
+                if super::edit(&mut picker.query, key, self.modal_editor_width, false)
+                    && picker.query.content_revision() != revision
+                {
+                    self.picker_query_changed();
+                }
             }
             _ => {}
         }

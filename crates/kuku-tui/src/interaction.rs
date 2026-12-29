@@ -54,8 +54,8 @@ impl App {
             self.language_event(event);
             return;
         }
-        if self.model_editor.is_some() {
-            self.model_editor_input(event);
+        if self.model_editor.is_some() && !self.showing_link() {
+            self.model_editor_input(event, open_link);
             return;
         }
         if self.credential_repair.is_some() {
@@ -498,23 +498,32 @@ impl App {
         let Some(Modal::Picker(picker)) = &mut self.modal else {
             return;
         };
-        let query = picker.query.text().trim().to_owned();
+        let query = picker.query.text().trim();
         let request = match &picker.kind {
-            PickerKind::Commands if available => {
-                Search::Skills(crate::menu::CommandInput::query(&query).text().to_owned())
+            PickerKind::Commands | PickerKind::Paths(_) | PickerKind::Sessions if !available => {
+                // These results belong to one remote query. Retire its ticket
+                // even when the replacement query cannot be sent.
+                if picker.loading {
+                    self.effects.push(Job::ClosePicker);
+                }
+                picker.reset_search();
+                if picker.kind != PickerKind::Commands {
+                    picker.problem = Some(ui().actions_offline().into());
+                }
+                return;
             }
-            PickerKind::Paths(_) if available => Search::Paths(query),
-            PickerKind::Sessions if available => Search::Sessions(query),
+            PickerKind::Commands => Search::Skills(
+                crate::menu::CommandInput::query(query)
+                    .skill_query()
+                    .to_owned(),
+            ),
+            PickerKind::Paths(_) => Search::Paths(query.to_owned()),
+            PickerKind::Sessions => Search::Sessions(query.to_owned()),
             PickerKind::Models if available && first => Search::Models(current),
             PickerKind::Server if first => Search::Server,
             _ => {
                 picker.clamp_selection();
-                if !available
-                    && matches!(
-                        picker.kind,
-                        PickerKind::Sessions | PickerKind::Paths(_) | PickerKind::Models
-                    )
-                {
+                if !available && picker.kind == PickerKind::Models {
                     picker.problem = Some(ui().actions_offline().into());
                 }
                 return;
@@ -665,6 +674,7 @@ impl App {
             ChoiceKind::PendingOpen { target, exists } => self.pending_open(target, exists),
             ChoiceKind::RestoreRejected(id) => self.restore_rejected(&id),
             ChoiceKind::Reconnect => self.reconnect(),
+            ChoiceKind::CopyLink(url) => self.copy_text(url),
             ChoiceKind::Detail { key, message } => self.toggle_detail_choice(key, message),
             ChoiceKind::Tool(tool) => self.show_output(tool),
             ChoiceKind::Value(value) => self.open_value(value),

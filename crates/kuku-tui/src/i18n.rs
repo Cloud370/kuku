@@ -65,6 +65,7 @@ impl Locale {
             StopSource::User => self.stop_user(),
             StopSource::Agent => self.stop_agent(),
             StopSource::Host => self.stop_host(),
+            StopSource::NewInput => self.stop_new_input(),
             StopSource::Timeout => self.stop_timeout(),
             StopSource::SessionClosed => self.stop_closed(),
             StopSource::Unknown => self.stop_unknown(),

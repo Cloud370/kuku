@@ -70,6 +70,21 @@ pub(crate) fn console(job: &JobSnapshot) -> Option<&str> {
     (Some(id) != job.output_id.as_deref()).then_some(id)
 }
 
+// A script's live console becomes the alternate output when a retained
+// return value is published. A paused page and its offsets belong to that console.
+pub(crate) fn selected_output<'a>(
+    job: &'a JobSnapshot,
+    alternate: bool,
+    paused: Option<&str>,
+) -> Option<&'a str> {
+    if let Some(id) = console(job)
+        && (alternate || paused == Some(id))
+    {
+        return Some(id);
+    }
+    job.output_id.as_deref()
+}
+
 impl Request {
     pub(crate) async fn read(self, client: &Client, mut target: Target) -> Result<Response, Error> {
         match self {
@@ -94,12 +109,14 @@ impl Request {
                 if !key.matches(&job) {
                     return Err(Error::Protocol("unexpected Job identity".into()));
                 }
-                let output_id = if alternate {
-                    console(&job)
-                } else {
-                    job.output_id.as_deref()
-                };
-                let known = known.filter(|page| Some(page.id.as_str()) == output_id);
+                let paused = known
+                    .as_ref()
+                    .filter(|page| page.paused)
+                    .map(|page| page.id.as_str());
+                let output_id = selected_output(&job, alternate, paused);
+                let known = known.filter(|page| {
+                    matches!(range, Range::Tail) && Some(page.id.as_str()) == output_id
+                });
                 let unchanged = known.as_ref().is_some_and(|page| {
                     job.output_bytes == Some(page.bytes) && job.finished_at.is_none()
                 });

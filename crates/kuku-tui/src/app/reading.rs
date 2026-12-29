@@ -4,7 +4,7 @@ use kuku_client::{Error, OutputChunk};
 
 use crate::jobs::{Job, Selection};
 use crate::keys::Shortcut;
-use crate::transcript::InlineOutputEffect;
+use crate::transcript::{InlineOutputEffect, ReadingTarget};
 
 use super::{Address, App, Modal};
 
@@ -130,6 +130,7 @@ impl App {
     }
 
     pub(crate) fn jump_latest(&mut self) {
+        self.pane_mut().turn_jump = None;
         self.pane_mut().transcript.show_latest();
         self.focus_composer();
     }
@@ -158,8 +159,14 @@ impl App {
     }
 
     pub(crate) fn scroll(&mut self, amount: isize) {
+        self.navigate_history(ReadingTarget::Rows(amount));
+    }
+
+    pub(crate) fn navigate_history(&mut self, target: ReadingTarget) {
         let (width, height) = self.transcript_area;
-        let request = self.pane_mut().transcript.scroll(amount, width, height);
+        let pane = self.pane_mut();
+        pane.turn_jump = None;
+        let request = pane.transcript.navigate(target, width, height);
         let pane = self.pane();
         if !pane.transcript.browsing_edits() && pane.original_message().is_none() {
             if pane.transcript.is_reading() {
@@ -169,6 +176,9 @@ impl App {
             }
         }
         if let Some(request) = request {
+            if let ReadingTarget::Turn(edge) = target {
+                self.pane_mut().turn_jump = Some(edge);
+            }
             if self.pane().history_in_flight.is_none() && self.require_service() {
                 self.pane_mut().history_in_flight = Some(request);
                 self.effects.push(Job::History(self.selection(), request));

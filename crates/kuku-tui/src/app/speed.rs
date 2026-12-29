@@ -3,7 +3,7 @@ use kuku::config::CustomServiceTier;
 use kuku_client::{AgentConfig, ModelSelection, Snapshot};
 
 use crate::jobs::{Job, Selection};
-use crate::menu::{Choice, ChoiceKind, PickerKind, abbreviated_by};
+use crate::menu::{Choice, ChoiceKind, PickerKind};
 use crate::setup::service_tier::{SpeedResult, SpeedWork, valid_tier};
 
 use super::{App, Modal};
@@ -129,21 +129,29 @@ impl SpeedTarget {
                 .map(|tier| self.choice(tier)),
         );
         if !query.is_empty() {
-            let search = query.to_lowercase();
-            choices.retain(|choice| {
-                let label = choice.label.to_lowercase();
-                if matches!(choice.kind, ChoiceKind::Speed(SpeedAction::Apply(None))) {
-                    search
-                        .split_whitespace()
-                        .all(|part| label.split_whitespace().any(|word| word.starts_with(part)))
-                } else {
-                    label.contains(&search) || abbreviated_by(&label, &search)
-                }
-            });
-            choices.sort_by_key(|choice| {
-                let label = choice.label.to_lowercase();
-                (label != search, !label.starts_with(&search))
-            });
+            let search = kuku::util::search::Query::new(query);
+            let mut ranked = choices
+                .into_iter()
+                .filter_map(|choice| {
+                    let follow = matches!(choice.kind, ChoiceKind::Speed(SpeedAction::Apply(None)));
+                    let mut rank = search.rank(&choice.label);
+                    // The picker shows a single row for equivalent tiers such as
+                    // fast and priority. Match every declared spelling on that row.
+                    if COMMON_TIERS.contains(&choice.label.as_str()) {
+                        let aliases = caps.service_tiers.iter().filter(|tier| {
+                            tier.as_str() != choice.label
+                                && caps.equivalent_service_tiers(tier, &choice.label)
+                        });
+                        rank = rank
+                            .into_iter()
+                            .chain(aliases.filter_map(|tier| search.rank(tier)))
+                            .min();
+                    }
+                    Some(((rank?, follow), choice))
+                })
+                .collect::<Vec<_>>();
+            ranked.sort_by_key(|(key, _)| *key);
+            choices = ranked.into_iter().map(|(_, choice)| choice).collect();
         }
         if valid_tier(query)
             && !COMMON_TIERS.contains(&query)

@@ -463,7 +463,7 @@ impl Screen {
         activity: ActivityFrame,
         resized: bool,
     ) -> io::Result<(CompletedFrame<'_>, bool)> {
-        let authorization_link = match &app.model_editor {
+        let authorization_link = match app.model_editor.as_ref().filter(|_| !app.showing_link()) {
             Some(editor) => {
                 let size = self.terminal.size()?;
                 app.locale()

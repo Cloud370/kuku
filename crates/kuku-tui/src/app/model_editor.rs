@@ -64,12 +64,21 @@ impl App {
         self.effects.push(Job::OpenModelEditor(ticket, intent));
     }
 
-    pub(crate) fn model_editor_input(&mut self, event: Event) {
+    pub(crate) fn model_editor_input(
+        &mut self,
+        event: Event,
+        open_link: fn(&str) -> std::io::Result<()>,
+    ) {
         let Some(mut editor) = self.model_editor.take() else {
             return;
         };
         match editor.handle(event) {
             ModelEditorAction::None => {}
+            ModelEditorAction::OpenGuide(url) => {
+                // A detached launcher can exit unsuccessfully after returning.
+                let failed = open_link(&url).is_err();
+                self.show_link(url, failed);
+            }
             ModelEditorAction::Cancel => {
                 if !self.setup_required {
                     self.open_models();

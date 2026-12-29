@@ -102,36 +102,76 @@ fn reading_window_limit(reading: &Reading) -> usize {
     keep.clamp(MAX_RECORDS, MAX_READING_RECORDS)
 }
 
-pub(super) fn last_visible_card(blocks: &[Block<'_>], start: usize, height: usize) -> Option<u64> {
+#[derive(Default)]
+pub(super) struct Viewport {
+    pub(super) through: Option<u64>,
+    pub(super) edges: [Option<super::TurnEdge>; 2],
+}
+
+// Use the same wrapped blocks for pagination and navigation. Ignore the
+// separator between turns when it happens to be the viewport's last row.
+pub(super) fn viewport(blocks: &[Block<'_>], start: usize, height: usize) -> Viewport {
+    let mut view = Viewport::default();
     if height == 0 {
-        return None;
+        return view;
     }
-    let last = start + height - 1;
+    let bottom = start + height;
     let mut end = 0;
     let mut visible = None;
     for (index, block) in blocks.iter().enumerate() {
         if block.height() == 0 {
             continue;
         }
+        let top = end + usize::from(block.gap == Some(super::window::BlockGap::Turn));
         end += block.height();
-        if end > start {
-            visible = Some(index);
+        if end <= start {
+            continue;
         }
-        if end > last {
+        if top < bottom
+            && let Some(turn) = block.turn
+        {
+            view.edges[0].get_or_insert(super::TurnEdge {
+                turn,
+                bottom: false,
+            });
+            view.edges[1] = Some(super::TurnEdge { turn, bottom: true });
+        }
+        visible = Some(index);
+        if end >= bottom {
             break;
         }
     }
-    let index = visible?;
-    let mut position = blocks[index].position;
-    if blocks[index].grouped {
-        for member in blocks[index + 1..]
-            .iter()
-            .take_while(|block| block.grouped && block.group.is_none())
-        {
-            position = member.position;
+    if let Some(index) = visible {
+        let mut position = blocks[index].position;
+        if blocks[index].grouped {
+            for member in blocks[index + 1..]
+                .iter()
+                .take_while(|block| block.grouped && block.group.is_none())
+            {
+                position = member.position;
+            }
+        }
+        view.through = Some(position);
+    }
+    view
+}
+
+impl super::TurnEdge {
+    // Resolve the target again after each page. The next page can extend the
+    // same Turn and can change the height of a group at the join.
+    pub(super) fn locate(self, blocks: &[Block<'_>], height: usize) -> Option<(usize, bool)> {
+        let matches = |block: &Block<'_>| block.turn == Some(self.turn) && block.height() > 0;
+        if self.bottom {
+            let end = blocks.iter().rposition(matches)? + 1;
+            let row = Block::row_count(&blocks[..end]).saturating_sub(height);
+            Some((row, blocks[end..].iter().all(|block| block.height() == 0)))
+        } else {
+            let first = blocks.iter().position(matches)?;
+            let before = Block::row_count(&blocks[..first]);
+            let gap = blocks[first].gap == Some(super::window::BlockGap::Turn);
+            Some((before + usize::from(gap), before == 0))
         }
     }
-    Some(position)
 }
 
 impl Window {

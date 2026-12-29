@@ -32,6 +32,7 @@ job-output = 输出
 stop-user = 用户请求停止
 stop-agent = Agent 请求停止
 stop-host = 宿主请求停止
+stop-new-input = 收到新输入，脚本已停止
 stop-timeout = 达到时限
 stop-closed = 会话关闭
 stop-unknown = 停止来源未知

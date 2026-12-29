@@ -218,7 +218,12 @@ impl Transcript {
                     view.details.clone()
                 };
                 let mut outputs = tool.output_views();
-                if view.has_full_output() {
+                let duplicate = view.output_id.is_some()
+                    && outputs.iter().any(|output| {
+                        output.output_id == view.output_id
+                            && output.output_range == view.output_range
+                    });
+                if view.has_full_output() && !duplicate {
                     outputs.insert(0, tool.format_output(view));
                 }
                 (MessageKind::Tool, text, outputs, false)

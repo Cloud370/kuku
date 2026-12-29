@@ -219,6 +219,14 @@ impl ScriptPreview {
                 ..ToolView::default()
             });
         }
+        if let Some(console) = &self.facts.console_output_ref {
+            outputs.push(ToolView {
+                name: "console.log".into(),
+                summary: ui().tool_saved_size(console.bytes),
+                output_id: Some(console.id.clone()),
+                ..ToolView::default()
+            });
+        }
         outputs
     }
 
@@ -264,6 +272,7 @@ impl Tool {
         let language = Line::styled("JavaScript", TranscriptTone::Label.style());
         script_section(
             ScriptDetail::Source,
+            open == Some(ScriptDetail::Source),
             language,
             content,
             Some(self.script_source_lines),
@@ -371,7 +380,7 @@ impl Tool {
         if !inspect && body.is_empty() {
             body = self.compact_script_rows(columns);
         }
-        rows.extend(body.into_iter().map(|row| row.with_detail_rule(width)));
+        rows.extend(body.into_iter().map(|row| row.indented(body_inset(width))));
         finish_card(rows)
     }
 
@@ -532,10 +541,17 @@ impl Tool {
                         .filter(|output| output.target == OutputTarget::ScriptAction(index)),
                 ));
             }
-            rows.extend(actions.into_iter().map(|row| row.with_detail_rule(width)));
+            rows.extend(
+                actions
+                    .into_iter()
+                    .map(|row| row.indented(body_inset(width))),
+            );
         }
         rows.extend(script.return_rows(width, open == Some(ScriptDetail::Return)));
-        if script.facts.output_ref.is_some() || script.facts.actions.iter().any(has_output) {
+        if script.facts.output_ref.is_some()
+            || script.facts.console_output_ref.is_some()
+            || script.facts.actions.iter().any(has_output)
+        {
             rows.push(Row::open_output(OutputTarget::Script, width));
         }
         rows
@@ -561,6 +577,7 @@ impl ScriptPreview {
         };
         script_section(
             ScriptDetail::Return,
+            open,
             value_summary(value),
             content,
             count,
@@ -571,14 +588,16 @@ impl ScriptPreview {
 
 fn script_section(
     detail: ScriptDetail,
+    open: bool,
     summary: Line<'static>,
     content: Vec<Row>,
     lines: Option<usize>,
     width: usize,
 ) -> Vec<Row> {
+    let marker = if open { "▾" } else { "▸" };
     let mut heading = Row::plain(Line::styled(
-        crate::text::shorten(detail.label(), width),
-        TranscriptTone::Label.style().underlined(),
+        crate::text::shorten(&format!("{marker} {}", detail.label()), width),
+        TranscriptTone::Label.style(),
     ))
     .with_summary(summary, width);
     if let Some(lines) = lines {
@@ -586,7 +605,11 @@ fn script_section(
     }
     heading.script_detail = Some(detail);
     std::iter::once(heading)
-        .chain(content.into_iter().map(|row| row.with_detail_rule(width)))
+        .chain(
+            content
+                .into_iter()
+                .map(|row| row.indented(2 * body_inset(width))),
+        )
         .collect()
 }
 

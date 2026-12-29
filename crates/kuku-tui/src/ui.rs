@@ -103,6 +103,14 @@ pub(crate) fn render_at(
     activity_frame: ActivityFrame,
 ) -> bool {
     app.locale().using(|| {
+        if app.model_editor.is_some() && app.showing_link() {
+            // Cover the setup form, including any sensitive fields and OSC 8 target.
+            if let Some(inner) = render_modal(frame, area, area, area.x, app) {
+                app.modal_selection
+                    .render(frame.buffer_mut(), &[inner], None);
+            }
+            return false;
+        }
         if let Some(editor) = &mut app.model_editor
             && editor.is_first_run()
         {
@@ -157,6 +165,7 @@ fn render_workspace(
     app.modal_selection.approval_hit = None;
     app.contextual_hits.clear();
     app.recipient_area = Rect::ZERO;
+    app.text_selection.turn_hits = [None; 2];
     app.memory_area = Rect::ZERO;
     if outer.is_empty() {
         app.text_selection.clear();
@@ -357,7 +366,10 @@ fn render_workspace(
         app,
         banner_area.height == 0,
         &activity_frame,
-        reading.as_ref().map(|_| stats_width),
+        reading
+            .as_ref()
+            .filter(|_| !browsing_edits)
+            .map(|_| stats_width),
     );
     if memory_rows > 0 {
         app.memory_area = Rect::new(
@@ -397,8 +409,13 @@ fn render_workspace(
             dock_area,
         );
     }
-    if let Some(line) = dock {
-        frame.render_widget(Paragraph::new(line), stats_area);
+    if let Some((line, edge)) = dock {
+        let hit = Rect {
+            width: line.width() as u16,
+            ..stats_area
+        };
+        app.text_selection.turn_hits[1] = Some((hit, edge));
+        frame.render_widget(Paragraph::new(line), hit);
     }
     if let Some(line) = reading {
         frame.render_widget(Paragraph::new(line), reading_area);
@@ -492,7 +509,10 @@ fn render_workspace(
             delivery_height > 0,
         );
         frame.render_widget(Paragraph::new(line), area);
-        if let Some(range) = recipient.filter(|_| unobstructed) {
+        if let Some(range) = recipient.filter(|_| {
+            unobstructed
+                || matches!(&app.modal, Some(Modal::Picker(p)) if p.kind == PickerKind::Agents)
+        }) {
             app.recipient_area =
                 Rect::new(area.x + range.start as u16, area.y, range.len() as u16, 1);
         }
@@ -579,6 +599,7 @@ fn render_workspace(
         banner_area,
         request_area,
         delivery_area,
+        stats_area,
         reading_area,
         heading,
         inner,
@@ -598,7 +619,7 @@ fn render_workspace(
     };
     if let Some(area) = modal_area {
         app.modal_selection
-            .render(frame.buffer_mut(), &[area], None);
+            .render(frame.buffer_mut(), &[area, app.recipient_area], None);
     }
     composer_panel::render_alias_hint(frame, status_gap_area, editor, composer_content.x, app);
     activity_visible
@@ -615,7 +636,7 @@ fn render_transcript(
 ) -> (
     Rect,
     Vec<crate::selection::TextInsets>,
-    Option<Line<'static>>,
+    Option<(Line<'static>, crate::transcript::TurnEdge)>,
 ) {
     if area.is_empty() {
         app.text_selection.set_messages_area(None);
@@ -652,8 +673,17 @@ fn render_transcript(
             .map(|agent| (agent.address, agent.status, agent.preview)),
     );
     let mut view = transcript.project_with_panel(width, height, question);
-    let dock = dock_width
-        .and_then(|width| transcript.turn_dock_unless_visible(width, &view.visible_turn_summaries));
+    let dock = dock_width.zip(view.edges[1]).map(|(width, edge)| {
+        (
+            transcript.turn_label(
+                edge.turn,
+                "↓ ",
+                width,
+                !view.visible_turn_summaries.contains(&edge.turn),
+            ),
+            edge,
+        )
+    });
     if let Some(row) = view.thinking_row {
         view.lines[row] = if app.pane().activity() == crate::app::Activity::Thinking {
             let card = crate::theme::CardFrame::timeline(width);
@@ -683,7 +713,22 @@ fn render_transcript(
     if view.lines.is_empty() && height > 0 {
         view.lines = header::empty_notice(app, width, show_service_problem);
     }
-    let header = sidebar::opener(frame, app, header);
+    let mut header = sidebar::opener(frame, app, header);
+    if dock_width.is_some()
+        && let Some(edge) = view.edges[0]
+        && header.width >= 12
+        && header.height > 0
+    {
+        let line =
+            app.pane()
+                .transcript
+                .turn_label(edge.turn, "↑ ", usize::from(header.width / 2), false);
+        let width = line.width() as u16;
+        let hit = Rect::new(header.right() - width, header.y, width, 1);
+        header.width = header.width.saturating_sub(width + 1);
+        app.text_selection.turn_hits[0] = Some((hit, edge));
+        frame.render_widget(Paragraph::new(line), hit);
+    }
     let messages_area = header::render_session(
         frame,
         header,
@@ -907,6 +952,7 @@ fn render_modal(
         Modal::Picker(p) if p.kind.compact_list() => {
             return composer_panel::render(frame, editor, text_x, app);
         }
+        Modal::Picker(p) if matches!(p.kind, PickerKind::Link { .. }) => outer.height.min(15),
         Modal::Picker(p) if matches!(p.kind, PickerKind::Server) => editor.y.min(20),
         Modal::Picker(p) if matches!(p.kind, PickerKind::HistoryJump) => rewind_picker::height(p),
         Modal::Picker(p)
@@ -1053,13 +1099,19 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
             width,
         )
     };
-    let spare = usize::from(inner.height.saturating_sub(search_rows + 3));
-    let header_count = if matches!(picker.kind, PickerKind::Server) {
+    let controls = if matches!(picker.kind, PickerKind::Link { .. }) {
+        2
+    } else {
+        3
+    };
+    let spare = usize::from(inner.height.saturating_sub(search_rows + controls));
+    let header_count = if picker.kind.scrollable_header() {
         spare
     } else {
         spare / 2
     };
     let header_rows = header.len().min(header_count);
+    let has_more_header = header.len() > header_rows;
     picker.header_top = picker
         .header_top
         .min(header.len().saturating_sub(header_rows));
@@ -1171,6 +1223,14 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
         _ => None,
     } {
         Line::styled(shorten(help, width), Style::new().fg(MUTED))
+    } else if has_more_header && matches!(picker.kind, PickerKind::Link { .. }) {
+        let confirm = ui().shell_confirm_keys(Shortcut::ENTER.label, Shortcut::ESCAPE.label);
+        let help = format!(
+            "{}/{} · {confirm}",
+            Shortcut::PAGE_UP.label,
+            Shortcut::PAGE_DOWN.label
+        );
+        Line::styled(shorten(&help, width), Style::new().fg(MUTED))
     } else if width < 32 {
         Line::styled(shorten(ui().hint_short(), width), Style::new().fg(MUTED))
     } else {
@@ -1178,7 +1238,7 @@ fn render_picker(frame: &mut Frame<'_>, inner: Rect, picker: &mut Picker) -> (us
         let confirm = ui().shell_confirm_keys(Shortcut::ENTER.label, Shortcut::ESCAPE.label);
         let help = if picker.kind.completes_text() {
             ui().shell_complete(select, Shortcut::TAB.label, confirm)
-        } else if matches!(picker.kind, PickerKind::Server) {
+        } else if picker.kind.scrollable_header() {
             ui().shell_details(
                 Shortcut::PAGE_UP.label,
                 Shortcut::PAGE_DOWN.label,

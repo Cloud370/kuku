@@ -1,11 +1,12 @@
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use kuku_client::Target;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
 
 use crate::app::{App, Modal};
 use crate::contextual::ContextControl;
-use crate::menu::PromptKind;
+use crate::i18n::ui;
+use crate::menu::{Choice, ChoiceKind, PickerKind, PromptKind};
 use crate::selection::{ClickTarget, MouseAction, RequestAction};
 
 impl App {
@@ -15,7 +16,22 @@ impl App {
         screen: &Buffer,
         open_link: fn(&str) -> std::io::Result<()>,
     ) {
-        let click = self.click_target(mouse);
+        // Keep the intent in the hit target so releasing Ctrl cannot open the link.
+        let mut mouse = mouse;
+        let click = if mouse.modifiers == KeyModifiers::CONTROL {
+            match self.click_target(MouseEvent {
+                modifiers: KeyModifiers::NONE,
+                ..mouse
+            }) {
+                Some(ClickTarget::Link(url)) => {
+                    mouse.modifiers = KeyModifiers::NONE;
+                    Some(ClickTarget::InspectLink(url))
+                }
+                _ => None,
+            }
+        } else {
+            self.click_target(mouse)
+        };
         let selection = if self.modal.is_some() {
             &mut self.modal_selection
         } else {
@@ -59,6 +75,12 @@ impl App {
             }
             Some(MouseAction::Click(ClickTarget::Agent(target))) => self.select_agent(target),
             Some(MouseAction::Click(ClickTarget::Recipient)) => self.open_agents(),
+            Some(MouseAction::Click(ClickTarget::CloseRecipients(ticket))) => {
+                if matches!(&self.modal, Some(Modal::Picker(picker)) if picker.ticket == ticket && picker.kind == PickerKind::Agents)
+                {
+                    self.close_picker();
+                }
+            }
             Some(MouseAction::Click(ClickTarget::Request {
                 target,
                 request_id,
@@ -74,10 +96,11 @@ impl App {
                 }
             }
             Some(MouseAction::Click(ClickTarget::Link(url))) => {
-                if let Err(error) = open_link(&url) {
-                    self.problem(error.to_string());
+                if open_link(&url).is_err() {
+                    self.show_link(url, true);
                 }
             }
+            Some(MouseAction::Click(ClickTarget::InspectLink(url))) => self.show_link(url, false),
             Some(MouseAction::Click(ClickTarget::QueueInput(id))) => self.focus_queue_input(id),
             Some(MouseAction::Click(ClickTarget::Memory)) => self.open_memory(),
             Some(MouseAction::Click(ClickTarget::MemoryEntry(index))) => {
@@ -97,6 +120,9 @@ impl App {
                     usize::from(mouse.column - area.x),
                     usize::from(mouse.row - area.y),
                 );
+            }
+            Some(MouseAction::Click(ClickTarget::Turn(edge))) => {
+                self.navigate_history(crate::transcript::ReadingTarget::Turn(edge))
             }
             Some(MouseAction::Click(ClickTarget::JumpLatest)) => self.jump_latest(),
             None => {}
@@ -179,6 +205,19 @@ impl App {
         }
     }
 
+    pub(crate) fn showing_link(&self) -> bool {
+        matches!(&self.modal, Some(Modal::Picker(p)) if matches!(p.kind, PickerKind::Link { .. }))
+    }
+
+    pub(crate) fn show_link(&mut self, url: String, failed: bool) {
+        let copy = Choice::new(
+            ui().service_copy_link(),
+            "",
+            ChoiceKind::CopyLink(url.clone()),
+        );
+        self.picker(PickerKind::Link { failed }, vec![copy]).header = url;
+    }
+
     fn click_target(&self, mouse: MouseEvent) -> Option<ClickTarget> {
         if !matches!(
             mouse.kind,
@@ -212,6 +251,9 @@ impl App {
         }
         match &self.modal {
             Some(Modal::Picker(picker)) => {
+                if picker.kind == PickerKind::Agents && self.recipient_area.contains(position) {
+                    return Some(ClickTarget::CloseRecipients(picker.ticket));
+                }
                 picker.hit(position).map(ClickTarget::Picker).or_else(|| {
                     picker
                         .shortcuts
@@ -266,6 +308,15 @@ impl App {
                     .is_some_and(|area| area.contains(position))
                 {
                     Some(ClickTarget::Messages)
+                } else if let Some((_, edge)) = self
+                    .text_selection
+                    .turn_hits
+                    .iter()
+                    .flatten()
+                    .find(|(area, _)| area.contains(position))
+                    && self.pane().transcript.is_reading()
+                {
+                    Some(ClickTarget::Turn(*edge))
                 } else if self.memory_area.contains(position) {
                     Some(ClickTarget::Memory)
                 } else if self.reading_area.contains(position)

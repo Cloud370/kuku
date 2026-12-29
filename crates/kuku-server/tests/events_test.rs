@@ -288,6 +288,46 @@ async fn history_pages_are_bounded_by_the_requested_snapshot_cursor() {
 }
 
 #[tokio::test]
+async fn picker_search_ranks_skill_names_before_truncating_description_hits() {
+    let mock = mock_provider::start_mock_provider().await;
+    let mut config = mock_provider::make_test_config(mock.port());
+    config.discovery.auto_discover = false;
+    config.plugin.enabled = false;
+    let server = TestServer::start(config).await;
+    let workspace = server.workspace.path();
+    let add_skill = |name: &str, description: &str| {
+        let dir = workspace.join(".kuku/skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n\nTest skill.\n"),
+        )
+        .unwrap();
+    };
+    for i in 0..40 {
+        add_skill(&format!("a-{i:02}"), "qt");
+    }
+    add_skill("qt", "Exact");
+    add_skill("qt-tools", "Prefix");
+    add_skill("quiet", "Abbreviation");
+    let response: serde_json::Value = server
+        .request(wreq::Method::GET, "/workspaces/skills")
+        .query(&[("workspace", workspace.to_str().unwrap()), ("query", "QT")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let skills = response["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 40);
+    assert_eq!(skills[0]["name"], "qt");
+    assert_eq!(skills[1]["name"], "qt-tools");
+    assert_eq!(skills[2]["name"], "quiet");
+    assert_eq!(skills[3]["name"], "a-00");
+}
+
+#[tokio::test]
 async fn file_completion_exposes_only_visible_workspace_relative_paths() {
     let mock = mock_provider::start_mock_provider().await;
     let server = TestServer::start(mock_provider::make_test_config(mock.port())).await;
@@ -309,6 +349,21 @@ async fn file_completion_exposes_only_visible_workspace_relative_paths() {
     assert_eq!(
         serde_json::json!(["src/", "src/visible.rs"]),
         response["paths"]
+    );
+    let abbreviated: serde_json::Value = server
+        .request(wreq::Method::GET, "/workspaces/files")
+        .query(&[("workspace", workspace.to_str().unwrap()), ("query", "svr")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(serde_json::json!(["src/visible.rs"]), abbreviated["paths"]);
+    std::fs::write(workspace.join("svr"), b"").unwrap();
+    assert_eq!(
+        kuku::util::path::visible_workspace_paths(workspace, "svr", 1).unwrap(),
+        ["svr"]
     );
     let response = server
         .request(wreq::Method::GET, "/workspaces/files")

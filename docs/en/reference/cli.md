@@ -71,6 +71,8 @@ Developer builds with `ui-lab` support `kuku lab --record FILE` to open the real
 | Edit your queued message | Click the message or press `Alt+↑` from the composer, then press `E`. Use `Delete` to remove the selected message. |
 | Interrupt the current Turn | Press `Esc` while the Agent is running. Output already shown stays visible; after successful cleanup, already queued inputs proceed in order. The unsent draft is not submitted. Use the explicit Stop control to pause the queue. |
 
+Each queued Job shows one line until selected. Ready messages for the same Agent and delivery time can share one model request. Each message stays separate in the queue so you can still select it.
+
 Use your terminal’s usual paste shortcut in the composer. When the terminal forwards `Ctrl+V` or `Ctrl+Shift+V` as a key, kuku reads the local clipboard. An empty bracketed paste event also triggers a local image lookup. For terminals that handle the shortcut and forward only nonempty text, `Ctrl+Alt+V` can trigger the clipboard lookup directly. A pasted image appears as a highlighted `[Image #1]` in the draft. The cursor moves across the marker in one step. Press Backspace or Delete next to it to remove the whole attachment. Text paste continues to use the terminal's usual shortcut. A paste containing a single readable PNG or JPEG file path attaches that image too. On WSL, kuku resolves Windows drive paths through the mounted drive. An attachment hint above the composer shows the image count and whether PNG preserves transparency.
 
 Press `Enter` to review the image quality above the draft. **Compressed** is selected initially and sends after three seconds without input. Compressed images use JPEG with quality 85, or PNG when there are transparent pixels. Choose **Original** with `Tab`, the arrow keys, or a click to preserve the source dimensions and pixels. Interacting with the picker cancels the countdown. Press `Enter` to send your selection or `Esc` to keep editing. Each submitted image must fit 1 MiB, with up to four images per message.
@@ -117,7 +119,7 @@ When `Enter` loads a past message or a result from **Input history**, release it
 
 In panels, `↑` / `↓` move through choices, `Enter` applies the focused action, and `Esc` goes back or closes the panel. `Tab` / `Shift+Tab` move between choices or controls. Actions, paths, and service-tier completion use `Tab` to complete text. In tool approvals, `Tab` / `Shift+Tab` switch between pending requests. Read-only output uses the arrow and page keys to scroll.
 
-Click the recipient to pick an Agent or **Messages** to inspect the conversation. For a question or approval, click a choice and then the confirmation button, or use the arrow keys and `Enter`. [Review a request](../how-it-works/permissions.md#review-a-request)
+Click the recipient to pick an Agent. Click it again to close the list without switching. The title uses the available space beside the execution status. Click **Messages** to inspect the conversation. For a question or approval, click a choice and then the confirmation button, or use the arrow keys and `Enter`. [Review a request](../how-it-works/permissions.md#review-a-request)
 
 ### Input history
 
@@ -127,7 +129,7 @@ The TUI stores acknowledged inputs in the local client data directory in `input-
 
 ### Slash commands
 
-Type a command or alias, or just a few letters in order. For example, `/uf` finds `/ultrafast` and `/ih` finds `/input-history`. Exact names and prefixes come first. Press `Tab` to complete the selected command and keep its arguments, or `Enter` to run it. `/reload` is reserved for config reload.
+Type a few letters in order, in either case. The same search works for commands, service tiers, models, Agents, Sessions, Skills, paths, Jobs, tool results, saved values and input history. Exact matches and prefixes rank first. For example, `/uf` finds `/ultrafast`, `/ih` finds `/input-history`, and `dsf` finds `DeepSeek Flash`. Press `Tab` to complete the selected command and keep its arguments, or `Enter` to run it. `/reload` is reserved for config reload.
 
 | Command | Aliases | Behavior |
 |---|---|---|
@@ -143,7 +145,7 @@ Type a command or alias, or just a few letters in order. For example, `/uf` find
 | `/jobs` | `/job`, `/ps` | [Browse background Jobs](#background-jobs) or review cancellation with `/jobs cancel <id>`. |
 | `/language` | | **语言 / Language**. Preview System, 简体中文 or English with ↑/↓. Enter saves locally and Esc restores the previous choice. |
 | `/model` | `/models` | Type to filter. Use ↑/↓ and Enter to switch the current Agent. Local actions include `Alt+A` add, `Alt+E` edit, `Alt+D` set default and `Alt+X` [review removal](../start/configuration.md#interactive-setup). |
-| `/speed [tier]` | `/fast`, `/ultra`, `/ultrafast` | Choose the selected Agent's service tier above the conversation input. The shortcuts choose `fast` or `ultrafast`. Select **Follow model default** to clear the override. Type to filter the available tiers and press Tab to complete the selection. An unknown tier can be added with an optional short probe. |
+| `/service-tier [tier]` | `/speed`, `/tier`, `/fast`, `/ultra`, `/ultrafast`, `/ultrfast` | Choose the selected Agent's service tier above the conversation input. The shortcuts choose `fast` or `ultrafast`. Select **Follow model default** to clear the override. Type to filter the available tiers and press Tab to complete the selection. An unknown tier can be added with an optional short probe. |
 | `/thinking` | `/think`, `/effort` | Select a level as with `Ctrl+T`. On the main Agent, **Use default** also clears its saved TUI preference. On a writable local route, `D` + `Enter` saves the shared model default and clears that route’s TUI preference. Explicit settings in existing Agents stay in effect. |
 | `/statusline` | `/status-line` | Preview, toggle, reorder, and save status-line fields to `tui.toml`. |
 | `/permissions [full\|ask\|read-only]` | `/perm`, `/permission` | Open the permission picker or apply a mode. |
@@ -154,7 +156,7 @@ Type a command or alias, or just a few letters in order. For example, `/uf` find
 | `/server` | `/service` | Inspect the connected service (`Ctrl+R` reconnects). |
 | `/restart` | `/restart-service` | Confirm restarting the managed local service (deferred while busy). |
 | `/help` | `/hotkeys` | Show keyboard shortcuts and how to ask about kuku. |
-| `/quit` | `/exit`, `/q` | Exit the TUI (accepted work continues on the server). |
+| `/quit` | `/exit`, `/q` | Exit the TUI. Type a complete command or explicitly select the exit row. A partial match such as `/qui` can be completed with Tab. Accepted work continues on the server. |
 
 ### Sidebar
 
@@ -184,11 +186,11 @@ Open `/jobs` or select a Job in the sidebar. The preview puts the task name, sta
 ### Reading the transcript
 
 - **Tool activity**: Consecutive workspace calls share a group. Its summary shows read and search counts, diagnostics, and each recorded file change with a short preview when available. Repeated diagnostics show once with a count. Select the heading to review each call or select a file to expand its preview in place. A minus marks a line in the old file and a plus marks a line in the new file. The header’s **Messages** view retains individual calls and full output. An open script shows **Input**, **Actions**, and **Output**. Input shows the JavaScript line count. Select it to read the highlighted source. Actions shows completion counts and the operations the script invoked. An object output shows its field count and up to three field names with their value summaries. Select **Input** or **Output** to expand the corresponding content in place.
-- **Tool results**: Command results show the command, optional title, status, exit code, and parsed test counts. Use **View output** under an expanded command to open its saved output, including commands run inside `run_js`. Select **Read saved output** to open the byte range recorded for that read. An expanded file row shows the saved content or diff. Expanded `run_js` results show completed host actions, a failure reason when available, and links to saved output. The compaction heading shows the recorded duration and estimated input tokens before and after summarization.
+- **Tool results**: Click **Input** or **Output** under a script to expand or collapse its details. Command results show the command, optional title, status, exit code, and parsed test counts. Use **View output** under an expanded command to open its saved output, including commands run inside `run_js`. Select **Read saved output** to open the byte range recorded for that read. An expanded file row shows the saved content or diff. Expanded `run_js` results show completed host actions, a failure reason when available, and links to saved output. The compaction heading shows the recorded duration and estimated input tokens before and after summarization.
 - **Delegation & inbox** — **Pending inputs**, live messages and reopened history identify the source. For example, `Agent main · Message` marks an ordinary message. A task and its result show the same request ID, and the result includes the outcome. Host inputs, external events and Job feedback have their own labels. Use **Open agent →** on the delegation card to follow the recipient.
-- **Streaming & Markdown**: Markdown renders incrementally (including unclosed fences, task lists, nested quotes/lists, inline `<sup>`/`<sub>`/`<br>`, clickable HTTP/HTTPS links, and rendered `md`/`markdown` code fences). Interrupting a stream preserves a bounded preview in that Turn.
+- **Streaming & Markdown**: Markdown renders incrementally (including unclosed fences, task lists, nested quotes/lists, inline `<sup>`/`<sub>`/`<br>`, clickable HTTP/HTTPS links, and rendered `md`/`markdown` code fences). If the browser fails to open, kuku displays the link. Click **Copy link** or press Enter to copy it. Ctrl-click a link to see the same options without launching a browser. Interrupting a stream preserves a bounded preview in that Turn.
 - **Thinking**: While the model reasons, a short excerpt shows the beginning of the published text above the reply. Click **View thinking** (or choose **Thinking** in **Messages**) to open a scrollable 5-line inline reader; pre-tool reasoning is available via **Messages**.
-- **Navigation & Turn stats**: While reading history, click **Jump to latest** above the input to resume following. A per-Turn summary at the end of the reply shows elapsed time, tokens, cache hit rate, and tool count.
+- **Navigation & Turn stats**: While reading history, click the Turn number at the top to see the start of the first visible Turn, or the number at the bottom to see the end of the last visible Turn. Click **Jump to latest** above the input to resume following. A per-Turn summary at the end of the reply shows elapsed time, tokens, cache hit rate, and tool count.
 
 ### Status and usage
 

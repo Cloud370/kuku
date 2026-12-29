@@ -5,6 +5,7 @@ pub mod path;
 mod private_directory;
 mod private_file;
 mod process_tree;
+pub mod search;
 pub use json::{fingerprint, write_bounded_json};
 pub use process_tree::ProcessTree;
 pub mod yaml;

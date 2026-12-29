@@ -1,5 +1,6 @@
 use crate::i18n::ui;
 use crate::keys::Shortcut;
+use kuku::util::search::{Query, Rank};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CommandMenu {
@@ -81,12 +82,10 @@ impl CommandMenu {
         )
     }
 
-    pub(super) fn starts_with(self, prefix: &str) -> bool {
-        self.names().any(|name| name.starts_with(prefix))
-    }
-
-    pub(super) fn matches_name(self, query: &str) -> bool {
-        query.is_empty() || self.names().any(|name| super::abbreviated_by(name, query))
+    pub(super) fn rank(self, query: &Query) -> Option<Rank> {
+        self.names()
+            .filter_map(|name| query.rank_lowercase(name))
+            .min()
     }
 
     fn names(self) -> impl Iterator<Item = &'static str> {
@@ -132,9 +131,14 @@ impl CommandMenu {
                 ui().cmd_thinking(),
                 Some(Shortcut::CYCLE_THINKING),
             ),
-            Self::Speed => ("speed", &[], ui().cmd_speed(), None),
+            Self::Speed => ("service-tier", &["speed", "tier"], ui().cmd_speed(), None),
             Self::Fast => ("fast", &[], ui().cmd_fast(), None),
-            Self::Ultrafast => ("ultrafast", &["ultra"], ui().cmd_ultrafast(), None),
+            Self::Ultrafast => (
+                "ultrafast",
+                &["ultra", "ultrfast"],
+                ui().cmd_ultrafast(),
+                None,
+            ),
             Self::StatusLine => ("statusline", &["status-line"], ui().cmd_statusline(), None),
             Self::Language => (
                 "language",
@@ -201,6 +205,14 @@ impl<'a> CommandInput<'a> {
         self.text
     }
 
+    pub(crate) fn skill_query(self) -> &'a str {
+        let text = self.text.trim_start_matches('/');
+        match text.split_once(':') {
+            Some((prefix, name)) if prefix.eq_ignore_ascii_case("skill") => name,
+            _ => text,
+        }
+    }
+
     pub(crate) fn command(self) -> Option<CommandMenu> {
         CommandMenu::ALL
             .iter()
@@ -217,7 +229,7 @@ impl<'a> CommandInput<'a> {
     }
 
     pub(crate) fn arguments_for(self, command: CommandMenu) -> &'a str {
-        if command.matches_name(&self.name.to_ascii_lowercase()) {
+        if command.rank(&Query::new(self.name)).is_some() {
             self.arguments
         } else {
             ""

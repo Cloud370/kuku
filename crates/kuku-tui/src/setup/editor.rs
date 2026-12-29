@@ -27,6 +27,7 @@ pub(crate) struct ModelEditor {
 
 pub(crate) enum ModelEditorAction {
     None,
+    OpenGuide(String),
     Cancel,
     Save,
 }
@@ -100,10 +101,11 @@ impl ModelEditor {
             && key.kind == KeyEventKind::Press
             && Shortcut::ACTIONS.matches(key)
         {
-            self.state.problem = configuration_guide_url()
-                .ok_or_else(|| ui().setup_guide_missing().to_owned())
-                .and_then(|url| crate::open_browser(&url).map_err(|error| error.to_string()))
-                .err();
+            if let Some(url) = configuration_guide_url() {
+                self.state.problem = None;
+                return ModelEditorAction::OpenGuide(url);
+            }
+            self.state.problem = Some(ui().setup_guide_missing().to_owned());
             return ModelEditorAction::None;
         }
         if let Event::Resize(width, height) = event {

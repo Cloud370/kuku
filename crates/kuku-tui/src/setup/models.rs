@@ -86,13 +86,13 @@ impl Models {
     }
 
     pub(super) fn filtered(&self) -> impl Iterator<Item = &DiscoveredModel> {
-        let query = self.query.text().trim().to_lowercase();
-        self.found.iter().filter(move |model| {
-            model.id.to_lowercase().contains(&query)
-                || model
-                    .name
-                    .as_ref()
-                    .is_some_and(|name| name.to_lowercase().contains(&query))
+        let query = kuku::util::search::Query::new(self.query.text());
+        query.ranked(&self.found, |query, model| {
+            query
+                .rank(&model.id)
+                .into_iter()
+                .chain(model.name.as_deref().and_then(|name| query.rank(name)))
+                .min()
         })
     }
 

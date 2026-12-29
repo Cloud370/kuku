@@ -12,7 +12,7 @@ Run `kuku` in your project directory for [interactive setup](#interactive-setup)
 
 API-key tests can use your balance. Text, thinking and optional image trials each have a 4,096-token output budget and a 30-second timeout. ChatGPT setup reads the account catalog. Generation tests are optional.
 
-Choose **Edit config file** to see the path without sending requests. Press `Ctrl+P` for your build’s setup guide or Esc to defer setup. Return with `Ctrl+L` or `/model`.
+Choose **Edit config file** to see the path without sending requests. Press `Ctrl+P` to open your build’s setup guide. The link stays on screen so you can scroll it with PgUp/PgDn or press Enter to copy it. Press Esc to defer setup and return with `Ctrl+L` or `/model`.
 
 ## Providers and credentials
 

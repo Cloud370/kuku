@@ -964,8 +964,7 @@ fn failed_configure_and_other_saved_action_open_recovery_without_a_send() {
     ));
 }
 
-#[test]
-fn job_review_opens_exact_job_and_requires_explicit_confirmation() {
+fn open_job_review() -> crate::app::App {
     let mut app = app();
     load_snapshot(&mut app, "idle", true);
     app.pane_mut()
@@ -991,6 +990,16 @@ fn job_review_opens_exact_job_and_requires_explicit_confirmation() {
         panic!()
     };
     assert_eq!(job_key.id, "job-121");
+    key(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+    assert!(app.background.confirm.is_none());
+    app.update(Update::Browsed(
+        ticket,
+        selection.clone(),
+        Err(Error::ObservationEnded),
+    ));
+    key(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+    assert!(app.background.confirm.is_none());
+    key(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
 
     let job = serde_json::from_value(json!({
         "id": "job-121", "agent": "main", "turn": 49, "tool_call_id":"fixture",
@@ -1001,7 +1010,7 @@ fn job_review_opens_exact_job_and_requires_explicit_confirmation() {
     }))
     .unwrap();
     app.update(Update::Browsed(
-        ticket,
+        app.background.view_ticket.unwrap(),
         selection,
         Ok(Response::Preview(Box::new(Preview {
             job,
@@ -1013,6 +1022,12 @@ fn job_review_opens_exact_job_and_requires_explicit_confirmation() {
     let detail = screen(&mut app, 90, 24);
     assert!(detail.contains("Cleanup unconfirmed"), "{detail}");
     assert!(detail.contains("Review cleanup"), "{detail}");
+    app
+}
+
+#[test]
+fn job_review_opens_exact_job_and_requires_explicit_confirmation() {
+    let mut app = open_job_review();
 
     key(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
     assert!(!app.effects.iter().any(|job| matches!(job, Job::Save(_))));
@@ -1026,4 +1041,40 @@ fn job_review_opens_exact_job_and_requires_explicit_confirmation() {
     assert!(app.effects.iter().any(|job| matches!(job,
         Job::Save(command) if matches!(&command.action, Action::ReviewJobCleanup { job_id } if job_id == "job-121")
     )));
+}
+
+#[test]
+fn job_review_requires_a_fresh_snapshot_and_new_confirmation_after_disconnect() {
+    let mut app = open_job_review();
+    let selection = app.selection();
+    for update in [
+        Update::WatchReconnecting(selection.clone(), Error::ObservationEnded),
+        Update::WatchFailed(selection.clone(), Error::ObservationEnded),
+    ] {
+        key(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        screen(&mut app, 90, 24);
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert!(app.background.confirm.as_ref().unwrap().selected);
+        app.update(update);
+        assert!(app.background.confirm.is_none());
+        assert!(app.background.hits.is_empty());
+        key(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(app.background.confirm.is_none());
+        assert!(!screen(&mut app, 90, 24).contains("Review cleanup"));
+        app.update(Update::WatchConnected(selection.clone()));
+        key(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(app.background.confirm.is_none());
+        app.update(Update::Loaded(
+            selection.clone(),
+            app.pane().snapshot.clone().unwrap(),
+            HistoryPage {
+                entries: Vec::new(),
+                rewind_groups: Vec::new(),
+                next_before: None,
+            },
+        ));
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.effects.iter().any(|job| matches!(job, Job::Save(_))));
+        assert!(app.can_review_job());
+    }
 }

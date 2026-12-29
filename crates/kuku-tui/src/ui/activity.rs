@@ -21,7 +21,6 @@ use motion::Ring;
 
 const PHASE_SLOT: usize = 25;
 const MIN_PHASE_SLOT: usize = 14;
-const RECIPIENT_SLOT: usize = 18;
 const MIN_RECIPIENT_SLOT: usize = 8;
 const METER_SLOT: usize = 12;
 const FIELD_GAP: &str = "  ";
@@ -487,9 +486,7 @@ pub(super) fn render_heading(
         } else {
             minimum_phase
         };
-    let recipient_room = core_room
-        .saturating_sub(phase_reserve + gap)
-        .min(RECIPIENT_SLOT);
+    let recipient_room = core_room.saturating_sub(phase_reserve + gap);
     // Keep the destination at the editor's left edge when the phase or its timer changes.
     let mut line = Line::default();
     let recipient_hit = app
@@ -497,7 +494,7 @@ pub(super) fn render_heading(
         .filter(|_| recipient_room >= MIN_RECIPIENT_SLOT)
         .map(|name| {
             let name = single_line(name);
-            let suffix = " ▾";
+            let suffix = if matches!(&app.modal, Some(crate::app::Modal::Picker(p)) if p.kind == crate::menu::PickerKind::Agents) { " ▴" } else { " ▾" };
             let prefix = if t.shell_recipient().width() + 1 + name.width() + suffix.width()
                 <= recipient_room
             {

@@ -139,9 +139,9 @@ def agent_setup(client):
         call.text("Initial reviewer tier verified.")
         terminal.expect("Initial reviewer tier verified.", state="Finished")
 
-        terminal.press("/speed\r")
+        terminal.press("/service-tier\r")
         terminal.expect("reviewer · review-model", also=("Follow model default", "flex"))
-        terminal.press("fl")
+        terminal.press("fx")
         terminal.expect("› flex", also=("Tab Complete",))
         terminal.press("\t")
         terminal.expect("/ flex", also=("› flex",))
@@ -241,7 +241,8 @@ def composer_actions(client):
             terminal.request("resize", rows=28, cols=width)
             screen = thinking(terminal)
             assert "Use default · Model default · None" in screen and "Low ✓" in screen, screen
-            assert position(screen, "Use default")[1] == position(screen, draft)[1], screen
+            assert position(screen, "› Use default")[1] == position(screen, draft)[1] == position(screen, "Thinking ·")[1], screen
+            assert position(screen, "Use default")[1] == position(screen, "Low ✓")[1], screen
             assert position(screen, "Esc Close")[0] < position(screen, draft)[0], screen
             terminal.press("\x1b[B\x1b[B\x1b[B")
             screen = terminal.expect("› Medium", also=("Low ✓", draft))["screen"]

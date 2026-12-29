@@ -64,7 +64,7 @@ fn list_sessions(home: &FsPath, manager: &RunManager, query: ListQuery) -> Resul
         .map(resolve_workspace)
         .transpose()?;
     let home = canonical_home(home)?;
-    let search = query.search.unwrap_or_default().to_lowercase();
+    let search = kuku::util::search::Query::new(query.search.as_deref().unwrap_or_default());
     let mut sessions = Vec::new();
     for file in kuku::session::session_files(&home, workspace.as_deref())? {
         let open = manager.open_session(file.events_path());
@@ -77,24 +77,36 @@ fn list_sessions(home: &FsPath, manager: &RunManager, query: ListQuery) -> Resul
         };
         let summary = listing.summary;
         let title = summary.title.chars().take(TITLE_CHARS).collect::<String>();
-        if !search.is_empty()
-            && !title.to_lowercase().contains(&search)
-            && !summary.session_id.to_lowercase().contains(&search)
-        {
+        let Some(rank) = search
+            .rank(&title)
+            .into_iter()
+            .chain(search.rank(&summary.session_id))
+            .min()
+        else {
             continue;
-        }
-        sessions.push(json!({
-            "session_id":summary.session_id,
-            "workspace":summary.workspace,
-            "title":title,
-            "created_at":summary.created_at,
-            "turn_count":summary.turn_count,
-            "status":summary.status,
-            "mtime":summary.mtime,
-            "size":summary.size,
-            "waiting_agents":listing.waiting_agents,
-        }));
+        };
+        sessions.push((
+            rank,
+            json!({
+                "session_id":summary.session_id,
+                "workspace":summary.workspace,
+                "title":title,
+                "created_at":summary.created_at,
+                "turn_count":summary.turn_count,
+                "status":summary.status,
+                "mtime":summary.mtime,
+                "size":summary.size,
+                "waiting_agents":listing.waiting_agents,
+            }),
+        ));
     }
+    if !search.is_empty() {
+        sessions.sort_by_key(|(rank, _)| *rank);
+    }
+    let sessions = sessions
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect::<Vec<_>>();
     Ok(Json(json!({"ok":true,"sessions":sessions})))
 }
 

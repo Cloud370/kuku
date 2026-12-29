@@ -30,6 +30,7 @@ pub(crate) enum ClickTarget {
     },
     Agent(kuku_client::Target),
     Link(String),
+    InspectLink(String),
     Picker(PickerHit),
     Shortcut(crate::menu::Ticket, usize, crate::keys::Shortcut),
     QueueInput(String),
@@ -42,7 +43,9 @@ pub(crate) enum ClickTarget {
     Transcript,
     Composer,
     Recipient,
+    CloseRecipients(crate::menu::Ticket),
     JumpLatest,
+    Turn(crate::transcript::TurnEdge),
     Memory,
     MemoryEntry(usize),
     Messages,
@@ -64,6 +67,7 @@ pub(crate) struct TextSelection {
     areas: Vec<Rect>,
     transcript_insets: Option<(Rect, Vec<TextInsets>)>,
     messages_area: Option<Rect>,
+    pub(crate) turn_hits: [Option<(Rect, crate::transcript::TurnEdge)>; 2],
     pub(crate) request_hits: Vec<(Rect, RequestAction)>,
     // The approval banner or dialog can address a different Agent from
     // the inline question. Keep its rendered identity until the next frame.
@@ -203,6 +207,7 @@ impl TextSelection {
         self.approval_hit = None;
         self.transcript_insets = None;
         self.messages_area = None;
+        self.turn_hits = [None; 2];
         self.cancel_drag();
     }
 }

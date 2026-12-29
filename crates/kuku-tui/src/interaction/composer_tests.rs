@@ -77,6 +77,234 @@ fn action_picker(app: &mut App, query: &str) {
     app.paste(query);
 }
 
+#[test]
+fn picker_search_does_not_exit_on_a_description_or_a_pending_skill() {
+    for (query, skill, key) in [
+        ("learn", None, KeyCode::Enter),
+        ("ex", Some("ex"), KeyCode::Enter),
+        ("qui", Some("qui"), KeyCode::Enter),
+        ("qt", Some("qt"), KeyCode::Enter),
+        ("qt", Some("qt-tools"), KeyCode::Tab),
+    ] {
+        let mut app = connected_app();
+        action_picker(&mut app, query);
+        let Some(Modal::Picker(picker)) = &app.modal else {
+            panic!("missing action menu")
+        };
+        let ticket = picker.ticket;
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.quit && matches!(app.modal, Some(Modal::Picker(_))));
+
+        let choices = skill
+            .into_iter()
+            .map(|name| {
+                crate::menu::Choice::new(
+                    format!("/skill:{name}"),
+                    "Skill",
+                    ChoiceKind::Skill(name.into()),
+                )
+            })
+            .collect();
+        app.update(Update::Found(ticket, Ok((choices, String::new()))));
+        press(&mut app, key);
+        assert!(!app.quit, "{query}");
+        if let Some(name) = skill {
+            assert_eq!(app.pane().draft.text(), format!("/skill:{name} "));
+        }
+    }
+}
+
+#[test]
+fn picker_search_quit_requires_a_full_alias_or_explicit_selection() {
+    for query in ["ex", "qui", "qt"] {
+        for failed in [false, true] {
+            let mut app = connected_app();
+            action_picker(&mut app, query);
+            let Some(Modal::Picker(picker)) = &app.modal else {
+                panic!()
+            };
+            let ticket = picker.ticket;
+            let result = if failed {
+                Err(kuku_client::Error::Options("offline".into()))
+            } else {
+                Ok((Vec::new(), String::new()))
+            };
+            app.update(Update::Found(ticket, result));
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                !app.quit && matches!(app.modal, Some(Modal::Picker(_))),
+                "{query}"
+            );
+        }
+    }
+    for query in ["quit", "exit", "q", "EXIT"] {
+        let mut app = connected_app();
+        action_picker(&mut app, query);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.quit, "{query}");
+    }
+    let mut app = connected_app();
+    action_picker(&mut app, "ex");
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!()
+    };
+    let ticket = picker.ticket;
+    let skill = crate::menu::Choice::new("/skill:ex", "", ChoiceKind::Skill("ex".into()));
+    app.update(Update::Found(ticket, Ok((vec![skill], String::new()))));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.quit);
+}
+
+#[test]
+fn picker_search_failed_skill_lookup_preserves_selection_and_guards_tab() {
+    let mut app = connected_app();
+    action_picker(&mut app, "it");
+    press(&mut app, KeyCode::Down);
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!()
+    };
+    let ticket = picker.ticket;
+    assert!(matches!(
+        picker.selected_choice(),
+        Some(ChoiceKind::Command(crate::menu::CommandMenu::InputHistory))
+    ));
+    app.update(Update::Found(
+        ticket,
+        Err(kuku_client::Error::Options("offline".into())),
+    ));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.pane().draft.text(), "/input-history");
+
+    let mut app = connected_app();
+    action_picker(&mut app, "qt");
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!()
+    };
+    let ticket = picker.ticket;
+    press(&mut app, KeyCode::Tab);
+    assert!(app.pane().draft.text().is_empty());
+    app.update(Update::Found(
+        ticket,
+        Err(kuku_client::Error::Options("offline".into())),
+    ));
+    press(&mut app, KeyCode::Tab);
+    assert!(app.pane().draft.text().is_empty());
+    assert!(matches!(app.modal, Some(Modal::Picker(_))));
+}
+
+#[test]
+fn picker_search_strips_mixed_case_skill_prefix_before_request_and_ranking() {
+    let mut app = connected_app();
+    action_picker(&mut app, "sKiLl:KUKU-docs");
+    let Some(Job::Find(ticket, crate::jobs::Search::Skills(query))) = app.effects.last() else {
+        panic!("missing Skill request");
+    };
+    assert_eq!(query, "KUKU-docs");
+    let skills = ["other", "kuku-docs"]
+        .into_iter()
+        .map(|name| {
+            crate::menu::Choice::new(
+                format!("/skill:{name}"),
+                "kuku-docs",
+                ChoiceKind::Skill(name.into()),
+            )
+        })
+        .collect();
+    app.update(Update::Found(*ticket, Ok((skills, String::new()))));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.pane().draft.text(), "/skill:kuku-docs ");
+}
+
+#[test]
+fn picker_search_offline_edits_discard_results_and_retire_pending_requests() {
+    for (kind, query, choice) in [
+        (
+            PickerKind::Paths(0..0),
+            "docs",
+            ChoiceKind::Path("docs".into()),
+        ),
+        (
+            PickerKind::Commands,
+            "/docs",
+            ChoiceKind::Skill("docs".into()),
+        ),
+        (
+            PickerKind::Sessions,
+            "docs",
+            ChoiceKind::Session {
+                id: "docs".into(),
+                title: "docs".into(),
+                exists: true,
+            },
+        ),
+    ] {
+        for late in [false, true] {
+            let mut app = connected_app();
+            app.picker(kind.clone(), Vec::new());
+            app.paste(query);
+            let Some(Modal::Picker(picker)) = &app.modal else {
+                panic!()
+            };
+            let ticket = picker.ticket;
+            let result = || {
+                Update::Found(
+                    ticket,
+                    Ok((
+                        vec![crate::menu::Choice::new("docs", "", choice.clone())],
+                        String::new(),
+                    )),
+                )
+            };
+            if !late {
+                app.update(result());
+                assert!(
+                    matches!(&app.modal, Some(Modal::Picker(p)) if p.selected_choice().is_some())
+                );
+            }
+            app.connection_problem = Some("offline".into());
+            press(&mut app, KeyCode::Delete); // Already at the end of the query.
+            assert!(matches!(&app.modal, Some(Modal::Picker(p)) if p.ticket == ticket));
+            app.paste("zzz");
+            if late {
+                assert!(matches!(app.effects.last(), Some(Job::ClosePicker)));
+                app.update(result());
+            }
+            let Some(Modal::Picker(picker)) = &app.modal else {
+                panic!()
+            };
+            assert_ne!(picker.ticket, ticket);
+            assert!(
+                !picker.loading && picker.selected_choice().is_none(),
+                "{kind:?}"
+            );
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.modal, Some(Modal::Picker(_))));
+            assert!(app.pane().draft.text().is_empty());
+        }
+    }
+}
+
+#[test]
+fn picker_search_keeps_an_explicit_command_when_a_better_skill_arrives() {
+    let mut app = connected_app();
+    action_picker(&mut app, "mo");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Up);
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!("missing action menu")
+    };
+    let ticket = picker.ticket;
+    let skill = crate::menu::Choice::new("/skill:mo", "", ChoiceKind::Skill("mo".into()));
+    app.update(Update::Found(ticket, Ok((vec![skill], String::new()))));
+    let Some(Modal::Picker(picker)) = &app.modal else {
+        panic!("missing action menu")
+    };
+    assert_eq!(picker.visible_choices()[0].label, "/skill:mo");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.pane().draft.text(), "/model");
+}
+
 fn frame(app: &mut App, width: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, 28)).unwrap();
     terminal
@@ -592,6 +820,38 @@ fn reviewer_speed_fixture() -> App {
     app.update(Update::Refreshed(app.selection(), Ok(snapshot)));
     app.effects.clear();
     app
+}
+
+#[test]
+fn picker_search_completes_real_tiers_before_follow_and_matches_declared_aliases() {
+    for query in ["ft", "priority", "prio", "prty"] {
+        let mut app = reviewer_speed_fixture();
+        action_picker(&mut app, "service-tier");
+        press(&mut app, KeyCode::Enter);
+        app.paste(query);
+        let Some(Modal::Picker(picker)) = &app.modal else {
+            panic!("missing tier menu")
+        };
+        assert_eq!(picker.visible_choices()[0].label, "fast", "{query}");
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(&app.modal, Some(Modal::Picker(picker)) if picker.query.text() == "fast"));
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.effects
+                .iter()
+                .any(|job| matches!(job, Job::Save(command)
+            if command.target.agent == "reviewer" && matches!(&command.action,
+                Action::Configure { config } if config.service_tier.as_deref() == Some("fast")
+                    && config.reasoning_effort.as_deref() == Some("high")))),
+            "{query}"
+        );
+    }
+    let mut app = reviewer_speed_fixture();
+    app.open_speed(None);
+    app.paste("pyt");
+    assert!(matches!(&app.modal, Some(Modal::Picker(picker))
+        if matches!(picker.selected_choice(),
+            Some(ChoiceKind::Speed(crate::app::speed::SpeedAction::Custom(tier))) if tier == "pyt")));
 }
 
 #[test]

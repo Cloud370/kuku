@@ -6,9 +6,10 @@ use crate::{
     feedback,
     i18n::ui,
     jobs::background::console,
+    keys::Shortcut,
     markup::{render_literal, wrap},
     output::chunk_lines,
-    text::{format_duration_ms, shorten, single_line},
+    text::{format_duration_ms, shorten, single_line, tail_start},
     theme::*,
 };
 use kuku_client::{JobSnapshot, JobStatus};
@@ -141,18 +142,19 @@ fn metadata(job: &JobSnapshot) -> Line<'static> {
 }
 
 fn controls(frame: &mut Frame<'_>, b: &mut Browser, area: Rect, items: &[(Control, &str)]) {
+    let keys = |action: Control| match action {
+        Control::Move(_) => "↑↓",
+        Control::Scroll(_) => "PgUp/Dn",
+        _ => action.key(),
+    };
     let mut x = area.x;
     let abbreviate = items
         .iter()
-        .map(|(c, v)| c.key().len() + v.width() + 4)
+        .map(|(c, v)| keys(*c).width() + v.width() + 4)
         .sum::<usize>()
         > usize::from(area.width) + 3;
     for &(action, label) in items {
-        let key = match action {
-            Control::Move(_) => "↑↓",
-            Control::Scroll(_) => "PgUp/Dn",
-            _ => action.key(),
-        };
+        let key = keys(action);
         let full =
             !abbreviate || matches!(action, Control::Cancel | Control::Review | Control::Owner);
         let caption = if full {
@@ -164,7 +166,7 @@ fn controls(frame: &mut Frame<'_>, b: &mut Browser, area: Rect, items: &[(Contro
         if area.right().saturating_sub(x) < len {
             break;
         }
-        let hit = Rect::new(x, area.y, len, 1);
+        let mut hit = Rect::new(x, area.y, len, 1);
         frame.render_widget(
             Paragraph::new(caption).style(Style::new().fg(if action == Control::Cancel {
                 WARNING
@@ -173,8 +175,16 @@ fn controls(frame: &mut Frame<'_>, b: &mut Browser, area: Rect, items: &[(Contro
             })),
             hit,
         );
-        if matches!(action, Control::Move(_)) {
-            b.hits.push((Rect::new(x, area.y, 1, 1), Control::Move(-1)));
+        let previous = match action {
+            Control::Move(n) => Some((Shortcut::UP, Control::Move(-n))),
+            Control::Scroll(n) => Some((Shortcut::PAGE_UP, Control::Scroll(-n))),
+            _ => None,
+        };
+        if let Some((shortcut, action)) = previous {
+            let width = shortcut.label.width() as u16;
+            b.hits.push((Rect::new(x, area.y, width, 1), action));
+            hit.x += width;
+            hit.width -= width;
         }
         b.hits.push((hit, action));
         x = x.saturating_add(len + if abbreviate { 2 } else { 3 });
@@ -189,7 +199,7 @@ pub(crate) fn preview(
     app: &mut App,
 ) -> Rect {
     let t = ui();
-    let review = app.job_needing_review().map(str::to_owned);
+    let review = app.can_review_job();
     let active = &app.active.agent;
     let b = &mut app.background;
     let height = (full.height.saturating_mul(3) / 5).max(12).min(editor.y);
@@ -324,10 +334,26 @@ pub(crate) fn preview(
         ));
     }
     if b.searching || !b.query.is_empty() {
-        header.push_span(Span::styled(
-            format!("   /{}{}", b.query, if b.searching { "▏" } else { "" }),
-            emphasis(ACCENT),
-        ));
+        let cursor = if b.searching { "▏" } else { "" };
+        let room = width.saturating_sub(cursor.width());
+        let search = match room {
+            0 => cursor.to_owned(),
+            1 => format!("/{cursor}"),
+            _ if b.query.width() >= room => {
+                let (start, _) = tail_start(&b.query, room - 2);
+                format!("/…{}{cursor}", &b.query[start..])
+            }
+            _ => format!("/{}{cursor}", b.query),
+        };
+        // Keep the query and insertion point visible before scope and counts.
+        let available = width.saturating_sub(search.width() + 3);
+        if header.width() > available {
+            header = Line::styled(shorten(t.jobs_title(), available), Style::new().fg(MUTED));
+        }
+        if header.width() > 0 {
+            header.push_span("   ");
+        }
+        header.push_span(Span::styled(search, emphasis(ACCENT)));
     }
     let row = |at| Rect::new(x, at, w, 1);
     if y < bottom {
@@ -345,17 +371,18 @@ pub(crate) fn preview(
         let duration = elapsed(b.observed_at.or(b.fetched_at), job);
         if y < bottom {
             y += u16::from(bottom - y >= 13);
-            let mut status_line = Line::styled(format!("{symbol} {state}"), emphasis(color));
+            let mut status_line =
+                Line::from(Span::styled(format!("{symbol} {state}"), emphasis(color)));
             if !duration.is_empty() && status_line.width() + duration.width() + 12 <= width {
                 status_line.push_span(Span::styled(
                     format!("  {duration}"),
                     Style::new().fg(MUTED),
                 ));
             }
-            let mut line = Line::styled(
+            let mut line = Line::from(Span::styled(
                 shorten(&title(job), width.saturating_sub(status_line.width() + 2)),
                 emphasis(SURFACE_TEXT),
-            );
+            ));
             line.push_span(" ".repeat(width.saturating_sub(line.width() + status_line.width())));
             line.spans.extend(status_line.spans);
             frame.render_widget(line, row(y));
@@ -432,7 +459,7 @@ pub(crate) fn preview(
         if job.agent != *active {
             help = t.jobs_owner(job.agent.as_str());
             actions.push((Control::Owner, help.as_str()));
-        } else if review.as_deref() == Some(&job.id) {
+        } else if review {
             actions.push((Control::Review, t.job_review()));
         } else if b.can_cancel() && b.cancelling.is_none() {
             actions.push((Control::Cancel, t.job_cancel()));
@@ -496,8 +523,8 @@ pub(crate) fn preview(
     if !b.follow {
         actions.push((Control::Tail, t.jobs_tail()));
     }
-    if b.rows.len() > b.height {
-        actions.push((Control::Scroll(b.height as isize), t.jobs_scroll()));
+    if b.rows.len() > b.height || b.chunk.as_ref().is_some_and(|c| c.offset > 0 || c.has_more) {
+        actions.push((Control::Scroll(b.page_step()), t.jobs_scroll()));
     }
     actions.push((Control::Close, t.jobs_back()));
     actions.push((Control::Search, t.jobs_search()));

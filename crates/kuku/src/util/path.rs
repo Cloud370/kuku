@@ -1,4 +1,5 @@
-use std::collections::VecDeque;
+use super::search::{Query, Rank};
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -55,12 +56,12 @@ pub fn visible_workspace_paths(workspace: &Path, query: &str, limit: usize) -> R
         ));
     }
     let workspace = workspace.canonicalize()?;
-    let query = display_path(query).unwrap_or_default().to_lowercase();
+    let query = Query::new(&display_path(query).unwrap_or_default());
     let mut directories = VecDeque::from([workspace.clone()]);
-    let mut results = Vec::new();
+    let mut results = BinaryHeap::new();
     let mut remaining = MAX_WORKSPACE_SCAN;
     while let Some(directory) = directories.pop_front() {
-        if remaining == 0 || results.len() >= limit {
+        if remaining == 0 || limit == 0 || (results.len() == limit && query.is_empty()) {
             break;
         }
         if directory
@@ -78,16 +79,19 @@ pub fn visible_workspace_paths(workspace: &Path, query: &str, limit: usize) -> R
             )?;
         }
     }
-    results.sort_unstable();
-    Ok(results)
+    Ok(results
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect())
 }
 
 fn find_visible_entries(
     directory: &Path,
     workspace: &Path,
-    query: &str,
+    query: &Query,
     directories: &mut VecDeque<PathBuf>,
-    results: &mut Vec<String>,
+    results: &mut BinaryHeap<(Rank, String)>,
     remaining: &mut usize,
     limit: usize,
 ) -> Result<()> {
@@ -97,7 +101,7 @@ fn find_visible_entries(
         Err(_) => return Ok(()),
     };
     for entry in entries.take(*remaining) {
-        if results.len() >= limit {
+        if query.is_empty() && results.len() == limit {
             break;
         }
         *remaining -= 1;
@@ -125,12 +129,19 @@ fn find_visible_entries(
             }
             directories.push_back(path);
         }
-        if relative.to_lowercase().contains(query) {
-            results.push(if kind.is_dir() {
-                format!("{relative}/")
-            } else {
-                relative
-            });
+        if let Some(rank) = query.rank(&relative) {
+            // An early abbreviation must not crowd an exact path out of the page.
+            results.push((
+                rank,
+                if kind.is_dir() {
+                    format!("{relative}/")
+                } else {
+                    relative
+                },
+            ));
+            if results.len() > limit {
+                results.pop();
+            }
         }
     }
     Ok(())

@@ -172,6 +172,7 @@ pub(crate) struct Pane {
     refresh_in_flight: bool,
     cleanup_at: Option<Instant>,
     history_in_flight: Option<HistoryRequest>,
+    turn_jump: Option<crate::transcript::TurnEdge>,
     history_invalidated: bool,
     last_history_change: u64,
 }
@@ -412,7 +413,10 @@ pub(crate) enum Modal {
 impl Modal {
     pub(crate) fn composer_anchored(&self) -> bool {
         match self {
-            Self::Picker(picker) => !matches!(picker.kind, crate::menu::PickerKind::HistoryJump),
+            Self::Picker(picker) => !matches!(
+                picker.kind,
+                crate::menu::PickerKind::HistoryJump | crate::menu::PickerKind::Link { .. }
+            ),
             Self::Prompt(prompt) => !matches!(prompt.kind, crate::menu::PromptKind::HistoryJump(_)),
             Self::Help(_) | Self::Output(_) => false,
             _ => true,
@@ -1044,6 +1048,7 @@ impl App {
         pane.refresh_in_flight = false;
         pane.refresh_due = None;
         pane.history_in_flight = None;
+        pane.turn_jump = None;
         pane.history_invalidated = false;
         if !self.available() {
             self.effects.push(Job::StopObserving);
@@ -1142,6 +1147,7 @@ impl App {
     }
 
     fn drop_watch(&mut self, state: Watch) {
+        self.background.invalidate_review();
         self.invalidate_approval_view();
         self.related_agents.invalidate(self.pane().last_event);
         let pane = self.pane_mut();

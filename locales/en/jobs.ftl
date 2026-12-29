@@ -35,6 +35,7 @@ job-output = Output
 stop-user = User requested stop
 stop-agent = Agent requested stop
 stop-host = Host requested stop
+stop-new-input = Stopped for new input
 stop-timeout = Deadline reached
 stop-closed = Session closed
 stop-unknown = Stop source unknown

@@ -31,18 +31,19 @@ impl Transcript {
             notes: self.notes.as_ref(),
         };
         let selected_edit = self.selected_edit().map(Key::Event);
-        let (blocks, start, following) = if let Some(reading) = &mut self.reading {
+        let (blocks, start, following, edges) = if let Some(reading) = &mut self.reading {
             let blocks = reading.window.blocks(layout);
             if std::mem::take(&mut reading.rebase_after_page) {
                 Block::rebase_anchor(&blocks, &mut reading.anchor);
             }
             let start = Block::position_of(&blocks, &reading.anchor);
-            reading.visible_through = super::history::last_visible_card(&blocks, start, height);
-            (blocks, start, false)
+            let view = super::history::viewport(&blocks, start, height);
+            reading.visible_through = view.through;
+            (blocks, start, false, view.edges)
         } else {
             let blocks = self.recent.visible_blocks(layout, question);
             let start = Block::row_count(&blocks).saturating_sub(height);
-            (blocks, start, true)
+            (blocks, start, true, [None; 2])
         };
         let reply_top =
             if following && self.reply_position.is_none() && self.current_execution.is_some() {
@@ -282,6 +283,7 @@ impl Transcript {
             format!("{} {action}", Shortcut::DETAILS.label)
         });
         TranscriptView {
+            edges,
             thinking_row,
             lines,
             row_insets,

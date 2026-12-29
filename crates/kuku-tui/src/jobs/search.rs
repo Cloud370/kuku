@@ -25,9 +25,8 @@ pub(super) async fn find(
     let choices = match query {
         Search::Skills(query) => {
             tokio::time::sleep(SEARCH_DELAY).await;
-            let query = query.trim_start_matches('/').trim_start_matches("skill:");
             client
-                .skills(workspace, Some(query))
+                .skills(workspace, Some(&query))
                 .await?
                 .into_iter()
                 .map(|skill| {

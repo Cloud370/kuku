@@ -205,7 +205,7 @@ Agent 快照和摘要中都有可为空的 `title`。提交 `agent_renamed` 操�
 
 Job 路由均要求 `workspace`。已认证的宿主通过 `GET /sessions/{id}/jobs` 浏览整个会话，或增加 `agent` 限定所属 Agent。第一页先展示全部运行中任务，再展示最近最多 64 条已结算任务。将非空的 `next_before` 作为 `before` 读取更早的已结算任务。每页的 `jobs` 在组内按新到旧排列，刷新第一页可查看变化。单项查询和取消必须指定所属 `agent`。模型工具仍只操作调用者自己的任务。单个 Job 查询直接返回快照，终态 `result` 可用时一并返回。若快照包含 `output_id`，可通过输出端点读取保留的命令输出。查询未知 Job 或其他 Agent 的 Job 会返回 `404` 和 `job_not_found`。
 
-取消 Job 的查询参数和停止执行的命令接受 `requester`。用户直接操作传 `user`，宿主自动操作传 `host`（默认）。该字段仅说明请求来源，不授予权限。停止记录、工具事实和 Job 的 `result.stop_source` 区分 `user`、`host`、`agent`、`timeout`、`session_closed` 和 `unknown`。正常结束无需此字段。应分别检查终态、退出码或信号和 `cleanup_incomplete`。
+取消 Job 的查询参数和停止执行的命令接受 `requester`。用户直接操作传 `user`，宿主自动操作传 `host`（默认）。该字段仅说明请求来源，不授予权限。停止记录、工具事实和 Job 的 `result.stop_source` 区分 `user`、`host`、`agent`、`new_input`、`timeout`、`session_closed` 和 `unknown`。`new_input` 表示脚本在下一次操作前停下，让 Agent 处理新消息。它不代表用户主动取消。正常结束无需此字段。应分别检查终态、退出码或信号和 `cleanup_incomplete`。
 
 观察帧通过 `job_started`、`job_output_published`、`job_finished` 标记任务变化。订阅 Agent 动态的宿主可以据此刷新可见列表，无需接收其他 Agent 的工具正文。`job_not_found` 和 `job_not_active` 在可选的字符串映射 `parameters` 中返回请求的 `agent` 和 `job_id`。宿主按错误码选择解释，保留 `message` 用于诊断。
 
@@ -232,3 +232,5 @@ Host 的 Job 快照可包含 `command`，结构沿用 `CommandInvocation`，保�
 `/models` 返回由连接和模型组成的 `default_model`，以及 `connections` 和 `models`。订阅连接通过 `subscription_label` 提供可用的账号别名和脱敏邮箱。模型包含 `connection`、`model`、`purpose` 以及解析出的请求 URL、设置、能力和输出，或解析错误。`/models/resolve` 可同时接收 `connection` 和 `model` 以显式选中模型，并支持覆盖 `reasoning_effort`、`service_tier`、`output` 和 `max_output_tokens`。返回的 `selection` 分别给出模型声明和适配器的媒体支持。
 
 `/workspaces` 返回 `workspaces`。向 `/workspaces/resolve` 将已有目录的绝对路径作为 `workspace` 传入，可取得规范路径。`/workspaces/files` 和 `/workspaces/skills` 还接受 `query` 过滤参数，分别返回 `paths` 和 `skills`。匹配的文件是工作区相对路径，匹配的 Skill 包含名称和描述。
+
+会话的 `search` 和这两个工作区接口的 `query` 都支持按顺序输入几个字母来查找，不区分大小写。完整匹配和前缀匹配优先。查询包含超过 16 个不同的词时，按整段原文查找。留空时保留各列表原有顺序。`/workspaces/skills` 优先展示名称匹配的 Skill，其次是描述匹配的，最多返回前 40 条。

@@ -55,7 +55,7 @@ impl App {
                         if b.confirm.is_none() || matches!(action, Control::Confirm(_)) {
                             self.job_control(*action);
                         }
-                    } else if b.confirm.is_none() && self.composer_area.contains(at) {
+                    } else if b.confirm.is_none() && !b.zoom && self.composer_area.contains(at) {
                         self.job_control(Control::Close);
                     }
                 } else if b.confirm.is_none() && b.area.contains(at) {
@@ -107,7 +107,7 @@ impl App {
             return;
         }
         if Shortcut::PAGE_UP.matches(key) || Shortcut::PAGE_DOWN.matches(key) {
-            let n = self.background.height.saturating_sub(1).max(1) as isize;
+            let n = self.background.page_step();
             self.job_control(Control::Scroll(if Shortcut::PAGE_UP.matches(key) {
                 -n
             } else {

@@ -1028,6 +1028,126 @@ fn user_card_keeps_its_surface_to_the_right_margin() {
     }
 }
 
+#[tokio::test]
+async fn first_run_guide_can_be_read_and_copied_without_a_browser_on_short_screens() {
+    use crate::setup::{ModelEditor, SetupIntent};
+    if kuku::BUILD_REVISION.is_empty() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let options = kuku_client::ConnectionOptions {
+        data_dir: Some(dir.path().join("data")),
+        ..Default::default()
+    };
+    let mut app = app();
+    app.setup_required = true;
+    app.model_editor = Some(Box::new(
+        ModelEditor::open(&options, None, SetupIntent::Default)
+            .await
+            .unwrap(),
+    ));
+    let mut terminal = Terminal::new(TestBackend::new(32, 5)).unwrap();
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    app.handle_event(
+        Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+        frame.buffer,
+        |_| Err(std::io::Error::other("headless")),
+    );
+    let text = screen(&mut app, 32, 5);
+    assert!(
+        text.contains("https://github.com") && text.contains("Copy link"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("configuration.md") && text.contains("PgDn"),
+        "{text}"
+    );
+    for _ in 0..2 {
+        key(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+    }
+    let text = screen(&mut app, 32, 5);
+    assert!(text.contains("configuration.md"), "{text}");
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        matches!(app.effects.last(), Some(Job::Copy(text)) if text == &format!("https://github.com/Cloud370/kuku/blob/{}/docs/en/start/configuration.md", kuku::BUILD_REVISION))
+    );
+    assert!(app.modal.is_none());
+    assert!(app.model_editor.is_some());
+    let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    app.handle_event(
+        Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+        frame.buffer,
+        |_| Ok(()),
+    );
+    let text = screen(&mut app, 32, 5);
+    assert!(
+        text.contains("https://github.com") && text.contains("Copy link"),
+        "{text}"
+    );
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.model_editor.is_some() && app.modal.is_none());
+}
+
+#[test]
+fn link_fallback_shows_the_destination_and_copies_only_on_request() {
+    const URL: &str = "https://example.test/a%2Fb?q=1&next=%2f#docs";
+    for modifiers in [KeyModifiers::NONE, KeyModifiers::CONTROL] {
+        let mut app = app();
+        app.pane_mut().draft.set_text("unfinished".into());
+        app.pane_mut().transcript.apply(
+            entry(
+                1,
+                "main",
+                HistoryKind::Assistant,
+                &format!("[Reference]({URL})"),
+            ),
+            None,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(74, 25)).unwrap();
+        let buffer = terminal.draw(|f| render(f, &mut app)).unwrap().buffer;
+        let location = text_position(buffer, "Reference");
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let event = mouse(kind, location, modifiers);
+            if modifiers.is_empty() {
+                app.handle_event(event, buffer, |url| {
+                    assert_eq!(url, URL);
+                    Err(std::io::Error::other("headless"))
+                });
+            } else {
+                app.handle_event(event, buffer, |_| {
+                    panic!("Ctrl-click must not launch a browser")
+                });
+            }
+        }
+        let buffer = terminal.draw(|f| render(f, &mut app)).unwrap().buffer;
+        text_position(
+            buffer,
+            if modifiers.is_empty() {
+                "Could not launch"
+            } else {
+                "Link address"
+            },
+        );
+        text_position(buffer, URL);
+        let copy = text_position(buffer, "Copy link");
+        assert!(!app.effects.iter().any(|job| matches!(job, Job::Copy(_))));
+        if modifiers.is_empty() {
+            click(&mut app, buffer, copy);
+        } else {
+            app.event(
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                buffer,
+            );
+        }
+        assert!(matches!(app.effects.last(), Some(Job::Copy(text)) if text == URL));
+        assert!(app.modal.is_none());
+        assert_eq!("unfinished", app.pane().draft.text());
+    }
+}
+
 #[test]
 fn mouse_drag_highlights_and_copies_visible_unicode_in_both_directions() {
     let mut app = app();

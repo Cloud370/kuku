@@ -1,5 +1,7 @@
 service-url = 只支持 HTTP 或 HTTPS 地址
 service-browser = 无法启动系统浏览器
+service-link = 链接地址
+service-copy-link = 复制链接
 service-large = 原图超过 1 MiB
 service-pixels = 剪贴板图片的像素数超过上限
 service-dimensions = 剪贴板图片尺寸无效
