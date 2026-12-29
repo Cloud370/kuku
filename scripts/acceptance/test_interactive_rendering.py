@@ -14,6 +14,7 @@ from interactive_intent import assistant_lines
 from interactive_rendering import (
     click_queued_input,
     has_selected_queued_input,
+    open_writer_card,
     queued_input_click_context,
     queued_input_click_position,
     select_message_action,
@@ -397,6 +398,24 @@ class TranscriptResizeSynchronizationTests(unittest.TestCase):
             if predicate(screen):
                 return screen
         raise AssertionError(description)
+
+    def test_agent_click_uses_the_redrawn_frame_when_only_width_changes(self):
+        def frame(left, right, divider):
+            rows = [" "] * 48
+            action = "Open agent →"
+            card = (" " * left + "▸ Agent writer").ljust(right + 1 - len(action)) + action
+            rows[6] = card.ljust(divider) + "│"
+            rows[20] = (" " * (left + 2) + "╭─ python").ljust(right, "─") + "╮"
+            rows[42] = "│  Send to main ▾  ✓  Finished"
+            return "\n".join(rows)
+
+        # Both frames are internally aligned. Only the latter spans the new viewport.
+        stale, redrawn = frame(1, 66, 70), frame(10, 121, 134)
+        terminal = Mock()
+        terminal.request.side_effect = [{"screen": stale}, {"screen": redrawn}]
+        with patch("interactive_fixture.time.sleep"):
+            open_writer_card(terminal, 174)
+        terminal.click_text.assert_called_once_with(redrawn, "Open agent →")
 
     def test_clock_history_waits_for_app_redraw_after_parser_resize(self):
         markers = ("Clock check complete.", "22:37:18", "22:37:19")

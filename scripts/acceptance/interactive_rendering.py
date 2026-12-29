@@ -505,6 +505,34 @@ def reading_activity_history(client):
     print("Latest activity defaults, explicit fold choices, and exact history summary visibility preserved.")
 
 
+def open_writer_card(terminal, columns):
+    action = "Open →" if columns == 44 else "Open agent →"
+
+    def aligned_cards(screen):
+        agent = next((row for row in screen.splitlines()
+                      if row.lstrip().startswith("▸ Agent writer") and action in row), "")
+        code = next((row for row in screen.splitlines() if "╭─ python" in row and "╮" in row), "")
+        if not agent or not code:
+            return False
+        pane = len(agent.partition("│")[0]) if "│" in agent else columns
+        # The PTY can still show the aligned 100-column frame after growing to 174.
+        # The default sidebar takes at most 40 columns in a redrawn frame.
+        if columns - pane > 40:
+            return False
+        gutter = 1 if pane < 72 else 2 if pane < 110 else 3
+        # Center 110 text columns plus the two-column guides on either side.
+        transcript_width = min(pane - 2 * gutter, 114)
+        left = (pane - transcript_width) // 2
+        right = left + transcript_width - 3
+        return (agent.index("▸") == left
+                and agent.index("→") == right
+                and code.index("╭") == left + 2
+                and code.index("╮") == right)
+
+    scene = wait_for_resized_transcript(terminal, 48, (action, "Agent writer"), predicate=aligned_cards)
+    terminal.click_text(scene, action)
+
+
 def targeted_delegation(client):
     workspace = client.workspace("work-reply-only")
     prompt = "Delegate a reply-only Markdown sample"
@@ -549,30 +577,7 @@ def targeted_delegation(client):
         for columns in (44, 100, 174):
             # Keep the delegation, progress, result and final answer visible together.
             terminal.request("resize", cols=columns, rows=48)
-            def aligned_cards():
-                screen = terminal.request("screen")["screen"]
-                agent = next((row for row in screen.splitlines()
-                              if row.lstrip().startswith("▸ Agent writer") and "Open" in row), "")
-                code = next((row for row in screen.splitlines() if "╭─ python" in row and "╮" in row), "")
-                if not agent or not code:
-                    return False
-                pane = len(agent.partition("│")[0]) if "│" in agent else columns
-                gutter = 1 if pane < 72 else 2 if pane < 110 else 3
-                # Center 110 text columns plus the two-column guides on either side.
-                transcript_width = min(pane - 2 * gutter, 114)
-                left = (pane - transcript_width) // 2
-                right = left + transcript_width - 3
-                return (agent.index("▸") == left
-                        and agent.index("→") == right
-                        and code.index("╭") == left + 2
-                        and code.index("╮") == right)
-            try:
-                eventually(f"Agent card and code block align at {columns} columns", aligned_cards)
-            except AssertionError as error:
-                raise AssertionError(terminal.request("screen")["screen"]) from error
-            action = "Open →" if columns == 44 else "Open agent →"
-            scene = terminal.expect(action, state="Agent writer")["screen"]
-            terminal.click_text(scene, action)
+            open_writer_card(terminal, columns)
             back = terminal.expect(recipient, state="Proof of delivery", also=(identity,))["screen"]
             assert f"↳  Subagent {identity}" in agent_header(back), back
             writer_heading = next(row for row in back.splitlines() if recipient in row)
