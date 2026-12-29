@@ -232,7 +232,7 @@ pub struct SubscriptionProxyArgs {
 /// Manage saved subscriptions on the service host.
 #[derive(Subcommand)]
 pub enum SubscriptionAuthCommand {
-    /// Authorize a channel in your browser and paste its callback in the terminal.
+    /// Sign in using a local browser or paste the callback URL from another device.
     Login {
         channel: SubscriptionChannelArg,
         /// Name a new account or reauthorize the existing account with this name.

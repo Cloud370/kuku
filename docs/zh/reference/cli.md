@@ -53,7 +53,9 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 | `kuku auth proxy chatgpt <名称> (--proxy URL \| --proxy-from-env \| --no-proxy)` | 修改已保存账号的网络模式 |
 | `kuku auth logout chatgpt <名称>` | 清除该账号的令牌并尝试远程撤销 |
 
-执行 `login` 时省略网络选项，则已保存的账号沿用原设置，新账号跟随环境。代理需要认证时，传入 `--proxy-user` 和 `--proxy-password-env` 或 `--proxy-password-file` 之一。密码从引用的来源读取。[无头登录流程](../start/configuration.md#在无头主机登录订阅)
+`login` 需要交互式终端。等待授权时，kuku 会在 `127.0.0.1` 的临时端口接收回调。如果浏览器在另一台机器上，或者本机无法监听端口，请把完整的回调网址粘贴回终端并按 Enter。[无头登录流程](../start/configuration.md#在无头主机登录订阅)
+
+执行 `login` 时省略网络选项，则已保存的账号沿用原设置，新账号跟随环境。代理需要认证时，传入 `--proxy-user` 和 `--proxy-password-env` 或 `--proxy-password-file` 之一。密码从引用的来源读取。
 
 ## 终端界面
 

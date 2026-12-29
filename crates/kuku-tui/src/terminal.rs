@@ -4,10 +4,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::cursor::{Hide, MoveTo, Show};
+#[cfg(feature = "ui-lab")]
+use crossterm::event;
 #[cfg(not(windows))]
 use crossterm::event::EventStream;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+    DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
 use crossterm::terminal::{
     BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
@@ -33,22 +35,18 @@ const ACTIVITY_SAMPLE_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_RENDER_COOLDOWN: Duration = Duration::from_millis(60);
 const UPDATE_BATCH: usize = 32;
 
-/// Read from a terminal with echo disabled and restore its input mode before returning.
-pub fn read_hidden_line(prompt: &str, max_bytes: usize) -> io::Result<String> {
+/// Read without echo. Completion and cancellation both restore the terminal input mode.
+pub async fn read_hidden_line(prompt: &str, max_bytes: usize) -> io::Result<String> {
     if !io::stdin().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             ui().service_terminal(),
         ));
     }
-    let mode = HiddenInput::enter()?;
-    let mut output = io::stderr().lock();
-    write!(output, "{prompt}")?;
-    output.flush()?;
-    let result = read_hidden_events(max_bytes);
-    drop(output);
-    drop(mode);
-    result
+    let _mode = HiddenInput::enter()?;
+    write!(io::stderr(), "{prompt}")?;
+    io::stderr().flush()?;
+    read_hidden_events(max_bytes).await
 }
 
 struct HiddenInput {
@@ -95,11 +93,15 @@ impl Drop for RawMode {
     }
 }
 
-fn read_hidden_events(max_bytes: usize) -> io::Result<String> {
+async fn read_hidden_events(max_bytes: usize) -> io::Result<String> {
+    #[cfg(not(windows))]
+    let mut events = EventStream::new();
+    #[cfg(windows)]
+    let mut events = windows::Input::new()?;
     let mut value = String::new();
     let mut too_long = false;
-    loop {
-        match event::read()? {
+    while let Some(event) = events.next().await {
+        match event? {
             Event::Paste(text) => value.push_str(&text),
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Enter if too_long => {
@@ -140,6 +142,7 @@ fn read_hidden_events(max_bytes: usize) -> io::Result<String> {
             value.clear();
         }
     }
+    Err(io::Error::from(io::ErrorKind::UnexpectedEof))
 }
 
 struct PaintSchedule {
@@ -336,6 +339,12 @@ pub(crate) async fn run(
                 Some(Err(error)) => return Err(error),
                 None => break,
             },
+            _ = async {
+                match app.model_editor.as_deref_mut() {
+                    Some(editor) => editor.wait_for_callback().await,
+                    None => std::future::pending().await,
+                }
+            } => paint.request(true),
             event = jobs.next() => {
                 if let Some(event) = event {
                     let mut apply = |update| {

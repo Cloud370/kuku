@@ -77,9 +77,10 @@ async fn subscription_login_refresh_catalog_tools_and_revocation_share_the_proxy
                 };
                 let (outcome, ()) =
                     tokio::join!(attempt.complete_or_retry(callback.as_str()), reject);
-                let SubscriptionLoginProgress::Retry(attempt) = outcome.unwrap() else {
+                let SubscriptionLoginProgress::Retry(mut attempt) = outcome.unwrap() else {
                     panic!("expected a new authorization link")
                 };
+                let receiver = attempt.listen_for_callback().unwrap().unwrap();
                 let retry_url = url::Url::parse(attempt.authorization_url()).unwrap();
                 let query = retry_url.query_pairs().collect::<BTreeMap<_, _>>();
                 assert_eq!("oaiapp_fixture", query["client_id"]);
@@ -99,7 +100,26 @@ async fn subscription_login_refresh_catalog_tools_and_revocation_share_the_proxy
                     tokio::spawn(
                         async move { upstream.serve(&verifier, &uri, &id_token, keys).await },
                     );
-                let login = attempt.complete(callback.as_str()).await.unwrap();
+                let browser = async {
+                    let address = callback.socket_addrs(|| None).unwrap()[0];
+                    assert!(address.ip().is_loopback());
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let request = format!(
+                        "GET {}?{} HTTP/1.1\r\nHost: {address}\r\n\r\n",
+                        callback.path(),
+                        callback.query().unwrap()
+                    );
+                    stream.write_all(request.as_bytes()).await.unwrap();
+                    let mut response = String::new();
+                    stream.read_to_string(&mut response).await.unwrap();
+                    assert!(response.starts_with("HTTP/1.1 200"));
+                    assert!(response.contains("Cache-Control: no-store"));
+                    assert!(!response.contains("fixture-code"));
+                };
+                let (received, ()) = tokio::join!(receiver, browser);
+                let received = received.unwrap();
+                assert_eq!(callback.as_str(), received);
+                let login = attempt.complete(&received).await.unwrap();
                 assert_eq!(SubscriptionStatus::SignedIn, login.info.status);
                 assert_eq!(
                     Some("an***a@exa***.invalid"),

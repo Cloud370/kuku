@@ -270,7 +270,7 @@ mod tests {
         assert!(picker.contains("Preset · ChatGPT subscription"));
         assert!(!picker.contains("Add a ChatGPT account with"));
 
-        state.handle(key(KeyCode::Up), &settings, SetupMode::FirstRun);
+        state.handle(key(KeyCode::Down), &settings, SetupMode::FirstRun);
         state.handle(key(KeyCode::Enter), &settings, SetupMode::FirstRun);
         assert_eq!(SetupStep::Network, state.step);
         terminal
@@ -319,6 +319,12 @@ mod tests {
         terminal
             .draw(|frame| ui::render(frame, &settings, &mut state, SetupMode::FirstRun))
             .unwrap();
+        assert!(
+            terminal
+                .backend()
+                .to_string()
+                .contains("Automatic on this device.")
+        );
         let prompt = "Paste callback URL > ";
         assert!(terminal.backend().to_string().contains(prompt.trim_end()));
         assert_eq!(
@@ -347,6 +353,74 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("does not match this sign-in")
+        );
+        assert!(!settings.config_path.exists());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), proxy.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_browser_denial_resumes_setup_without_a_keypress_or_network_exchange() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = Settings::load(ConnectionOptions {
+            workspace: Some(root.path().to_owned()),
+            data_dir: Some(root.path().join("data")),
+            ..ConnectionOptions::default()
+        })
+        .await
+        .unwrap();
+        let mut state = SetupState::new(&settings);
+        state.open_subscription(SubscriptionChannel::ChatGpt);
+        state.step = SetupStep::SubscriptionSignIn;
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.proxy = ProviderProxy::Explicit {
+            url: format!("http://{}", proxy.local_addr().unwrap()),
+            auth: None,
+        };
+        state.handle(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &settings,
+            SetupMode::FirstRun,
+        );
+        poll_registration(&mut state, &mut settings).await;
+        assert!(state.subscription_deadline().is_none());
+        let link = ui::authorization_link(&state, Rect::new(0, 0, 120, 32)).unwrap();
+        let url = url::Url::parse(&link.rows().map(|(_, row)| row).collect::<String>()).unwrap();
+        let params = url
+            .query_pairs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let redirect = url::Url::parse(&params["redirect_uri"]).unwrap();
+        let host = redirect.socket_addrs(|| None).unwrap()[0];
+        let request = format!(
+            "GET {}?error=access_denied&state={} HTTP/1.1\r\nHost: {host}\r\n\r\n",
+            redirect.path(),
+            params["state"]
+        );
+        let browser = async {
+            let mut conn = tokio::net::TcpStream::connect(host).await.unwrap();
+            conn.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"));
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(state.wait_for_callback(), browser)
+        })
+        .await
+        .unwrap();
+        assert!(state.enrollment.as_ref().unwrap().verifying());
+        poll_registration(&mut state, &mut settings).await;
+        assert!(
+            state
+                .problem
+                .as_ref()
+                .unwrap()
+                .contains("authorization did not complete")
         );
         assert!(!settings.config_path.exists());
         assert!(

@@ -5,7 +5,7 @@ Run `kuku` in your project directory for [interactive setup](#interactive-setup)
 ## Interactive setup
 
 1. Choose your language with ↑ and ↓ and press Enter. You can change it later with `/language`.
-2. Choose **Find and test models**, then a preset, a saved connection or **New custom connection**. For API access, enter the URL, choose a network mode and paste the key or enter its environment variable name.
+2. Choose **Find and test models**, then a saved connection, **New custom connection** or a preset. The presets are **ChatGPT subscription**, **DeepSeek official**, **OpenRouter**, **OpenAI API** and **Claude**, in that order. For API access, check the URL, choose a network mode and paste the key or enter its environment variable name.
 3. Select an exact model ID or type it if the list is unavailable. For a custom base URL, kuku checks which API the model accepts. If prompted, choose the [API type](../reference/config.md#endpoints-and-proxies) your service provides.
 4. Review **Model tests**. For an Agent that needs tools, try **Settings → Test tools**. If the service requires Responses for tools, switch **Settings → API type** to **Responses** and test again.
 5. Choose **Save and continue**. Send a short message such as `Reply with OK` and check the model in the status line. [First task](quickstart.md)
@@ -27,8 +27,8 @@ A **connection** names an API and its credentials. Each connection can have its 
 
 On the service host, choose **Preset · ChatGPT subscription** in setup or `/model`, then choose a network mode. Or run `kuku auth login chatgpt` there. Give each account an alias or accept a name such as `chatgpt` or `chatgpt-2`. To sign in again, pass the saved connection name or alias.
 
-1. Open the authorization link in your browser. In the TUI, `Ctrl+Y` copies the URL.
-2. Copy the full callback URL from the address bar, even if the page fails to load. Paste it into kuku’s hidden input and press Enter. If the code is rejected, use the new link.
+1. Open the authorization link in your browser. In the TUI, `Ctrl+Y` copies the URL so you can open it on another machine.
+2. When the browser and kuku run on the same machine, kuku receives the callback automatically. If you use another machine or kuku is still waiting, copy the full address after authorization, even if the page fails to load. Paste it into kuku’s hidden input and press Enter. If the code is rejected, use the new link.
 3. Save the connection and select a model. In a shell, use `kuku auth models chatgpt NAME` to see the account's models, then set the [default model](../reference/config.md#minimal-config) using the saved connection name.
 
 Adding or editing a model refreshes the account catalog. Check the alias and masked email when available. **Settings → Service tier** marks unlisted speeds as unconfirmed. **Settings → Test model** uses plan allowance. Check **Model tests** for the reported speed or error. [Manage ChatGPT usage](https://chatgpt.com/settings/usage) · [Sign-in and proxy options](../reference/cli.md#kuku-auth)

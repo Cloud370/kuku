@@ -19,13 +19,14 @@ pulldown-cmark = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 futures-core = { workspace = true }
 tokio-stream = { workspace = true }
 time = { version = "0.3", default-features = false, features = ["std", "formatting", "local-offset", "parsing"] }
 wreq = { version = "6.0.0-rc.28", default-features = false, features = ["gzip", "json", "socks", "stream"] }
 wreq-util = { version = "3.0.0-rc.11", features = ["emulation"] }
 httpdate = "1"
+httparse = "1"
 sha2 = "0.10"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

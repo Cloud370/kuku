@@ -138,6 +138,10 @@ impl ModelEditor {
         super::ui::authorization_link(&self.state, area)
     }
 
+    pub(crate) async fn wait_for_callback(&mut self) {
+        self.state.wait_for_callback().await;
+    }
+
     pub(crate) fn probe_deadline(&self) -> Option<std::time::Instant> {
         self.state
             .probe_deadline()

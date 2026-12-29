@@ -106,11 +106,21 @@ async fn login(
             .await?,
     );
     let login = loop {
+        let listener = attempt.listen_for_callback()?;
         print_authorization_link(attempt.authorization_url())?;
-        let callback = tokio::task::spawn_blocking(|| {
-            kuku_tui::read_hidden_line("Paste the callback URL: ", 64 * 1024)
-        })
-        .await??;
+        let paste = kuku_tui::read_hidden_line("Paste the callback URL: ", 64 * 1024);
+        let callback = if let Some(listener) = listener {
+            println!(
+                "Sign-in on this device continues automatically. If using another device, paste the full callback URL."
+            );
+            tokio::select! {
+                url = listener => url?,
+                url = paste => url?,
+            }
+        } else {
+            println!("After authorization, copy the full address even if the page cannot connect.");
+            paste.await?
+        };
         match attempt.complete_or_retry(&callback).await? {
             SubscriptionLoginProgress::Completed(login) => break login,
             SubscriptionLoginProgress::Retry(new_attempt) => {
@@ -139,7 +149,6 @@ fn print_authorization_link(url: &str) -> io::Result<()> {
         println!("\x1b]8;;{url}\x1b\\[Open authorization link]\x1b]8;;\x1b\\");
     }
     println!("\n---- Authorization URL ----\n\n{url}\n\n---- End authorization URL ----\n");
-    println!("After authorization, copy the full address even if the page cannot connect.");
     io::stdout().flush()
 }
 

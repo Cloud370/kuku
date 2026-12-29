@@ -159,12 +159,12 @@ impl Settings {
                 .cloned()
                 .map(ConnectionChoice::Existing),
         );
+        choices.push(ConnectionChoice::Subscription(SubscriptionChannel::ChatGpt));
         choices.extend(
             ProviderPreset::ALL
                 .into_iter()
                 .map(ConnectionChoice::Preset),
         );
-        choices.push(ConnectionChoice::Subscription(SubscriptionChannel::ChatGpt));
         choices
     }
 

@@ -37,17 +37,40 @@ pub(in crate::setup) struct Enrollment {
     next_poll: Option<Instant>,
 }
 
+type CallbackListener = std::pin::Pin<Box<dyn Future<Output = kuku::Result<String>> + Send + Sync>>;
+
 #[derive(Default)]
 enum Stage {
     #[default]
     Settings,
     Preparing(ProviderProxy, JoinHandle<kuku::Result<SubscriptionLogin>>),
-    Authorizing(ProviderProxy, Box<SubscriptionLogin>),
+    Authorizing {
+        proxy: ProviderProxy,
+        attempt: Box<SubscriptionLogin>,
+        listener: Option<CallbackListener>,
+    },
     Verifying(
         ProviderProxy,
         JoinHandle<kuku::Result<SubscriptionLoginProgress>>,
     ),
     Registered(ProviderProxy, SubscriptionLoginResult),
+}
+
+impl Stage {
+    fn authorize(
+        proxy: ProviderProxy,
+        mut attempt: Box<SubscriptionLogin>,
+    ) -> Result<Self, String> {
+        let listener = attempt
+            .listen_for_callback()
+            .map_err(|err| err.to_string())?
+            .map(|listener| Box::pin(listener) as CallbackListener);
+        Ok(Self::Authorizing {
+            proxy,
+            attempt,
+            listener,
+        })
+    }
 }
 
 impl Drop for Enrollment {
@@ -118,11 +141,10 @@ impl Enrollment {
         Ok(())
     }
 
-    fn submit(&mut self) {
-        let Stage::Authorizing(proxy, attempt) = std::mem::take(&mut self.stage) else {
+    fn submit(&mut self, callback: String) {
+        let Stage::Authorizing { proxy, attempt, .. } = std::mem::take(&mut self.stage) else {
             unreachable!("submitting an authorization callback");
         };
-        let callback = self.callback.take_text();
         let task = tokio::spawn(async move { attempt.complete_or_retry(&callback).await });
         self.stage = Stage::Verifying(proxy, task);
         self.next_poll = Some(Instant::now());
@@ -135,17 +157,17 @@ impl Enrollment {
         }
         let stage = match &mut self.stage {
             Stage::Preparing(proxy, task) => {
-                ready(task)?.map(|attempt| Stage::Authorizing(proxy.clone(), Box::new(attempt)))
+                ready(task)?.and_then(|attempt| Stage::authorize(proxy.clone(), Box::new(attempt)))
             }
-            Stage::Verifying(proxy, task) => ready(task)?.map(|progress| match progress {
+            Stage::Verifying(proxy, task) => ready(task)?.and_then(|progress| match progress {
                 SubscriptionLoginProgress::Completed(login) => {
-                    Stage::Registered(proxy.clone(), login)
+                    Ok(Stage::Registered(proxy.clone(), login))
                 }
                 SubscriptionLoginProgress::Retry(attempt) => {
                     self.url_first_row = 0;
                     self.url_copy_sent = false;
                     self.url_retry = true;
-                    Stage::Authorizing(proxy.clone(), attempt)
+                    Stage::authorize(proxy.clone(), attempt)
                 }
             }),
             Stage::Registered(..) => return Some(Ok(())),
@@ -174,13 +196,14 @@ impl Enrollment {
                 if self.callback.text().trim().is_empty() {
                     return Err(ui().setup_callback_empty().into());
                 }
-                self.submit();
+                let callback = self.callback.take_text();
+                self.submit(callback);
             }
             Event::Key(key)
                 if key.code == KeyCode::Char('y')
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                if let Stage::Authorizing(_, attempt) = &self.stage {
+                if let Stage::Authorizing { attempt, .. } = &self.stage {
                     send_to_terminal_clipboard(attempt.authorization_url())
                         .map_err(|error| error.to_string())?;
                     self.url_copy_sent = true;
@@ -207,7 +230,7 @@ impl Enrollment {
     }
 
     pub(in crate::setup) fn link(&self, area: Rect) -> Option<AuthorizationLink> {
-        let Stage::Authorizing(_, attempt) = &self.stage else {
+        let Stage::Authorizing { attempt, .. } = &self.stage else {
             return None;
         };
         Some(AuthorizationLink::new(
@@ -217,7 +240,7 @@ impl Enrollment {
                 area.x,
                 area.y + RAW_URL_ROW,
                 area.width,
-                area.height.saturating_sub(RAW_URL_ROW + 3),
+                area.height.saturating_sub(RAW_URL_ROW + 5),
             ),
             self.url_first_row,
         ))
@@ -276,6 +299,14 @@ impl Enrollment {
             if problem.is_none() {
                 let help = if self.url_retry {
                     ui().setup_auth_denied()
+                } else if matches!(
+                    self.stage,
+                    Stage::Authorizing {
+                        listener: Some(_),
+                        ..
+                    }
+                ) {
+                    ui().setup_auth_auto()
                 } else {
                     ui().setup_auth_help()
                 };
@@ -300,7 +331,7 @@ impl Enrollment {
                 line(frame, area, row, ui().setup_auth_next(), MUTED);
             }
             Stage::Preparing(..) => line(frame, area, row, ui().setup_auth_preparing(), MUTED),
-            Stage::Authorizing(..) => unreachable!("authorization uses the full terminal width"),
+            Stage::Authorizing { .. } => unreachable!("authorization uses the full terminal width"),
             Stage::Verifying(..) => line(frame, area, row, ui().setup_auth_check(), MUTED),
             Stage::Registered(..) => line(frame, area, row, ui().setup_auth_save(), MUTED),
         }
@@ -357,7 +388,7 @@ impl SetupState {
                 flow.name.insert(&text);
                 None
             }
-            (Stage::Authorizing(..), event) => flow.edit_callback(event).err(),
+            (Stage::Authorizing { .. }, event) => flow.edit_callback(event).err(),
             (Stage::Registered(..), Event::Key(key)) if key.code == KeyCode::Enter => {
                 flow.next_poll = Some(Instant::now());
                 None
@@ -368,6 +399,33 @@ impl SetupState {
 
     pub(in crate::setup) fn subscription_deadline(&self) -> Option<Instant> {
         self.enrollment.as_ref()?.next_poll
+    }
+
+    // The future stays in the stage across redraws and keystrokes. Leaving the stage
+    // drops it, so no late callback can submit an old attempt or race a pasted URL.
+    pub(in crate::setup) async fn wait_for_callback(&mut self) {
+        let Some(flow) = self.enrollment.as_mut() else {
+            return std::future::pending().await;
+        };
+        let Stage::Authorizing {
+            listener: Some(listener),
+            ..
+        } = &mut flow.stage
+        else {
+            return std::future::pending().await;
+        };
+        let result = listener.await;
+        flow.callback.set_text(String::new());
+        match result {
+            Ok(url) => {
+                self.problem = None;
+                flow.submit(url);
+            }
+            Err(error) => {
+                flow.stage = Stage::Settings;
+                self.problem = Some(error.to_string());
+            }
+        }
     }
 
     pub(in crate::setup) fn poll_subscription(&mut self, settings: &mut Settings) -> bool {

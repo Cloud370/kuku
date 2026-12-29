@@ -188,11 +188,41 @@ async fn minimum_size_renders_the_working_connection_choices() {
     state.step = SetupStep::Connection;
     let rendered = screen(&settings, &mut state, SetupMode::Session, 60, 20);
     assert!(rendered.contains("Choose a provider"));
-    assert!(rendered.contains("› New custom connection"));
-    assert!(rendered.find("New custom connection") < rendered.find("Preset"));
     assert!(rendered.contains("Esc previous step"));
-    assert!(rendered.contains("Preset · Anthropic"));
-    assert!(rendered.contains("Preset · OpenAI"));
+    let check_order = |frame: &str, labels: &[&str]| {
+        let mut remaining = frame;
+        for label in labels {
+            remaining = remaining
+                .split_once(label)
+                .unwrap_or_else(|| panic!("missing or out-of-order {label} in\n{frame}"))
+                .1;
+        }
+    };
+    check_order(
+        &rendered,
+        &[
+            "› New custom connection",
+            "Preset · ChatGPT subscription",
+            "Preset · DeepSeek official",
+            "Preset · OpenRouter",
+            "Preset · OpenAI API",
+            "Preset · Claude",
+        ],
+    );
+    crate::i18n::Locale::Zh.using(|| {
+        let frame = screen(&settings, &mut state, SetupMode::Session, 60, 20);
+        check_order(
+            &frame.replace(' ', ""),
+            &[
+                "›新建自定义连接",
+                "预设·ChatGPT订阅",
+                "预设·DeepSeek官方",
+                "预设·OpenRouter",
+                "预设·OpenAI官方",
+                "预设·Claude",
+            ],
+        );
+    });
 
     state.step = SetupStep::Consent;
     let consent = screen(&settings, &mut state, SetupMode::FirstRun, 60, 20);

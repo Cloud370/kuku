@@ -54,7 +54,9 @@ For `kuku run`, place all options before the prompt — remaining words are trea
 | `kuku auth proxy chatgpt <name> (--proxy URL \| --proxy-from-env \| --no-proxy)` | Change the saved account's network mode |
 | `kuku auth logout chatgpt <name>` | Clear that account's tokens and attempt remote revocation |
 
-Without a network flag, `login` uses the saved account setting or follows the environment for a new account. For proxy authentication, pass `--proxy-user` and either `--proxy-password-env` or `--proxy-password-file`. The password is read from the referenced source. [Headless sign-in](../start/configuration.md#sign-in-to-a-subscription-on-a-headless-host)
+`login` needs an interactive terminal. While waiting for authorization, it accepts a callback on a temporary `127.0.0.1` port. If the browser runs elsewhere or the port is unavailable, paste the full callback URL into the terminal and press Enter. [Headless sign-in](../start/configuration.md#sign-in-to-a-subscription-on-a-headless-host)
+
+Without a network flag, `login` uses the saved account setting or follows the environment for a new account. For proxy authentication, pass `--proxy-user` and either `--proxy-password-env` or `--proxy-password-file`. The password is read from the referenced source.
 
 ## Terminal interface
 

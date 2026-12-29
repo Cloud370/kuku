@@ -2093,6 +2093,7 @@ dependencies = [
  "getrandom 0.4.2",
  "hmac",
  "home",
+ "httparse",
  "httpdate",
  "httpmock",
  "image",

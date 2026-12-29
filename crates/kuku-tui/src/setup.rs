@@ -65,16 +65,16 @@ pub(crate) enum ProviderPreset {
 
 impl ProviderPreset {
     pub(crate) const ALL: [Self; 4] = [
-        Self::Anthropic,
-        Self::OpenAi,
         Self::DeepSeek,
         Self::OpenRouter,
+        Self::OpenAi,
+        Self::Anthropic,
     ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Anthropic => "Anthropic",
-            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Claude",
+            Self::OpenAi => ui().setup_openai(),
             Self::DeepSeek => ui().setup_deepseek(),
             Self::OpenRouter => "OpenRouter",
         }
