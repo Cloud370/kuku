@@ -858,15 +858,13 @@ async fn pending_host_work_does_not_pause_a_runnable_microtask_queue() {
 
 #[tokio::test]
 async fn the_javascript_budget_is_not_reset_by_host_progress() {
+    // Timer-only waits and the VM budget use the same monotonic clock.
     let result = run(
         r#"
-        const spin = () => {
-            const stop = Date.now() + 250;
-            while (Date.now() < stop) {}
-        };
-        spin();
+        const wait = () => new Promise(resolve => setTimeout(resolve, 250));
+        await wait();
         await tools.read_file({path: "slow"});
-        spin();
+        await wait();
         return true;
         "#,
         TestHost {
