@@ -173,7 +173,7 @@ Rust 客户端使用 `Action::CreateAgent { config, title }` 或 `Action::Rename
 
 在 `user` 条目中，`agent` 标识接收者，`source` 记录[输入来源](events.md#输入来源)。`pending[].input` 与实时提交条目使用同一字段。只有 `source.kind: "user"` 表示用户本人输入。用 `source.identity.request` 关联两边对话中的委派任务和结果。
 
-若有 `agent.pending_delegations`，其中的请求 ID 映射到接收方地址，直到委派者接纳对应结果。已接纳输入附带输出引用时，历史和实时观察条目的 `values` 保留这些引用。接收方的 `assignment` 标明当前正在处理的委派者 `sender` 和请求 `request`。查找阻塞本轮的提问或授权时，只跟踪匹配的委派。上一项结果被接纳前，接收方可能已经开始另一项任务。委派者停下来等某项结果时，状态变为 `waiting`。
+若有 `agent.pending_delegations`，其中的请求 ID 映射到接收方地址，直到委派者接纳对应结果。Agent 和摘要中的可选字段 `waiting_for_delegation` 给出当前实际等待的请求 ID。其他委派的结果可以先到，留在队列中。已接纳输入附带输出引用时，历史和实时观察条目的 `values` 保留这些引用。接收方的 `assignment` 标明当前正在处理的委派者 `sender` 和请求 `request`。查找阻塞本轮的提问或授权时，只跟踪匹配的委派。上一项结果被接纳前，接收方可能已经开始另一项任务。委派者停下来等某项结果时，状态变为 `waiting`。
 
 接收任务的 Agent 和委派者共享一个服务端执行名额。即使委派者出错，只要接收方还在执行，它就保留这个名额。整组都暂停或结束后，其他任务才能使用这个名额。收到答复或委派结果返回后，服务端先取得名额再继续执行。
 

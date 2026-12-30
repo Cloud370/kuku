@@ -26,6 +26,16 @@ pub(super) enum Work {
     Compaction(Box<TurnSetup>, AgentStatus, u64),
 }
 
+// Leave room for escaping, usage and a possible delegation preview in the record.
+fn bounded_failure(mut message: String) -> String {
+    const MAX_FAILURE_BYTES: usize = 16 * 1024;
+    if message.len() > MAX_FAILURE_BYTES {
+        message.truncate(message.floor_char_boundary(MAX_FAILURE_BYTES));
+        message.push('…');
+    }
+    message
+}
+
 impl AgentState {
     fn queued_wake(&self, receipt: &Receipt) -> Option<&super::record::QueuedDelivery> {
         self.inbox
@@ -82,12 +92,50 @@ impl AgentState {
 }
 
 impl Session {
+    /// Return a handle that records messages and question replies without starting
+    /// a worker. The recorded activation still allows the host to admit a
+    /// requested wake via [`Self::wake_input`].
+    /// A running worker can still accept the input at its next safe boundary.
+    #[must_use]
+    pub fn with_deferred_input_wakes(&self) -> Self {
+        Self {
+            defer_input_wakes: true,
+            ..self.clone()
+        }
+    }
+
     // A message can steer an active recipient at the next Step. Starting a
     // worker for it, including after settling an assignment, may need a new slot.
-    pub(super) fn wakes_inline(&self, input: &Input) -> bool {
+    fn wakes_inline(&self, input: &Input) -> bool {
         input.activation == Activation::Wake
             && (self.inner.options.message_activation == Activation::Wake
                 || !matches!(input.source, InputSource::Agent(_)))
+    }
+
+    // The previous delegation tree cannot cover a new independent Turn. A
+    // delegation at the head can still join its own running sender's group.
+    pub(super) fn needs_host_wake(&self, state: &State, agent: &AgentState) -> bool {
+        self.inner.options.background_activation == Activation::Enqueue
+            && agent
+                .head_delegation()
+                .and_then(|request| state.delegation_sender(request, &agent.snapshot.address))
+                .is_none_or(|sender| sender.active_epoch.is_none())
+    }
+
+    // Check the committed queue for both new and retried deliveries. A new
+    // delegation cannot activate independent work already ahead of it.
+    pub(super) fn wakes_on_delivery(&self, state: &State, receipt: &Receipt) -> Result<bool> {
+        if self.defer_input_wakes
+            || state.input_status(&receipt.agent, &receipt.command_id)? != InputStatus::Queued
+        {
+            return Ok(false);
+        }
+        let agent = state.agent(&receipt.agent)?;
+        Ok(agent.queued_wake(receipt).is_some_and(|entry| {
+            self.wakes_inline(&entry.input)
+                && (!matches!(entry.input.source, InputSource::Delegation { .. })
+                    || !self.needs_host_wake(state, agent))
+        }))
     }
 
     fn execution_started(&self, address: &str) -> Record {
@@ -95,6 +143,23 @@ impl Session {
             address: address.into(),
             external_harness: self.inner.options.harnesses.contains_key(address),
         }
+    }
+
+    pub(super) fn defer_execution(
+        &self,
+        state: &mut State,
+        address: &str,
+        error: Option<String>,
+    ) -> Result<()> {
+        self.commit(
+            state,
+            Record::ExecutionDeferred {
+                address: address.into(),
+                error: error.map(bounded_failure),
+            },
+        )?;
+        state.agent_mut(address)?.active_epoch = None;
+        Ok(())
     }
 
     pub(super) fn schedule_locked(&self, state: &mut State, address: &str) -> Result<()> {
@@ -106,12 +171,9 @@ impl Session {
     pub fn input_retry_needs_capacity(&self, receipt: &Receipt) -> Result<bool> {
         let state = self.inner.state.lock().unwrap();
         let agent = state.agent(&receipt.agent)?;
-        let ready = state.input_status(&receipt.agent, &receipt.command_id)? == InputStatus::Queued
+        let ready = self.wakes_on_delivery(&state, receipt)?
             && (agent.resumes_on_delivery(receipt, false)
-                || self.ready_to_start(&state, agent, Trigger::Delivery(receipt)))
-            && agent
-                .queued_wake(receipt)
-                .is_some_and(|entry| self.wakes_inline(&entry.input));
+                || self.ready_to_start(&state, agent, Trigger::Delivery(receipt)));
         // The receipt is already durable. A blocked queue needs no execution slot.
         Ok(ready
             && agent
@@ -196,7 +258,10 @@ impl Session {
         workers.retain(|_, worker| !worker.join.is_finished());
         let (cancel, receive_cancel) = watch::channel(None);
         let (complete, done) = watch::channel(None);
-        let session = self.clone();
+        // The host's delivery policy is local to that submission. The worker
+        // uses the Session's normal delegation and background wake policies.
+        let mut session = self.clone();
+        session.defer_input_wakes = false;
         let target = address.to_string();
         let join = runtime.spawn(async move {
             let result = match work {
@@ -241,34 +306,36 @@ impl Session {
             if cancel.borrow().is_some() || self.inner.state.lock().unwrap().closing {
                 return settle_cancelled();
             }
+            #[cfg(feature = "test_support")]
+            crate::test_support::wait_before_turn_admission(self.events_path()).await;
             let Some(mut work) = self.accept_turn(address, epoch)? else {
                 return settle_cancelled();
             };
+            #[cfg(feature = "test_support")]
+            crate::test_support::wait_after_turn_start(self.events_path()).await;
             let execution = work.execution;
             let turn = work.turn;
             let reply = work.reply.take();
-            let selection = self.resolve_defaults(address, work.config)?;
-            let mut setup = self
-                .with_turn_tools(address, execution, turn, &selection)?
-                .setup_with_tools(address, selection)?;
-            setup.input_sources = work.sources;
-            setup.input_skills = work.skills;
-            setup.feedback_before_wait = work.feedback_before_wait;
-            if !setup.selection.no_skills {
-                setup
-                    .input_skills
-                    .extend(setup.selection.bootstrap_skill.clone());
-            }
-            setup.resume_turn = work.resume_turn;
-            setup.resume_input_turn = work.resume_input_turn;
-            let mut run = match setup.start_turn(execution, turn, &cancel).await {
-                Err(Error::Io(error))
-                    if error.kind() == std::io::ErrorKind::Interrupted
-                        && cancel.borrow().is_some() =>
-                {
-                    return settle_cancelled();
+            let prepare = async {
+                let selection = self.resolve_defaults(address, work.config)?;
+                let mut setup = self
+                    .with_turn_tools(address, execution, turn, &selection)?
+                    .setup_with_tools(address, selection)?;
+                setup.input_sources = work.sources;
+                setup.input_skills = work.skills;
+                setup.feedback_before_wait = work.feedback_before_wait;
+                if !setup.selection.no_skills {
+                    setup
+                        .input_skills
+                        .extend(setup.selection.bootstrap_skill.clone());
                 }
-                result => result?,
+                setup.resume_turn = work.resume_turn;
+                setup.resume_input_turn = work.resume_input_turn;
+                setup.start_turn(execution, turn, &cancel).await
+            };
+            let mut run = match prepare.await {
+                Ok(run) => run,
+                Err(error) => return self.settle_start_failure(address, epoch, turn, error),
             };
             let source = *cancel.borrow();
             if source.is_some() || self.inner.state.lock().unwrap().closing {
@@ -332,6 +399,8 @@ impl Session {
             {
                 return Err(Error::ExecutionNotActive(execution).into());
             }
+            let shared = agent.snapshot.assignment.is_some()
+                || !agent.snapshot.pending_delegations.is_empty();
             let usage = agent.model_usage.turn_totals(Some(turn));
             self.commit(
                 &mut state,
@@ -358,6 +427,7 @@ impl Session {
             );
             let agent = state.agent(address)?;
             if agent.snapshot.job_needing_review().is_some()
+                || shared && self.needs_host_wake(&state, agent)
                 || !agent
                     .inbox
                     .iter()
@@ -369,6 +439,37 @@ impl Session {
             }
             self.commit(&mut state, self.execution_started(address))?;
         }
+    }
+
+    fn settle_start_failure(
+        &self,
+        address: &str,
+        epoch: u64,
+        turn: u64,
+        error: Error,
+    ) -> std::result::Result<(), DriveFailure> {
+        let mut state = self.inner.state.lock().unwrap();
+        let agent = state.agent(address)?;
+        if agent.active_epoch != Some(epoch) {
+            return Ok(());
+        }
+        // Close fences execution under the state lock before signalling workers.
+        if state.closing || agent.snapshot.status == AgentStatus::Stopped {
+            drop(state);
+            return self
+                .settle_cancelled(address, epoch)
+                .map_err(DriveFailure::Cleanup);
+        }
+        // Preparation never dispatches tools. End only this execution so advance
+        // can restore the submitted queue and its exact decision on the same Turn.
+        if !agent.has_resumable_batch()
+            || !state.has_undispatched_calls(turn)
+            || matches!(error, Error::InterruptedOpenTool(_))
+        {
+            return Err(error.into());
+        }
+        self.defer_execution(&mut state, address, Some(error.to_string()))?;
+        Ok(())
     }
 
     fn settle_worker_failure(
@@ -498,17 +599,25 @@ impl Session {
             && !state.cleanup_failures.contains_key(address)
             && agent.inbox.iter().any(|entry| {
                 entry.input.activation == Activation::Wake
-                    && (agent.continue_queued
-                        && matches!(entry.input.source, InputSource::Delegation { .. })
-                        || matches!(entry.input.source, InputSource::User | InputSource::Host(_))
-                            && (agent.continue_queued
+                    && match entry.input.source {
+                        InputSource::Delegation { .. }
+                        | InputSource::QuestionReply {
+                            required: false, ..
+                        } => agent.continue_queued,
+                        InputSource::User | InputSource::Host(_) => {
+                            agent.continue_queued
                                 || agent
                                     .stopped_at
-                                    .is_some_and(|stopped| entry.queued_at > stopped)))
+                                    .is_some_and(|stopped| entry.queued_at > stopped)
+                        }
+                        _ => false,
+                    }
             })
         {
             self.resume(state, address, None)?;
-            self.schedule_locked(state, address)?;
+            if !self.needs_host_wake(state, state.agent(address)?) {
+                self.schedule_locked(state, address)?;
+            }
         }
         Ok(())
     }
@@ -519,11 +628,16 @@ impl Session {
         if agent.active_epoch != Some(epoch) {
             return Ok(());
         }
-        if agent.snapshot.status == AgentStatus::Stopped
+        if state.closing
             && matches!(
                 failure,
-                DriveFailure::Execution(_) | DriveFailure::PartialReply(..)
+                DriveFailure::Execution(Error::ExecutionNotActive(_))
             )
+            || agent.snapshot.status == AgentStatus::Stopped
+                && matches!(
+                    failure,
+                    DriveFailure::Execution(_) | DriveFailure::PartialReply(..)
+                )
         {
             drop(state);
             return self.settle_cancelled(address, epoch);
@@ -573,18 +687,10 @@ impl Session {
     pub(super) fn unfinished_settlement(
         &self,
         agent: &AgentState,
-        mut error: Option<String>,
+        error: Option<String>,
         resume_blocked: bool,
     ) -> Record {
-        // Errors from external implementations are unbounded. Keep space for
-        // escaped text, usage and the delegation preview in a settlement record.
-        const MAX_FAILURE_BYTES: usize = 16 * 1024;
-        if let Some(message) = &mut error
-            && message.len() > MAX_FAILURE_BYTES
-        {
-            message.truncate(message.floor_char_boundary(MAX_FAILURE_BYTES));
-            message.push('…');
-        }
+        let error = error.map(bounded_failure);
         let delegated_preview = error
             .as_deref()
             .filter(|_| agent.snapshot.assignment.is_some())

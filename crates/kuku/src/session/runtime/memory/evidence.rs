@@ -386,11 +386,17 @@ impl Session {
         request.validate()?;
         let _guard = self.inner.memory.lock().unwrap();
         self.recover_memory_publication()?;
-        let (source, workspace, model, versions, memory) = {
+        let (source, workspace, model, observed, memory) = {
             let state = self.inner.state.lock().unwrap();
             let agent = self.memory_writer(&state, address, execution, turn)?;
             let snapshot = &agent.snapshot;
             let config = snapshot.active_config.as_ref().unwrap_or(&snapshot.config);
+            let workspace = self.workspace_for(config);
+            let versions = &agent.memory_versions;
+            let observed = request.before.as_deref().and_then(|before| {
+                let document = versions.observed(request.scope, workspace)?;
+                Some((document.version.clone()?, document.changed_entry(before)))
+            });
             let model = snapshot
                 .last_model_route
                 .as_ref()
@@ -399,9 +405,9 @@ impl Session {
                 .unwrap_or_default();
             (
                 Source::accepted(agent, turn, &request)?,
-                self.workspace_for(config).to_owned(),
+                workspace.to_owned(),
                 model,
-                agent.memory_versions.clone(),
+                observed,
                 snapshot.memory.clone(),
             )
         };
@@ -427,6 +433,7 @@ impl Session {
                 evidence.event,
                 request.scope,
                 &request.quote,
+                &request.text,
                 &request.before,
             ))?
         };
@@ -448,19 +455,12 @@ impl Session {
                         .iter()
                         .any(|entry| !entry.stale && entry.text == *before)
             });
-            let updated = memory.updates.iter().any(|item| {
-                item.workspace == workspace
-                    && item.status == MemoryStatus::Saved
-                    && item.change.edit.scope == request.scope
-                    && item.change.edit.after.as_ref() == Some(before)
-            });
-            if !supplied && !updated {
+            if !supplied && !matches!(observed, Some((_, true))) {
                 return Err(invalid("before must identify an observed memory entry"));
             }
-            versions
-                .version(request.scope, &workspace)
+            observed
+                .map(|(version, _)| version)
                 .ok_or_else(|| invalid("the memory version is unavailable"))?
-                .to_owned()
         } else {
             String::new()
         };

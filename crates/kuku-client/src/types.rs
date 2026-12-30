@@ -320,6 +320,8 @@ pub struct AgentSummary {
     /// Outstanding delegation request IDs and their recipients.
     #[serde(default)]
     pub pending_delegations: BTreeMap<String, String>,
+    /// The specific request blocking this Agent, if it is waiting on a delegation.
+    pub waiting_for_delegation: Option<String>,
     /// Excerpt of the most recent task input admitted by the Agent.
     pub admitted_task: Option<String>,
     /// Excerpt of the most recent task input still in the queue.

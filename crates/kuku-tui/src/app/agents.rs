@@ -158,6 +158,7 @@ impl AgentActivities {
                     assignment: None,
                     assignment_task: None,
                     pending_delegations: BTreeMap::new(),
+                    waiting_for_delegation: None,
                     admitted_task: None,
                     queued_task: None,
                     questions: Vec::new(),

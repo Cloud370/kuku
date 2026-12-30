@@ -583,8 +583,7 @@ pub(super) struct MemoryPrelude {
 impl MemoryPrelude {
     fn apply(self, agent: &mut AgentState, origin: Option<u64>) {
         agent.memory_origin = origin;
-        agent.memory_versions =
-            super::memory::Versions::from_context(&self.workspace, &self.memory);
+        agent.memory_versions.supply(&self.workspace, &self.memory);
         let memory = std::sync::Arc::make_mut(&mut agent.snapshot.memory);
         memory.supplied = self.memory;
         memory.unavailable = self.memory_unavailable;
@@ -646,14 +645,23 @@ fn reduce_model_fact(state: &mut State, event: &StoredEvent) -> Result<()> {
         }
         return Ok(());
     }
+    if value["kind"] == "runtime.context_admitted"
+        && value["agent"] == "main"
+        && let Some(agent) = state.agents.get_mut("main")
+    {
+        agent.memory_versions.admit_correction(value);
+    }
     if crate::context::runtime::context_confirmation(value)
         && let Some(agent) = value["agent"]
             .as_str()
             .and_then(|address| state.agents.get_mut(address))
-        && let Some((id, prelude)) = agent.pending_memory.take()
-        && value["segment"] == id
     {
-        (*prelude)?.apply(agent, Some(id));
+        if let Some((id, prelude)) = agent.pending_memory.take()
+            && value["segment"] == id
+        {
+            (*prelude)?.apply(agent, Some(id));
+        }
+        agent.memory_versions.confirm_corrections(value);
     }
     let Some(
         kind @ ("runtime.step_prepared"

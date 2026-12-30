@@ -301,6 +301,19 @@ impl TurnIndex {
                     }
                     EventPayload::Unknown(value) => match value["kind"].as_str() {
                         Some("runtime.step_prepared") => self.observe_prepared(value),
+                        Some("runtime.model_retry")
+                            if value["recovery"] == "regenerate_tool_arguments" =>
+                        {
+                            // The rejected response is no longer terminal, even if
+                            // preparing its replacement fails before dispatch.
+                            if let (Some(address), Some(turn)) =
+                                (value["agent"].as_str(), value["turn"].as_u64())
+                                && let Some(TurnProgress::Started { model_interruption }) =
+                                    self.progress_mut(address, turn)
+                            {
+                                *model_interruption = None;
+                            }
+                        }
                         Some("runtime.model_dispatched") => {
                             if let (Some(address), Some(turn)) =
                                 (value["agent"].as_str(), value["turn"].as_u64())

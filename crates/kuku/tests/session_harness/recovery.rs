@@ -310,6 +310,319 @@ async fn agent_message_wakes_inline_by_default_or_once_after_host_admission() {
     }
 }
 
+fn follow_up_options(
+    root: &tempfile::TempDir,
+    managed: bool,
+) -> (SessionOptions, mpsc::UnboundedReceiver<Call>) {
+    let (mut options, calls) = options(root);
+    if managed {
+        options.background_activation = Activation::Enqueue;
+        options.message_activation = Activation::Enqueue;
+    }
+    (options, calls)
+}
+
+fn optional_format_question() -> Reply {
+    Reply::Batch(vec![(
+        "format",
+        "ask_user",
+        json!({"question":"Next format?", "options":["csv"], "required":false}),
+    )])
+}
+
+#[tokio::test]
+async fn independent_work_after_delegation_uses_host_admission_or_wakes_inline_by_default() {
+    for (managed, answer, late) in [
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+        (false, true, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (options, mut calls) = follow_up_options(&root, managed);
+        let session = create_pair(options.clone()).await;
+        let task = session.send(Input::new("review", "main", TASK)).unwrap();
+        let InputOutcome::Waiting { turn } = wait(&session, &task).await else {
+            panic!("expected a review wait");
+        };
+        let (review, mut reply) = next(&mut calls, "reviewer").await;
+        let assignment = session.agent("reviewer").unwrap().assignment.unwrap();
+        let request = session.receipt(&assignment.request).unwrap().unwrap();
+        let question = if answer {
+            reply.send(optional_format_question()).unwrap();
+            reply = next(&mut calls, "reviewer").await.1;
+            session.agent("reviewer").unwrap().questions.pop()
+        } else {
+            None
+        };
+        assert_eq!(question.is_some(), answer);
+        // The host saw a running worker and did not reserve another slot.
+        // Delay the actual delivery until after settlement in the late cases.
+        let delivery = managed.then(|| session.with_deferred_input_wakes());
+        let submit = || {
+            let handle = delivery.as_ref().unwrap_or(&session);
+            if let Some(question) = &question {
+                return handle
+                    .reply_question("later", "reviewer", &question.id, "Use csv next.")
+                    .unwrap();
+            }
+            handle
+                .send(Input {
+                    timing: InputTiming::NextTurn,
+                    ..Input::new("later", "reviewer", "Use csv next.")
+                })
+                .unwrap()
+        };
+        let queued = (!late).then(submit);
+        reply.send(Reply::Text(FINDING)).unwrap();
+        assert_eq!(
+            wait(&session, &request).await,
+            completed(review.turn, FINDING)
+        );
+        let follow_up = queued.unwrap_or_else(submit);
+        let session = if managed {
+            let worker = session.agent("reviewer").unwrap();
+            assert!(worker.assignment.is_none());
+            assert_eq!(worker.status, AgentStatus::Idle);
+            assert_eq!(
+                session.input_outcome(&follow_up).unwrap(),
+                InputOutcome::Queued
+            );
+            let result = session.pending_inputs("main").unwrap().pop().unwrap();
+            assert!(session.wake_input(&result.receipt).unwrap());
+            assert_eq!(wait(&session, &task).await, completed(turn, FINDING));
+            assert_eq!(session.pending_wakes(), std::slice::from_ref(&follow_up));
+            assert!(calls.try_recv().is_err());
+            session.close().await.unwrap();
+            let view = Session::read_view(session.events_path(), "reviewer").unwrap();
+            assert_eq!(view.pending_wakes, std::slice::from_ref(&follow_up));
+            let reopened = Session::open(options).await.unwrap();
+            assert!(reopened.active_executions().is_empty());
+            assert!(reopened.wake_input(&follow_up).unwrap());
+            reopened
+        } else {
+            assert_eq!(wait(&session, &task).await, completed(turn, FINDING));
+            session
+        };
+        let (independent, finish) = next(&mut calls, "reviewer").await;
+        assert_ne!(independent.turn, review.turn);
+        assert_eq!(
+            independent.body["messages"]
+                .to_string()
+                .matches("Use csv next.")
+                .count(),
+            1
+        );
+        assert!(!session.wake_input(&follow_up).unwrap());
+        finish.send(Reply::Text("Saved.")).unwrap();
+        assert_eq!(
+            wait(&session, &follow_up).await,
+            completed(independent.turn, "Saved.")
+        );
+        session.close().await.unwrap();
+        assert!(calls.try_recv().is_err());
+    }
+}
+
+fn delegate_review(id: &'static str) -> Reply {
+    Reply::Batch(vec![(
+        id,
+        "delegate",
+        json!({"to":"reviewer", "task":TASK}),
+    )])
+}
+
+async fn start_parallel_review(
+    session: &Session,
+    calls: &mut mpsc::UnboundedReceiver<Call>,
+) -> (Call, Call) {
+    create_agents(session);
+    session.send(Input::new("review", "main", TASK)).unwrap();
+    next(calls, "main")
+        .await
+        .1
+        .send(delegate_review("first"))
+        .unwrap();
+    concurrent_calls(calls, "main", "reviewer").await
+}
+
+#[tokio::test]
+async fn independent_work_after_delegation_interrupt_cannot_borrow_the_next_assignment_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let (options, mut calls) = follow_up_options(&root, true);
+    let session = Session::open(options).await.unwrap();
+    let ((_, parent), (_, held)) = start_parallel_review(&session, &mut calls).await;
+    let execution = session.agent("reviewer").unwrap().execution_id.unwrap();
+    let independent = session
+        .send(Input {
+            timing: InputTiming::NextTurn,
+            ..Input::new("separate", "reviewer", "Separate work.")
+        })
+        .unwrap();
+    session
+        .interrupt_execution(
+            "interrupt",
+            "reviewer",
+            execution,
+            kuku::StopRequester::User,
+        )
+        .await
+        .unwrap();
+    assert!(held.is_closed());
+    assert_eq!(session.active_execution_groups(), [["main"]]);
+    assert_eq!(session.pending_wakes(), std::slice::from_ref(&independent));
+    parent.send(delegate_review("second")).unwrap();
+    let (_, finish) = next(&mut calls, "main").await;
+    assert_eq!(session.agent("reviewer").unwrap().pending_inputs, 2);
+    assert_eq!(session.active_execution_groups(), [["main"]]);
+    assert_eq!(session.pending_wakes(), std::slice::from_ref(&independent));
+    assert!(calls.try_recv().is_err());
+    session.close().await.unwrap();
+    assert!(finish.is_closed());
+}
+
+#[cfg(feature = "test_support")]
+#[tokio::test]
+async fn independent_work_after_delegation_withdrawal_requires_fresh_admission() {
+    for managed in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let (options, mut calls) = follow_up_options(&root, managed);
+        let session = Session::open(options).await.unwrap();
+        let ((_, parent), (_, held)) = start_parallel_review(&session, &mut calls).await;
+        let first = session.agent("reviewer").unwrap().execution_id.unwrap();
+        parent.send(delegate_review("second")).unwrap();
+        let (_, parent) = next(&mut calls, "main").await;
+        let second = session.pending_inputs("reviewer").unwrap().pop().unwrap();
+        assert!(matches!(
+            second.input.source,
+            InputSource::Delegation { .. }
+        ));
+        let independent = session
+            .send(Input {
+                timing: InputTiming::NextTurn,
+                ..Input::new("separate", "reviewer", "Separate work.")
+            })
+            .unwrap();
+        let paused = kuku::test_support::pause_next_turn_admission(session.events_path());
+        held.send(Reply::Text(FINDING)).unwrap();
+        let release = timeout(WAIT, paused).await.unwrap().unwrap();
+        let worker = session.agent("reviewer").unwrap();
+        assert_ne!(worker.execution_id.unwrap(), first);
+        assert!(worker.assignment.is_none());
+        assert_eq!(session.active_execution_groups(), [["main", "reviewer"]]);
+        let withdrawal = session
+            .withdraw_input("withdraw", "reviewer", &second.receipt.command_id)
+            .unwrap();
+        assert_eq!(withdrawal.status, InputStatus::Withdrawn);
+        if managed {
+            assert_eq!(session.active_execution_groups(), [["main"]]);
+            assert_eq!(session.pending_wakes(), std::slice::from_ref(&independent));
+        }
+        drop(release);
+        if managed {
+            assert_eq!(
+                session.wait_for_agent("reviewer").await.unwrap().status,
+                AgentStatus::Idle
+            );
+            assert_eq!(
+                session.input_outcome(&independent).unwrap(),
+                InputOutcome::Queued
+            );
+            assert!(calls.try_recv().is_err());
+            session.cancel("main").await.unwrap();
+            assert!(parent.is_closed());
+            assert!(session.wake_input(&independent).unwrap());
+        }
+        let (work, finish) = next(&mut calls, "reviewer").await;
+        assert_eq!(
+            work.body["messages"]
+                .to_string()
+                .matches("Separate work.")
+                .count(),
+            1
+        );
+        finish.send(Reply::Text("Done.")).unwrap();
+        assert_eq!(
+            wait(&session, &independent).await,
+            completed(work.turn, "Done.")
+        );
+        session.close().await.unwrap();
+        assert!(calls.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn an_older_optional_reply_continues_after_interrupt_and_pauses_after_cancel() {
+    for (managed, interrupt) in [(false, true), (true, true), (false, false), (true, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let (options, mut calls) = follow_up_options(&root, managed);
+        let session = Session::open(options).await.unwrap();
+        create_agents(&session);
+        let first = session.send(Input::new("task", "main", TASK)).unwrap();
+        let (request, ask) = next(&mut calls, "main").await;
+        ask.send(optional_format_question()).unwrap();
+        next(&mut calls, "main")
+            .await
+            .1
+            .send(Reply::Text(FINDING))
+            .unwrap();
+        assert_eq!(
+            wait(&session, &first).await,
+            completed(request.turn, FINDING)
+        );
+        let old = session.agent("main").unwrap().questions.pop().unwrap();
+        session
+            .send(Input::new("next", "main", "Do other work."))
+            .unwrap();
+        let (_, held) = next(&mut calls, "main").await;
+        let execution = session.agent("main").unwrap().execution_id.unwrap();
+        let answer = session
+            .reply_question("answer", "main", &old.id, "Use csv next.")
+            .unwrap();
+        if interrupt {
+            session
+                .interrupt_execution("stop", "main", execution, kuku::StopRequester::User)
+                .await
+                .unwrap();
+            assert_ne!(session.agent("main").unwrap().status, AgentStatus::Stopped);
+            if managed {
+                assert_eq!(session.pending_wakes(), std::slice::from_ref(&answer));
+                assert!(session.wake_input(&answer).unwrap());
+            }
+        } else {
+            session
+                .cancel_execution("stop", "main", execution, kuku::StopRequester::User)
+                .await
+                .unwrap();
+            assert_eq!(session.agent("main").unwrap().status, AgentStatus::Stopped);
+            assert_eq!(
+                session.input_outcome(&answer).unwrap(),
+                InputOutcome::Queued
+            );
+            assert!(session.pending_wakes().is_empty());
+            session.advance("main").unwrap();
+        }
+        assert!(held.is_closed());
+        let (work, finish) = next(&mut calls, "main").await;
+        assert_eq!(
+            work.body["messages"]
+                .to_string()
+                .matches("Use csv next.")
+                .count(),
+            1
+        );
+        finish.send(Reply::Text("Saved.")).unwrap();
+        assert_eq!(
+            wait(&session, &answer).await,
+            completed(work.turn, "Saved.")
+        );
+        assert!(calls.try_recv().is_err());
+        session.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn stopping_the_waiting_agent_invalidates_an_enqueued_review_wake() {
     let root = tempfile::tempdir().unwrap();

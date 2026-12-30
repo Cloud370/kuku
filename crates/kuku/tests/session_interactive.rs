@@ -1679,6 +1679,195 @@ async fn reopen_through(
 }
 
 #[tokio::test]
+async fn foreground_wait_distinguishes_a_running_descendant_from_an_interrupted_one() {
+    let (root, session, mut calls, _) = open_model().await;
+    let (parent, worker) = start_delegation(&session, &mut calls).await;
+    parent
+        .response
+        .send(Reply::Text("waiting for worker"))
+        .unwrap();
+    let (worker, _review) = delegate_pair(
+        worker,
+        &mut calls,
+        serde_json::json!({"name":"reviewer", "task":"verify the report"}),
+    )
+    .await;
+    worker
+        .response
+        .send(Reply::Text("waiting for review"))
+        .unwrap();
+    for agent in ["main", "worker"] {
+        assert_eq!(
+            session.wait_for_agent(agent).await.unwrap().status,
+            AgentStatus::Waiting
+        );
+        assert!(session.foreground_wait(agent).unwrap().is_none());
+    }
+
+    let (session, mut calls) = reopen_in_flight(&root, session).await;
+    assert_eq!(
+        session.agent("reviewer").unwrap().status,
+        AgentStatus::Interrupted
+    );
+    let receipt = session
+        .send(Input::new("note", "main", "check again"))
+        .unwrap();
+    let progress = next_call(&mut calls).await;
+    assert_eq!(progress.request.agent, "main");
+    progress
+        .response
+        .send(Reply::Text("still waiting"))
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(WAIT, session.wait_for_input(&receipt))
+            .await
+            .unwrap()
+            .unwrap(),
+        kuku::InputOutcome::Waiting { .. }
+    ));
+    for agent in ["main", "worker"] {
+        assert!(matches!(
+            session.foreground_wait(agent).unwrap(),
+            Some(kuku::ForegroundWait::Blocked)
+        ));
+    }
+    assert!(session.pending_wakes().is_empty());
+    assert!(calls.try_recv().is_err());
+    session.advance("reviewer").unwrap();
+    let review = next_call(&mut calls).await;
+    assert_eq!(review.request.agent, "reviewer");
+    assert!(session.foreground_wait("main").unwrap().is_none());
+    review.response.send(Reply::Text("verified")).unwrap();
+    session.wait_for_agent("reviewer").await.unwrap();
+    let Some(kuku::ForegroundWait::Wake(result)) = session.foreground_wait("main").unwrap() else {
+        panic!("the reopened worker must be ready for the review result");
+    };
+    assert_eq!(result.agent, "worker");
+    assert!(session.wake_input(&result).unwrap());
+    for agent in ["worker", "main"] {
+        let resumed = next_call(&mut calls).await;
+        assert_eq!(resumed.request.agent, agent);
+        resumed.response.send(Reply::Text("done")).unwrap();
+    }
+    assert_eq!(
+        session.wait_for_agent("main").await.unwrap().status,
+        AgentStatus::Idle
+    );
+    assert!(calls.try_recv().is_err());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn list_agents_and_foreground_wait_only_offer_unanswered_approvals() {
+    #[derive(Debug)]
+    struct DeferCommands;
+    impl ToolAuthorizer for DeferCommands {
+        fn authorize(&self, action: &ToolAuthorization) -> kuku::Result<AuthorizationDecision> {
+            Ok(if action.tool.name == "run_command" {
+                AuthorizationDecision::Defer
+            } else {
+                AuthorizationDecision::Allow
+            })
+        }
+    }
+
+    async fn check_page(session: &Session, calls: &mut mpsc::UnboundedReceiver<Call>, id: &str) {
+        session
+            .send(Input::new(id, "observer", "check status"))
+            .unwrap();
+        let inspect = next_call(calls).await;
+        assert_eq!(inspect.request.agent, "observer");
+        inspect
+            .response
+            .send(Reply::Tool(
+                "list_agents",
+                serde_json::json!({"after":"observer", "limit":1}),
+            ))
+            .unwrap();
+        let listed = next_call(calls).await;
+        let page = session
+            .events(0, 512)
+            .unwrap()
+            .into_iter()
+            .find_map(|event| match event.payload {
+                EventPayload::ToolResult {
+                    turn, structured, ..
+                } if turn == inspect.request.turn => structured,
+                _ => None,
+            })
+            .unwrap();
+        let worker = session.agent("worker").unwrap();
+        let row = &page["agents"][0];
+        assert_eq!(row["address"], worker.address);
+        assert_eq!(row["status"], serde_json::json!(worker.status));
+        assert_eq!(
+            row["needs_approval"].as_bool(),
+            worker.permission.is_some().then_some(true)
+        );
+        listed.response.send(Reply::Text("checked")).unwrap();
+        session.wait_for_agent("observer").await.unwrap();
+    }
+
+    let (root, session, mut calls, _) =
+        open_authorized(Arc::new(DeferCommands), Default::default()).await;
+    session
+        .create_agent("watch", "observer", AgentConfig::default())
+        .unwrap();
+    let (parent, worker) = start_delegation(&session, &mut calls).await;
+    parent.response.send(Reply::Text("waiting")).unwrap();
+    worker
+        .response
+        .send(Reply::Tool(
+            "run_command",
+            common::shell_args("echo pending"),
+        ))
+        .unwrap();
+    let permission = session
+        .wait_for_agent("worker")
+        .await
+        .unwrap()
+        .permission
+        .unwrap();
+    ready(&session, AgentStatus::Waiting).await;
+    check_page(&session, &mut calls, "before").await;
+    let (session, mut calls) = reopen_in_flight(&root, session).await;
+    assert!(matches!(
+        session.foreground_wait("main").unwrap(),
+        Some(kuku::ForegroundWait::Permission(request)) if *request == permission
+    ));
+    check_page(&session, &mut calls, "pending").await;
+
+    let reply = session
+        .reply_permission("deny", "worker", &permission.id, false)
+        .unwrap();
+    assert!(session.agent("worker").unwrap().permission.is_none());
+    let through = session
+        .events(0, 512)
+        .unwrap()
+        .iter()
+        .position(|event| event.id == reply.event_id)
+        .unwrap()
+        + 1;
+    let (session, mut calls) = reopen_through(&root, session, through).await;
+    let recovered = session.agent("worker").unwrap();
+    assert_eq!(recovered.status, AgentStatus::Idle);
+    assert!(recovered.permission.is_none() && session.pending_approvals().is_empty());
+    check_page(&session, &mut calls, "replied").await;
+    assert!(matches!(
+        session.foreground_wait("main").unwrap(),
+        Some(kuku::ForegroundWait::Blocked)
+    ));
+    assert!(calls.try_recv().is_err());
+    session.advance("worker").unwrap();
+    let resumed = next_call(&mut calls).await;
+    assert_eq!(resumed.request.agent, "worker");
+    resumed.response.send(Reply::Text("denied")).unwrap();
+    session.wait_for_agent("worker").await.unwrap();
+    check_page(&session, &mut calls, "done").await;
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn history_switch_preserves_queued_delegations_but_cancels_abandoned_work() {
     let (root, session, mut calls, _tool) = open_model().await;
     session

@@ -43,6 +43,80 @@ async fn controlled_session(
 }
 
 #[tokio::test]
+async fn closing_during_turn_setup_retires_the_admitted_input() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let server = MockServer::start_async().await;
+    let fresh = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/v1/messages")
+                .body_contains("fresh task");
+            then.status(200).body(anthropic_sse_response(json!({
+                "content": [{"type":"text","text":"done"}]
+            })));
+        })
+        .await;
+    let mut settings = options(workspace.path(), data.path(), server.base_url());
+    let session = open_main(settings.clone()).await;
+    settings.session_id = Some(session.id().into());
+    let paused = kuku::test_support::pause_next_turn_start(session.events_path());
+    let original = session.send(Input::new("old", "main", "old task")).unwrap();
+    let release = timeout(WAIT, paused).await.unwrap().unwrap();
+    let turn = session.agent("main").unwrap().turn.unwrap();
+
+    // Poll close once to set the shutdown barrier before the worker checks its execution.
+    let mut close = std::pin::pin!(session.close());
+    tokio::select! {
+        biased;
+        result = &mut close => panic!("closed while the worker was paused: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(release);
+    timeout(WAIT, close).await.unwrap().unwrap();
+
+    let session = Session::open(settings).await.unwrap();
+    assert_eq!(session.agent("main").unwrap().status, AgentStatus::Stopped);
+    assert_eq!(
+        session.input_outcome(&original).unwrap(),
+        kuku::InputOutcome::Stopped { turn }
+    );
+    let events = session.events(0, 128).unwrap();
+    assert_single_terminal(&events, turn, AgentStatus::Stopped);
+    assert!(events.iter().any(|event| matches!(
+        event.payload,
+        EventPayload::TurnCancelled {
+            stop_source: kuku::StopSource::SessionClosed,
+            ..
+        }
+    )));
+    let new = session
+        .send(Input::new("new", "main", "fresh task"))
+        .unwrap();
+    assert_eq!(
+        session.wait_for_agent("main").await.unwrap().status,
+        AgentStatus::Idle
+    );
+    let admissions: Vec<_> = session
+        .events(0, 128)
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.payload {
+            EventPayload::Unknown(data) if data["record"]["operation"] == "inputs_accepted" => {
+                Some(data["record"]["receipt_ids"].clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        admissions,
+        [json!([original.event_id]), json!([new.event_id])]
+    );
+    fresh.assert_hits_async(1).await;
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn cancel_interrupts_stream_preflight_before_any_response_content() {
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();

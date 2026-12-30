@@ -106,6 +106,15 @@ impl Session {
                         return Ok(None);
                     };
                     agent = state.agent(target)?;
+                    // A crash can leave a matching assignment interrupted or
+                    // idle just after an approval was saved. Both need explicit
+                    // recovery before a worker can produce another event.
+                    if !matches!(
+                        agent.snapshot.status,
+                        AgentStatus::Running | AgentStatus::Waiting
+                    ) {
+                        return Ok(Some(ForegroundWait::Blocked));
+                    }
                     if !agent
                         .snapshot
                         .assignment

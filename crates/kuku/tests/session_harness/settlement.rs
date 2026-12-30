@@ -94,14 +94,154 @@ async fn a_second_delegation_cannot_resume_with_the_first_submission() {
 }
 
 #[derive(Debug)]
-struct UnfinishedModel(Vec<ModelEvent>);
+struct FixedStream(Vec<ModelEvent>);
 
-impl ModelAdapter for UnfinishedModel {
+impl ModelAdapter for FixedStream {
     fn stream(&self, _: ModelRequest) -> AdapterFuture<'_, ModelStream> {
         Box::pin(async move {
             Ok(Box::pin(tokio_stream::iter(self.0.clone().into_iter().map(Ok))) as ModelStream)
         })
     }
+}
+
+#[tokio::test]
+async fn stream_metadata_before_start_keeps_the_same_order_rules_across_preflight() {
+    let start = ModelEvent::StreamStart {
+        request_id: "fixture".into(),
+    };
+    let usage = ModelEvent::StreamUsage {
+        input_tokens: Some(3),
+        output_tokens: Some(0),
+        cache_read_input_tokens: None,
+        cache_creation_input_tokens: None,
+    };
+    for (count, duplicate) in [(1, false), (6, false), (1, true), (5, true)] {
+        let mut chunks = vec![usage.clone(); count];
+        if count > 1 {
+            chunks[0] = ModelEvent::Report {
+                report: Default::default(),
+            };
+        }
+        if duplicate {
+            chunks.push(start.clone());
+        }
+        chunks.extend([
+            start.clone(),
+            ModelEvent::TextDelta {
+                text: "done".into(),
+            },
+            ModelEvent::StopReason {
+                reason: ModelStopReason::EndTurn,
+            },
+            ModelEvent::StreamEnd,
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let (mut options, _) = options(&root);
+        options.model_adapter = Some(Arc::new(FixedStream(chunks)));
+        let session = Session::open(options).await.unwrap();
+        session
+            .create_agent("create", "main", AgentConfig::default())
+            .unwrap();
+        let receipt = session.send(Input::new("input", "main", TASK)).unwrap();
+        let outcome = wait(&session, &receipt).await;
+        let snapshot = session.agent("main").unwrap();
+        assert_eq!(snapshot.usage.model_requests, 1);
+        assert_eq!(snapshot.usage.input_tokens, Some(3));
+        if duplicate {
+            assert!(matches!(outcome, InputOutcome::Interrupted { .. }));
+            assert!(session.events(0, 128).unwrap().iter().any(|event| matches!(
+                &event.payload, EventPayload::TurnInterrupted { reason, .. } if reason == "invalid_response"
+            )));
+        } else {
+            assert_eq!(outcome, completed(snapshot.turn.unwrap(), "done"));
+        }
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn successful_turns_keep_independent_counters_when_usage_or_cost_overflows() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut options, _) = options(&root);
+    let large = 1_u64 << 63;
+    options.model_adapter = Some(Arc::new(FixedStream(vec![
+        ModelEvent::Report {
+            report: kuku::ProviderReport {
+                cost_usd: Some(10_000_000_000.0),
+                ..Default::default()
+            },
+        },
+        ModelEvent::StreamUsage {
+            input_tokens: Some(37),
+            output_tokens: Some(large),
+            cache_read_input_tokens: Some(large),
+            cache_creation_input_tokens: Some(large),
+        },
+        ModelEvent::TextDelta {
+            text: "done".into(),
+        },
+        ModelEvent::StopReason {
+            reason: ModelStopReason::EndTurn,
+        },
+        ModelEvent::StreamEnd,
+    ])));
+    let session = Session::open(options.clone()).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    for command in ["first", "second"] {
+        let receipt = session.send(Input::new(command, "main", TASK)).unwrap();
+        let outcome = wait(&session, &receipt).await;
+        assert!(
+            matches!(outcome, InputOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+    }
+    let usage = session.agent("main").unwrap().usage;
+    assert_eq!(usage.model_requests, 2);
+    assert_eq!(usage.unreported_requests, 1);
+    assert_eq!(usage.input_tokens, Some(74));
+    assert!(usage.input_tokens_complete());
+    assert!(!usage.output_tokens_complete());
+    assert_eq!(usage.output_tokens, Some(large));
+    assert_eq!(usage.cache_read_input_tokens, Some(large));
+    assert_eq!(usage.cache_creation_input_tokens, Some(large));
+    assert_eq!(usage.measured_output_tokens, large);
+    assert_eq!(usage.costs.reported_nanodollars, 10_000_000_000_000_000_000);
+    assert_eq!(usage.unknown_cost_requests(), 1);
+    let events = session.events(0, 128).unwrap();
+    let last = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.payload {
+            EventPayload::Unknown(data) if data["kind"] == "runtime.model_usage" => Some(data),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last["usage_error"], "counter_overflow");
+    assert_eq!(last["usage"]["input_tokens"], 37);
+    assert_eq!(last["usage"]["output_tokens"], large);
+    assert_eq!(last["cost"]["source"], "reported");
+    assert_eq!(
+        usage.latest_request.as_ref().unwrap().output_tokens,
+        Some(large)
+    );
+    let path = session.events_path().to_owned();
+    session.close().await.unwrap();
+    let (index, _) = kuku::session::TurnIndex::read(&path).unwrap();
+    let turns = index.history_points("main", u64::MAX, 2);
+    assert_eq!(turns.len(), 2);
+    for turn in turns {
+        let (_, summary) = index.summary_at(turn.event_id).unwrap();
+        assert_eq!(summary.output_tokens, Some(large));
+    }
+    assert_eq!(
+        Session::read_view(&path, "main").unwrap().snapshot.usage,
+        usage
+    );
+    let reopened = Session::open(options).await.unwrap();
+    assert_eq!(reopened.agent("main").unwrap().usage, usage);
+    reopened.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -134,7 +274,7 @@ async fn eof_without_stream_end_interrupts_text_and_never_proposes_a_complete_wr
         let root = tempfile::tempdir().unwrap();
         let (mut options, _) = options(&root);
         options.permission_mode = kuku::permission::PermissionMode::Full;
-        options.model_adapter = Some(Arc::new(UnfinishedModel(chunks)));
+        options.model_adapter = Some(Arc::new(FixedStream(chunks)));
         let session = Session::open(options).await.unwrap();
         session
             .create_agent("create", "main", AgentConfig::default())

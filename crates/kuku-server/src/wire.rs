@@ -257,6 +257,7 @@ pub(crate) fn agent_summary(agent: &AgentSnapshot) -> Value {
         "assignment": agent.assignment,
         "assignment_task": agent.assignment_task,
         "pending_delegations": agent.pending_delegations,
+        "waiting_for_delegation": agent.waiting_for_delegation,
         "admitted_task": agent.admitted_task,
         "queued_task": agent.queued_task,
         "execution_id": agent.execution_id,

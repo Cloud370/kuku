@@ -35,10 +35,8 @@ serde_json = { workspace = true }
 time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing"] }
 
 [dev-dependencies]
+axum = { workspace = true }
 kuku = { workspace = true, features = ["test_support"] }
 httpmock = "0.7"
 tempfile = "3"
 wreq = { version = "6.0.0-rc.28", features = ["json"] }
-
-[target.'cfg(unix)'.dev-dependencies]
-axum = { workspace = true }

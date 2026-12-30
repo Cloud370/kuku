@@ -1,6 +1,7 @@
 use kuku::execution::OutputReference;
 use kuku::session::{AgentConfig, AgentStatus, Input, InputStatus, Receipt, Session};
 use sha2::{Digest, Sha256};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::{CommandExecution, OpenSession, RunManager};
 use crate::error_mapping::{ApiError, Result};
@@ -13,6 +14,7 @@ impl RunManager {
         &self,
         open: &mut OpenSession,
         request: CommandExecution<'_>,
+        mut reserved: Option<OwnedSemaphorePermit>,
     ) -> Result<CommandResult> {
         let CommandExecution {
             address,
@@ -75,10 +77,20 @@ impl RunManager {
         } else {
             !replayed && activating(&command, &open.session, address)
         };
-        if needs_capacity && !open.capacity.covers(address) {
+        if needs_capacity && !open.reserve_wake(address, &mut reserved) {
             open.capacity.reserve(address, self.acquire_permit()?);
         }
         let stops_execution = matches!(command, Command::Cancel { .. } | Command::Interrupt { .. });
+        // An active recipient can finish a delegation between the capacity check
+        // and delivery (e.g. while saving images). Without a reservation, leave
+        // any new wake for the monitor, even if the recipient is now idle.
+        let queued = (!needs_capacity
+            && matches!(
+                command,
+                Command::Send { .. } | Command::ReplyQuestion { .. }
+            ))
+        .then(|| open.session.with_deferred_input_wakes());
+        let delivery = queued.as_ref().unwrap_or(&open.session);
         let result = match command {
             Command::Send {
                 create,
@@ -89,10 +101,10 @@ impl RunManager {
             } => {
                 let input = input.expect("send has input");
                 if replayed {
-                    deliver(&open.session, input, &values, original_message)
+                    deliver(delivery, input, &values, original_message)
                 } else {
                     send(
-                        &open.session,
+                        delivery,
                         input,
                         create.as_deref(),
                         config_patch.as_deref(),
@@ -124,7 +136,7 @@ impl RunManager {
                 request_id,
                 text,
                 channel,
-            } => open.session.reply_question_with_channel(
+            } => delivery.reply_question_with_channel(
                 command_id,
                 address,
                 &request_id,

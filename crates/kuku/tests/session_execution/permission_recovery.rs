@@ -1,7 +1,8 @@
 use std::fs;
+use std::sync::Arc;
 
 use httpmock::prelude::{MockServer, POST};
-use kuku::event::EventPayload;
+use kuku::event::{EventPayload, StoredEvent};
 use kuku::permission::PermissionMode;
 use kuku::{Activation, AgentStatus, Input, InputOutcome, InputTiming, Session, SessionOptions};
 use serde_json::{Value, json};
@@ -30,10 +31,138 @@ async fn reopen_waiting(session: Session, mut options: SessionOptions) -> Sessio
 }
 
 #[tokio::test]
+async fn a_committed_decision_survives_missing_connection_until_advance_or_cancel() {
+    let server = MockServer::start_async().await;
+    let first = tool_batch(
+        &server,
+        json!([{"type":"tool_use","id":"write","name":"write_file",
+                "input":{"path":"approved.txt","content":"approved"}}]),
+    )
+    .await;
+    let last = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/v1/messages")
+                .body_contains(r#""tool_use_id":"write""#);
+            then.status(200).body(common::anthropic_sse_response(json!({
+                "content": [{"type":"text","text":"settled"}]
+            })));
+        })
+        .await;
+    for (allow, reopen, cancel) in [
+        (true, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("approved.txt");
+        let mut settings = options(workspace.path(), data.path(), server.base_url());
+        let routes = Arc::new(arc_swap::ArcSwap::from_pointee(settings.config.clone()));
+        settings.permission_mode = PermissionMode::Ask;
+        settings.model_config_updates = Some(routes.clone());
+        let session = open_main(settings.clone()).await;
+        settings.session_id = Some(session.id().into());
+        let waiting =
+            send_and_wait(&session, "input", "Write the file.", AgentStatus::Waiting).await;
+        let turn = waiting.turn.unwrap();
+        let request = waiting.permission.unwrap();
+        let mut unavailable = settings.config.clone();
+        unavailable.providers.remove("anthropic");
+        routes.store(Arc::new(unavailable));
+        let decision = session
+            .reply_permission("decision", "main", &request.id, allow)
+            .unwrap();
+        let interrupted = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(interrupted.status, AgentStatus::Interrupted);
+        assert!(
+            interrupted
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("anthropic")
+        );
+        assert!(interrupted.permission.is_none());
+        assert!(!path.exists());
+        let session = if reopen {
+            session.close().await.unwrap();
+            Session::open(settings.clone()).await.unwrap()
+        } else {
+            session
+        };
+        let state = session.agent("main").unwrap();
+        assert_eq!(state.status, AgentStatus::Interrupted);
+        assert_eq!(state.turn, Some(turn));
+        assert!(state.execution_id.is_none());
+        assert!(!state.resume_blocked, "{:?}", state.last_error);
+        assert!(state.permission.is_none());
+        if cancel {
+            let receipt = session.receipt("input").unwrap().unwrap();
+            session.cancel("main").await.unwrap();
+            let check = |session: &Session| {
+                assert_eq!(session.agent("main").unwrap().status, AgentStatus::Stopped);
+                assert_eq!(
+                    session.input_outcome(&receipt).unwrap(),
+                    InputOutcome::Stopped { turn }
+                );
+                assert!(!path.exists());
+                assert_cancelled_before_dispatch(&session.events(0, 128).unwrap(), turn, "write");
+            };
+            check(&session);
+            session.close().await.unwrap();
+            routes.store(Arc::new(settings.config.clone()));
+            let reopened = Session::open(settings).await.unwrap();
+            check(&reopened);
+            reopened.advance("main").unwrap();
+            assert!(reopened.active_executions().is_empty());
+            assert_eq!(
+                reopened.input_outcome(&receipt).unwrap(),
+                InputOutcome::Stopped { turn }
+            );
+            reopened.close().await.unwrap();
+            continue;
+        }
+        routes.store(Arc::new(settings.config));
+        assert_eq!(
+            session
+                .reply_permission("decision", "main", &request.id, allow)
+                .unwrap(),
+            decision
+        );
+        assert!(session.active_executions().is_empty());
+        session.advance("main").unwrap();
+        let done = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(done.status, AgentStatus::Idle, "{:?}", done.last_error);
+        assert_eq!(done.turn, Some(turn));
+        assert_eq!(done.last_output.as_deref(), Some("settled"));
+        assert_eq!(path.exists(), allow);
+        if allow {
+            assert_eq!(fs::read_to_string(path).unwrap(), "approved");
+        }
+        let events = session.events(0, 128).unwrap();
+        assert_single_terminal(&events, turn, AgentStatus::Idle);
+        let count = |kind: &str| {
+            events
+                .iter()
+                .filter(|e| e.payload.kind_name() == kind)
+                .count()
+        };
+        assert_eq!(count("permission.requested"), 1);
+        assert_eq!(count("runtime.tool_dispatched"), usize::from(allow));
+        assert_eq!(count("tool.result"), 1);
+        session.close().await.unwrap();
+    }
+    first.assert_hits_async(5).await;
+    last.assert_hits_async(3).await;
+}
+
+#[tokio::test]
 async fn a_user_followup_does_not_grant_a_batched_external_request_write_access() {
     use kuku::InputSource;
     use kuku::permission::{AuthorizationDecision, ToolAuthorization, ToolAuthorizer};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     #[derive(Debug, Default)]
     struct Policy(Mutex<Vec<Vec<InputSource>>>);
@@ -314,11 +443,28 @@ async fn cancelling_a_reopened_permission_records_the_host_stop_without_a_decisi
     session.close().await.unwrap();
     first.assert_hits_async(1).await;
     assert!(!workspace.path().join("never.txt").exists());
-    assert_single_terminal(&events, waiting.turn.unwrap(), AgentStatus::Stopped);
+    assert_cancelled_before_dispatch(&events, waiting.turn.unwrap(), "pending");
     assert!(!events.iter().any(|event| matches!(
         event.payload.kind_name(),
-        "permission.allow" | "permission.deny" | "runtime.tool_dispatched"
+        "permission.allow" | "permission.deny"
     )));
+}
+
+fn assert_cancelled_before_dispatch(events: &[StoredEvent], turn: u64, call: &str) {
+    assert_single_terminal(events, turn, AgentStatus::Stopped);
+    assert!(events.iter().any(|e| matches!(
+        &e.payload,
+        EventPayload::TurnCancelled {
+            stop_event_id: Some(_),
+            stop_source: kuku::StopSource::Host,
+            ..
+        }
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.payload.kind_name() == "runtime.tool_dispatched")
+    );
     let results: Vec<_> = events
         .iter()
         .filter_map(|event| match &event.payload {
@@ -334,7 +480,7 @@ async fn cancelling_a_reopened_permission_records_the_host_stop_without_a_decisi
     assert_eq!(
         results,
         [(
-            "pending",
+            call,
             "cancelled",
             Some(&json!({"kind":"cancelled","stop_source":"host"}))
         )]

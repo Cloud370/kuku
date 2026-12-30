@@ -243,7 +243,7 @@ pub(super) fn delegate(
         "agent": receipt.agent, "request": receipt.command_id,
         "created": created, "result_delivery": "automatic", "task_preview": delivered_task,
     });
-    add_state(&mut summary, &recipient);
+    add_state(&mut summary, &recipient, recipient.permission.is_some());
     let config = recipient.config;
     let workspace = session
         .workspace_for(&config)
@@ -357,13 +357,13 @@ pub(super) fn list(session: &Session, args: &Value) -> Result<Value> {
     Ok(json!({"agents":agents,"has_more":next.is_some(),"next_after":next}))
 }
 
-fn listing(agent: &AgentSnapshot) -> Value {
+fn listing(agent: &AgentSnapshot, needs_approval: bool) -> Value {
     let mut item = json!({"address": agent.address});
-    add_state(&mut item, agent);
+    add_state(&mut item, agent, needs_approval);
     item
 }
 
-fn add_state(item: &mut Value, agent: &AgentSnapshot) {
+fn add_state(item: &mut Value, agent: &AgentSnapshot, needs_approval: bool) {
     item["status"] = json!(agent.status);
     if let Some(title) = &agent.title {
         item["title"] = json!(title);
@@ -377,7 +377,7 @@ fn add_state(item: &mut Value, agent: &AgentSnapshot) {
     if agent.pending_inputs > 0 {
         item["pending_inputs"] = agent.pending_inputs.into();
     }
-    if agent.permission.is_some() {
+    if needs_approval {
         item["needs_approval"] = true.into();
     }
     if agent.questions.iter().any(|q| q.required) {
@@ -414,7 +414,10 @@ mod tests {
         let page = list(&session, &json!({"limit":2})).unwrap();
         let mut amy = session.agent("amy").unwrap();
         amy.last_output = Some("Result of an earlier task".into());
-        assert_eq!(listing(&amy), json!({"address":"amy","status":"idle"}));
+        assert_eq!(
+            listing(&amy, false),
+            json!({"address":"amy","status":"idle"})
+        );
         assert_eq!(page["agents"][0]["address"], "amy");
         assert_eq!(page["next_after"], "main");
         assert_eq!(page["has_more"], true);

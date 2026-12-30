@@ -68,7 +68,7 @@ pub(crate) fn resolve_agent_model(
     config: &AgentConfig,
     max_output_tokens_per_request: Option<u32>,
 ) -> Result<ResolvedProvider> {
-    resolve_config(
+    let resolved = resolve_config(
         host_config,
         ResolveConfigInput {
             connection: config.connection.clone(),
@@ -79,7 +79,21 @@ pub(crate) fn resolve_agent_model(
             max_output_tokens: config.max_output_tokens,
             max_output_tokens_per_request,
         },
+    )?;
+    // Hosts can inspect a route before creating the journal. Apply the same
+    // Agent field bounds to an inherited default and an explicit selection.
+    crate::agent::definition::validate_selection(
+        None,
+        &[
+            Some(&resolved.connection_name),
+            Some(&resolved.model),
+            config.reasoning_effort.as_deref(),
+            config.service_tier.as_deref(),
+        ],
+        &[],
     )
+    .map_err(|message| Error::InvalidArgument(message.into()))?;
+    Ok(resolved)
 }
 
 pub(super) fn validate_initial_model(
@@ -243,6 +257,7 @@ impl Session {
             Some(tool_adapters) => Self {
                 inner: Arc::clone(&self.inner),
                 tool_adapters,
+                defer_input_wakes: self.defer_input_wakes,
             },
             None => self.with_current_tools(),
         };
@@ -385,14 +400,7 @@ impl Session {
     ) -> Result<AgentConfig> {
         crate::agent::definition::validate_selection(
             config.instructions.as_deref(),
-            &[
-                config.preset.as_deref(),
-                config.connection.as_deref(),
-                config.model.as_deref(),
-                config.reasoning_effort.as_deref(),
-                config.service_tier.as_deref(),
-                config.bootstrap_skill.as_deref(),
-            ],
+            &[config.preset.as_deref(), config.bootstrap_skill.as_deref()],
             config.tools.as_deref().unwrap_or_default(),
         )
         .map_err(|message| Error::InvalidArgument(message.into()))?;

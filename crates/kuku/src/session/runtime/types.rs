@@ -269,7 +269,8 @@ pub struct SessionOptions {
     /// requested wakes through `Session::pending_wakes` and `Session::wake_input`.
     /// An active Agent can still accept a message at its next Step.
     pub message_activation: Activation,
-    /// Whether Job completions and matching delegation results may start a worker.
+    /// Whether Job completions, matching delegation results and independent work
+    /// queued behind a delegation may start a worker directly.
     /// Defaults to [`Activation::Wake`]. Hosts using [`Activation::Enqueue`] reserve
     /// capacity for `Session::pending_wakes` before calling `Session::wake_input`.
     /// An active worker can still consume these results at its next boundary.
@@ -1193,6 +1194,9 @@ pub struct AgentSnapshot {
     /// Outstanding request IDs and their recipients, until each result is admitted.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_delegations: std::collections::BTreeMap<String, String>,
+    /// The request this Agent is waiting for, even when other results arrive first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for_delegation: Option<String>,
     /// Number of background Jobs still running for this Agent.
     #[serde(default)]
     pub running_jobs: usize,
@@ -1267,7 +1271,7 @@ pub struct AgentView {
     pub cursor: u64,
     /// Selected agent's queued deliveries in receipt order, including question replies.
     pub pending_inputs: Vec<PendingInput>,
-    /// Queued Agent messages, question replies, matching delegation results and Job completions.
+    /// Queued inputs eligible for activation, including work left after a delegation.
     /// Includes at most one receipt per Agent across this Session.
     /// Offline views use the default input byte limit and have no external Harness bindings.
     pub pending_wakes: Vec<Receipt>,

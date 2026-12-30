@@ -570,7 +570,10 @@ async fn delegations_keep_dispatch_order_and_values_when_another_result_arrives_
         let InputOutcome::Waiting { turn } = wait(&session, &receipt).await else {
             panic!("main must wait for the first review");
         };
-        assert_eq!(session.agent("main").unwrap().pending_delegations.len(), 2);
+        let waiting = session.agent("main").unwrap();
+        assert_eq!(waiting.pending_delegations.len(), 2);
+        let request = waiting.waiting_for_delegation.as_ref().unwrap();
+        assert_eq!(waiting.pending_delegations[request], "reviewer");
         let last = if target == "reviewer" {
             let (_, first) = next(&mut calls, target).await;
             first.send(Reply::Text(&LONG_REPLY)).unwrap();
@@ -596,9 +599,11 @@ async fn delegations_keep_dispatch_order_and_values_when_another_result_arrives_
                 .unwrap();
             second.send(Reply::Text(FINDING)).unwrap();
             session.wait_for_agent(target).await.unwrap();
+            let still_waiting = session.wait_for_agent("main").await.unwrap();
+            assert_eq!(still_waiting.status, AgentStatus::Waiting);
             assert_eq!(
-                session.wait_for_agent("main").await.unwrap().status,
-                AgentStatus::Waiting
+                still_waiting.waiting_for_delegation,
+                waiting.waiting_for_delegation
             );
             assert_eq!(
                 session.input_outcome(&queued).unwrap(),
@@ -617,6 +622,13 @@ async fn delegations_keep_dispatch_order_and_values_when_another_result_arrives_
         session.wait_for_agent("reviewer").await.unwrap();
         let answer = completed(turn, "Both reviewed.");
         assert_eq!(wait(&session, &receipt).await, answer);
+        assert!(
+            session
+                .agent("main")
+                .unwrap()
+                .waiting_for_delegation
+                .is_none()
+        );
         assert!(calls.try_recv().is_err());
 
         // Reopen just before accepting the last outstanding reply.

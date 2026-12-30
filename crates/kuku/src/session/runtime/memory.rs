@@ -2,21 +2,25 @@
 
 mod evidence;
 
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::memory::{
     MemoryAction, MemoryChange, MemoryDocument, MemoryEdit, MemoryMode, MemoryOrigin, MemoryScope,
     MemorySnapshot, MemoryStatus, MemoryUpdate,
     store::{MemoryStore, WriteOutcome, WritePolicy},
 };
+use crate::tool::builtin::common::content_hash;
 use crate::{Error, Result};
 
 use super::record::{Command, Record, State, fingerprint};
 use super::{
-    AgentSnapshot, Receipt, Session, SessionOptions, ensure_open, validate_address, validate_key,
+    AgentConfig, AgentSnapshot, Receipt, Session, SessionOptions, ensure_open, validate_address,
+    validate_key,
 };
 
 const RETAINED_CHANGES: usize = 32;
@@ -43,33 +47,57 @@ impl MemorySnapshot {
     }
 }
 
+// Display policy only. A write always verifies the current file under its lock.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(super) struct Modes {
+    session: PathBuf,
+    projects: HashMap<PathBuf, MemoryMode>,
+}
+
+impl Modes {
+    pub(super) fn for_agent(&self, config: &AgentConfig) -> MemoryMode {
+        let path = config.workspace.as_deref().unwrap_or(&self.session);
+        self.projects.get(path).copied().unwrap_or_default()
+    }
+}
+
+fn read_mode(options: &SessionOptions, workspace: &Path) -> MemoryMode {
+    MemoryMode::for_workspace(&options.data_dir, workspace).unwrap_or(MemoryMode::Off)
+}
+
 impl State {
     pub(super) fn read_memory_modes(&mut self, options: &SessionOptions) {
-        fn read(options: &SessionOptions, workspace: &Path) -> MemoryMode {
-            MemoryMode::for_workspace(&options.data_dir, workspace).unwrap_or(MemoryMode::Off)
-        }
-        self.memory_mode = read(options, &options.workspace);
+        let modes = &mut self.memory_modes;
+        modes.session.clone_from(&options.workspace);
+        modes.projects.clear();
         for agent in self.agents.values_mut() {
-            let mode = agent
-                .snapshot
-                .config
-                .workspace
-                .as_deref()
-                .map_or(self.memory_mode, |path| read(options, path));
-            Arc::make_mut(&mut agent.snapshot.memory).mode = mode;
+            let snapshot = &mut agent.snapshot;
+            let path = snapshot.config.workspace.as_ref().unwrap_or(&modes.session);
+            let mode = modes
+                .projects
+                .entry(path.clone())
+                .or_insert_with(|| read_mode(options, path));
+            Arc::make_mut(&mut snapshot.memory).mode = *mode;
         }
     }
-    pub(super) fn set_memory_mode(&mut self, workspace: Option<&Path>, mode: MemoryMode) {
-        if workspace.is_none() {
-            self.memory_mode = mode;
+
+    pub(super) fn set_memory_mode(
+        &mut self,
+        workspace: PathBuf,
+        session_default: bool,
+        mode: MemoryMode,
+    ) {
+        let modes = &mut self.memory_modes;
+        if session_default {
+            modes.session.clone_from(&workspace);
         }
-        for agent in self
-            .agents
-            .values_mut()
-            .filter(|a| a.snapshot.config.workspace.as_deref() == workspace)
-        {
-            Arc::make_mut(&mut agent.snapshot.memory).mode = mode;
+        for agent in self.agents.values_mut() {
+            let snapshot = &mut agent.snapshot;
+            if snapshot.config.workspace.as_ref().unwrap_or(&modes.session) == &workspace {
+                Arc::make_mut(&mut snapshot.memory).mode = mode;
+            }
         }
+        modes.projects.insert(workspace, mode);
     }
 }
 
@@ -83,6 +111,54 @@ impl Drop for Reservation<'_> {
 }
 
 impl Session {
+    /// Read a previously unbound project's mode before taking the writer.
+    /// Ordinary deliveries and known workspaces need only the usual state lock.
+    pub(super) fn state_for_config(&self, config: Option<&AgentConfig>) -> MutexGuard<'_, State> {
+        let state = self.inner.state.lock().unwrap();
+        let Some(config) = config else {
+            return state;
+        };
+        let path = self.workspace_for(config);
+        let bound = |state: &State, path: &Path| {
+            state
+                .agents
+                .values()
+                .any(|agent| self.workspace_for(&agent.snapshot.config) == path)
+        };
+        if state.closing || state.closed || bound(&state, path) {
+            return state;
+        }
+        drop(state);
+        // Let command replay and normal config validation handle missing paths.
+        let Ok(canonical) = path.canonicalize() else {
+            return self.inner.state.lock().unwrap();
+        };
+        if canonical != path {
+            let state = self.inner.state.lock().unwrap();
+            if bound(&state, &canonical) {
+                return state;
+            }
+        }
+        let mode = read_mode(&self.inner.options, &canonical);
+        let mut state = self.inner.state.lock().unwrap();
+        // Only the incoming project and current bindings belong in the live
+        // cache. A concurrent binding or mode change wins over the disk read.
+        let State {
+            agents,
+            memory_modes,
+            ..
+        } = &mut *state;
+        memory_modes.projects.clear();
+        memory_modes.projects.insert(canonical, mode);
+        for agent in agents.values() {
+            let path = self.workspace_for(&agent.snapshot.config);
+            memory_modes
+                .projects
+                .insert(path.to_owned(), agent.snapshot.memory.mode);
+        }
+        state
+    }
+
     /// Read the latest editable Markdown documents for a human inspector.
     /// This synchronous lookup does not open a Session or replace the Agent's
     /// frozen context. It uses the default context-file budget and returns an
@@ -171,9 +247,8 @@ impl Session {
             (workspace, memory)
         };
         let _reservation = Reservation(self);
-        let workspace = configured_workspace
-            .clone()
-            .unwrap_or_else(|| self.inner.options.workspace.clone());
+        let workspace =
+            configured_workspace.unwrap_or_else(|| self.inner.options.workspace.clone());
         if let MemoryAction::Edit {
             workspace: expected,
             ..
@@ -218,7 +293,8 @@ impl Session {
                         address: address.into(),
                         command,
                         mode,
-                        workspace: configured_workspace,
+                        session_default: workspace == self.inner.options.workspace,
+                        workspace,
                     },
                 )?;
                 return Ok(state.commands[&key].1.clone());
@@ -498,51 +574,269 @@ pub(super) struct Publication {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Versions {
     workspace: PathBuf,
-    global: Option<String>,
-    project: Option<String>,
+    global: Observation,
+    project: Observation,
+    pending: VecDeque<Correction>,
+    pending_bytes: usize,
+    #[serde(skip)]
+    last_admission: Option<(u64, u64, u64)>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Observation {
+    version: Option<String>,
+    // Locally supplied or confirmed entries still in the bounded document.
+    changes: BTreeSet<String>,
+}
+
+/// Bind a committed document transition to the entries it removes and adds.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Correction {
+    event: u64,
+    scope: MemoryScope,
+    before: String,
+    after: String,
+    // A local write waiting for an earlier correction needs no second notice.
+    local: bool,
+    removed: Option<String>,
+    entry: Option<String>,
+    #[serde(skip)]
+    admission: Option<Admission>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Admission {
+    position: (u64, u64, u64),
+    withheld: bool,
+}
+
+impl Correction {
+    fn digest_bytes(&self) -> usize {
+        self.before.len()
+            + self.after.len()
+            + self.removed.as_ref().map_or(0, String::len)
+            + self.entry.as_ref().map_or(0, String::len)
+    }
 }
 
 impl Versions {
-    pub(super) fn from_context(workspace: &str, documents: &[MemoryDocument]) -> Self {
-        let mut versions = Self {
-            workspace: workspace.into(),
-            ..Default::default()
-        };
-        for document in documents {
-            *versions.slot(document.scope) = Some(document.version.clone());
+    pub(super) fn supply(&mut self, workspace: &str, documents: &[MemoryDocument]) {
+        // An edit can commit after the new prelude was read, before the
+        // request that confirms it. Keep changes beyond that request's head.
+        if self.workspace != Path::new(workspace) {
+            self.pending
+                .retain(|change| change.scope == MemoryScope::Global);
+            self.pending_bytes = self.pending.iter().map(Correction::digest_bytes).sum();
         }
-        versions
+        self.workspace = workspace.into();
+        self.global = Observation::default();
+        self.project = Observation::default();
+        for document in documents {
+            self.slot(document.scope).version = Some(document.version.clone());
+        }
     }
 
-    fn version(&self, scope: MemoryScope, workspace: &Path) -> Option<&str> {
+    fn observed(&self, scope: MemoryScope, workspace: &Path) -> Option<&Observation> {
         match scope {
-            MemoryScope::Global => self.global.as_deref(),
-            MemoryScope::Project if self.workspace == workspace => self.project.as_deref(),
+            MemoryScope::Global => Some(&self.global),
+            MemoryScope::Project if self.workspace == workspace => Some(&self.project),
             MemoryScope::Project => None,
         }
     }
 
-    fn slot(&mut self, scope: MemoryScope) -> &mut Option<String> {
+    fn slot(&mut self, scope: MemoryScope) -> &mut Observation {
         match scope {
             MemoryScope::Global => &mut self.global,
             MemoryScope::Project => &mut self.project,
         }
     }
 
-    pub(super) fn observe(&mut self, intent: &Publication, status: MemoryStatus) {
-        if matches!(status, MemoryStatus::Saved | MemoryStatus::Undone)
-            && (intent.scope == MemoryScope::Global || self.workspace == intent.workspace)
+    fn queue(&mut self, change: Correction) {
+        // Outstanding proofs have a separate budget from the activity list.
+        // Use the maximum replay budget, independent of which host reopens
+        // the journal. Never evict a predecessor needed by a smaller batch.
+        let bytes = change.digest_bytes();
+        if self.pending_bytes + bytes > super::RuntimeLimits::default().context_replay_bytes() {
+            return;
+        }
+        self.pending_bytes += bytes;
+        self.pending.push_back(change);
+    }
+
+    pub(super) fn published(&mut self, event: u64, intent: &Publication, update: &MemoryUpdate) {
+        if intent.scope == MemoryScope::Project && self.workspace != intent.workspace {
+            return;
+        }
+        // The Agent supplied its own edit (including an accepted proposal).
+        // Manual edits have no Turn, even if addressed to the active Agent.
+        let local =
+            intent.address == "main" && update.turn != 0 && update.status == MemoryStatus::Saved;
+        let Some((before, after)) = update.applied_text(local) else {
+            return;
+        };
+        let change = Correction {
+            event,
+            scope: intent.scope,
+            before: intent.before.clone(),
+            after: intent.after.clone(),
+            local,
+            removed: before.map(|text| content_hash(text.as_bytes())),
+            entry: after.map(|text| content_hash(text.as_bytes())),
+            admission: None,
+        };
+        // A local receipt can precede the request confirming its predecessor.
+        // Keep that transition only when the pending chain can connect it.
+        if local
+            && (self.slot(intent.scope).advance(&change)
+                || self
+                    .pending
+                    .iter()
+                    .rev()
+                    .find(|prior| prior.scope == intent.scope)
+                    .is_none_or(|prior| prior.after != intent.before))
         {
-            // Appending to a file changed by an outside editor is safe, but
-            // the append does not establish that the Agent saw those edits.
-            let observed = self.slot(intent.scope);
-            if observed.as_deref() == Some(&intent.before)
-                || observed.is_none()
-                    && intent.before == crate::tool::builtin::common::content_hash(b"")
-            {
-                *observed = Some(intent.after.clone());
+            return;
+        }
+        self.queue(change);
+    }
+
+    pub(super) fn admit_correction(&mut self, value: &Value) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let (Some(segment), Some(source), Some(ordinal)) = (
+            value["segment"].as_u64(),
+            value["source_head"].as_u64(),
+            value["ordinal"].as_u64(),
+        ) else {
+            return;
+        };
+        // Only a retry can replace earlier ordinals. Ordinary admissions look
+        // up their publication directly, even in a long series of corrections.
+        let position = (segment, source, ordinal);
+        let replaced = |(id, batch, at)| id != segment || batch != source || at >= ordinal;
+        if self.last_admission.replace(position).is_some_and(replaced) {
+            for change in &mut self.pending {
+                if change.admission.is_some_and(|seen| replaced(seen.position)) {
+                    change.admission = None;
+                }
             }
         }
+        // Match only what the trusted admission actually showed. The writer
+        // cannot predict which entries will still be visible at request time.
+        if value["origin"] == "memory"
+            && let Some(event) = value["admitted_at"].as_u64()
+            && event <= source
+            && let Ok(index) = self
+                .pending
+                .binary_search_by_key(&event, |change| change.event)
+            && let Some(text) = value["message"]["blocks"][0]["Text"].as_str()
+            && let Some(notice) = crate::memory::parse_correction(text)
+        {
+            let change = &mut self.pending[index];
+            if !change.local
+                && notice.scope == change.scope
+                && (notice.before.is_some() || notice.after.is_some())
+                && notice
+                    .before
+                    .is_none_or(|text| Some(content_hash(text.as_bytes())) == change.removed)
+                && notice
+                    .after
+                    .as_ref()
+                    .is_none_or(|text| Some(content_hash(text.as_bytes())) == change.entry)
+            {
+                change.admission = Some(Admission {
+                    position,
+                    withheld: change.entry.is_some() && notice.after.is_none(),
+                });
+            }
+        }
+    }
+
+    pub(super) fn confirm_corrections(&mut self, value: &Value) {
+        let Some(source) = value["source_head"].as_u64() else {
+            return;
+        };
+        let mut project = None;
+        let mut global = None;
+        while self
+            .pending
+            .front()
+            .is_some_and(|change| change.event <= source)
+        {
+            let mut change = self.pending.pop_front().unwrap();
+            self.pending_bytes -= change.digest_bytes();
+            let draft = match change.scope {
+                MemoryScope::Project => &mut project,
+                MemoryScope::Global => &mut global,
+            };
+            let seen = change.admission.filter(|seen| {
+                let (segment, batch, ordinal) = seen.position;
+                value["segment"] == segment
+                    && source == batch
+                    && value["context_head"]
+                        .as_u64()
+                        .is_some_and(|head| ordinal < head)
+            });
+            if !change.local && seen.is_none() {
+                *draft = None;
+                continue;
+            }
+            let observed = self.slot(change.scope);
+            let withheld = seen
+                .filter(|seen| seen.withheld)
+                .and_then(|_| change.entry.take());
+            if withheld.is_none() && draft.is_none() {
+                observed.advance(&change);
+                continue;
+            }
+            // An undo followed by a correction can show B → null, A → C.
+            // Publish the net change only if this request's continuous chain
+            // removes every hidden entry, even with other edits in between.
+            let (candidate, hidden) =
+                draft.get_or_insert_with(|| (observed.clone(), BTreeSet::new()));
+            if !candidate.advance(&change) {
+                *draft = None;
+                continue;
+            }
+            if let Some(removed) = change.removed {
+                hidden.remove(&removed);
+            }
+            if let Some(entry) = withheld {
+                hidden.insert(entry);
+            }
+            if hidden.is_empty() {
+                *observed = std::mem::take(candidate);
+                *draft = None;
+            }
+        }
+        if self.pending.is_empty() {
+            self.last_admission = None;
+        }
+    }
+}
+
+impl Observation {
+    fn changed_entry(&self, text: &str) -> bool {
+        !self.changes.is_empty() && self.changes.contains(&content_hash(text.as_bytes()))
+    }
+
+    fn advance(&mut self, change: &Correction) -> bool {
+        // An append or correction never establishes that the Agent saw
+        // intervening changes by an outside editor.
+        if self.version.as_ref() == Some(&change.before)
+            || self.version.is_none() && change.before == content_hash(b"")
+        {
+            self.version = Some(change.after.clone());
+            if let Some(removed) = &change.removed {
+                self.changes.remove(removed);
+            }
+            if let Some(entry) = &change.entry {
+                self.changes.insert(entry.clone());
+            }
+            return true;
+        }
+        false
     }
 }
 
@@ -551,34 +845,155 @@ mod tests {
     use super::*;
 
     #[test]
-    fn appending_never_ratifies_an_unobserved_hand_edit() {
-        let workspace = PathBuf::from("project");
-        let mut versions = Versions {
-            workspace: workspace.clone(),
-            project: Some("seen".into()),
+    fn only_the_confirmed_notice_can_advance_a_correction() {
+        let scope = MemoryScope::Project;
+        let workspace = Path::new("project");
+        let text = crate::memory::correction_text(scope, Some("prior"), Some("restored"));
+        let mut candidate = Versions {
+            workspace: workspace.into(),
             ..Default::default()
         };
-        let mut intent = Publication {
-            address: "main".into(),
-            workspace,
-            command: None,
-            tool_call_id: None,
+        candidate.project.version = Some("first".into());
+        candidate.project.changes.insert(content_hash(b"prior"));
+        candidate.queue(Correction {
+            event: 7,
+            scope,
+            before: "first".into(),
+            after: "second".into(),
+            local: false,
+            removed: Some(content_hash(b"prior")),
+            entry: Some(content_hash(b"restored")),
+            admission: None,
+        });
+        candidate.queue(Correction {
+            event: 8,
+            scope,
+            before: "second".into(),
+            after: "with-append".into(),
+            local: true,
+            removed: None,
+            entry: Some(content_hash(b"appended")),
+            admission: None,
+        });
+        let notice = serde_json::json!({
+            "segment": 2, "source_head": 9, "ordinal": 4, "origin":"memory",
+            "admitted_at":7, "message":{"blocks":[{"Text": text}]}
+        });
+        let confirmed = serde_json::json!({"segment":2, "source_head":9, "context_head":5});
+        for scenario in [
+            "accepted",
+            "hidden_before",
+            "replaced",
+            "hidden",
+            "wrong_scope",
+            "wrong_entry",
+            "wrong_event",
+            "other_segment",
+            "other_batch",
+            "cut",
+        ] {
+            let mut versions = candidate.clone();
+            let mut step = confirmed.clone();
+            let mut admission = notice.clone();
+            match scenario {
+                "replaced" => {
+                    versions.admit_correction(&notice);
+                    admission["origin"] = "input".into();
+                }
+                "hidden" => {
+                    admission["message"]["blocks"][0]["Text"] =
+                        crate::memory::correction_text(scope, Some("prior"), None).into()
+                }
+                "hidden_before" => {
+                    admission["message"]["blocks"][0]["Text"] =
+                        crate::memory::correction_text(scope, None, Some("restored")).into()
+                }
+                "wrong_scope" => {
+                    admission["message"]["blocks"][0]["Text"] = crate::memory::correction_text(
+                        MemoryScope::Global,
+                        Some("prior"),
+                        Some("restored"),
+                    )
+                    .into()
+                }
+                "wrong_entry" => {
+                    admission["message"]["blocks"][0]["Text"] =
+                        crate::memory::correction_text(scope, Some("prior"), Some("other")).into()
+                }
+                "wrong_event" => admission["admitted_at"] = 6.into(),
+                "other_segment" => step["segment"] = 3.into(),
+                "other_batch" => step["source_head"] = 10.into(),
+                "cut" => step["context_head"] = 4.into(),
+                _ => {}
+            }
+            versions.admit_correction(&admission);
+            assert_eq!(versions.project.version.as_deref(), Some("first"));
+            versions.confirm_corrections(&step);
+            let accepted = matches!(scenario, "accepted" | "hidden_before");
+            assert_eq!(
+                versions.project.changed_entry("restored"),
+                accepted,
+                "{scenario}"
+            );
+            assert_eq!(
+                versions.project.changed_entry("appended"),
+                accepted,
+                "{scenario}"
+            );
+            assert_eq!(
+                versions.project.changed_entry("prior"),
+                !accepted,
+                "{scenario}"
+            );
+            assert_eq!(versions.pending_bytes, 0);
+            assert_eq!(
+                versions.project.version.as_deref(),
+                Some(if accepted { "with-append" } else { "first" }),
+                "{scenario}"
+            );
+        }
+        // A request built before the append can confirm the correction
+        // without consuming the later write.
+        let mut early = notice;
+        early["source_head"] = 7.into();
+        candidate.admit_correction(&early);
+        candidate.confirm_corrections(
+            &serde_json::json!({"segment":2, "source_head":7, "context_head":5}),
+        );
+        assert_eq!(candidate.project.version.as_deref(), Some("second"));
+        assert_eq!(candidate.pending.len(), 1);
+        candidate.confirm_corrections(&confirmed);
+        assert_eq!(candidate.project.version.as_deref(), Some("with-append"));
+        assert_eq!(candidate.pending_bytes, 0);
+    }
+
+    #[test]
+    fn appending_never_ratifies_an_unobserved_hand_edit() {
+        let mut versions = Versions {
+            workspace: PathBuf::from("project"),
+            ..Default::default()
+        };
+        versions.project.version = Some("seen".into());
+        let mut append = Correction {
+            event: 1,
             scope: MemoryScope::Project,
-            id: "change".into(),
-            turn: 1,
-            undo: false,
             before: "seen".into(),
             after: "own".into(),
+            local: true,
+            removed: None,
+            entry: Some(content_hash(b"own")),
+            admission: None,
         };
-        versions.observe(&intent, MemoryStatus::Saved);
-        assert_eq!(versions.project.as_deref(), Some("own"));
-        intent.before = "external".into();
-        intent.after = "external-with-append".into();
-        versions.observe(&intent, MemoryStatus::Saved);
-        assert_eq!(versions.project.as_deref(), Some("own"));
-        assert_eq!(
-            versions.version(MemoryScope::Project, Path::new("other")),
-            None
+        assert!(versions.project.advance(&append));
+        assert_eq!(versions.project.version.as_deref(), Some("own"));
+        append.before = "external".into();
+        append.after = "external-with-append".into();
+        assert!(!versions.project.advance(&append));
+        assert_eq!(versions.project.version.as_deref(), Some("own"));
+        assert!(
+            versions
+                .observed(MemoryScope::Project, Path::new("other"))
+                .is_none()
         );
     }
 }

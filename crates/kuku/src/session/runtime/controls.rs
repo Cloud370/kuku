@@ -456,6 +456,7 @@ impl Session {
                 status: state.withdrawals[command_id],
             });
         }
+        let mut withdrew_assignment = false;
         let status = match state.input_status(address, input_command_id)? {
             InputStatus::Queued => {
                 let agent = state.agent(address)?;
@@ -467,6 +468,7 @@ impl Session {
                         "runtime outcomes cannot be withdrawn".into(),
                     ));
                 }
+                withdrew_assignment = index == 0 && agent.scheduled_delegation().is_some();
                 InputStatus::Withdrawn
             }
             InputStatus::Withdrawn => InputStatus::Withdrawn,
@@ -481,6 +483,11 @@ impl Session {
                 status,
             },
         )?;
+        // Recheck the new head under the same lock. Revoke the scheduled
+        // worker's epoch before it can admit unrelated work on a shared slot.
+        if withdrew_assignment && self.needs_host_wake(&state, state.agent(address)?) {
+            self.defer_execution(&mut state, address, None)?;
+        }
         Ok(Withdrawal {
             receipt: state.commands[command_id].1.clone(),
             status,
@@ -895,13 +902,16 @@ impl Session {
             }
             let agent = state.agent(address)?;
             let epoch = agent.active_epoch;
-            let waiting_turn = agent
-                .snapshot
-                .turn
-                .filter(|_| epoch.is_none() && agent.snapshot.status == AgentStatus::Waiting);
+            // A committed reply can be idle before scheduling or interrupted
+            // before dispatch. Leave unconfirmed dispatches for reconciliation.
+            let paused_batch = agent.has_resumable_batch() && !agent.snapshot.resume_blocked;
+            let paused_turn = agent.snapshot.turn.filter(|_| {
+                epoch.is_none() && (agent.snapshot.status == AgentStatus::Waiting || paused_batch)
+            });
             let interruption = agent
                 .snapshot
                 .execution_id
+                .or(agent.deferred_execution.filter(|_| paused_batch))
                 .filter(|_| agent.snapshot.status != AgentStatus::Stopped)
                 .map(|execution_id| {
                     let turn = agent.snapshot.turn.filter(|_| !agent.accepted.is_empty());
@@ -935,7 +945,7 @@ impl Session {
             if stopped.is_some() {
                 state.agent_mut(address)?.snapshot.status = AgentStatus::Stopped;
             }
-            let failed_cleanup = waiting_turn.and_then(|turn| {
+            let failed_cleanup = paused_turn.and_then(|turn| {
                 self.settle_cancelled_turn(&mut state, address, turn, Some(stop_source))
                     .err()
             });

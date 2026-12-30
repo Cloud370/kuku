@@ -561,13 +561,7 @@ impl Session {
             return Ok(None);
         }
         if agent.snapshot.job_needing_review().is_some() {
-            self.commit(
-                &mut state,
-                Record::ExecutionDeferred {
-                    address: address.into(),
-                },
-            )?;
-            state.agent_mut(address)?.active_epoch = None;
+            self.defer_execution(&mut state, address, None)?;
             return Ok(None);
         }
         let execution = agent
@@ -631,15 +625,8 @@ impl Session {
         let Some(latest) = inputs.last() else {
             // Withdrawal can change the head between scheduling and admission.
             let blocked = self.check_next_input(&state, agent).err();
-            self.commit(
-                &mut state,
-                Record::ExecutionDeferred {
-                    address: address.into(),
-                },
-            )?;
-            let agent = state.agent_mut(address)?;
-            agent.active_epoch = None;
-            agent.snapshot.last_error = blocked.map(|error| error.to_string());
+            self.defer_execution(&mut state, address, None)?;
+            state.agent_mut(address)?.snapshot.last_error = blocked.map(|error| error.to_string());
             return Ok(None);
         };
         for entry in &inputs {

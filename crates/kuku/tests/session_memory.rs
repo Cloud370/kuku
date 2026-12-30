@@ -99,6 +99,23 @@ impl Call {
             .0
             .to_owned()
     }
+
+    fn corrections(&self) -> Vec<Value> {
+        self.request.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| {
+                message["content"]
+                    .as_str()?
+                    .strip_prefix("<kuku_memory_update>\n")
+            })
+            .map(|text| {
+                serde_json::from_str(text.strip_suffix("\n</kuku_memory_update>").unwrap()).unwrap()
+            })
+            .collect()
+    }
 }
 
 struct Fixture {
@@ -147,6 +164,59 @@ impl Fixture {
         options.session_id = Some(session.id().into());
         session.close().await.unwrap();
         Session::open(options).await.unwrap()
+    }
+
+    async fn with_peer(note: &str) -> (Self, Session, std::path::PathBuf) {
+        let f = Self::enabled();
+        let session = f.open().await;
+        let path = f.project_path();
+        fs::write(&path, format!("- {note}\n")).unwrap();
+        session
+            .create_agent(
+                "worker",
+                "worker",
+                AgentConfig {
+                    workspace: Some(f.options.workspace.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        (f, session, path)
+    }
+
+    async fn correct_project(
+        &self,
+        session: &Session,
+        address: &str,
+        key: &str,
+        before: &str,
+        after: &str,
+    ) {
+        let agent = session.agent(address).unwrap();
+        let documents =
+            Session::read_memory_documents(&self.options.data_dir, &self.options.workspace, &agent)
+                .unwrap();
+        let project = documents
+            .iter()
+            .find(|doc| doc.scope == MemoryScope::Project)
+            .unwrap();
+        session
+            .manage_memory(
+                key,
+                address,
+                MemoryAction::Edit {
+                    workspace: agent
+                        .config
+                        .workspace
+                        .unwrap_or_else(|| self.options.workspace.canonicalize().unwrap()),
+                    scope: MemoryScope::Project,
+                    before: Some(before.into()),
+                    after: Some(after.into()),
+                    version: project.version.clone(),
+                },
+            )
+            .await
+            .unwrap();
     }
 
     async fn next(&mut self) -> Call {
@@ -221,6 +291,52 @@ async fn set_mode(f: &Fixture, session: &Session, mode: MemoryMode) {
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn one_user_quote_can_support_distinct_notes_and_idempotent_retries() {
+    let mut f = Fixture::enabled();
+    let session = f.open().await;
+    let notes = ["Use Rust.", "Run cargo test."];
+    let quote = notes.join(" ");
+    let mut call = f.turn(&session, "instructions", &quote).await;
+    for (id, text, status) in [
+        ("language", notes[0], "saved"),
+        ("checks", notes[1], "saved"),
+        ("repeat", notes[0], "unchanged"),
+    ] {
+        call.tool(id, UPDATE, json!({"quote": quote, "text": text}));
+        call = f.result(&session, id, status).await;
+    }
+    let memory = session.agent("main").unwrap().memory;
+    assert_eq!(memory.updates.len(), 2);
+    assert_ne!(memory.updates[0].id, memory.updates[1].id);
+    let saved = fs::read_to_string(f.project_path()).unwrap();
+    for note in notes {
+        assert_eq!(saved.matches(note).count(), 1);
+    }
+    session
+        .manage_memory(
+            "undo",
+            "main",
+            MemoryAction::Undo {
+                id: memory.updates[0].id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    call.tool(
+        "reword",
+        UPDATE,
+        json!({"quote": quote, "text": "Prefer Rust."}),
+    );
+    f.result(&session, "reword", "suggested")
+        .await
+        .text("Done.");
+    settled(&session, "main").await;
+    let remaining = fs::read_to_string(f.project_path()).unwrap();
+    assert!(!remaining.contains("Rust") && remaining.contains(notes[1]));
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -422,6 +538,205 @@ async fn memory_reads_accept_the_original_workspace_and_data_directory_paths() {
         Session::read_memory_documents(data, workspace, &session.agent("main").unwrap()).unwrap();
     assert_eq!(documents[0].entries[0].text, "Project note");
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mode_follows_effective_workspace_on_creation_configuration_and_delivery() {
+    let f = Fixture::new();
+    let root = f.options.workspace.canonicalize().unwrap();
+    let other = root.join("other");
+    fs::create_dir(&other).unwrap();
+    let path = kuku::session::project_home(&f.options.data_dir, &other).unwrap();
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("memory.mode"), "off\n").unwrap();
+    let config = |workspace| AgentConfig {
+        workspace: Some(workspace),
+        ..Default::default()
+    };
+    let session = f.open().await;
+    session
+        .create_agent("worker", "worker", config(root.clone()))
+        .unwrap();
+    set_mode(&f, &session, MemoryMode::Off).await;
+    assert!(
+        session
+            .agents()
+            .iter()
+            .all(|a| a.memory.mode == MemoryMode::Off)
+    );
+    session
+        .manage_memory(
+            "suggest",
+            "worker",
+            MemoryAction::SetMode {
+                workspace: root.clone(),
+                mode: MemoryMode::Suggest,
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .create_agent("new", "new", Default::default())
+        .unwrap();
+    for agent in session
+        .agents()
+        .into_iter()
+        .chain(Session::read_agents(session.events_path()).unwrap())
+    {
+        assert_eq!(agent.memory.mode, MemoryMode::Suggest, "{}", agent.address);
+    }
+    session
+        .create_agent("separate", "separate", config(other.clone()))
+        .unwrap();
+    assert_eq!(
+        session.agent("separate").unwrap().memory.mode,
+        MemoryMode::Off
+    );
+    session
+        .configure_agent("move", "worker", config(other))
+        .unwrap();
+    assert_eq!(
+        session.agent("worker").unwrap().memory.mode,
+        MemoryMode::Off
+    );
+    set_mode(&f, &session, MemoryMode::Auto).await;
+    assert_eq!(
+        session.agent("worker").unwrap().memory.mode,
+        MemoryMode::Off
+    );
+    let third = root.join("third");
+    fs::create_dir(&third).unwrap();
+    let path = kuku::session::project_home(&f.options.data_dir, &third).unwrap();
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("memory.mode"), "suggest\n").unwrap();
+    let mut input = Input::new("switch", "worker", "Continue here.");
+    input.activation = kuku::Activation::Enqueue;
+    input.correlation = Some("configure-third".into());
+    session.send_configured(input, config(third)).unwrap();
+    assert_eq!(
+        session.agent("worker").unwrap().memory.mode,
+        MemoryMode::Suggest
+    );
+    session
+        .configure_agent("return", "worker", Default::default())
+        .unwrap();
+    assert_eq!(
+        session.agent("worker").unwrap().memory.mode,
+        MemoryMode::Auto
+    );
+    let before = session.agents();
+    let session = f.reopen(session).await;
+    for agent in before {
+        assert_eq!(
+            session.agent(&agent.address).unwrap().memory.mode,
+            agent.memory.mode
+        );
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mode_is_refreshed_when_a_project_is_bound_again_after_another_session_changes_it() {
+    let f = Fixture::new();
+    let session = f.open().await;
+    let editor = f.open().await;
+    let other = f.options.workspace.canonicalize().unwrap().join("other");
+    fs::create_dir(&other).unwrap();
+    let config = AgentConfig {
+        workspace: Some(other.clone()),
+        ..Default::default()
+    };
+    session
+        .configure_agent("leave", "main", config.clone())
+        .unwrap();
+    set_mode(&f, &editor, MemoryMode::Suggest).await;
+    session
+        .configure_agent("return", "main", Default::default())
+        .unwrap();
+    assert_eq!(
+        session.agent("main").unwrap().memory.mode,
+        MemoryMode::Suggest
+    );
+
+    editor
+        .configure_agent("edit", "main", config.clone())
+        .unwrap();
+    let change = |id, mode| {
+        editor.manage_memory(
+            id,
+            "main",
+            MemoryAction::SetMode {
+                workspace: other.clone(),
+                mode,
+            },
+        )
+    };
+    change("off", MemoryMode::Off).await.unwrap();
+    session
+        .create_agent("worker", "worker", config.clone())
+        .unwrap();
+    assert_eq!(
+        session.agent("worker").unwrap().memory.mode,
+        MemoryMode::Off
+    );
+    session
+        .configure_agent("away", "worker", Default::default())
+        .unwrap();
+    change("auto", MemoryMode::Auto).await.unwrap();
+    session
+        .configure_agent("back", "worker", config.clone())
+        .unwrap();
+    assert_eq!(
+        session.agent("worker").unwrap().memory.mode,
+        MemoryMode::Auto
+    );
+    session
+        .configure_agent("again", "worker", Default::default())
+        .unwrap();
+    change("off-again", MemoryMode::Off).await.unwrap();
+    editor.close().await.unwrap();
+    let mut input = Input::new("revisit", "worker", "Revisit.");
+    input.activation = kuku::Activation::Enqueue;
+    input.correlation = Some("revisit".into());
+    session.send_configured(input, config).unwrap();
+    assert_eq!(
+        session.agent("worker").unwrap().memory.mode,
+        MemoryMode::Off
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn nested_workspaces_can_share_names_with_parent_memory_files_in_either_order() {
+    for parent_first in [true, false] {
+        let f = Fixture::new();
+        let child = f.options.workspace.join("memory.mode");
+        fs::create_dir(&child).unwrap();
+        let parent = f.open().await;
+        for configure_parent in [parent_first, !parent_first] {
+            if configure_parent {
+                set_mode(&f, &parent, MemoryMode::Off).await;
+            } else {
+                let mut options = f.options.clone();
+                options.workspace = child.clone();
+                let nested = Session::open(options).await.unwrap();
+                nested
+                    .create_agent("create", "main", Default::default())
+                    .unwrap();
+                assert_eq!(nested.agent("main").unwrap().memory.mode, MemoryMode::Auto);
+                nested.close().await.unwrap();
+            }
+        }
+        assert_eq!(
+            MemoryMode::for_workspace(&f.options.data_dir, &f.options.workspace).unwrap(),
+            MemoryMode::Off
+        );
+        assert_eq!(
+            MemoryMode::for_workspace(&f.options.data_dir, &child).unwrap(),
+            MemoryMode::Auto
+        );
+        parent.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -916,6 +1231,286 @@ async fn delegated_file_evidence_keeps_its_author_without_leaking_private_notes(
         assert_eq!(entry.stale, stale);
         assert_eq!(entry.origin.as_ref(), Some(&change.origin));
         next.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn peer_corrections_authorize_only_the_request_that_has_seen_them_and_its_successors() {
+    let (mut f, session, path) = Fixture::with_peer("Original note.").await;
+    let first = f.turn(&session, "request", MEDIAN).await;
+    assert!(first.project_memory().contains("Original note."));
+    f.correct_project(
+        &session,
+        "worker",
+        "change",
+        "Original note.",
+        "Peer correction.",
+    )
+    .await;
+    let args = json!({"before": "Peer correction.", "quote": MEDIAN, "text": MEDIAN});
+    first.tool("premature", UPDATE, args.clone());
+    let follow = f.result(&session, "premature", "error").await;
+    assert_eq!(
+        follow.corrections(),
+        [json!({"scope":"project", "before":"Original note.", "after":"Peer correction."})]
+    );
+    assert!(follow.project_memory().contains("Original note."));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "- Peer correction.\n");
+    follow.text("Received.");
+    assert!(settled(&session, "main").await.updates.is_empty());
+    let session = f.reopen(session).await;
+    f.turn(&session, "retry", MEDIAN)
+        .await
+        .tool("correct", UPDATE, args);
+    f.result(&session, "correct", "saved").await.text("Saved.");
+    assert_eq!(settled(&session, "main").await.updates.len(), 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("- {MEDIAN}\n"));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_corrections_interleaved_with_local_appends_survive_reopen() {
+    const APPEND: &str = "Prefer local timestamps.";
+    for timing in ["before", "after", "external"] {
+        let (mut f, session, path) = Fixture::with_peer("Original.").await;
+        let first = f.turn(&session, "request", APPEND).await;
+        if timing != "after" {
+            f.correct_project(
+                &session,
+                "worker",
+                "change",
+                "Original.",
+                "Peer correction.",
+            )
+            .await;
+        }
+        if timing == "external" {
+            fs::write(&path, "- Peer correction.\n- Unseen edit.\n").unwrap();
+        }
+        first.save("append", APPEND);
+        let receipt = f.result(&session, "append", "saved").await;
+        if timing == "after" {
+            f.correct_project(
+                &session,
+                "worker",
+                "change",
+                "Original.",
+                "Peer correction.",
+            )
+            .await;
+        } else {
+            assert_eq!(receipt.corrections().len(), 1);
+        }
+        receipt.text("Saved.");
+        settled(&session, "main").await;
+        let session = f.reopen(session).await;
+        let request = f.turn(&session, "retry", MEDIAN).await;
+        assert_eq!(request.corrections().len(), 1);
+        request.tool(
+            "correct",
+            UPDATE,
+            json!({"before":"Peer correction.", "quote":MEDIAN, "text":MEDIAN}),
+        );
+        let status = if timing == "external" {
+            "error"
+        } else {
+            "saved"
+        };
+        f.result(&session, "correct", status).await.text("Done.");
+        settled(&session, "main").await;
+        let contents = fs::read_to_string(path).unwrap();
+        assert!(contents.contains(APPEND));
+        assert_eq!(contents.contains(MEDIAN), timing != "external");
+        assert_eq!(contents.contains("Unseen edit."), timing == "external");
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn peer_corrections_after_a_filtered_undo_must_be_contiguous() {
+    const APPEND: &str = "Prefer local timestamps.";
+    for between in ["none", "external", "independent"] {
+        let (mut f, session, path) = Fixture::with_peer("Original.\n- Other.").await;
+        let first = f.turn(&session, "read", "Read the rules.").await;
+        f.correct_project(&session, "worker", "initial", "Original.", "Interim.")
+            .await;
+        first.text("Ready.");
+        settled(&session, "main").await;
+        let request = f.turn(&session, "request", APPEND).await;
+        assert_eq!(
+            request.corrections(),
+            [json!({"scope":"project", "before":"Original.", "after":"Interim."})]
+        );
+
+        let id = session.agent("worker").unwrap().memory.updates[0]
+            .id
+            .clone();
+        session
+            .manage_memory("undo", "worker", MemoryAction::Undo { id })
+            .await
+            .unwrap();
+        let mut expected = vec![json!({"scope":"project", "before":"Interim.", "after":null})];
+        if between == "external" {
+            fs::write(&path, "- Original.\n- Other.\n- Unseen edit.\n").unwrap();
+        } else if between == "independent" {
+            f.correct_project(&session, "worker", "other", "Other.", "Updated.")
+                .await;
+            expected.push(json!({"scope":"project", "before":"Other.", "after":"Updated."}));
+        }
+        f.correct_project(&session, "worker", "replace", "Original.", "Final.")
+            .await;
+        request.save("append", APPEND);
+        let receipt = f.result(&session, "append", "saved").await;
+        expected.push(json!({"scope":"project", "before":"Original.", "after":"Final."}));
+        assert_eq!(&receipt.corrections()[1..], expected);
+        receipt.text("Received.");
+        settled(&session, "main").await;
+        let session = f.reopen(session).await;
+        let previous = fs::read_to_string(&path).unwrap();
+        assert!(previous.contains(APPEND));
+        f.turn(&session, "retry", MEDIAN).await.tool(
+            "correct",
+            UPDATE,
+            json!({"before":"Final.", "quote":MEDIAN, "text":MEDIAN}),
+        );
+        let external = between == "external";
+        f.result(
+            &session,
+            "correct",
+            if external { "error" } else { "saved" },
+        )
+        .await
+        .text("Done.");
+        settled(&session, "main").await;
+        let expected = if external {
+            previous
+        } else {
+            previous.replace("Final.", MEDIAN)
+        };
+        assert_eq!(fs::read_to_string(path).unwrap(), expected);
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn peer_corrections_outlive_the_activity_window() {
+    for total in [32, 33] {
+        let (mut f, session, path) = Fixture::with_peer("Rule 0.").await;
+        f.turn(&session, "read", "Read the rules.")
+            .await
+            .text("Ready.");
+        settled(&session, "main").await;
+        for index in 1..=total {
+            f.correct_project(
+                &session,
+                "worker",
+                &format!("edit-{index}"),
+                &format!("Rule {}.", index - 1),
+                &format!("Rule {index}."),
+            )
+            .await;
+        }
+        assert_eq!(session.agent("worker").unwrap().memory.updates.len(), 32);
+        let session = f.reopen(session).await;
+        let request = f.turn(&session, "retry", MEDIAN).await;
+        assert_eq!(request.corrections().len(), total);
+        request.tool(
+            "correct",
+            UPDATE,
+            json!({"before":format!("Rule {total}."), "quote":MEDIAN, "text":MEDIAN}),
+        );
+        f.result(&session, "correct", "saved").await.text("Done.");
+        settled(&session, "main").await;
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("- {MEDIAN}\n"));
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn peer_corrections_and_manual_edits_share_the_same_admission_boundary() {
+    let (mut f, session, path) = Fixture::with_peer("Initial.").await;
+    let first = f.turn(&session, "request", MEDIAN).await;
+    f.correct_project(&session, "main", "manual", "Initial.", "Manual.")
+        .await;
+    let args = json!({"before":"Manual.", "quote":MEDIAN, "text":MEDIAN});
+    first.tool("premature", UPDATE, args.clone());
+    let follow = f.result(&session, "premature", "error").await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), "- Manual.\n");
+    f.correct_project(&session, "worker", "replace", "Manual.", "Temporary.")
+        .await;
+    let id = session.agent("worker").unwrap().memory.updates[0]
+        .id
+        .clone();
+    session
+        .manage_memory("undo", "worker", MemoryAction::Undo { id })
+        .await
+        .unwrap();
+    follow.text("Received.");
+    settled(&session, "main").await;
+    let next = f.turn(&session, "retry", MEDIAN).await;
+    assert_eq!(next.corrections().len(), 3);
+    next.tool("correct", UPDATE, args);
+    f.result(&session, "correct", "saved").await.text("Done.");
+    settled(&session, "main").await;
+    assert_eq!(fs::read_to_string(path).unwrap(), format!("- {MEDIAN}\n"));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_corrections_cannot_confirm_unseen_external_edits_or_another_project() {
+    for separate in [false, true] {
+        let mut f = Fixture::enabled();
+        let session = f.open().await;
+        let path = f.project_path();
+        fs::write(&path, "- Original.\n").unwrap();
+        f.turn(&session, "read", "Read the project notes.")
+            .await
+            .text("Read.");
+        settled(&session, "main").await;
+        let workspace = if separate {
+            let other = f.options.workspace.join("other");
+            fs::create_dir(&other).unwrap();
+            let other_path =
+                kuku::session::project_memory_path(&f.options.data_dir, &other).unwrap();
+            fs::create_dir_all(other_path.parent().unwrap()).unwrap();
+            fs::write(&other_path, "- Original.\n").unwrap();
+            Some(other)
+        } else {
+            fs::write(&path, "- Original.\n- External edit.\n").unwrap();
+            None
+        };
+        session
+            .create_agent(
+                "worker",
+                "worker",
+                AgentConfig {
+                    workspace,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        f.correct_project(&session, "worker", "change", "Original.", "New note.")
+            .await;
+        if separate {
+            // Even matching before/after digests cannot transfer an observation across projects.
+            fs::write(&path, "- New note.\n").unwrap();
+        }
+        let current = fs::read_to_string(&path).unwrap();
+        let request = f.turn(&session, "edit", MEDIAN).await;
+        let body = request.request.body["messages"].to_string();
+        assert_eq!(body.contains("New note."), !separate);
+        assert!(!body.contains("External edit."));
+        request.tool(
+            "edit",
+            UPDATE,
+            json!({"before":"New note.", "quote":MEDIAN, "text":MEDIAN}),
+        );
+        f.result(&session, "edit", "error")
+            .await
+            .text("Check for changes.");
+        settled(&session, "main").await;
+        assert_eq!(fs::read_to_string(&path).unwrap(), current);
+        session.close().await.unwrap();
     }
 }
 

@@ -176,7 +176,8 @@ impl Fixture {
         let events = session.events(0, 256).unwrap();
         let end = events
             .iter()
-            .rposition(|event| event.payload.kind_name() == kind)
+            .rposition(|event| event.payload.kind_name() == kind
+                || matches!(&event.payload, EventPayload::Unknown(value) if value["record"]["operation"] == kind))
             .unwrap();
         session.close().await.unwrap();
         drop(session);
@@ -412,6 +413,61 @@ async fn undispatched_batch_rechecks_current_policy_even_after_an_allow() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn cancelling_after_reopening_a_committed_reply_settles_the_batch() {
+    assert_cancel_on_reopen(&["permission_replied"]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_after_reopening_a_scheduled_approval_settles_the_batch() {
+    assert_cancel_on_reopen(&["execution_started"]).await;
+    assert_cancel_on_reopen(&["execution_started", "agent_resumed"]).await;
+}
+
+async fn assert_cancel_on_reopen(boundaries: &[&str]) {
+    let (fixture, mut session) = Fixture::waiting().await;
+    let receipt = session.receipt("input").unwrap().unwrap();
+    let request = session.agent("main").unwrap().permission.unwrap();
+    let grant = session
+        .reply_permission("grant", "main", &request.id, true)
+        .unwrap();
+    for (index, boundary) in boundaries.iter().enumerate() {
+        if index > 0 {
+            session.advance("main").unwrap();
+        }
+        fixture.cut(session, boundary).await;
+        session = Session::open(fixture.options.clone()).await.unwrap();
+    }
+    assert_eq!(session.receipt("grant").unwrap(), Some(grant));
+    session.cancel("main").await.unwrap();
+    assert_eq!(
+        session.input_outcome(&receipt).unwrap(),
+        kuku::InputOutcome::Stopped { turn: fixture.turn }
+    );
+    let events = session.events(0, 256).unwrap();
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::ToolResult {
+                tool_call_id,
+                status,
+                ..
+            } => Some((tool_call_id.as_str(), status.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [("first", "cancelled"), ("second", "cancelled")]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.payload, EventPayload::TurnCancelled { .. }))
+            .count(),
+        1
+    );
+    assert!(fixture.probe.executions.lock().unwrap().is_empty());
+    session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_durable_reply_rechecks_only_its_own_prepared_action_before_dispatch() {
     for decision in [AuthorizationDecision::Defer, AuthorizationDecision::Deny] {
         let (fixture, session) = Fixture::waiting().await;
@@ -597,6 +653,8 @@ async fn dispatched_call_is_never_replayed_and_only_confirmed_results_release_it
                 .is_err()
         );
         if unknown {
+            fixture.assert_blocked(&session);
+            session.cancel("main").await.unwrap();
             fixture.assert_blocked(&session);
             assert_eq!(*fixture.probe.executions.lock().unwrap(), ["first"]);
         } else {

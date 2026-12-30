@@ -56,7 +56,9 @@ impl fmt::Display for RunOutcome {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Completed => "Agent completed",
-            Self::Waiting => "Agent is waiting. Use `kuku reply` with the pending request ID",
+            Self::Waiting => {
+                "Agent is waiting. If a request ID is shown, respond with `kuku reply`"
+            }
             Self::Failed => "Agent execution was interrupted before completion",
             Self::Cancelled => "Agent cancelled after cleanup",
             Self::CancelledBeforeSubmission => "Run cancelled before submitting input",

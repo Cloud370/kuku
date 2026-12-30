@@ -71,6 +71,233 @@ async fn reopen(
 }
 
 #[tokio::test]
+async fn closing_during_independent_work_retires_the_stopped_tasks_question_and_reply() {
+    for answered in [false, true] {
+        let (root, session, mut calls, _) = open_model().await;
+        let task = session.send(Input::new("old", "main", "old task")).unwrap();
+        let _busy = ask(next_call(&mut calls).await, &mut calls, "Which zone?", true).await;
+        let question = session.agent("main").unwrap().questions.remove(0);
+        let reply = answered.then(|| {
+            session
+                .reply_question("old-reply", "main", &question.id, "old-zone")
+                .unwrap()
+        });
+        let (session, mut calls) = reopen(&root, session).await;
+        assert_eq!(
+            session.input_outcome(&task).unwrap(),
+            kuku::InputOutcome::Stopped {
+                turn: question.turn
+            }
+        );
+        assert!(session.agent("main").unwrap().questions.is_empty());
+        if let Some(reply) = reply {
+            assert_eq!(
+                session.input_outcome(&reply).unwrap(),
+                kuku::InputOutcome::Withdrawn
+            );
+        }
+        let fresh = session.send(Input::new("new", "main", "new task")).unwrap();
+        let call = next_call(&mut calls).await;
+        assert_ne!(call.request.turn, question.turn);
+        assert!(!call.request.body.to_string().contains("old-zone"));
+        call.response
+            .send(Reply::Text("independent answer"))
+            .unwrap();
+        let done = session.wait_for_agent("main").await.unwrap();
+        assert_eq!(done.status, AgentStatus::Idle);
+        assert_eq!(
+            session.input_outcome(&fresh).unwrap(),
+            kuku::InputOutcome::Completed {
+                turn: call.request.turn,
+                output: Some("independent answer".into()),
+            }
+        );
+        assert!(matches!(
+            session.reply_question("late", "main", &question.id, "UTC"),
+            Err(Error::QuestionRequestNotPending(_))
+        ));
+        assert!(calls.try_recv().is_err());
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_retry_retires_the_original_question_only_when_stopped() {
+    let (root, session, mut calls, _) = open_model().await;
+    session.send(Input::new("task", "main", "report")).unwrap();
+    let busy = ask(next_call(&mut calls).await, &mut calls, "Which zone?", true).await;
+    let question = session.agent("main").unwrap().questions.remove(0);
+    busy.response
+        .send(Reply::TemporaryFailure(ProviderFailureKind::InvalidRequest))
+        .unwrap();
+    ready(&session, AgentStatus::Interrupted).await;
+    let (session, mut calls) = reopen(&root, session).await;
+    session.advance("main").unwrap();
+    let retry = next_call(&mut calls).await;
+    assert_ne!(question.turn, retry.request.turn);
+    retry.response.send(Reply::Text("waiting")).unwrap();
+    let waiting = session.wait_for_agent("main").await.unwrap();
+    assert!(matches!(
+        session.foreground_wait("main").unwrap(),
+        Some(kuku::ForegroundWait::Question { request, .. }) if request == question
+    ));
+    session
+        .cancel_execution(
+            "stop-retry",
+            "main",
+            waiting.execution_id.unwrap(),
+            kuku::StopRequester::User,
+        )
+        .await
+        .unwrap();
+    let (session, _) = reopen(&root, session).await;
+    assert!(session.agent("main").unwrap().questions.is_empty());
+    assert!(matches!(
+        session.reply_question("late", "main", &question.id, "UTC"),
+        Err(Error::QuestionRequestNotPending(_))
+    ));
+    session.close().await.unwrap();
+}
+
+async fn ask_in_successive_tasks(
+    session: &Session,
+    calls: &mut mpsc::UnboundedReceiver<Call>,
+) -> (kuku::AgentSnapshot, Call) {
+    session
+        .send(Input::new("one", "main", "first task"))
+        .unwrap();
+    let first = ask(next_call(calls).await, calls, "Later zone?", false).await;
+    first.response.send(Reply::Text("delivered")).unwrap();
+    session.wait_for_agent("main").await.unwrap();
+    session
+        .send(Input::new("two", "main", "second task"))
+        .unwrap();
+    let busy = ask(next_call(calls).await, calls, "Current zone?", true).await;
+    (session.agent("main").unwrap(), busy)
+}
+
+#[tokio::test]
+async fn history_jump_withdraws_only_answers_to_questions_after_the_selected_turn() {
+    let (root, session, mut calls, _) = open_model().await;
+    let (active, _busy) = ask_in_successive_tasks(&session, &mut calls).await;
+    let old = &active.questions[0];
+    let current = &active.questions[1];
+    let point = session
+        .history_points("main", current.turn, 1)
+        .pop()
+        .unwrap();
+    assert_eq!(point.turn, old.turn);
+    let keep = session
+        .reply_question("keep", "main", &old.id, "earlier")
+        .unwrap();
+    let discard = session
+        .reply_question("discard", "main", &current.id, "later")
+        .unwrap();
+    let (session, _) = reopen_in_flight(&root, session).await;
+    assert_eq!(
+        session.input_outcome(&discard).unwrap(),
+        kuku::InputOutcome::Queued
+    );
+    session
+        .jump_history("jump", "main", point.event_id)
+        .unwrap();
+    let (session, _) = reopen(&root, session).await;
+    assert_eq!(
+        session.input_outcome(&keep).unwrap(),
+        kuku::InputOutcome::Queued
+    );
+    assert_eq!(
+        session.input_outcome(&discard).unwrap(),
+        kuku::InputOutcome::Withdrawn
+    );
+    assert_eq!(session.agent("main").unwrap().pending_inputs, 1);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_preserves_earlier_optional_questions_and_admits_their_replies_once() {
+    for answer_before_stop in [false, true] {
+        let (root, session, mut calls, _) = open_model().await;
+        let (active, _busy) = ask_in_successive_tasks(&session, &mut calls).await;
+        let old = &active.questions[0];
+        let current = &active.questions[1];
+        let answer = |session: &Session| {
+            session
+                .reply_question("old-answer", "main", &old.id, "later-zone")
+                .unwrap()
+        };
+        let queued = answer_before_stop.then(|| answer(&session));
+        let cancelled = session
+            .reply_question("current-answer", "main", &current.id, "current-zone")
+            .unwrap();
+        session
+            .cancel_execution(
+                "stop-second",
+                "main",
+                active.execution_id.unwrap(),
+                kuku::StopRequester::User,
+            )
+            .await
+            .unwrap();
+        let check = |session: &Session| {
+            let stopped = session.agent("main").unwrap();
+            assert_eq!(stopped.status, AgentStatus::Stopped);
+            assert_eq!(
+                session.input_outcome(&cancelled).unwrap(),
+                kuku::InputOutcome::Withdrawn
+            );
+            if let Some(receipt) = &queued {
+                assert_eq!(
+                    session.input_outcome(receipt).unwrap(),
+                    kuku::InputOutcome::Queued
+                );
+                assert!(stopped.questions.is_empty());
+            } else {
+                assert_eq!(stopped.questions, std::slice::from_ref(old));
+            }
+        };
+        check(&session);
+        let (session, mut calls) = reopen(&root, session).await;
+        check(&session);
+        let receipt = answer(&session);
+        if let Some(queued) = queued {
+            assert_eq!(receipt, queued);
+        }
+        assert!(calls.try_recv().is_err());
+        session.advance("main").unwrap();
+        let feedback = next_call(&mut calls).await;
+        let body = feedback.request.body.to_string();
+        assert_eq!(body.matches("later-zone").count(), 1);
+        assert!(!body.contains("current-zone"));
+        feedback.response.send(Reply::Text("noted")).unwrap();
+        assert_eq!(
+            session.wait_for_agent("main").await.unwrap().status,
+            AgentStatus::Idle
+        );
+        assert_eq!(answer(&session), receipt);
+        assert_eq!(
+            session.input_status("main", "old-answer").unwrap(),
+            InputStatus::Accepted
+        );
+        assert_eq!(
+            session
+                .events(0, 256)
+                .unwrap()
+                .iter()
+                .filter(|event| {
+                    matches!(&event.payload, EventPayload::MessageUser {
+                    source: InputSource::QuestionReply { request, turn, .. }, ..
+                } if request == &old.id && *turn == old.turn)
+                })
+                .count(),
+            1
+        );
+        assert!(calls.try_recv().is_err());
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn interrupted_foreground_question_recovers_the_pending_result() {
     let (root, session, mut calls, _) = open_model().await;
     let question = pause_for_required_question(&session, &mut calls, "main").await;

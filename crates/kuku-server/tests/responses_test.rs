@@ -694,6 +694,132 @@ async fn next_parent_and_worker(
 }
 
 #[tokio::test]
+async fn next_turn_waits_for_capacity_after_delegation() {
+    assert_follow_up_waits_for_capacity(false).await;
+}
+
+#[tokio::test]
+async fn optional_reply_waits_for_capacity_after_delegation() {
+    assert_follow_up_waits_for_capacity(true).await;
+}
+
+async fn assert_follow_up_waits_for_capacity(optional_reply: bool) {
+    let mut provider = ControlledProvider::start().await;
+    let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;
+    *server.state.run_manager.lock().await = kuku_server::run_manager::RunManager::new(1);
+    let id = DELEGATED_SESSION;
+    server.submit(id, json!({"type":"send","command_id":"start","text":"parent-only instruction","create":{}})).await;
+    let (parent, mut worker) = start_delegation(&mut provider).await;
+    server
+        .submit(
+            id,
+            json!({"type":"create_agent","command_id":"new","agent":"independent","config":{}}),
+        )
+        .await;
+    if optional_reply {
+        worker.reply(tool_response(
+            "ask_user",
+            "language",
+            json!({"question":"Language next time?","options":["English","Spanish"],"required":false}),
+        ));
+        worker = provider.next().await;
+    }
+    let assigned = server.snapshot(id, "worker").await;
+    let request = &assigned["agent"]["assignment"]["request"];
+    assert!(request.is_string());
+    let follow_up = if optional_reply {
+        let question = &assigned["agent"]["questions"][0];
+        assert_eq!(false, question["required"]);
+        json!({"type":"reply_question","agent":"worker","command_id":"later",
+            "request_id":question["id"],"text":"Use French next time."})
+    } else {
+        json!({"type":"send","agent":"worker","command_id":"later",
+            "timing":"next_turn","text":"Use French next time."})
+    };
+    let queued = server.submit(id, follow_up).await;
+    assert_eq!("queued", queued["status"]);
+
+    // Keep the parent in flight. Its result must arrive immediately, while
+    // the worker's independent Turn no longer shares the parent's permit.
+    worker.reply(text_response("Worker proof."));
+    let main = server
+        .wait_for_snapshot(id, "main", |view| {
+            &view["pending"][0]["input"]["source"]["identity"]["request"] == request
+        })
+        .await;
+    assert_eq!("running", main["agent"]["status"]);
+    assert_eq!("Worker proof.", main["pending"][0]["input"]["text"]);
+    let detached = server.snapshot(id, "worker").await;
+    assert!(detached["agent"]["assignment"].is_null());
+    assert_eq!("idle", detached["agent"]["status"]);
+    assert!(detached["agent"]["execution_id"].is_null());
+    assert_eq!(queued["receipt"], detached["pending"][0]["receipt"]);
+    assert_independent_work_blocked(&server).await;
+    provider.assert_idle();
+
+    parent.reply(text_response("Waiting for the worker."));
+    let continuation = provider.next().await;
+    let messages = continuation.request["messages"].to_string();
+    assert_eq!(1, messages.matches("Worker proof.").count());
+    assert!(!messages.contains("Use French next time."));
+    assert_eq!(
+        queued["receipt"],
+        server.snapshot(id, "worker").await["pending"][0]["receipt"]
+    );
+    provider.assert_idle();
+    continuation.reply(text_response("Verified."));
+
+    // No explicit advance, replay or other command should be needed to wake it.
+    let independent = provider.next().await;
+    let messages = independent.request["messages"].to_string();
+    assert_eq!(1, messages.matches("Use French next time.").count());
+    assert!(!messages.contains("parent-only instruction"));
+    assert_eq!(
+        "Verified.",
+        server.snapshot(id, "main").await["agent"]["last_output"]
+    );
+    assert_independent_work_blocked(&server).await;
+    independent.reply(text_response("Preference saved."));
+    let done = server
+        .wait_for_snapshot(id, "worker", |view| {
+            view["agent"]["last_output"] == "Preference saved."
+        })
+        .await;
+    assert_ne!(assigned["agent"]["turn"], done["agent"]["turn"]);
+    assert_eq!(0, done["agent"]["pending_inputs"]);
+    assert!(done["agent"]["assignment"].is_null());
+    let parent = server.snapshot(id, "main").await;
+    assert_eq!(0, parent["agent"]["pending_inputs"]);
+    assert!(parent["agent"]["pending_delegations"].is_null());
+    assert_eq!("Verified.", parent["agent"]["last_output"]);
+
+    // A rejected, unrelated submission must neither start on its own nor
+    // retain a reservation once the independent Turn has finished.
+    provider.assert_idle();
+    let other = server
+        .submit(
+            id,
+            json!({"type":"send","command_id":"independent",
+        "agent":"independent","text":"unrelated work"}),
+        )
+        .await;
+    assert_eq!(false, other["replayed"]);
+    let call = provider.next().await;
+    assert!(
+        call.request["messages"]
+            .to_string()
+            .contains("unrelated work")
+    );
+    call.reply(text_response("Unrelated work done."));
+    server
+        .wait_for_snapshot(id, "independent", |view| {
+            view["agent"]["last_output"] == "Unrelated work done."
+        })
+        .await;
+    provider.assert_idle();
+}
+
+#[tokio::test]
 async fn a_cancelled_sender_cannot_reuse_its_workers_execution_permit() {
     let mut provider = ControlledProvider::start().await;
     let server = TestServer::start(mock_provider::make_test_config(provider.port())).await;

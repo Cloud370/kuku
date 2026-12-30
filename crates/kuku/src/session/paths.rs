@@ -34,8 +34,8 @@ fn kuku_home_with_env(env: &dyn Env) -> Result<PathBuf> {
 }
 
 /// Locate project data by resolved workspace path, using the supplied path for offline lookup.
-/// Workspace components named `sessions` (ignoring ASCII case and leading tildes)
-/// gain one tilde so project data never lives inside a Session directory.
+/// Workspace components matching project metadata names (ignoring ASCII case
+/// and leading tildes) gain one tilde to keep the mapping reversible.
 pub fn project_home(kuku_home: &Path, workspace: &Path) -> Result<PathBuf> {
     if workspace
         .components()
@@ -75,8 +75,18 @@ fn project_directory(kuku_home: &Path, workspace: &Path) -> PathBuf {
 
 fn reserved_component(part: &OsStr) -> Option<&str> {
     part.to_str().filter(|name| {
-        name.trim_start_matches('~')
-            .eq_ignore_ascii_case(SESSIONS_DIR)
+        let base = name.trim_start_matches('~');
+        [
+            SESSIONS_DIR,
+            "memory.md",
+            "memory.json",
+            "memory.lock",
+            "memory.mode",
+            "memory.mode.lock",
+            "permission-mode.json",
+        ]
+        .iter()
+        .any(|reserved| base.eq_ignore_ascii_case(reserved))
     })
 }
 

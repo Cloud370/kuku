@@ -25,6 +25,15 @@ pub(crate) fn correction_text(
     format!("{UPDATE_PREFIX}{update}{UPDATE_SUFFIX}")
 }
 
+/// The admission may omit stale or already superseded entries.
+pub(crate) fn parse_correction(text: &str) -> Option<MemoryEdit> {
+    serde_json::from_str(
+        text.strip_prefix(UPDATE_PREFIX)?
+            .strip_suffix(UPDATE_SUFFIX)?,
+    )
+    .ok()
+}
+
 /// Exact source of a proposed or saved change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryOrigin {

@@ -127,6 +127,7 @@ export interface AgentSummary {
   execution_id: number | null;
   pending_inputs: number;
   pending_delegations: Record<string, string>;
+  waiting_for_delegation: string | null;
   questions: QuestionRequest[];
 }
 
@@ -190,6 +191,7 @@ export interface Snapshot {
     turn: number | null;
     job_cleanup_reviews?: string[];
     pending_delegations?: Record<string, string>;
+    waiting_for_delegation?: string;
     last_error: string | null;
     permission: PermissionRequest | null;
     questions: QuestionRequest[];

@@ -41,7 +41,7 @@ $KUKU_HOME/p/code/my-app/
 
 `memory.md` contains the editable notes. kuku keeps evidence and undo information in `memory.json` and coordinates writes with `memory.lock`. The optional `memory.mode` contains `auto`, `suggest` or `off`. A project setting takes precedence over the home setting. The project’s `memory.mode.lock` coordinates policy changes with Agent writes. An unreadable setting disables Agent writes. Treat metadata and Session logs as private because they can retain excerpts after a note is removed. [Manage Memory](../guides/manage-memory.md)
 
-The directory name `sessions` is reserved for Session data. In the stored workspace path, kuku adds one leading `~` to each component matching `sessions` without regard to ASCII case, even if it already has leading tildes. For example, `/code/sessions` maps to `p/code/~sessions`, and `/code/~sessions` maps to `p/code/~~sessions`. The workspace itself keeps its original name.
+All seven names in this layout are reserved for project data. When a workspace path component matches one of them, ignoring leading tildes and ASCII case, kuku adds one `~` to that component in the stored path. For example, `/code/memory.mode` maps to `p/code/~memory.mode`, and `/code/~sessions` maps to `p/code/~~sessions`. The workspace itself keeps its original name.
 
 ## Session layout
 
@@ -58,6 +58,7 @@ To restore a conversation, copy the committed `events.jsonl` into an empty Sessi
 
 - `events.jsonl.lock` holds the single-writer OS lock. The lock file may remain after close.
 - `outputs/` stores command captures, downloads, derived outputs and named values in bounded frames. Copy this directory with the journal if you need the original bytes. The journal alone preserves names, sharing metadata and the results the model saw. Missing output bytes remain unavailable.
+- To continue a Turn pinned to a different version of the built-in `kuku-docs` Skill, keep the matching `skill-resources/kuku-docs/<version>.bundle` under the service data directory. The journal identifies the version. It does not contain the reference archive.
 - Workspace files and credentials remain outside the Session directory.
 - Agents use flat addresses inside the journal with no per-Agent subdirectories or hidden aliases.
 - Journals start as plain JSONL. On [eligible clean closes](../how-it-works/sessions.md#when-the-journal-compacts), kuku can seal older records into independent gzip frames with an inline checkpoint while continuing to append JSONL to the tail. `kuku events --file <path> --all --json` reads both layouts transparently. [Session events](events.md) · [Sessions](../how-it-works/sessions.md) · [SDK](sdk.md)
