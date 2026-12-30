@@ -76,22 +76,13 @@ pub(crate) async fn prepare<'a>(
         retryable: false,
     })?;
     let headers = request_headers(config, prepared, &api_key)?;
-    let mut trace = ProviderTrace::from_request(
+    let trace = ProviderTrace::from_request(
         trace_metadata,
         config.connection_name.clone(),
         prepared.model.clone(),
     );
     let wire = ImageWire::for_kind(prepared.kind);
     let contains_images = media::has_inline_images(wire, prepared.body.as_json());
-    if let Some(trace) = &mut trace {
-        trace.request(
-            &prepared.url,
-            &headers,
-            prepared.body.as_json(),
-            &prepared.fields.private_body_keys,
-            &api_key,
-        );
-    }
     let client = super::http_client::api_client(&config.options.proxy).map_err(|error| {
         let failure = invalid_request(&error.to_string());
         if let Some(trace) = &trace {
@@ -148,10 +139,20 @@ impl TransportRequest<'_> {
             client,
             request,
             api_key,
-            trace,
+            mut trace,
             contains_images,
             ..
         } = self;
+        // Preparation can still be discarded by the Session's dispatch budget.
+        if let Some(trace) = &mut trace {
+            trace.request(
+                &prepared.url,
+                request.headers(),
+                prepared.body.as_json(),
+                &prepared.fields.private_body_keys,
+                &api_key,
+            );
+        }
         let response = client.execute(request).await.map_err(|error| {
             let failure = transport_error(&error);
             if let Some(trace) = &trace {

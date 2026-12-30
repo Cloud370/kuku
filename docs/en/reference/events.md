@@ -99,6 +99,8 @@ For a Turn with selected MCP tools, `mcp_tools_selected` records their names and
 
 Count reported usage once per Agent, `turn`, `request_id` and one-based `attempt`. A failed attempt can report tokens or a charge before the retry succeeds. Only successful attempts contribute to TTFT and TPS.
 
+If a token or cost counter would overflow, the `runtime.model_usage` event keeps the original measurement and sets `usage_error` to `counter_overflow`. The affected Turn or Agent total omits that measurement. Other counters and later attempts still contribute.
+
 Use these fields to follow provider retries of a prepared request.
 
 | Field | Type | Meaning |

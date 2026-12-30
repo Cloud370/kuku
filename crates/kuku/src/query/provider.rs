@@ -19,6 +19,29 @@ use super::frozen::Preparation;
 use super::helpers::now_timestamp;
 use super::types::{StepOutcome, TurnState, UiEvent};
 
+impl TurnState {
+    pub(super) fn usage_fact(
+        &self,
+        ts: &str,
+        request_id: &str,
+        attempt: u8,
+        usage: &mut Option<crate::ProviderUsage>,
+        cost: crate::provider::RequestCost,
+    ) -> Result<serde_json::Value> {
+        let agent = self.conversation.as_str();
+        // The fact keeps the provider's measurements. Only the counters
+        // representable in the Turn total can flow into the worker's sum.
+        let mut fact = serde_json::json!({
+            "kind":"runtime.model_usage", "ts":ts, "agent":agent, "turn":self.turn,
+            "request_id":request_id, "attempt":attempt, "usage":usage, "cost":cost,
+        });
+        if self.session.check_attempt_usage(agent, usage, &cost)? {
+            fact["usage_error"] = "counter_overflow".into();
+        }
+        Ok(fact)
+    }
+}
+
 pub(super) async fn call_provider_step(pending: &mut TurnState) -> Result<StepOutcome> {
     pending.request_num += 1;
     let (resolved, title, preparation) = apply_runtime_boundary(pending)?;

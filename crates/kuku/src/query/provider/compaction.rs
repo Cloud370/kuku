@@ -327,7 +327,7 @@ pub(super) async fn compact(
         &prepared.url,
         prepared.settings.service_tier.as_deref(),
     );
-    let usage = pending
+    let mut usage = pending
         .unsettled_usage
         .take()
         .expect("summary attempt")
@@ -336,10 +336,13 @@ pub(super) async fn compact(
     session.commit_attempt_accounting(
         &agent,
         execution,
-        EventPayload::Unknown(json!({
-            "kind":"runtime.model_usage", "ts":now_timestamp()?, "agent":agent, "turn":pending.turn,
-            "request_id":request_id, "attempt":1, "usage":usage, "cost":cost,
-        })),
+        EventPayload::Unknown(pending.usage_fact(
+            &now_timestamp()?,
+            &request_id,
+            1,
+            &mut usage,
+            cost,
+        )?),
     )?;
     if let Some(usage) = &usage {
         crate::query::step::accumulate_usage(&mut pending.cumulative, usage)?;
