@@ -111,26 +111,57 @@ pub(crate) fn wait_after_runtime_boundary(events_path: &Path) {
     }
 }
 
-type QuestionPause = oneshot::Sender<oneshot::Sender<()>>;
-static QUESTION_PAUSES: Mutex<BTreeMap<PathBuf, QuestionPause>> = Mutex::new(BTreeMap::new());
+type WorkerPauses = Mutex<BTreeMap<PathBuf, oneshot::Sender<oneshot::Sender<()>>>>;
+static QUESTION_PAUSES: WorkerPauses = Mutex::new(BTreeMap::new());
+static ADMISSION_PAUSES: WorkerPauses = Mutex::new(BTreeMap::new());
+static TURN_START_PAUSES: WorkerPauses = Mutex::new(BTreeMap::new());
+
+/// Pause after scheduling the next execution, before it admits any input.
+pub fn pause_next_turn_admission(events_path: &Path) -> oneshot::Receiver<oneshot::Sender<()>> {
+    install_pause(&ADMISSION_PAUSES, events_path)
+}
+
+pub(crate) async fn wait_before_turn_admission(events_path: &Path) {
+    wait_for_release(&ADMISSION_PAUSES, events_path).await;
+}
+
+/// Pause after admission and before preparing the next Turn in this Session.
+pub fn pause_next_turn_start(events_path: &Path) -> oneshot::Receiver<oneshot::Sender<()>> {
+    install_pause(&TURN_START_PAUSES, events_path)
+}
+
+pub(crate) async fn wait_after_turn_start(events_path: &Path) {
+    wait_for_release(&TURN_START_PAUSES, events_path).await;
+}
 
 /// Hold the next worker exiting after a committed question wait in this Session.
 /// The receiver yields a release handle. Sending or dropping it lets the worker exit.
 pub fn pause_next_question_exit(events_path: &Path) -> oneshot::Receiver<oneshot::Sender<()>> {
+    install_pause(&QUESTION_PAUSES, events_path)
+}
+
+pub(crate) async fn wait_after_question_pause(events_path: &Path) {
+    wait_for_release(&QUESTION_PAUSES, events_path).await;
+}
+
+fn install_pause(
+    pauses: &WorkerPauses,
+    events_path: &Path,
+) -> oneshot::Receiver<oneshot::Sender<()>> {
     let (reached, paused) = oneshot::channel();
-    let previous = QUESTION_PAUSES
+    let previous = pauses
         .lock()
         .unwrap()
         .insert(events_path.to_owned(), reached);
     assert!(
         previous.is_none_or(|pause| pause.is_closed()),
-        "question pause already installed for this Session"
+        "worker pause already installed for this Session"
     );
     paused
 }
 
-pub(crate) async fn wait_after_question_pause(events_path: &Path) {
-    let reached = QUESTION_PAUSES.lock().unwrap().remove(events_path);
+async fn wait_for_release(pauses: &WorkerPauses, events_path: &Path) {
+    let reached = pauses.lock().unwrap().remove(events_path);
     if let Some(reached) = reached {
         let (release, wait) = oneshot::channel();
         if reached.send(release).is_ok() {

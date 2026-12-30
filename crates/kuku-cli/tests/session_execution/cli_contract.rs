@@ -3,6 +3,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use httpmock::{Method, MockServer};
 use kuku_client::local::LocalService;
 use serde_json::{Value, json};
@@ -529,6 +531,7 @@ async fn cancelled_execution_ends_no_tty_stream_with_cancelled_status() {
         .submit(&kuku_client::Command {
             target: target.clone(),
             command_id: "fixture-cancel".into(),
+            recovery: None,
             action: kuku_client::Action::Cancel {
                 execution_id,
                 requester: kuku_client::StopRequester::User,
@@ -723,6 +726,152 @@ api_key = "fixture"
     }
     old_requests.assert_hits(4);
     new_requests.assert_hits(2);
+}
+
+async fn observe_remote_command(routes: Router, args: &[&str]) -> std::process::Output {
+    let app = routes
+        .route("/workspaces/resolve", get(|| async { Json(json!({"workspace":"/work"})) }))
+        .route("/sessions/{id}/commands", post(|Json(command): Json<Value>| async move {
+            Json(json!({"receipt":{"command_id":command["command_id"],"event_id":4,"agent":"main"},
+                "replayed":false,"status":"queued"}))
+        }))
+        .route("/sessions/{id}/permissions", get(|| async { Json(json!({"approvals":[]})) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kuku-cli"));
+    command
+        .env("KUKU_HOME", home.path())
+        .args([
+            "--remote",
+            &endpoint,
+            "--token",
+            "fixture",
+            "--workspace",
+            "/work",
+        ])
+        .args(args)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(5), command.output()).await;
+    server.abort();
+    output
+        .expect("observation must end without another commit")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn stream_json_exits_when_recovery_interrupts_the_turn_at_the_same_cursor() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::extract::{Query, State};
+
+    let app = Router::new()
+        .route(
+            "/sessions/{id}/snapshot",
+            get(|State(recovered): State<Arc<AtomicBool>>| async move {
+                let interrupted = recovered.load(Ordering::Acquire);
+                Json(json!({
+                    "workspace":"/work","session_id":"session","cursor":6,"pending":[],"agents":[],
+                    "session_costs":kuku_client::SessionCostSummary::default(),
+                    "agent":{"address":"main","creation_event_id":1,"config":{},"pending_inputs":0,
+                        "turn":6,"status":if interrupted { "interrupted" } else { "running" },
+                        "last_error":interrupted.then_some("Interrupted during recovery")}
+                }))
+            }),
+        )
+        .route(
+            "/sessions/{id}/observe",
+            get(
+                |State(recovered): State<Arc<AtomicBool>>,
+                 Query(query): Query<HashMap<String, String>>| async move {
+                    let frame = match query["after"].as_str() {
+                        "4" => json!({"type":"committed","kind":"runtime.operation","id":6,
+                    "agent":"main","turn":6,"operation":"inputs_accepted","state_changed":true,
+                    "delivery":{"status":"accepted","receipt_ids":[4]}}),
+                        // EOF after admission forces a real reconnect. Recovery adds no journal event.
+                        "6" => {
+                            recovered.store(true, Ordering::Release);
+                            json!({"type":"heartbeat"})
+                        }
+                        other => panic!("unexpected observation cursor {other}"),
+                    };
+                    (
+                        [("content-type", "application/x-ndjson")],
+                        format!("{frame}\n"),
+                    )
+                },
+            ),
+        )
+        .with_state(Arc::new(AtomicBool::new(false)));
+    let output = observe_remote_command(
+        app,
+        &[
+            "run",
+            "--stream-json",
+            "--command-id",
+            "input",
+            "test recovery",
+        ],
+    )
+    .await;
+    assert_eq!(Some(1), output.status.code(), "{output:?}");
+    let records = json_lines(&output);
+    assert_eq!("started", records[0]["event"]);
+    assert_eq!("lagged", records[1]["type"]);
+    assert_eq!("failed", records[2]["event"]);
+    assert_eq!("accepted", records[2]["input_status"]);
+    assert_eq!("interrupted", records[2]["agent_status"]);
+    assert_eq!("Interrupted during recovery", records[2]["error"]);
+}
+
+#[tokio::test]
+async fn cli_reports_whether_a_queued_reply_survived_shutdown_or_a_history_jump() {
+    use axum::extract::Path;
+
+    for operation in ["turn_settled", "history_jump"] {
+        for status in ["withdrawn", "queued"] {
+            let app = Router::new()
+                .route("/sessions/{id}/snapshot", get(|| async {
+                    Json(json!({
+                        "workspace":"/work","session_id":"session","cursor":6,"pending":[],"agents":[],
+                        "session_costs":kuku_client::SessionCostSummary::default(),
+                        "agent":{"address":"main","creation_event_id":1,"config":{},"pending_inputs":0,
+                            "turn":3,"status":"stopped"}
+                    }))
+                }))
+                .route("/sessions/{id}/observe", get(move || async move {
+                    let mut frame = json!({"type":"committed","kind":"runtime.operation","id":6,
+                        "operation":operation,"agent":"main","state_changed":true});
+                    if operation == "turn_settled" {
+                        frame["settlement"] = json!({"turn":3,"status":"stopped"});
+                    }
+                    ([("content-type", "application/x-ndjson")], format!("{frame}\n"))
+                }))
+                .route("/sessions/{id}/receipts/{command}", get(move |Path((_, id)): Path<(String, String)>| async move {
+                    Json(json!({"receipt":{"command_id":id,"event_id":4,"agent":"main"},
+                        "replayed":true,"status":status}))
+                }));
+            let output =
+                observe_remote_command(app, &["reply", "session", "question", "--answer", "yes"])
+                    .await;
+            if status == "withdrawn" {
+                assert_eq!(Some(130), output.status.code(), "{operation}: {output:?}");
+                assert!(String::from_utf8_lossy(&output.stderr).contains("withdrawn"));
+            } else {
+                // The question can belong to earlier delivered work and survive the stop.
+                let reply = super::result_with_code(&output, 1);
+                assert!(
+                    reply["last_error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("remains queued")
+                );
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1001,6 +1150,7 @@ async fn sigint_withdraws_this_queued_input_and_leaves_the_earlier_execution_run
             .submit(&kuku_client::Command {
                 target,
                 command_id: "fixture-cleanup".into(),
+                recovery: None,
                 action: kuku_client::Action::Cancel {
                     execution_id,
                     requester: kuku_client::StopRequester::User,

@@ -37,6 +37,11 @@ pub struct SessionListing {
 }
 
 impl SessionFile {
+    /// Workspace from the project directory, without opening the journal.
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
     pub fn events_path(&self) -> &Path {
         &self.path
     }

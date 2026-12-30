@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crossterm::event::{Event, KeyCode, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use kuku_client::{
     Action, HistoryPage, MemoryAction, MemoryChange, MemoryDocument, MemoryDocuments, MemoryEdit,
     MemoryEntry, MemoryMode, MemoryOrigin, MemoryReference, MemoryScope, MemorySnapshot,
@@ -16,6 +16,13 @@ use crate::jobs::{Job, Update};
 
 fn press(app: &mut App, code: KeyCode) {
     key(app, code, KeyModifiers::NONE);
+}
+
+fn key_event(app: &mut App, code: KeyCode, kind: KeyEventKind) {
+    event(
+        app,
+        Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind)),
+    );
 }
 
 fn open_memory(app: &mut App) {
@@ -174,6 +181,10 @@ fn documents_ticket(app: &App) -> u64 {
 
 fn on_disk(app: &mut App, document: MemoryDocument) {
     press(app, KeyCode::Tab);
+    documents_loaded(app, document);
+}
+
+fn documents_loaded(app: &mut App, document: MemoryDocument) {
     app.update(Update::MemoryDocuments(
         app.selection(),
         documents_ticket(app),
@@ -191,6 +202,15 @@ fn action(app: &App) -> MemoryAction {
         panic!("expected a memory command");
     };
     action
+}
+
+fn assert_no_write(app: &App) {
+    assert!(app.pending.is_empty());
+    assert!(
+        !app.effects
+            .iter()
+            .any(|job| matches!(job, Job::Save(_) | Job::Send(_)))
+    );
 }
 
 #[test]
@@ -271,12 +291,20 @@ fn memory_correction_pins_selected_text_and_version_while_new_evidence_arrives()
     key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
     event(&mut app, Event::Paste("Use bench-next".into()));
     press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    assert_no_write(&app);
     let review = screen(&mut app, 90, 22);
     assert!(
         review.contains("− Use bench-current") && review.contains("+ Use bench-next"),
         "{review}"
     );
-    assert!(app.pending.is_empty());
+    assert!(review.contains("Release Enter or press Tab"), "{review}");
+    press(&mut app, KeyCode::Enter);
+    assert_no_write(&app);
+    key_event(&mut app, KeyCode::Enter, KeyEventKind::Release);
+    assert!(screen(&mut app, 90, 22).contains("Enter Confirm"));
+    key_event(&mut app, KeyCode::Enter, KeyEventKind::Repeat);
+    assert_no_write(&app);
     press(&mut app, KeyCode::Enter);
     assert_eq!(
         action(&app),
@@ -331,7 +359,10 @@ fn memory_changes_need_explicit_review_and_keep_the_original_draft() {
         let rendered = screen(&mut app, 90, 26);
         assert!(rendered.contains(label), "{rendered}");
         open_memory(&mut app);
+        documents_loaded(&mut app, document());
         press(&mut app, KeyCode::Char(shortcut));
+        press(&mut app, KeyCode::Enter);
+        assert_no_write(&app);
         let review = screen(&mut app, 90, 26);
         assert!(review.contains("Enter Confirm"));
         if status == MemoryStatus::Saved {
@@ -341,8 +372,19 @@ fn memory_changes_need_explicit_review_and_keep_the_original_draft() {
         assert!(app.pending.is_empty());
         press(&mut app, KeyCode::Char(shortcut));
         press(&mut app, KeyCode::Enter);
+        assert_no_write(&app);
+        assert!(screen(&mut app, 90, 26).contains("Enter Confirm"));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
         assert_eq!(app.pane().draft.text(), "keep typing");
         assert_eq!(action(&app), expected);
+        assert_eq!(
+            app.effects
+                .iter()
+                .filter(|job| matches!(job, Job::Save(_)))
+                .count(),
+            1
+        );
         assert!(app.modal.is_none());
     }
 }
@@ -368,10 +410,14 @@ fn memory_is_quiet_after_no_change_and_mode_is_explicit() {
     app.pane_mut().draft.insert("/memory");
     press(&mut app, KeyCode::Enter);
     assert!(matches!(app.modal, Some(Modal::Memory(_))));
+    documents_loaded(&mut app, document());
     press(&mut app, KeyCode::Char('m'));
-    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_no_write(&app);
     let settings = screen(&mut app, 80, 24);
     assert!(settings.contains("Suggest only") && settings.contains("Agent writes off"));
+    // These may arrive together after the list of choices was displayed.
+    press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
     assert_eq!(
         action(&app),
@@ -401,6 +447,8 @@ fn memory_add_and_forget_show_scope_and_never_use_composer_text() {
         open_memory(&mut app);
         if before.is_some() {
             on_disk(&mut app, document());
+        } else {
+            documents_loaded(&mut app, document());
         }
         press(&mut app, KeyCode::Char(shortcut));
         if let Some(text) = after {
@@ -410,7 +458,24 @@ fn memory_add_and_forget_show_scope_and_never_use_composer_text() {
             }
             press(&mut app, KeyCode::Enter);
         }
-        assert!(screen(&mut app, 80, 24).contains("Project"));
+        press(&mut app, KeyCode::Enter);
+        assert_no_write(&app);
+        let review = screen(&mut app, 80, 24);
+        assert!(review.contains("Project"), "{review}");
+        assert!(review.contains(after.or(before).unwrap()), "{review}");
+        if after.is_some() {
+            assert!(review.contains("Release Enter or press Tab"), "{review}");
+            press(&mut app, KeyCode::Enter);
+            assert_no_write(&app);
+            key_event(&mut app, KeyCode::Tab, KeyEventKind::Repeat);
+            press(&mut app, KeyCode::Enter);
+            assert_no_write(&app);
+            assert!(screen(&mut app, 80, 24).contains("Release Enter or press Tab"));
+            press(&mut app, KeyCode::Tab);
+            assert_no_write(&app);
+        } else {
+            assert!(review.contains("Enter Confirm"), "{review}");
+        }
         press(&mut app, KeyCode::Enter);
         assert_eq!(
             action(&app),
@@ -424,6 +489,170 @@ fn memory_add_and_forget_show_scope_and_never_use_composer_text() {
         );
         assert_eq!(app.pane().draft.text(), "temporary request");
     }
+}
+
+#[test]
+fn memory_editor_release_before_paint_still_requires_review_and_each_edit_rearms() {
+    let mut app = app();
+    load(&mut app, MemorySnapshot::default());
+    open_memory(&mut app);
+    press(&mut app, KeyCode::Char('n'));
+    event(&mut app, Event::Paste("Check the median".into()));
+    press(&mut app, KeyCode::Enter);
+    key_event(&mut app, KeyCode::Enter, KeyEventKind::Release);
+    documents_loaded(&mut app, document());
+    press(&mut app, KeyCode::Enter);
+    assert_no_write(&app);
+    assert!(screen(&mut app, 90, 24).contains("Enter Confirm"));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    let review = screen(&mut app, 90, 24);
+    assert!(
+        review.contains("+ Check the median") && review.contains("Release Enter or press Tab"),
+        "{review}"
+    );
+    press(&mut app, KeyCode::Enter);
+    assert_no_write(&app);
+    press(&mut app, KeyCode::Tab);
+    assert!(screen(&mut app, 90, 24).contains("Enter Confirm"));
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(action(&app), MemoryAction::Edit { after: Some(text), .. } if text == "Check the median")
+    );
+}
+
+#[test]
+fn memory_read_failure_preserves_the_editor_and_retries_without_writing() {
+    for reviewing in [false, true] {
+        let mut app = app();
+        load(&mut app, MemorySnapshot::default());
+        app.pane_mut().draft.insert("original composer text");
+        open_memory(&mut app);
+        let first = documents_ticket(&app);
+        press(&mut app, KeyCode::Char('n'));
+        event(&mut app, Event::Paste("  Keep notes  ".into()));
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        if reviewing {
+            press(&mut app, KeyCode::Enter);
+            let loading = screen(&mut app, 90, 24);
+            assert!(
+                loading.contains("Loading notes") && !loading.contains("press Tab"),
+                "{loading}"
+            );
+            press(&mut app, KeyCode::Enter);
+            assert_no_write(&app);
+        }
+        app.update(Update::MemoryDocuments(
+            app.selection(),
+            first,
+            Err(kuku_client::Error::Options("note store unavailable".into())),
+        ));
+        press(&mut app, KeyCode::Enter);
+        let failed = screen(&mut app, 90, 24);
+        for part in [
+            "Add project memory",
+            "Keep notes",
+            "note store unavailable",
+            "Ctrl+R Reload notes",
+        ] {
+            assert!(failed.contains(part), "{part}: {failed}");
+        }
+        assert_no_write(&app);
+        press(&mut app, KeyCode::Char('r'));
+        key(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_ne!(documents_ticket(&app), first);
+        app.update(Update::MemoryDocuments(
+            app.selection(),
+            first,
+            Err(kuku_client::Error::Options("obsolete error".into())),
+        ));
+        documents_loaded(&mut app, document());
+        let Some(Modal::Memory(panel)) = &app.modal else {
+            panic!("missing memory editor");
+        };
+        assert_eq!(panel.editor.text(), "  Keep notesr  ");
+        assert_eq!(panel.editor.cursor(), "  Keep notesr".len());
+        let ready = screen(&mut app, 90, 24);
+        assert!(
+            ready.contains("Enter Review") && !ready.contains("unavailable"),
+            "{ready}"
+        );
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_no_write(&app);
+        let review = screen(&mut app, 90, 24);
+        assert!(
+            review.contains("+ Keep notesr") && review.contains("Release Enter or press Tab"),
+            "{review}"
+        );
+        press(&mut app, KeyCode::Enter);
+        assert_no_write(&app);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(action(&app), MemoryAction::Edit { after: Some(text), .. } if text == "Keep notesr")
+        );
+        assert_eq!(app.pane().draft.text(), "original composer text");
+    }
+}
+
+#[test]
+fn memory_long_preview_allows_confirmation_without_mandatory_scrolling() {
+    let mut app = app();
+    load(&mut app, MemorySnapshot::default());
+    open_memory(&mut app);
+    documents_loaded(&mut app, document());
+    press(&mut app, KeyCode::Char('n'));
+    let note = format!("Start {} end", "a".repeat(1400));
+    event(&mut app, Event::Paste(note.clone()));
+    press(&mut app, KeyCode::Enter);
+    let first = screen(&mut app, 80, 24);
+    assert!(
+        first.contains("+ Start") && !first.contains(" end"),
+        "{first}"
+    );
+    press(&mut app, KeyCode::Enter);
+    assert_no_write(&app);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(action(&app), MemoryAction::Edit { after: Some(text), .. } if text == note));
+}
+
+#[test]
+fn memory_review_is_invalidated_on_resize_and_when_a_suggestion_expires_during_load() {
+    let mut app = app();
+    load(
+        &mut app,
+        MemorySnapshot {
+            updates: vec![activity(MemoryStatus::Suggested)],
+            ..Default::default()
+        },
+    );
+    open_memory(&mut app);
+    press(&mut app, KeyCode::Char('a'));
+    assert!(screen(&mut app, 90, 24).contains("Loading notes"));
+    let mut disk = document();
+    disk.version = "newer".into();
+    documents_loaded(&mut app, disk);
+    let expired = screen(&mut app, 90, 24);
+    assert!(
+        expired.contains("Suggestion expired") && !expired.contains("Enter Confirm"),
+        "{expired}"
+    );
+    press(&mut app, KeyCode::Enter);
+    assert_no_write(&app);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('d'));
+    assert!(screen(&mut app, 90, 24).contains("Enter Confirm"));
+    event(&mut app, Event::Resize(18, 5));
+    press(&mut app, KeyCode::Enter);
+    screen(&mut app, 18, 5);
+    press(&mut app, KeyCode::Enter);
+    assert_no_write(&app);
+    assert!(screen(&mut app, 90, 24).contains("Reject suggestion"));
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(action(&app), MemoryAction::Reject { .. }));
 }
 
 #[test]
@@ -702,6 +931,34 @@ fn memory_permission_review_shows_effect_and_replies_once_without_saving_a_secon
 }
 
 #[test]
+fn memory_does_not_submit_a_review_resolved_by_another_client() {
+    let mut app = app();
+    load(
+        &mut app,
+        MemorySnapshot {
+            updates: vec![activity(MemoryStatus::Suggested)],
+            ..Default::default()
+        },
+    );
+    open_memory(&mut app);
+    documents_loaded(&mut app, document());
+    press(&mut app, KeyCode::Char('a'));
+    assert!(screen(&mut app, 90, 24).contains("Enter Confirm"));
+    let mut next = snapshot(&app, "idle", json!(null), json!(null));
+    next.cursor += 1;
+    next.agent.memory = Arc::new(MemorySnapshot {
+        updates: vec![activity(MemoryStatus::Rejected)],
+        ..Default::default()
+    });
+    app.update(Update::Refreshed(app.selection(), Ok(next)));
+    press(&mut app, KeyCode::Enter);
+    assert_no_write(&app);
+    assert!(screen(&mut app, 90, 24).contains("R Show latest changes"));
+    press(&mut app, KeyCode::Char('r'));
+    assert!(screen(&mut app, 90, 24).contains("Rejected · Project"));
+}
+
+#[test]
 fn memory_expired_suggestion_can_be_dismissed_without_applying_it() {
     let mut app = app();
     load(
@@ -731,6 +988,7 @@ fn memory_expired_suggestion_can_be_dismissed_without_applying_it() {
     press(&mut app, KeyCode::Enter);
     assert!(app.pending.is_empty());
     press(&mut app, KeyCode::Char('d'));
+    assert!(screen(&mut app, 90, 24).contains("Reject suggestion"));
     press(&mut app, KeyCode::Enter);
     assert!(matches!(action(&app), MemoryAction::Reject { .. }));
 }

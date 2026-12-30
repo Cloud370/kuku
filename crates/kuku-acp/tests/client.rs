@@ -215,6 +215,62 @@ async fn discover_page_resume_and_close_without_replaying_or_reusing_stale_handl
 }
 
 #[tokio::test]
+async fn dropping_a_queued_close_allows_retry_without_cancelling_another_session() {
+    let root = tempfile::tempdir().unwrap();
+    let pending = Arc::new(Notify::new());
+    let entered = pending.clone();
+    let client = peer(root.path(), "resume-only")
+        .on_permission(move |_| {
+            entered.notify_one();
+            std::future::pending()
+        })
+        .spawn()
+        .await
+        .unwrap();
+    let a = client.resume_session("loaded").await.unwrap();
+    let retry = a.clone();
+    let b = client.new_session().await.unwrap();
+    let active = b.clone();
+    let prompt = tokio::spawn(async move { active.prompt("wait").await });
+    timeout(WAIT, pending.notified()).await.unwrap();
+    assert!(timeout(Duration::from_millis(20), a.close()).await.is_err());
+    assert!(!prompt.is_finished());
+    b.cancel().await.unwrap();
+    assert_eq!(prompt.await.unwrap().unwrap()["stopReason"], "cancelled");
+    retry.close().await.unwrap();
+    let reopened = client.resume_session(a.id()).await.unwrap();
+    assert!(matches!(a.prompt("retired").await, Err(Error::Closed)));
+    assert_eq!(b.prompt("next").await.unwrap()["stopReason"], "end_turn");
+    b.close().await.unwrap();
+    reopened.close().await.unwrap();
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_close_restores_clones_and_a_dispatched_close_outlives_its_caller() {
+    let root = tempfile::tempdir().unwrap();
+    let client = peer(root.path(), "reject-close").spawn().await.unwrap();
+    let session = client.resume_session("loaded").await.unwrap();
+    let retry = session.clone();
+    assert!(matches!(session.close().await, Err(Error::Remote(-32603))));
+    assert_eq!(
+        retry.prompt("next").await.unwrap()["stopReason"],
+        "end_turn"
+    );
+    // The driver has already offered its idle slot. Hand off the close and
+    // drop the response future before the driver runs again.
+    tokio::select! {
+        biased;
+        result = retry.close() => panic!("unexpected synchronous close: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    let reopened = client.resume_session(session.id()).await.unwrap();
+    assert!(matches!(session.close().await, Err(Error::Closed)));
+    reopened.close().await.unwrap();
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn peer_withdrawal_and_early_stop_settle_only_the_pending_permission() {
     let root = tempfile::tempdir().unwrap();
     let decide = Arc::new(Notify::new());

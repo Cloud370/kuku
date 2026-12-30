@@ -1,6 +1,6 @@
 use kuku::{
-    AgentStatus, ForegroundWait, Input, InputOutcome, InputStatus, Observation, PermissionRequest,
-    QuestionRequest, Receipt, Session,
+    AgentStatus, ApprovalKind, ForegroundWait, Input, InputOutcome, InputStatus, Observation,
+    PermissionRequest, QuestionRequest, Receipt, Session,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -169,6 +169,9 @@ impl Prompt {
                             return Ok(json!({"stopReason":"cancelled"}));
                         }
                         InputOutcome::Waiting { .. } => waiting = !self.resolve_waits().await?,
+                        InputOutcome::Interrupted { turn, .. } if updates.hit_token_limit(turn) => {
+                            return Ok(json!({"stopReason":"max_tokens"}));
+                        }
                         _ => return Err(Fault(-32603, "Prompt interrupted. Inspect the kuku Session for details.")),
                     }
                 }
@@ -219,8 +222,8 @@ impl Prompt {
     async fn resolve_waits(&self) -> Result<bool, Fault> {
         match self.session.foreground_wait(MAIN)? {
             Some(ForegroundWait::Wake(wake)) => Ok(self.session.wake_input(&wake)?),
-            Some(ForegroundWait::Permission(request)) => {
-                self.permission(*request).await?;
+            Some(ForegroundWait::Permission(approval)) => {
+                self.permission(*approval).await?;
                 Ok(true)
             }
             Some(ForegroundWait::Question {
@@ -289,7 +292,8 @@ impl Prompt {
         Ok(())
     }
 
-    async fn permission(&self, request: PermissionRequest) -> Result<(), Fault> {
+    async fn permission(&self, approval: kuku::PendingApproval) -> Result<(), Fault> {
+        let request = approval.request;
         let agent = request.conversation.as_str();
         let id = tool_call_id(request.turn, &request.tool_call_id);
         let mut title = format!("[{agent}] {}: {}", request.tool, request.summary);
@@ -302,7 +306,7 @@ impl Prompt {
         if let Some(cwd) = &request.workspace {
             title.push_str(&format!(" in {}", cwd.display()));
         }
-        let script = request.id.starts_with("script:");
+        let script = approval.kind == ApprovalKind::Script;
         let (callback, reply) = self
             .request(
                 "session/request_permission",

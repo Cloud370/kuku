@@ -998,7 +998,7 @@ async fn compaction_summarizes_settled_batches_and_rewind_restores_the_predecess
         matches!(&event.payload, EventPayload::MessageUser { text, .. } if text == QUERY)
     }).unwrap();
     reopened
-        .rewind_message("rewind", "main", target.id, QUERY, false)
+        .rewind_message("rewind", "main", target.id, QUERY)
         .unwrap();
     reopened
         .send(Input::new("after-rewind", "main", AFTER_REWIND))

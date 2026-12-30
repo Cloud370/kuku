@@ -19,7 +19,7 @@ pub(crate) const MODES: [MemoryMode; 3] = [MemoryMode::Auto, MemoryMode::Suggest
 #[derive(Debug)]
 pub(crate) enum View {
     Browse,
-    Edit { new: bool, editor: Box<Editor> },
+    Edit { new: bool },
     Mode(usize),
     Confirm(MemoryAction),
     Document,
@@ -58,6 +58,12 @@ pub(crate) struct MemoryPanel {
     pub(crate) top: usize,
     pub(crate) page: usize,
     pub(crate) view: View,
+    // Keep the exact text and cursor while reviewing or retrying a read.
+    pub(crate) editor: Editor,
+    // Only an editor opens its confirmation with the same key that saves it.
+    pub(crate) wait_for_enter_release: bool,
+    // True only after drawing a valid preview for this action.
+    pub(crate) review_shown: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -141,6 +147,28 @@ impl MemoryPanel {
         matches!(self.documents, Some(Err(_)))
     }
 
+    pub(crate) fn documents_loaded(&mut self, result: Result<Vec<MemoryDocument>, String>) {
+        self.review_shown = false;
+        if result.is_err()
+            && matches!(
+                self.view,
+                View::Confirm(MemoryAction::Edit { after: Some(_), .. })
+            )
+        {
+            self.back();
+        }
+        self.documents = Some(result);
+    }
+
+    pub(crate) fn reviewing(&self) -> bool {
+        matches!(self.view, View::Confirm(_) | View::Mode(_))
+    }
+
+    pub(crate) fn expired_review(&self) -> bool {
+        matches!(self.view, View::Confirm(MemoryAction::Accept { .. }))
+            && matches!(self.item(self.selected), Some(Item::Update(update)) if self.expired(update))
+    }
+
     pub(super) fn hit(&self, point: Position) -> Option<usize> {
         let (area, start) = self.rows;
         (matches!(self.view, View::Browse) && area.contains(point))
@@ -202,8 +230,8 @@ impl MemoryPanel {
     }
 
     pub(crate) fn paste(&mut self, text: &str) {
-        if let View::Edit { editor, .. } = &mut self.view {
-            editor.insert(&text.replace(['\r', '\n'], " "));
+        if matches!(self.view, View::Edit { .. }) {
+            self.editor.insert(&text.replace(['\r', '\n'], " "));
         }
     }
 
@@ -212,19 +240,16 @@ impl MemoryPanel {
             return false;
         }
         self.top = 0;
+        self.review_shown = false;
+        self.wait_for_enter_release = false;
         self.view = match &self.view {
             View::Confirm(MemoryAction::Edit {
                 before,
-                after: Some(text),
+                after: Some(_),
                 ..
-            }) => {
-                let mut editor = Box::<Editor>::default();
-                editor.set_text(text.clone());
-                View::Edit {
-                    new: before.is_none(),
-                    editor,
-                }
-            }
+            }) => View::Edit {
+                new: before.is_none(),
+            },
             _ => View::Browse,
         };
         true
@@ -232,6 +257,9 @@ impl MemoryPanel {
 
     fn input(&mut self, key: KeyEvent, width: usize) -> Option<MemoryAction> {
         let enter = Shortcut::ENTER.matches(key) && key.kind == KeyEventKind::Press;
+        if enter && self.reviewing() && !self.review_shown {
+            return None;
+        }
         if Shortcut::PAGE_UP.matches(key) || Shortcut::PAGE_DOWN.matches(key) {
             let page = self.page.max(1) as isize;
             self.scroll(if Shortcut::PAGE_UP.matches(key) {
@@ -242,7 +270,20 @@ impl MemoryPanel {
             return None;
         }
         match &mut self.view {
-            View::Confirm(action) => return enter.then(|| action.clone()),
+            View::Confirm(action) => {
+                if self.wait_for_enter_release {
+                    // A held Enter can keep producing Press events across frames.
+                    // On terminals without release events, arm only after review.
+                    if self.review_shown
+                        && Shortcut::TAB.matches(key)
+                        && key.kind == KeyEventKind::Press
+                    {
+                        self.wait_for_enter_release = false;
+                    }
+                    return None;
+                }
+                return enter.then(|| action.clone());
+            }
             View::Document => {
                 if let Some(amount) = Shortcut::list_offset(key) {
                     self.scroll(amount);
@@ -258,13 +299,13 @@ impl MemoryPanel {
                     });
                 }
             }
-            View::Edit { new, editor } => {
+            View::Edit { new } => {
                 if !enter {
-                    super::edit(editor, key, width, false);
+                    super::edit(&mut self.editor, key, width, false);
                     return None;
                 }
-                let after = editor.text().trim().to_owned();
-                if after.is_empty() {
+                let after = self.editor.text().trim().to_owned();
+                if after.is_empty() || matches!(self.documents, Some(Err(_))) {
                     return None;
                 }
                 let action = if *new {
@@ -287,7 +328,9 @@ impl MemoryPanel {
                     self.edit_entry(document, entry, Some(after))
                 };
                 self.view = View::Confirm(action);
+                self.wait_for_enter_release = true;
                 self.top = 0;
+                self.review_shown = false;
             }
             View::Browse => {
                 if let Some(offset) = Shortcut::tab_offset(key).or(match key.code {
@@ -326,15 +369,15 @@ impl MemoryPanel {
                     .position(|mode| *mode == self.snapshot.mode)
                     .unwrap_or(0),
             ),
-            ('n', _) if !self.documents_failed() => View::Edit {
-                new: true,
-                editor: Box::default(),
-            },
+            ('n', _) if !self.documents_failed() => {
+                self.editor = Editor::default();
+                View::Edit { new: true }
+            }
             ('v', Some(Item::Document(Tab::Supplied, ..))) => View::Document,
             ('e', Some(Item::Document(Tab::OnDisk, _, Some(entry)))) => {
-                let mut editor = Box::<Editor>::default();
-                editor.set_text(entry.text.clone());
-                View::Edit { new: false, editor }
+                let text = entry.text.clone();
+                self.editor.set_text(text);
+                View::Edit { new: false }
             }
             ('f', Some(Item::Document(Tab::OnDisk, document, Some(entry)))) => {
                 View::Confirm(self.edit_entry(document, entry, None))
@@ -352,6 +395,7 @@ impl MemoryPanel {
             }
             _ => return,
         };
+        self.review_shown = false;
     }
 
     fn edit_entry(
@@ -412,6 +456,9 @@ impl App {
             top: 0,
             page: 1,
             view: View::Browse,
+            editor: Editor::default(),
+            wait_for_enter_release: false,
+            review_shown: false,
         })));
     }
 
@@ -441,27 +488,57 @@ impl App {
         let Some(Modal::Memory(panel)) = &mut self.modal else {
             return;
         };
-        if matches!(key.code, KeyCode::Char('r' | 'R'))
+        let reload = matches!(key.code, KeyCode::Char('r' | 'R'))
             && super::is_text(key)
-            && key.kind == KeyEventKind::Press
-            && matches!(panel.view, View::Browse)
-        {
+            && key.kind == KeyEventKind::Press;
+        if reload && matches!(panel.view, View::Browse) {
             self.open_memory();
+            return;
+        }
+        let retry = match panel.view {
+            View::Edit { .. } => {
+                Shortcut::RECONNECT.matches(key) && key.kind == KeyEventKind::Press
+            }
+            View::Mode(_) | View::Confirm(_) => reload,
+            _ => false,
+        };
+        if panel.documents_failed() && retry {
+            let selection = panel.selection.clone();
+            if selection != self.selection() || !self.require_service() {
+                return;
+            }
+            let ticket = self.modal_id();
+            if let Some(Modal::Memory(panel)) = &mut self.modal {
+                panel.ticket = ticket;
+                panel.documents = None;
+                panel.review_shown = false;
+                self.effects.push(Job::MemoryDocuments(selection, ticket));
+            }
             return;
         }
         let Some(action) = panel.input(key, self.modal_editor_width) else {
             return;
         };
+        // A peer may have acted while this review was open. Keep unrelated
+        // updates from moving the selection, but never submit a retired choice.
+        if panel.changed
+            && let Some(current) = &self.panes[&self.active].snapshot
+        {
+            let latest = &current.agent.memory;
+            let stale = match &action {
+                MemoryAction::SetMode { .. } => latest.mode != panel.snapshot.mode,
+                MemoryAction::Edit { .. } => false,
+                _ => !matches!(panel.item(panel.selected), Some(Item::Update(update))
+                    if latest.updates.contains(update)),
+            };
+            if stale {
+                panel.back();
+                return;
+            }
+        }
         let selection = panel.selection.clone();
         let workspace = panel.workspace.clone();
-        let failed = panel.documents_failed()
-            && matches!(
-                action,
-                MemoryAction::Edit { .. } | MemoryAction::SetMode { .. }
-            );
-        self.close_picker();
-        if failed
-            || selection != self.selection()
+        if selection != self.selection()
             || self.pane().request_state_unconfirmed()
             || self
                 .pane()
@@ -480,6 +557,11 @@ impl App {
             self.problem(ui().memory_pending());
             return;
         }
+        if !self.require_service() {
+            return;
+        }
+        self.close_picker();
+        self.wait_for_enter_release = true;
         self.issue(self.active.clone(), Action::Memory { action });
     }
 }

@@ -37,7 +37,7 @@
 | `PUT` | `/sessions/{id}/values/{name}` | 绑定命名值或显式替换来源 |
 | `GET` | `/models` | 已配置的模型目录 |
 | `GET` | `/models/resolve` | 解析候选 Agent 配置的生效设置 |
-| `GET` | `/sessions/{id}/permissions` | 列出各 Agent 的待审批请求 `request`、可选的 `job_id` 和表示该轮是否在等待这次决定的 `blocks_turn` |
+| `GET` | `/sessions/{id}/permissions` | 列出各 Agent 的审批类型 `kind`、待审批请求 `request`、可选的 `job_id` 和表示该轮是否在等待这次决定的 `blocks_turn` |
 | `GET` / `PUT` | `/workspaces/permissions` | 读取或设定工作区权限模式 |
 | `GET` | `/workspaces` | 列出工作区 |
 | `GET` | `/workspaces/resolve`、`/workspaces/files`、`/workspaces/skills` | 解析服务端路径，或查找工作区文件与 Skill |
@@ -48,7 +48,7 @@
 
 要集中显示各 Agent 的审批，包括脚本和后台 Job，请使用会话的待审批列表。Web 客户端会显示请求所属的 Agent，并把答复发给 `request.conversation`。重连或在其他客户端完成审批后，应刷新列表。
 
-两个权限接口都通过查询参数接收 `workspace`。工作区权限模式为 JSON 字符串（`"full"`、`"ask"` 或 `"read-only"`）。尚未保存时 GET 返回 `null`。PUT 接收模式字符串并更新该工作区已打开的 Session。Session 接口返回 `approvals`，每项有 `request` 和可选的 `job_id`。发送包含请求 Agent 和 ID 的 `reply_permission` 命令来回复。
+两个权限接口都通过查询参数接收 `workspace`。工作区权限模式为 JSON 字符串（`"full"`、`"ask"` 或 `"read-only"`）。尚未保存时 GET 返回 `null`。PUT 接收模式字符串并更新该工作区已打开的 Session。返回的 `approvals` 中，`kind` 为 `tool` 表示直接工具调用，`script` 表示脚本内的操作。请求 ID 只用于匹配。等待同一请求期间，所属 Job 和是否阻塞 Turn 都可能变化。发送包含请求 Agent 和 ID 的 `reply_permission` 命令来回复。
 
 ## 命令与回执
 
@@ -87,7 +87,7 @@
 | `reply_permission` | `request_id`、`allow` | 决定精确的待决授权。 |
 | `withdraw` | `input_command_id` | 撤回排队输入或返回其当前状态。 |
 | `replace_queued` | `input_command_id`、`text`、可选 `image_markers` | 替换排队消息的文本和附件，保留队列位置和投递时机。 |
-| `rewind_message` | `target_event_id`，可选 `text` 和 `restore_files` | 回到指定用户消息之前。传入的原文须与记录一致。 |
+| `rewind_message` | `target_event_id`，可选 `text` | 回到指定用户消息之前，工作区文件保持不变。传入的原文须与记录一致。 |
 | `history_jump` | `target_event_id`，可选 `file_restore` | 从该结算游标对应的已结束 Turn 续接所选 Agent 的对话。 |
 | `compact` | | 压缩所选空闲或已中断的 Agent 的较早上下文。通过 `compaction` 历史条目观察进度和结果。重试失败的压缩时使用新的命令 ID。 |
 | `restore_context` | | 撤销所选 Agent 最近一次仍生效的压缩，保留可见消息。 |
@@ -133,7 +133,7 @@ Rust 客户端使用 `Action::CreateAgent { config, title }` 或 `Action::Rename
 
 对于原生文件 I/O 和保留输出读取，快照可带有以工具调用 ID 为键的 `tool_io`。阶段包括 `waiting_for_capacity`、`waiting_for_worker`、`executing` 和 `confirming_after_timeout`。实时 `tool_io` 事件携带同样的阶段及调用 `id`。派发记录本身只表明调用已经交给执行器。
 
-2. 请求 `/history?workspace=...&agent=...&before=CURSOR_PLUS_ONE&limit=...`，取得截至该快照、按升序排列的最新一页。用返回的 `next_before` 读取上一页。`before` 为排他游标。`entries` 只包含活动对话历史；单独的 `rewind_groups` 默认是空数组，包含 `rewind_event_id`、原始时间线位置 `target_event_id`、`agent`、以及可选的显示轮次 `turn_number`。组标题按目标消息的原始位置与活动条目共同分页，并计入页面条目数与字节上限。重试决定以 `type:"retry"` 条目及结构化 `retry` 对象呈现。当前进度请查看快照。事件提供记录时间时，`ts` 为 RFC 3339 时间戳。
+2. 请求 `/history?workspace=...&agent=...&before=CURSOR_PLUS_ONE&limit=...`，取得截至该快照、按升序排列的最新一页。用返回的 `next_before` 读取上一页。`before` 为排他游标。`entries` 只包含活动对话历史；单独的 `rewind_groups` 默认是空数组，包含 `rewind_event_id`、原始时间线位置 `target_event_id`、`agent`、以及可选的显示轮次 `turn_number`。组标题按目标消息的原始位置与活动条目共同分页。两个方向翻页都保留同一位置的全部组标题。仅这些标题就超过 `limit` 时，它们单独占一页，仍受字节上限约束。重试决定以 `type:"retry"` 条目及结构化 `retry` 对象呈现。当前进度请查看快照。事件提供记录时间时，`ts` 为 RFC 3339 时间戳。
 3. 展开某组时按需请求 `/history/rewinds/{rewind_event_id}?workspace=...&agent=...&before=...&limit=...`。必须提供与该组匹配的 `agent`。`before` 是可选的排他游标，`limit` 与 `/history` 一样有界。响应包含 `entries` 和 `next_before`，并复用普通历史条目的显示投影。重叠范围中的每个条目只归属于同一 Agent 的第一个适用回退。只读分页不会把隐藏条目放回活动历史或模型上下文；后续回退也不会使早期回退组无法查看。
 
 向较新的历史翻页时，传入排他游标 `after`，用返回的 `next_after` 继续。扫描触及上限时，响应可能没有条目但仍包含续页游标。轮次的首次接纳时间可用时，历史条目包含 `turn_started_at_ms`，客户端可在任意页显示本轮累计用时。
@@ -169,11 +169,11 @@ Rust 客户端使用 `Action::CreateAgent { config, title }` 或 `Action::Rename
 
 指定 Agent 且设置 `include_agent_activity=true` 时，观察流也可以发送 `event.type` 为 `reply_preview` 的 `live` 行。阶段放在 `event.phase`，前缀放在 `event.content`，截断标志放在 `event.truncated`。用该前缀替换对应的内存预览，再应用后续增量。取得前缀与开始接收新增量共用同一接入边界。在此订阅范围内，实时 `thinking` 与 `tool_arguments` 事件仅报告活动。工具从已提交的派发开始执行。续读游标只随已提交记录推进。
 
-历史条目包含持久的 `id`、Agent 地址、可选的 Turn 标识、在该 Agent 内的显示序号（已知时提供 `turn_number`），以及 `user`、`assistant`、`tool_call`、`tool_result`、`question`、`permission`、`question_reply`、`permission_reply`、`status` 或 `error` 等 `type`。工具结果可以包含摘要、结构化详情以及保留的 `output_id`。已提交条目也可以带有运行时 `operation` 或记录该轮结果的 `settlement`。
+历史条目包含持久的 `id`、Agent 地址、可选的 Turn 标识、在该 Agent 内的显示序号（已知时提供 `turn_number`），以及 `user`、`assistant`、`tool_call`、`tool_result`、`question`、`permission`、`question_reply`、`permission_reply`、`status` 或 `error` 等 `type`。`permission` 条目同时提供原始 `request` 和 `approval_kind`（`tool` 或 `script`）。工具结果可以包含摘要、结构化详情以及保留的 `output_id`。已提交条目也可以带有运行时 `operation` 或记录该轮结果的 `settlement`。
 
 在 `user` 条目中，`agent` 标识接收者，`source` 记录[输入来源](events.md#输入来源)。`pending[].input` 与实时提交条目使用同一字段。只有 `source.kind: "user"` 表示用户本人输入。用 `source.identity.request` 关联两边对话中的委派任务和结果。
 
-若有 `agent.pending_delegations`，其中的请求 ID 映射到接收方地址，直到委派者接纳对应结果。已接纳输入附带输出引用时，历史和实时观察条目的 `values` 保留这些引用。接收方的 `assignment` 标明当前正在处理的委派者 `sender` 和请求 `request`。查找阻塞本轮的提问或授权时，只跟踪匹配的委派。上一项结果被接纳前，接收方可能已经开始另一项任务。委派者停下来等某项结果时，状态变为 `waiting`。
+若有 `agent.pending_delegations`，其中的请求 ID 映射到接收方地址，直到委派者接纳对应结果。Agent 和摘要中的可选字段 `waiting_for_delegation` 给出当前实际等待的请求 ID。其他委派的结果可以先到，留在队列中。已接纳输入附带输出引用时，历史和实时观察条目的 `values` 保留这些引用。接收方的 `assignment` 标明当前正在处理的委派者 `sender` 和请求 `request`。查找阻塞本轮的提问或授权时，只跟踪匹配的委派。上一项结果被接纳前，接收方可能已经开始另一项任务。委派者停下来等某项结果时，状态变为 `waiting`。
 
 接收任务的 Agent 和委派者共享一个服务端执行名额。即使委派者出错，只要接收方还在执行，它就保留这个名额。整组都暂停或结束后，其他任务才能使用这个名额。收到答复或委派结果返回后，服务端先取得名额再继续执行。
 

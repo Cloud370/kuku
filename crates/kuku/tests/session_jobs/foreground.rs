@@ -21,6 +21,139 @@ impl ToolAuthorizer for DeferListing {
     }
 }
 
+fn single_file_worker() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn script_stop_source_survives_console_cleanup() {
+    single_file_worker().block_on(async {
+        let server = MockServer::start_async().await;
+        let route = "/script-first";
+        let mut fixture = Fixture::new(&server, route, 20);
+        let host = kuku::WorkspaceExecutionHost::new(1, 1).unwrap();
+        fixture.options.workspace_host = host.clone();
+        fixture.options.limits.workspace_script.timeout_ms = 1000;
+        let script = json!({"code": "console.log('ready'); await new Promise(resolve => setTimeout(resolve, 15000));"});
+        let (_start, _end) = model_fixture(&server, route, "run_js", script).await;
+        let session = fixture.open().await;
+        let mut observer = session.observe(0);
+        submit(&session);
+        let (_, handle) = first_result(&mut observer).await;
+        let id = job_id(&handle);
+        wait_until(|| session.job(AGENT, id).unwrap().output_id.is_some()).await;
+        assert_eq!(host.metrics().active_workers, 1);
+        let (release, held) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || held.recv_timeout(TEST_WAIT));
+        // The VM has expired, but its console capture cannot be finalized yet.
+        wait_until(|| host.metrics().active_workers == 0).await;
+        assert_eq!(session.job(AGENT, id).unwrap().status, JobStatus::Running);
+        let (cancelled, ()) = tokio::join!(
+            biased;
+            session.cancel_job(AGENT, id, kuku::StopRequester::User),
+            async { release.send(()).unwrap() },
+        );
+        blocker.await.unwrap().unwrap();
+        let job = cancelled.unwrap();
+        assert_eq!(job.status, JobStatus::TimedOut);
+        let result = job.result.unwrap();
+        assert_eq!(result.stop_source, Some(kuku::StopSource::Timeout));
+        assert!(!result.cleanup_incomplete);
+        assert!(assert_one_completion(&session, id).contains("Stop source: timeout."));
+        session.wait_for_agent(AGENT).await.unwrap();
+        session.close().await.unwrap();
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn command_stop_source_survives_output_cleanup_and_reopen() {
+    single_file_worker().block_on(async {
+        let server = MockServer::start_async().await;
+        for (route, source, status) in [
+            (
+                "/process-first",
+                kuku::StopSource::Timeout,
+                JobStatus::TimedOut,
+            ),
+            ("/user-first", kuku::StopSource::User, JobStatus::Cancelled),
+        ] {
+            let timeout_first = source == kuku::StopSource::Timeout;
+            let mut fixture = Fixture::new(&server, route, 20);
+            fixture.options.workspace_host = kuku::WorkspaceExecutionHost::new(1, 1).unwrap();
+            fixture.options.limits.max_command_seconds = std::num::NonZeroU32::new(1);
+            if !timeout_first {
+                fixture.options.limits.max_job_seconds = std::num::NonZeroU32::new(1).unwrap();
+            }
+            fs::write(
+                fixture.workspace.join(GATE_FILE),
+                "echo $$ > pid\nexec sleep 15\n",
+            )
+            .unwrap();
+            let (_start, _end) =
+                model_fixture(&server, route, "run_command", command_args(false)).await;
+            let session = fixture.open().await;
+            let mut observer = session.observe(0);
+            submit(&session);
+            let (_, handle) = first_result(&mut observer).await;
+            let id = job_id(&handle);
+            let pid_path = fixture.workspace.join("pid");
+            wait_until(|| fs::read_to_string(&pid_path).is_ok_and(|pid| pid.ends_with('\n'))).await;
+            let pid = fs::read_to_string(pid_path).unwrap();
+            let process = PathBuf::from("/proc").join(pid.trim());
+            assert!(process.exists());
+
+            // Hold the sole file worker through finalization. The reaped
+            // leader and the still-running Job prove which phase we are in.
+            let (release, held) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || held.recv_timeout(TEST_WAIT));
+            if timeout_first {
+                wait_until(|| !process.exists()).await;
+            }
+            let (cancelled, ()) = tokio::join!(
+                biased;
+                session.cancel_job(AGENT, id, kuku::StopRequester::User),
+                async {
+                    if !timeout_first {
+                        wait_until(|| !process.exists()).await;
+                        // Let the Job deadline pass while the earlier user
+                        // cancellation is still waiting for output cleanup.
+                        tokio::time::sleep(Duration::from_millis(1100)).await;
+                    }
+                    assert_eq!(session.job(AGENT, id).unwrap().status, JobStatus::Running);
+                    release.send(()).unwrap();
+                }
+            );
+            blocker.await.unwrap().unwrap();
+            let job = cancelled.unwrap();
+            assert_eq!(job.status, status);
+            let result = job.result.unwrap();
+            assert_eq!(result.stop_source, Some(source));
+            assert!(!result.cleanup_incomplete);
+            let delivery = assert_one_completion(&session, id);
+            assert!(
+                delivery.contains(&format!("Stop source: {}.", source.as_str())),
+                "{delivery}"
+            );
+            let facts = result.structured.as_ref().unwrap();
+            assert_eq!(facts["timed_out"], timeout_first);
+            assert_eq!(facts["cancelled"], !timeout_first);
+            session.wait_for_agent(AGENT).await.unwrap();
+            session.close().await.unwrap();
+            fixture.options.session_id = Some(session.id().into());
+            let reopened = Session::open(fixture.options).await.unwrap();
+            let replayed = reopened.job(AGENT, id).unwrap();
+            assert_eq!(replayed.status, status);
+            assert_eq!(replayed.result, Some(result));
+            reopened.close().await.unwrap();
+        }
+    });
+}
+
 #[tokio::test]
 async fn a_background_completion_does_not_promote_or_cancel_an_unrelated_script() {
     let server = MockServer::start_async().await;
@@ -270,8 +403,15 @@ return (await tools.write_file({{path:"guarded.txt",content:"saved"}})).bytes_wr
         })
         .await;
         let pending = session.pending_approvals().pop().unwrap();
+        assert_eq!(pending.kind, kuku::ApprovalKind::Script);
         assert_eq!(pending.job_id.as_deref(), Some(job));
         assert_eq!(pending.blocks_turn, blocked);
+        if blocked {
+            assert!(matches!(
+                session.foreground_wait(AGENT).unwrap(),
+                Some(kuku::ForegroundWait::Permission(approval)) if *approval == pending
+            ));
+        }
         let approval = pending.request;
         assert_eq!(approval.tool_call_id, CALL);
         assert_eq!(approval.tool, "write_file");

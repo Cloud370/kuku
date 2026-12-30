@@ -118,7 +118,13 @@ pub(super) async fn advance(
             Ok(prepared) => prepared,
             Err(result) => return finish_inline(pending, queued, result),
         };
-        let prepared = match prepare_session_call(pending, &mut queued, workspace).await {
+        let prepared = match batch
+            .await_inline(
+                pending.stop.clone(),
+                prepare_session_call(pending, &mut queued, workspace),
+            )
+            .await
+        {
             Ok(prepared) => prepared,
             Err(error @ Error::ExecutionNotActive(_)) => return Err(error),
             Err(error) => {
@@ -374,7 +380,12 @@ async fn dispatch(
                     guidance.trim(),
                 )
             } else {
-                Box::pin(execute_inline(pending, &queued.tool_call)).await
+                batch
+                    .await_inline(
+                        pending.stop.clone(),
+                        Box::pin(execute_inline(pending, &queued.tool_call)),
+                    )
+                    .await
             }
             .unwrap_or_else(|error| {
                 ToolResultEnvelope::error("session operation failed", error.to_string())
@@ -700,7 +711,10 @@ async fn execute_inline(pending: &mut TurnState, call: &ToolCall) -> Result<Tool
                 agent,
                 &call.name,
                 call.args.clone(),
-                output::Reader::Model(Some(tool_io_observer(pending, &call.id))),
+                output::Reader::Model {
+                    observer: Some(tool_io_observer(pending, &call.id)),
+                    stop: pending.stop.clone(),
+                },
             )
             .await;
         }
@@ -873,6 +887,9 @@ fn record_inline_result(
     queued: &QueuedToolCall,
     mut result: ToolResultEnvelope,
 ) -> Result<()> {
+    if result.status == "cancelled" {
+        result.record_stop(*pending.stop.borrow());
+    }
     // Errors can contain arbitrary host diagnostics, including control characters.
     let limit = pending.session.inner.options.limits.max_preview_bytes;
     if result.status == "error" && result.model_content.len() > limit {

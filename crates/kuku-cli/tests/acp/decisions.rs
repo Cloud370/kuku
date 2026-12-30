@@ -36,6 +36,252 @@ fn result_contains(request: &HttpMockRequest, text: &str) -> bool {
     matches!(results(request).as_slice(), [result] if result["content"].to_string().contains(text))
 }
 
+fn sdk_options(root: &Path) -> kuku::SessionOptions {
+    let config = kuku::config::load_config(&root.join("config.toml"))
+        .unwrap()
+        .resolve()
+        .unwrap();
+    kuku::SessionOptions::new(root.join("work"), root.join("data"), config)
+}
+
+#[tokio::test]
+async fn reopen_checks_both_saved_workspaces_before_replay_or_dispatch() {
+    use kuku::permission::PermissionMode;
+    use kuku::{AgentConfig, Input, InputOutcome, Session};
+
+    let (root, server) = fixture().await;
+    let cwd = root.path().join("work").canonicalize().unwrap();
+    let other = root.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(cwd.join("marker.txt"), "requested marker").unwrap();
+    fs::write(other.join("marker.txt"), "foreign marker").unwrap();
+    mock(
+        &server,
+        PATH,
+        |r| contains(r, "stage the pending ACP write"),
+        tool(
+            "write",
+            "write_file",
+            json!({"path":"pending","content":"never","brief":"write file"}),
+        ),
+    )
+    .await;
+    let read = mock(
+        &server,
+        PATH,
+        |r| results(r).is_empty() && contains(r, "read the marker"),
+        tool("read", "read_file", json!({"path":"marker.txt"})),
+    )
+    .await;
+    let answer = mock(
+        &server,
+        PATH,
+        |r| result_contains(r, "requested marker") && !contains(r, "foreign marker"),
+        json!({"content":"correct workspace"}),
+    )
+    .await;
+    let mut client = Peer::start(
+        root.path(),
+        &["--workspace", cwd.to_str().unwrap(), "--read-only"],
+    )
+    .await;
+    for (workspace, pending) in [(&other, false), (&other, true), (&cwd, false)] {
+        let mut options = sdk_options(root.path());
+        options.permission_mode = PermissionMode::Ask;
+        let session = Session::open(options).await.unwrap();
+        let settings = |dir: &Path| AgentConfig {
+            workspace: Some(dir.to_owned()),
+            ..Default::default()
+        };
+        session
+            .create_agent("create", "main", settings(workspace))
+            .unwrap();
+        if pending {
+            let receipt = session
+                .send(Input::new("input", "main", "stage the pending ACP write"))
+                .unwrap();
+            let outcome = tokio::time::timeout(
+                super::common::SESSION_EVENT_TIMEOUT,
+                session.wait_for_input(&receipt),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(outcome, InputOutcome::Waiting { .. }));
+            session
+                .configure_agent("next", "main", settings(&cwd))
+                .unwrap();
+            let main = session.agent("main").unwrap();
+            assert_eq!(main.config.workspace.as_ref(), Some(&cwd));
+            assert_eq!(
+                main.active_config.unwrap().workspace,
+                Some(other.canonicalize().unwrap())
+            );
+        }
+        session.close().await.unwrap();
+        let id = json!(session.id());
+        for method in ["session/load", "session/resume"] {
+            client
+                .request(method, json!({"cwd":cwd,"sessionId":id,"mcpServers":[]}))
+                .await;
+            if workspace != &cwd {
+                let frame = client.receive().await;
+                assert_eq!(frame["error"]["code"], -32602, "{frame}");
+                assert!(
+                    frame["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("workspace")
+                );
+                assert!(client.updates.is_empty());
+                client.prompt(&id, "read the marker").await;
+                client.expect_error(-32002).await;
+            } else {
+                client.response().await;
+                if method == "session/resume" {
+                    client.prompt(&id, "read the marker").await;
+                    assert_eq!(client.response().await["stopReason"], "end_turn");
+                    assert_eq!(
+                        messages(&client, &id, "agent_message_chunk"),
+                        "correct workspace"
+                    );
+                }
+                client.call("session/close", json!({"sessionId":id})).await;
+            }
+        }
+    }
+    client.close().await;
+    read.assert_hits_async(1).await;
+    answer.assert_hits_async(1).await;
+}
+
+#[tokio::test]
+async fn resumed_prompt_reports_a_blocked_delegation_without_restarting_the_worker() {
+    use kuku::{AgentConfig, AgentStatus, Input, Session};
+    use tokio::sync::Notify;
+    use tokio::time::{Duration, timeout};
+
+    static STARTED: Notify = Notify::const_new();
+    let (root, server) = fixture().await;
+    let cwd = root.path().join("work");
+    let worker = server
+        .mock_async(|when, then| {
+            when.method(POST).path(PATH).matches(|request| {
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                if body["model"] != "second" {
+                    return false;
+                }
+                STARTED.notify_one();
+                true
+            });
+            then.delay(Duration::from_secs(60)).status(500);
+        })
+        .await;
+    mock(
+        &server,
+        PATH,
+        |r| results(r).is_empty() && contains(r, "delegate the check"),
+        tool(
+            "assign",
+            "delegate",
+            json!({
+                "name":"worker","task":"check the build","connection":"local","model":"second"
+            }),
+        ),
+    )
+    .await;
+    mock(
+        &server,
+        PATH,
+        |r| !results(r).is_empty(),
+        json!({"content":"Waiting for the check"}),
+    )
+    .await;
+    let live = Session::open(sdk_options(root.path())).await.unwrap();
+    live.create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    live.send(Input::new("input", "main", "delegate the check"))
+        .unwrap();
+    timeout(super::common::SESSION_EVENT_TIMEOUT, STARTED.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        live.wait_for_agent("main").await.unwrap().status,
+        AgentStatus::Waiting
+    );
+    assert!(live.foreground_wait("main").unwrap().is_none());
+    // A crash leaves only the journal prefix through the in-flight request.
+    let path = live.events_path();
+    let bytes = fs::metadata(path).unwrap().len();
+    live.close().await.unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(bytes)
+        .unwrap();
+
+    let mut client = Peer::start(root.path(), &[]).await;
+    let id = json!(live.id());
+    client
+        .call(
+            "session/resume",
+            json!({"cwd":cwd,"sessionId":id,"mcpServers":[]}),
+        )
+        .await;
+    client.prompt(&id, "report progress").await;
+    let response = client.receive().await;
+    let progress = messages(&client, &id, "agent_message_chunk");
+    client.close().await;
+    assert_eq!(response["error"]["code"], -32603, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("blocked"),
+        "{response}"
+    );
+    assert_eq!(progress, "Waiting for the check");
+    worker.assert_hits_async(1).await;
+    assert_eq!(
+        Session::read_view(path, "worker").unwrap().snapshot.status,
+        AgentStatus::Interrupted
+    );
+}
+
+#[tokio::test]
+async fn only_output_length_interruptions_return_max_tokens_with_one_copy_of_the_text() {
+    let (root, server) = fixture().await;
+    let mut client = Peer::start(root.path(), &[]).await;
+    for reason in ["length", "invalid_response"] {
+        let sse = super::common::openai_sse_response(json!({
+            "choices":[{"message":{"content":"Partial reply ✓"},"finish_reason":reason}]
+        }));
+        let reply = server
+            .mock_async(|when, then| {
+                when.method(POST).path(PATH);
+                then.status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(sse);
+            })
+            .await;
+        let session = new_session(&mut client, root.path()).await;
+        client.prompt(&session, "Give a long reply").await;
+        if reason == "length" {
+            assert_eq!(client.response().await["stopReason"], "max_tokens");
+        } else {
+            client.expect_error(-32603).await;
+        }
+        assert_eq!(
+            messages(&client, &session, "agent_message_chunk"),
+            "Partial reply ✓"
+        );
+        reply.assert_hits_async(1).await;
+        reply.delete_async().await;
+    }
+    client.close().await;
+}
+
 #[tokio::test]
 async fn eof_bounds_output_drain_when_the_peer_stops_reading() {
     let (root, _server) = fixture().await;

@@ -25,10 +25,10 @@ pub use kuku::permission::PermissionMode;
 pub use kuku::session::runtime::SessionCostSummary;
 pub use kuku::session::{FileRewindChange, FileRewindPreview};
 pub use kuku::{
-    AgentAssignment, AgentConfig, AgentSelection, AgentSnapshot, AgentStatus, DelegationStatus,
-    Input, InputSource, InputStatus, InputTiming, JobPage, JobResult, JobSnapshot, JobStatus,
-    MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, ModelPhase, NamedValue, NamedValueKind,
-    NamedValueSource, OutputChunk, OutputSegment, OutputStream, PendingApproval,
+    AgentAssignment, AgentConfig, AgentSelection, AgentSnapshot, AgentStatus, ApprovalKind,
+    DelegationStatus, Input, InputSource, InputStatus, InputTiming, JobPage, JobResult,
+    JobSnapshot, JobStatus, MAX_INPUT_VALUES, MAX_VALUE_NAME_BYTES, ModelPhase, NamedValue,
+    NamedValueKind, NamedValueSource, OutputChunk, OutputSegment, OutputStream, PendingApproval,
     PendingInput as QueuedInput, PermissionRequest, QuestionRequest, Receipt, StopRequester,
     StopSource, ToolIoPhase, TurnSummary, UsageTotals, WorkspaceScriptActionFacts,
     WorkspaceScriptActionStatus, WorkspaceScriptFacts, WorkspaceScriptOperation,
@@ -38,11 +38,11 @@ pub use pending::PendingStore;
 pub use subscription::{InputDelivery, Observation, Subscription, SubscriptionUpdate};
 pub use types::{
     Acknowledgement, Action, AgentProgress, AgentSettlement, AgentSummary, ApiError, Command,
-    EventPage, ForwardHistoryPage, HistoryDestination, HistoryDestinations, HistoryEntry,
-    HistoryKind, HistoryPage, ImageAttachment, MemoryDocuments, MessageDraft, ModelDefaultPlan,
-    ReplyPreview, RetryFailureKind, RetryMetadata, RetryPhase, RetrySource, RetryStopReason,
-    RewindGroup, RewindGroupPage, ServiceStatus, SessionStatus, SessionSummary, Snapshot, Target,
-    Timing,
+    DraftRecovery, EventPage, ForwardHistoryPage, HistoryDestination, HistoryDestinations,
+    HistoryEntry, HistoryKind, HistoryPage, ImageAttachment, MemoryDocuments, MessageDraft,
+    ModelDefaultPlan, ReplyPreview, RetryFailureKind, RetryMetadata, RetryPhase, RetrySource,
+    RetryStopReason, RewindGroup, RewindGroupPage, ServiceStatus, SessionStatus, SessionSummary,
+    Snapshot, Target, Timing,
 };
 pub use workspace::{ConnectionSummary, ModelCatalog, ModelSummary, SkillSummary};
 

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{AdmittedMessage, ContextCommit, OwnedRequestBase, model_history};
+use super::{AdmittedMessage, ContextCommit};
 use crate::context::runtime::{InstructionNotice, RECENT_SCOPES, RecentDirectory};
 
 #[cfg(test)]
@@ -89,8 +89,6 @@ impl RecentInstructions {
     pub(in crate::query) fn release_lowest_priority(
         &mut self,
         candidate: &mut ContextCommit,
-        request: &mut OwnedRequestBase,
-        turn: u64,
     ) -> bool {
         let Some(released) = self.0.pop() else {
             return false;
@@ -114,7 +112,6 @@ impl RecentInstructions {
         if index < candidate.current_input {
             candidate.current_input -= 1;
         }
-        request.replace_checkpoint_history(model_history(messages, turn), candidate.current_input);
         true
     }
 }
@@ -165,6 +162,7 @@ fn recent_access_prefers_the_nearest_ancestor_then_fills_by_latest_change() {
 
 #[test]
 fn budget_releases_delivered_directories_without_reinstating_superseded_text() {
+    use super::{OwnedRequestBase, model_history};
     use crate::context::CanonicalMessage;
     use crate::context::runtime::MessageOrigin;
     use InstructionState::{Active, Omitted, Unavailable};
@@ -204,7 +202,7 @@ fn budget_releases_delivered_directories_without_reinstating_superseded_text() {
     assert_eq!(retained, HashSet::from([0, 2, 4, 7, 8, 9, 10]));
     let mut candidate = super::checkpoint_fixture(messages);
     candidate.recent_dirs = Arc::new(dirs);
-    let mut request = OwnedRequestBase::new(
+    let task = OwnedRequestBase::new(
         Arc::clone(&candidate.segment),
         model_history(&candidate.messages, 2),
         &candidate.messages[10].message,
@@ -212,13 +210,15 @@ fn budget_releases_delivered_directories_without_reinstating_superseded_text() {
         10,
     )
     .unwrap();
-    candidate.apply_checkpoint(&mut request, 2, "summary".into(), &retained, 11);
+    candidate.apply_checkpoint(2, "summary".into(), &retained, 11);
+    let mut request = candidate.compacted_request(&task, 2);
     for expected in [
         vec![".", "first", "large", "pending", ""],
         vec![".", "large", "pending", ""],
     ] {
         let before = request.estimated_input_tokens(None);
-        assert!(recent.release_lowest_priority(&mut candidate, &mut request, 2));
+        assert!(recent.release_lowest_priority(&mut candidate));
+        request = candidate.compacted_request(&task, 2);
         assert!(request.estimated_input_tokens(None) < before);
         let scopes: Vec<_> = candidate
             .messages
@@ -236,7 +236,7 @@ fn budget_releases_delivered_directories_without_reinstating_superseded_text() {
             request.request().history[request.current_user_index()]
         );
     }
-    assert!(!recent.release_lowest_priority(&mut candidate, &mut request, 2));
+    assert!(!recent.release_lowest_priority(&mut candidate));
     assert_eq!(candidate.recent_dirs[0].released, 1 << 1);
     assert_eq!(6, candidate.checkpointed_messages);
 }

@@ -5,12 +5,11 @@ use std::path::PathBuf;
 use base64::Engine;
 use kuku::UiEvent;
 use kuku::event::{EventPayload, StoredEvent};
-use kuku::execution::OutputReference;
 use kuku::execution::{ImageMarker, InputImage, MAX_INPUT_IMAGES, MAX_MODEL_IMAGE_BYTES};
 use kuku::session::{
     AgentConfig, AgentSnapshot, Input, InputStatus, InputTiming, Receipt, ReplyPreview,
 };
-use kuku_client::ImageAttachment;
+use kuku_client::{Action, Timing};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -22,114 +21,22 @@ pub(crate) struct CommandRequest {
     pub(crate) workspace: PathBuf,
     pub(crate) agent: String,
     pub(crate) command_id: String,
+    pub(crate) channel: Option<String>,
     #[serde(flatten)]
-    pub(crate) command: Command,
+    pub(crate) action: Action,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum Command {
-    Send {
-        text: String,
-        channel: Option<String>,
-        #[serde(default)]
-        timing: SendTiming,
-        original_message: Option<u64>,
-        #[serde(default)]
-        values: Vec<OutputReference>,
-        #[serde(default)]
-        images: Vec<ImageAttachment>,
-        bootstrap_skill: Option<String>,
-        create: Option<Box<AgentConfig>>,
-        config_patch: Option<Box<AgentConfig>>,
-        #[serde(default)]
-        create_agent_if_missing: bool,
-        prompts_dir: Option<PathBuf>,
-    },
-    CreateAgent {
-        #[serde(default)]
-        config: Box<AgentConfig>,
-        title: Option<String>,
-    },
-    RenameAgent {
-        title: String,
-    },
-    Configure {
-        config: Box<AgentConfig>,
-    },
-    ReplyQuestion {
-        request_id: String,
-        text: String,
-        channel: Option<String>,
-    },
-    ReplyPermission {
-        request_id: String,
-        allow: bool,
-    },
-    Withdraw {
-        input_command_id: String,
-    },
-    ReplaceQueued {
-        input_command_id: String,
-        text: String,
-        channel: Option<String>,
-        #[serde(default)]
-        image_markers: Vec<ImageMarker>,
-    },
-    RewindMessage {
-        target_event_id: u64,
-        text: Option<String>,
-        #[serde(default)]
-        restore_files: bool,
-    },
-    HistoryJump {
-        target_event_id: u64,
-        file_restore: Option<String>,
-    },
-    SetContextLimit {
-        session: bool,
-        tokens: Option<std::num::NonZeroU32>,
-    },
-    Memory {
-        action: kuku::memory::MemoryAction,
-    },
-    Compact,
-    RestoreContext,
-    Advance,
-    ReviewJobCleanup {
-        job_id: String,
-    },
-    Cancel {
-        execution_id: u64,
-        #[serde(default)]
-        requester: kuku::StopRequester,
-    },
-    Interrupt {
-        execution_id: u64,
-        #[serde(default)]
-        requester: kuku::StopRequester,
-    },
-}
-
-impl Command {
+impl CommandRequest {
     pub(crate) fn creation(&self) -> Option<&AgentConfig> {
-        if let Self::Send { create, .. } = self {
+        if let Action::Send { create, .. } = &self.action {
             create.as_deref()
         } else {
             None
         }
     }
 
-    pub(crate) fn values(&self) -> &[OutputReference] {
-        if let Self::Send { values, .. } = self {
-            values
-        } else {
-            &[]
-        }
-    }
-
     pub(crate) fn decode_images(&self) -> kuku::Result<Vec<(InputImage, Vec<u8>)>> {
-        let Self::Send { images, text, .. } = self else {
+        let Action::Send { images, text, .. } = &self.action else {
             return Ok(Vec::new());
         };
         if images.len() > MAX_INPUT_IMAGES {
@@ -160,16 +67,15 @@ impl Command {
             .collect()
     }
 
-    pub(crate) fn input(&self, command_id: &str, address: &str) -> kuku::Result<Option<Input>> {
-        let Self::Send {
+    pub(crate) fn input(&self) -> kuku::Result<Option<Input>> {
+        let Action::Send {
             text,
-            channel,
             timing,
             bootstrap_skill,
             config_patch,
             create_agent_if_missing,
             ..
-        } = self
+        } = &self.action
         else {
             return Ok(None);
         };
@@ -181,12 +87,12 @@ impl Command {
                 "select a model with both connection and model".into(),
             ));
         }
-        let mut input = Input::new(command_id, address, text);
-        input.channel.clone_from(channel);
+        let mut input = Input::new(&self.command_id, &self.agent, text);
+        input.channel.clone_from(&self.channel);
         input.bootstrap_skill.clone_from(bootstrap_skill);
         input.timing = match timing {
-            SendTiming::Steer => InputTiming::NextStep,
-            SendTiming::NextTurn => InputTiming::NextTurn,
+            Timing::Steer => InputTiming::NextStep,
+            Timing::NextTurn => InputTiming::NextTurn,
         };
         if config_patch.is_some() || *create_agent_if_missing {
             let digest = Sha256::digest(serde_json::to_vec(&(
@@ -199,14 +105,6 @@ impl Command {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SendTiming {
-    #[default]
-    Steer,
-    NextTurn,
-}
-
 #[derive(Serialize)]
 pub(crate) struct CommandResult {
     ok: bool,
@@ -214,8 +112,6 @@ pub(crate) struct CommandResult {
     replayed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<InputStatus>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    warnings: Vec<String>,
 }
 
 impl CommandResult {
@@ -225,13 +121,7 @@ impl CommandResult {
             receipt,
             replayed,
             status,
-            warnings: Vec::new(),
         }
-    }
-
-    pub(crate) fn with_warnings(mut self, warnings: Vec<String>) -> Self {
-        self.warnings = warnings;
-        self
     }
 }
 
@@ -257,6 +147,7 @@ pub(crate) fn agent_summary(agent: &AgentSnapshot) -> Value {
         "assignment": agent.assignment,
         "assignment_task": agent.assignment_task,
         "pending_delegations": agent.pending_delegations,
+        "waiting_for_delegation": agent.waiting_for_delegation,
         "admitted_task": agent.admitted_task,
         "queued_task": agent.queued_task,
         "execution_id": agent.execution_id,
@@ -768,8 +659,13 @@ fn interaction_entry(record: &Value) -> Option<Value> {
             "text":request["text"],
             "request":request,
         })),
-        "permission_waiting" | "script_permission_waiting" => Some(json!({
+        operation @ ("permission_waiting" | "script_permission_waiting") => Some(json!({
             "type":"permission",
+            "approval_kind": if operation == "permission_waiting" {
+                kuku::ApprovalKind::Tool
+            } else {
+                kuku::ApprovalKind::Script
+            },
             "turn":request["turn"],
             "text":request["summary"],
             "request":request,
@@ -840,9 +736,52 @@ mod retry_tests {
     use super::{TurnLookup, history_entry, retry_metadata};
 
     #[test]
+    fn command_defaults_preserve_omitted_fields_and_require_explicit_configuration_updates() {
+        use kuku_client::{Action, StopRequester, Timing};
+
+        let command: super::CommandRequest = serde_json::from_value(json!({
+            "workspace": "/project", "agent": "main", "command_id": "send",
+            "type": "send", "text": "test", "channel": "web"
+        }))
+        .unwrap();
+        let input = command.input().unwrap().unwrap();
+        assert_eq!(input.channel.as_deref(), Some("web"));
+        assert!(matches!(command.action, Action::Send {
+            timing: Timing::Steer, create_agent_if_missing: false, images, values,
+            create: None, config_patch: None, original_message: None, prompts_dir: None,
+            bootstrap_skill: None, ..
+        } if images.is_empty() && values.is_empty()));
+        assert_eq!(
+            serde_json::from_value::<Action>(json!({"type":"create_agent"})).unwrap(),
+            Action::CreateAgent {
+                config: Box::default(),
+                title: None
+            }
+        );
+        assert!(serde_json::from_value::<Action>(json!({"type":"configure"})).is_err());
+        for kind in ["cancel", "interrupt"] {
+            let action: Action = serde_json::from_value(json!({
+                "type": kind, "execution_id": 12
+            }))
+            .unwrap();
+            assert!(matches!(
+                action,
+                Action::Cancel {
+                    requester: StopRequester::Host,
+                    ..
+                } | Action::Interrupt {
+                    requester: StopRequester::Host,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn send_rejects_duplicate_image_markers_before_decoding() {
         let marker = json!({"offset": 0, "label": "[Image #1]", "data": "AA=="});
-        let command: super::Command = serde_json::from_value(json!({
+        let command: super::CommandRequest = serde_json::from_value(json!({
+            "workspace": "/project", "agent": "main", "command_id": "send",
             "type": "send",
             "text": "[Image #1]",
             "timing": "steer",
@@ -933,6 +872,23 @@ mod retry_tests {
         assert!(peer["entry"].is_null());
         assert!(!peer.to_string().contains("private"));
         assert!(super::committed_frame(&event, Some("main"), false, &turns)["operation"].is_null());
+    }
+
+    #[test]
+    fn permission_history_preserves_the_invocation_kind_for_late_replies() {
+        for (operation, id, expected) in [
+            ("permission_waiting", "script:direct", "tool"),
+            ("script_permission_waiting", "opaque", "script"),
+        ] {
+            let entry = super::interaction_entry(&json!({
+                "operation":operation,
+                "request":{"id":id,"turn":3,"source":"permission_mode"}
+            }))
+            .unwrap();
+            assert_eq!(entry["approval_kind"], expected);
+            assert_eq!(entry["request"]["id"], id);
+            assert_eq!(entry["request"]["source"], "permission_mode");
+        }
     }
 
     #[test]

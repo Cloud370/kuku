@@ -1061,7 +1061,6 @@ fn draft_confirmation_durable_queue_and_admission_are_independent() {
             },
             replayed: false,
             status: Some(InputStatus::Queued),
-            warnings: vec![],
         }),
     ));
     assert_eq!(
@@ -1112,7 +1111,6 @@ fn first_attachment_observes_input_already_accepted_after_queued_receipt() {
             },
             replayed: false,
             status: Some(InputStatus::Queued),
-            warnings: vec![],
         }),
     ));
     let attached = snapshot(&app, 6, "running", Some(4), 0, Value::Null, None);
@@ -1238,7 +1236,7 @@ fn script_wait_is_bound_to_active_call_and_individual_request() {
         );
     };
     let approval: kuku_client::PendingApproval = serde_json::from_value(json!({
-        "job_id":null, "blocks_turn":true,
+        "kind":"script", "job_id":null, "blocks_turn":true,
         "request":{"id":"script:one","conversation":"main","turn":5,
             "tool_call_id":"foreground","tool":"run_js","risk":"write",
             "summary":"write file","candidate":"path","source":"script"}
@@ -1257,7 +1255,7 @@ fn script_wait_is_bound_to_active_call_and_individual_request() {
         app.pane().waiting_kind(std::slice::from_ref(&approval))
     );
     let mut unobserved = approval;
-    unobserved.request.id = "script:unobserved".into();
+    unobserved.request.id = "opaque-unobserved".into();
     assert_eq!(
         Some(WaitKind::Permission),
         app.pane().waiting_kind(std::slice::from_ref(&unobserved))

@@ -23,7 +23,7 @@ use tokio::sync::{
 };
 
 use crate::error_mapping::{ApiError, Result};
-use crate::wire::{Command, CommandResult};
+use crate::wire::{CommandRequest, CommandResult};
 
 const RELEASE_INTERVAL: Duration = Duration::from_millis(100);
 const CLOSED_HISTORY_LIMIT: usize = 4;
@@ -309,9 +309,7 @@ impl RunManager {
     pub(crate) async fn command(
         &self,
         mut options: SessionOptions,
-        address: &str,
-        command_id: &str,
-        command: Command,
+        command: CommandRequest,
         replay_only: bool,
     ) -> Result<CommandResult> {
         let session_id = options.session_id.as_deref().expect("explicit Session ID");
@@ -328,7 +326,7 @@ impl RunManager {
         let path =
             kuku::session::session_events_path(&options.data_dir, &options.workspace, session_id)?;
         let (input_images, images) = command.decode_images()?.into_iter().unzip();
-        let mut input = command.input(command_id, address)?;
+        let mut input = command.input()?;
         if let Some(input) = &mut input {
             input.images = input_images;
         }
@@ -340,8 +338,6 @@ impl RunManager {
                 &mut open,
                 options,
                 CommandExecution {
-                    address,
-                    command_id,
                     command,
                     input,
                     images,
@@ -400,12 +396,13 @@ impl RunManager {
         &self,
         open: &mut Option<OpenSession>,
         options: SessionOptions,
-        request: CommandExecution<'_>,
+        request: CommandExecution,
         path: &Path,
         slot: &Arc<Slot>,
     ) -> Result<CommandResult> {
         let initial_prompts = options.prompts_dir.clone();
         let creation = request.command.creation().zip(request.input.as_ref());
+        let mut reserved = None;
         if let Some(entry) = open.as_mut() {
             entry.release_idle_permits();
         } else {
@@ -415,32 +412,26 @@ impl RunManager {
             }
             let exists = path.is_file();
             if request.replay_only
-                && (!exists || Session::read_receipt(path, request.command_id)?.is_none())
+                && (!exists || Session::read_receipt(path, &request.command.command_id)?.is_none())
             {
                 return Err(ApiError::receipt_not_found());
             }
-            let permit = if !exists && creation.is_some() {
-                Some(self.acquire_permit()?)
-            } else {
-                None
-            };
+            if !exists && creation.is_some() {
+                reserved = Some(self.acquire_permit()?);
+            }
             let session = match creation {
                 Some((config, input)) => Session::open_for_creation(options, input, config).await?,
                 None if exists => Session::open(options).await?,
                 None => return Err(ApiError::session_not_found()),
             };
-            let mut entry = self.track(path, slot, session);
-            if let Some(permit) = permit {
-                entry.capacity.reserve(request.address, permit);
-            }
-            *open = Some(entry);
+            *open = Some(self.track(path, slot, session));
         }
         let open = open.as_mut().expect("Session is open");
         if let Some((config, input)) = creation {
             open.session
                 .verify_creation(input, config, initial_prompts.as_deref())?;
         }
-        let result = self.execute_command(open, request).await;
+        let result = self.execute_command(open, request, reserved).await;
         open.reschedule.send_replace(());
         result
     }
@@ -519,7 +510,7 @@ impl RunManager {
                     // A delivery can become ready without an HTTP command,
                     // including during another Agent's Turn or after recovery.
                     for receipt in entry.session.pending_wakes() {
-                        if !entry.capacity.reserve_wake(&receipt.agent, &mut reserved) {
+                        if !entry.reserve_wake(&receipt.agent, &mut reserved) {
                             needs_permit = true;
                             continue;
                         }
@@ -633,6 +624,22 @@ impl OpenSession {
         self.capacity
             .reconcile(self.session.active_execution_groups())
     }
+
+    // A delegation can settle between the last snapshot and a command or
+    // queued wake. Only reuse a slot if the Agent still belongs to its group.
+    fn reserve_wake(&mut self, address: &str, reserved: &mut Option<OwnedSemaphorePermit>) -> bool {
+        if self.capacity.covers(address) {
+            self.release_idle_permits();
+            if self.capacity.covers(address) {
+                return true;
+            }
+        }
+        let Some(permit) = reserved.take() else {
+            return false;
+        };
+        self.capacity.reserve(address, permit);
+        true
+    }
 }
 
 impl ExecutionCapacity {
@@ -645,32 +652,21 @@ impl ExecutionCapacity {
         self.agents.contains(address)
     }
 
-    fn reserve_wake(&mut self, address: &str, reserved: &mut Option<OwnedSemaphorePermit>) -> bool {
-        if self.covers(address) {
-            return true;
-        }
-        let Some(permit) = reserved.take() else {
-            return false;
-        };
-        self.reserve(address, permit);
-        true
-    }
-
     // Slots count independent submissions. A sender can fail between host
     // snapshots, leaving only its worker running. Count live groups before
     // releasing capacity, even if none of the old addresses survived.
     fn reconcile(&mut self, groups: Vec<Vec<String>>) -> bool {
+        let busy = !groups.is_empty();
         self.permits.truncate(groups.len());
         self.agents.clear();
-        self.agents.extend(groups.into_iter().flatten());
-        !self.agents.is_empty()
+        self.agents
+            .extend(groups.into_iter().take(self.permits.len()).flatten());
+        busy
     }
 }
 
-struct CommandExecution<'a> {
-    address: &'a str,
-    command_id: &'a str,
-    command: Command,
+struct CommandExecution {
+    command: CommandRequest,
     input: Option<Input>,
     images: Vec<Vec<u8>>,
     replay_only: bool,
@@ -684,6 +680,19 @@ mod tests {
     use std::task::Poll;
 
     use super::{Arc, ExecutionCapacity, RunManager, Semaphore, SessionOperation};
+
+    #[test]
+    fn a_shared_permit_cannot_cover_two_independent_groups() {
+        let limit = Arc::new(Semaphore::new(1));
+        let mut capacity = ExecutionCapacity::default();
+        capacity.reserve("main", limit.clone().try_acquire_owned().unwrap());
+        assert!(capacity.reconcile(vec![vec!["main".into(), "worker".into()]]));
+        assert!(capacity.covers("worker"));
+        assert!(capacity.reconcile(vec![vec!["main".into()], vec!["worker".into()]]));
+        assert!(!capacity.covers("worker"));
+        assert!(capacity.covers("main"));
+        assert_eq!(limit.available_permits(), 0);
+    }
 
     #[test]
     fn foreground_work_survives_a_change_of_address_between_host_snapshots() {

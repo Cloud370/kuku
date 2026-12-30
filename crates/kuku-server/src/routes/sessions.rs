@@ -232,6 +232,7 @@ pub(super) async fn permissions(
                 .into_iter()
                 .filter_map(|agent| agent.permission)
                 .map(|request| kuku::PendingApproval {
+                    kind: kuku::ApprovalKind::Tool,
                     request,
                     job_id: None,
                     blocks_turn: true,
@@ -645,6 +646,7 @@ mod retry_progress_tests {
             assignment: None,
             assignment_task: None,
             pending_delegations: Default::default(),
+            waiting_for_delegation: None,
             admitted_task: None,
             queued_task: None,
             turn: Some(3),
@@ -689,7 +691,8 @@ mod retry_progress_tests {
     #[test]
     fn agent_summaries_keep_distinct_requests_to_the_same_recipient() {
         let mut agent = interrupted_agent();
-        agent.status = AgentStatus::Running;
+        agent.status = AgentStatus::Waiting;
+        agent.waiting_for_delegation = Some("review-2".into());
         agent.title = Some("Release review".into());
         agent.assignment_task = Some("Review the plan".into());
         agent.admitted_task = Some("Include tests".into());
@@ -710,6 +713,7 @@ mod retry_progress_tests {
         assert_eq!(summary.assignment_task, agent.assignment_task);
         assert_eq!(summary.admitted_task, agent.admitted_task);
         assert_eq!(summary.pending_delegations, agent.pending_delegations);
+        assert_eq!(summary.waiting_for_delegation.as_deref(), Some("review-2"));
     }
 
     fn persisted_failure(path: &std::path::Path, explicit_stop: bool) -> u64 {

@@ -80,7 +80,7 @@ On reopen, the same route and capabilities preserve the [recorded request prefix
 
 Edit an earlier message to branch from just before it. Sending the edit preserves the old branch. You can also return to the end of a finished Turn. Switching can pause current work and keeps queued messages and existing Jobs. [History controls](../reference/cli.md#editing-messages-and-switching-branches)
 
-Optional file restore covers only verifiable changes after the chosen Turn made directly with `write_file` or `edit_file`. It restores prior contents or removes files created by those calls. Shell and script changes stay on disk. Switching back to a saved branch restores only the conversation.
+Rewinding to a message leaves files unchanged. To restore files, preview the changes for a completed Turn on the current branch and confirm that plan. File restore covers only verifiable changes after the chosen Turn made directly with `write_file` or `edit_file`. It restores prior contents or removes files created by those calls. Shell and script changes stay on disk. Switching back to a saved branch restores only the conversation.
 
 ## Waiting and replies
 
@@ -93,7 +93,7 @@ Optional file restore covers only verifiable changes after the chosen Turn made 
 
 A required reply received during generation reaches the Harness before delivery. It can answer without another model request. If you withdraw a follow-up before admission, the original wait remains. Waiting uses no model slot.
 
-An optional answer keeps the original question and Turn ID. It can wake an eligible idle Agent, but cannot replace or duplicate a result owed to a delegator. Reopening restores outstanding questions.
+An optional answer keeps the original question and Turn ID. It can wake an eligible idle Agent, but cannot replace or duplicate a result owed to a delegator. Reopening restores outstanding questions. Stopping a task closes its questions and withdraws its queued replies. An optional question or queued reply from an earlier completed task stays available.
 
 ## Output and cleanup
 

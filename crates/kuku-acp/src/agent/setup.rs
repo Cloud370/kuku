@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use kuku::adapter::inspect_model;
 use kuku::config::Config;
 use kuku::session::paths::session_events_path;
 use kuku::{AgentConfig, ModelRef, Session, SessionOptions};
@@ -17,7 +18,6 @@ use crate::{mcp, options, updates::Updates};
 const MAX_SESSIONS: usize = 16;
 const LIST_PAGE: usize = 50;
 
-// Delay configuration until the session writer has restored the actual model.
 // ACP setup ignores unavailable choices but must reject malformed or duplicate entries.
 fn initial_options(params: &Value) -> Result<Vec<(&str, &str)>, Fault> {
     let Some(entries) = params.get("configOptions") else {
@@ -39,6 +39,20 @@ fn initial_options(params: &Value) -> Result<Vec<(&str, &str)>, Fault> {
         }
     }
     Ok(selected)
+}
+
+fn initial_config(
+    config: &Config,
+    current: &AgentConfig,
+    overrides: &[(&str, &str)],
+) -> AgentConfig {
+    let mut selected = current.clone();
+    for &(id, value) in overrides {
+        if let Ok(next) = options::select(config, &selected, id, value) {
+            selected = next;
+        }
+    }
+    selected
 }
 
 pub(super) fn apply(
@@ -246,22 +260,38 @@ impl Host {
         options.session_id = existing.map(str::to_owned);
         options.permission_mode = self.agent.permission_mode;
         options.background_activation = kuku::Activation::Enqueue;
+        // Opening a new Session writes its first event. Validate the route
+        // selected by the client before starting MCP or creating that journal.
+        let new_agent = if existing.is_none() {
+            let selected = initial_config(&options.config, &AgentConfig::default(), &overrides);
+            inspect_model(&options.config, &selected)
+                .map_err(|_| Fault(-32603, "Check the selected model configuration"))?;
+            Some(selected)
+        } else {
+            None
+        };
         mcp::install(&mut options, servers)
             .await
             .map_err(|_| Fault(-32602, "Unable to start the requested MCP stdio servers"))?;
         let session = Session::open(options).await?;
         let sid = session.id().to_owned();
-        let result=async{
-            let current=if existing.is_some(){session.agent(MAIN)?.config}else{AgentConfig::default()};
-            let config=self.config(session.default_model());
-            let mut selected=current.clone();
-            for (id,value) in overrides {
-                if let Ok(next)=options::select(&config,&selected,id,value) {selected=next;}
-            }
-            if existing.is_none(){
-                session.create_agent(&command_id(),MAIN,selected)?;
-            }else if selected!=current {
-                session.configure_agent(&command_id(),MAIN,selected)?;
+        let result = async {
+            let config = self.config(session.default_model());
+            if let Some(selected) = new_agent {
+                session.create_agent(&command_id(), MAIN, selected)?;
+            } else {
+                // The writer has restored both the next configuration and
+                // any unfinished execution. The SDK stores canonical paths.
+                let main = session.agent(MAIN)?;
+                for settings in std::iter::once(&main.config).chain(&main.active_config) {
+                    if settings.workspace.as_deref().is_some_and(|path| path != cwd) {
+                        return Err(Fault(-32602, "cwd differs from the saved main Agent workspace"));
+                    }
+                }
+                let selected = initial_config(&config, &main.config, &overrides);
+                if selected != main.config {
+                    session.configure_agent(&command_id(), MAIN, selected)?;
+                }
             }
             if method=="session/load" {
                 let (history,_)=session.history_snapshot()?;

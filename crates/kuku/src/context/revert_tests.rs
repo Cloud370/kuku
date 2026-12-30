@@ -1,4 +1,5 @@
 use super::*;
+use crate::event::EventPayload;
 use serde_json::json;
 
 fn ts(id: u64, turn: u64) -> StoredEvent {
@@ -146,7 +147,7 @@ fn message_rewind_file_write(
     path: &str,
     canonical_path: &Path,
     content: &str,
-    created: bool,
+    before: Option<&str>,
 ) -> StoredEvent {
     let mut event = tr_in(id, turn, conversation, "write", "file_write", path, content);
     if let EventPayload::ToolResult {
@@ -156,9 +157,26 @@ fn message_rewind_file_write(
     {
         value["canonical_path"] = json!(canonical_path.to_string_lossy());
         value["path"] = json!(path);
-        value["created"] = json!(created);
+        let hash = crate::tool::builtin::common::content_hash;
+        value["created"] = json!(before.is_none());
+        value["commit_state"] = json!("committed");
+        value["content_hash_before"] = json!(before.map(|text| hash(text.as_bytes())));
+        value["content_hash_after"] = json!(hash(content.as_bytes()));
+        value["bytes_written"] = json!(content.len());
     }
     event
+}
+
+fn file_plan(
+    events: Vec<StoredEvent>,
+    target: u64,
+    workspace: &Path,
+) -> crate::Result<message_plan::VerifiedFileRewind> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("events.jsonl");
+    crate::event::EventStore::open(&path)?
+        .append_batch(|_| Ok(events.into_iter().map(|event| event.payload).collect()))?;
+    plan_file_rewind(&path, workspace, "main", target)
 }
 
 fn message_rewind(id: u64, address: &str, target_event_id: u64) -> StoredEvent {
@@ -235,14 +253,14 @@ fn message_rewind_treats_missing_before_image_as_unrecoverable() {
             "unknown.txt",
             &workspace_root.join("unknown.txt"),
             "after",
-            false,
+            Some("unknown before"),
         ),
     ];
 
-    let plan = compute_message_rewind_plan(&events, "main", 1, workspace.path()).unwrap();
+    let plan = file_plan(events, 1, workspace.path()).unwrap();
 
-    assert_eq!(plan.unrecoverable, vec![workspace_root.join("unknown.txt")]);
-    assert!(plan.deletes.is_empty());
+    assert_eq!(plan.preview.skipped, ["unknown.txt"]);
+    assert!(plan.files.is_empty());
 }
 
 #[test]
@@ -270,7 +288,7 @@ fn message_rewind_file_plan_rejects_other_agent_later_writes() {
             "shared.txt",
             &workspace_root.join("shared.txt"),
             "main",
-            false,
+            Some("before"),
         ),
         te(9, 3),
         StoredEvent {
@@ -288,13 +306,11 @@ fn message_rewind_file_plan_rejects_other_agent_later_writes() {
             "shared.txt",
             &workspace_root.join("shared.txt"),
             "review",
-            false,
+            Some("main"),
         ),
     ];
 
-    let error = compute_message_rewind_plan(&events, "main", 5, workspace.path())
-        .err()
-        .unwrap();
+    let error = file_plan(events, 5, workspace.path()).err().unwrap();
 
     assert!(error.to_string().contains("another Agent"));
 }
@@ -317,13 +333,11 @@ fn message_rewind_file_plan_rejects_symlink_paths() {
             "link/file.txt",
             &workspace_root.join("link/file.txt"),
             "after",
-            true,
+            None,
         ),
     ];
 
-    let error = compute_message_rewind_plan(&events, "main", 2, workspace.path())
-        .err()
-        .unwrap();
+    let error = file_plan(events, 2, workspace.path()).err().unwrap();
 
     assert!(error.to_string().contains("symbolic link"));
     assert_eq!(

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -6,46 +6,26 @@ use crate::event::{EventPayload, EventStore, StoredEvent};
 use crate::tool::builtin::common::content_hash;
 use crate::{Error, Result};
 
-use super::message_rewind::{file_snapshot, is_created_file_write};
+use super::message_rewind::file_snapshot;
 use super::{
-    FileRestore, RevertPlan, RewindVisibility, message_rewind_comparison_path, message_rewind_path,
-    reject_symlink_components, revertable_path,
+    PlannedFile, REVERTABLE_KINDS, RewindVisibility, message_rewind_comparison_path,
+    message_rewind_path, reject_symlink_components,
 };
-
-/// Determine workspace changes needed to rewind a message to its visible history boundary.
-pub fn compute_message_rewind_plan(
-    events: &[StoredEvent],
-    conversation: &str,
-    target_event_id: u64,
-    workspace: &Path,
-) -> Result<RevertPlan> {
-    let position = events
-        .iter()
-        .position(|event| event.id == target_event_id)
-        .ok_or_else(|| Error::InvalidArgument("rewind target is no longer available".into()))?;
-    let visibility = RewindVisibility::new(events);
-    let mut plan = FilePlan::new(workspace)?;
-    for event in &events[position..] {
-        plan.observe_change(event, conversation, &visibility)?;
-    }
-    plan.check_conflicts()?;
-    let snapshot_end = plan.snapshot_end();
-    for event in events.iter().take_while(|event| event.id < snapshot_end) {
-        plan.observe_snapshot(event, &visibility);
-    }
-    plan.finish()
-}
 
 struct FilePlan {
     workspace: PathBuf,
-    modified: HashMap<PathBuf, FirstMutation>,
+    modified: BTreeMap<PathBuf, FileHistory>,
     other_changes: BTreeSet<String>,
 }
 
-struct FirstMutation {
-    id: u64,
+struct FileHistory {
+    first_change: u64,
     created: bool,
+    snapshot: Option<String>,
     before: Option<String>,
+    after: Option<String>,
+    bytes: Option<u64>,
+    verified: bool,
 }
 
 /// The proposed effect on one workspace file.
@@ -71,16 +51,8 @@ pub struct FileRewindPreview {
 }
 
 pub(crate) struct VerifiedFileRewind {
-    pub(crate) plan: RevertPlan,
-    pub(crate) expected: BTreeMap<PathBuf, String>,
+    pub(crate) files: Vec<PlannedFile>,
     pub(crate) preview: FileRewindPreview,
-}
-
-struct FileVersions {
-    before: Option<String>,
-    after: Option<String>,
-    bytes: Option<u64>,
-    verified: bool,
 }
 
 pub(crate) fn plan_file_rewind(
@@ -89,106 +61,66 @@ pub(crate) fn plan_file_rewind(
     address: &str,
     target: u64,
 ) -> Result<VerifiedFileRewind> {
-    let (plan, versions) = EventStore::with_file_history(path, |mut history| {
+    let plan = EventStore::with_file_history(path, |mut history| {
         let visibility = RewindVisibility::new(&history.take_controls());
         if visibility.hidden_start(address, target).is_some() {
             return Err(Error::InvalidArgument(
                 "Files can be restored only when going back within the current history".into(),
             ));
         }
-        let mut plan = FilePlan::new(workspace)?;
-        let mut versions = HashMap::<PathBuf, FileVersions>::new();
+        let mut plan = FilePlan {
+            workspace: workspace.canonicalize()?,
+            modified: BTreeMap::new(),
+            other_changes: BTreeSet::new(),
+        };
         history.visit(target, u64::MAX, |event| {
-            let EventPayload::ToolResult {
-                structured: Some(facts),
-                ..
-            } = &event.payload
-            else {
-                return Ok(());
-            };
-            if !matches!(facts["kind"].as_str(), Some("file_write" | "file_edit")) {
-                return Ok(());
-            }
-            if let Some(path) = plan.observe_change(&event, address, &visibility)? {
-                let before = facts["content_hash_before"].as_str().map(str::to_owned);
-                let after = facts["content_hash_after"].as_str().map(str::to_owned);
-                let verified = facts["commit_state"] == "committed" && after.is_some();
-                let file = versions.entry(path).or_insert_with(|| FileVersions {
-                    before: before.clone(),
-                    after: before.clone(),
-                    bytes: None,
-                    verified: true,
-                });
-                file.verified &= verified && file.after == before;
-                file.after = after;
-                file.bytes = facts["bytes_written"].as_u64();
-            }
-            Ok(())
+            plan.observe_change(&event, address, &visibility)
         })?;
         plan.check_conflicts()?;
         history.visit(0, plan.snapshot_end(), |event| {
             plan.observe_snapshot(&event, &visibility);
             Ok(())
         })?;
-        Ok((plan, versions))
+        Ok(plan)
     })?;
 
-    let mut stored = RevertPlan {
-        restores: Vec::new(),
-        deletes: Vec::new(),
-        unrecoverable: Vec::new(),
-        sensitive_files: Vec::new(),
-    };
-    let mut expected = BTreeMap::new();
+    let mut files = Vec::new();
     let mut changes = Vec::new();
     let mut skipped = Vec::new();
     let mut identities = Vec::new();
-    for (path, mutation) in BTreeMap::from_iter(plan.modified) {
+    for (path, version) in plan.modified {
         reject_symlink_components(&plan.workspace, &path)?;
         let name = path
             .strip_prefix(&plan.workspace)
             .unwrap_or(&path)
             .display()
             .to_string();
-        let version = &versions[&path];
         let current = version
             .bytes
             .and_then(|bytes| read_observed_file(&path, bytes).ok());
         let current_hash = current.as_ref().map(|text| content_hash(text.as_bytes()));
-        let previous_hash = mutation
-            .before
+        let previous_hash = version
+            .snapshot
             .as_ref()
             .map(|text| content_hash(text.as_bytes()));
         if !version.verified
             || current_hash.is_none()
             || current_hash != version.after
             || previous_hash != version.before
-            || (mutation.before.is_none() && !mutation.created)
+            || (version.snapshot.is_none() && !version.created)
         {
             skipped.push(name);
             continue;
         }
         let current = current.unwrap();
-        if mutation.before.as_ref() == Some(&current) {
+        if version.snapshot.as_ref() == Some(&current) {
             continue;
         }
         let new_hash = current_hash.unwrap();
-        let remove = mutation.before.is_none();
-        let lines = match mutation.before {
-            Some(old_content) => {
-                let lines = crate::tool::builtin::line_change_counts(&current, &old_content);
-                stored.restores.push(FileRestore {
-                    path: path.clone(),
-                    old_hash: previous_hash.clone().unwrap(),
-                    old_content,
-                    new_content_on_plan: current,
-                });
-                lines
-            }
-            None => {
-                stored.deletes.push(path.clone());
-                Some((0, current.lines().count()))
-            }
+        let remove = version.snapshot.is_none();
+        let lines = match &version.snapshot {
+            Some(old) => crate::tool::builtin::line_change_counts(&current, old),
+            None => Some((0, current.lines().count())),
         };
         identities.push((name.clone(), previous_hash, new_hash.clone()));
         changes.push(FileRewindChange {
@@ -196,12 +128,15 @@ pub(crate) fn plan_file_rewind(
             remove,
             lines,
         });
-        expected.insert(path, new_hash);
+        files.push(PlannedFile {
+            path,
+            expected_hash: new_hash,
+            restore: version.snapshot,
+        });
     }
     let fingerprint = content_hash(&serde_json::to_vec(&(address, target, identities))?);
     Ok(VerifiedFileRewind {
-        plan: stored,
-        expected,
+        files,
         preview: FileRewindPreview {
             fingerprint,
             changes,
@@ -225,38 +160,54 @@ fn read_observed_file(path: &Path, bytes: u64) -> std::io::Result<String> {
 }
 
 impl FilePlan {
-    fn new(workspace: &Path) -> Result<Self> {
-        Ok(Self {
-            workspace: workspace.canonicalize()?,
-            modified: HashMap::new(),
-            other_changes: BTreeSet::new(),
-        })
-    }
-
     fn observe_change(
         &mut self,
         event: &StoredEvent,
         conversation: &str,
         visibility: &RewindVisibility,
-    ) -> Result<Option<PathBuf>> {
-        let Some(path) = revertable_path(event) else {
-            return Ok(None);
+    ) -> Result<()> {
+        let EventPayload::ToolResult {
+            structured: Some(facts),
+            ..
+        } = &event.payload
+        else {
+            return Ok(());
+        };
+        let Some(kind) = facts["kind"]
+            .as_str()
+            .filter(|kind| REVERTABLE_KINDS.contains(kind))
+        else {
+            return Ok(());
+        };
+        let Some(path) = facts["canonical_path"]
+            .as_str()
+            .or_else(|| facts["path"].as_str())
+        else {
+            return Ok(());
         };
         let owner = event.payload.agent_address();
         if owner != Some(conversation) {
-            self.other_changes.insert(path);
+            self.other_changes.insert(path.to_owned());
         } else if visibility.includes(event, owner) {
-            let path = message_rewind_path(&self.workspace, &path)?;
-            self.modified
-                .entry(path.clone())
-                .or_insert_with(|| FirstMutation {
-                    id: event.id,
-                    created: is_created_file_write(event),
-                    before: None,
-                });
-            return Ok(Some(path));
+            let path = message_rewind_path(&self.workspace, path)?;
+            let before = facts["content_hash_before"].as_str();
+            let file = self.modified.entry(path).or_insert_with(|| FileHistory {
+                first_change: event.id,
+                created: kind == "file_write" && facts["created"] == true,
+                snapshot: None,
+                before: before.map(str::to_owned),
+                after: None,
+                bytes: None,
+                verified: true,
+            });
+            if file.first_change != event.id {
+                file.verified &= file.after.as_deref() == before;
+            }
+            file.after = facts["content_hash_after"].as_str().map(str::to_owned);
+            file.verified &= facts["commit_state"] == "committed" && file.after.is_some();
+            file.bytes = facts["bytes_written"].as_u64();
         }
-        Ok(None)
+        Ok(())
     }
 
     fn check_conflicts(&self) -> Result<()> {
@@ -277,7 +228,7 @@ impl FilePlan {
         self.modified
             .values()
             .filter(|change| !change.created)
-            .map(|change| change.id)
+            .map(|change| change.first_change)
             .max()
             .unwrap_or_default()
     }
@@ -286,45 +237,11 @@ impl FilePlan {
         if let Some((path, content)) = file_snapshot(event, &self.workspace) {
             if let Some(change) = self.modified.get_mut(&path).filter(|change| {
                 !change.created
-                    && event.id < change.id
+                    && event.id < change.first_change
                     && visibility.includes(event, event.payload.agent_address())
             }) {
-                change.before = Some(content.to_owned());
+                change.snapshot = Some(content.to_owned());
             }
         }
-    }
-
-    fn finish(self) -> Result<RevertPlan> {
-        let mut plan = RevertPlan {
-            restores: Vec::new(),
-            deletes: Vec::new(),
-            unrecoverable: Vec::new(),
-            sensitive_files: Vec::new(),
-        };
-        for (path, change) in self.modified {
-            reject_symlink_components(&self.workspace, &path)?;
-            let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-            if crate::util::path::is_sensitive_file_name(&file_name) {
-                plan.sensitive_files.push(path.clone());
-            }
-            if let Some(old_content) = change.before {
-                let new_content = std::fs::read_to_string(&path)?;
-                if old_content != new_content {
-                    plan.restores.push(FileRestore {
-                        path,
-                        old_hash: content_hash(old_content.as_bytes()),
-                        old_content,
-                        new_content_on_plan: new_content,
-                    });
-                }
-            } else if change.created {
-                if path.exists() {
-                    plan.deletes.push(path);
-                }
-            } else {
-                plan.unrecoverable.push(path);
-            }
-        }
-        Ok(plan)
     }
 }

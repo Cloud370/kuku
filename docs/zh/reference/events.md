@@ -99,6 +99,8 @@ kuku events SESSION_ID --kind runtime.operation --all --json
 
 按 Agent、`turn`、`request_id` 和从 1 开始的 `attempt` 区分用量，每次尝试只计一次。即使重试成功，之前失败的尝试也可能上报用量或费用。TTFT 和 TPS 只采样成功的尝试。
 
+令牌数或费用累计溢出时，`runtime.model_usage` 事件保留原始测量值，并将 `usage_error` 设为 `counter_overflow`。发生溢出的 Turn 或 Agent 总计会跳过该项，其他计数和后续尝试仍正常累计。
+
 用下列字段跟踪已准备请求的 Provider 重试。
 
 | 字段 | 类型 | 含义 |

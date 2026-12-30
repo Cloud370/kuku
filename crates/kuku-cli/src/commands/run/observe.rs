@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use kuku::session::runtime::ModelRequestRoute;
 use kuku_client::{
-    Acknowledgement, Action, AgentConfig, AgentSnapshot, AgentStatus, Command, Connection,
-    HistoryKind, InputDelivery, InputStatus, JobSnapshot, JobStatus, Observation, PendingApproval,
-    PermissionRequest, QuestionRequest, Receipt, Snapshot, UsageTotals, new_id,
+    Acknowledgement, Action, AgentConfig, AgentSnapshot, AgentStatus, ApprovalKind, Command,
+    Connection, HistoryKind, InputDelivery, InputStatus, JobSnapshot, JobStatus, Observation,
+    PendingApproval, PermissionRequest, QuestionRequest, Receipt, Snapshot, UsageTotals, new_id,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -48,7 +48,7 @@ pub(super) struct RunResult {
 impl RunResult {
     pub(super) fn outcome(&self) -> RunOutcome {
         match self.agent_status {
-            _ if self.permission.is_some() || self.blocked_by_worker => RunOutcome::Waiting,
+            _ if self.permission.is_some() => RunOutcome::Waiting,
             AgentStatus::Waiting => RunOutcome::Waiting,
             _ if self.error.is_some() => RunOutcome::Failed,
             AgentStatus::Idle => RunOutcome::Completed,
@@ -159,7 +159,7 @@ impl<'a> InputObservation<'a> {
             receipt,
             turn: replied_to.map(|approval| approval.request.turn),
             start: replied_to
-                .filter(|approval| approval.request.id.starts_with("script:"))
+                .filter(|approval| approval.kind == ApprovalKind::Script)
                 .map(|_| receipt.event_id),
             last_admission: None,
             boundary: None,
@@ -383,7 +383,7 @@ fn blocking_script_approval<'a>(
             let request = &approval.request;
             approval.blocks_turn
                 && request.conversation.as_str() == address
-                && request.id.starts_with("script:")
+                && approval.kind == ApprovalKind::Script
                 && Some(request.turn) == turn
         })
         .map(|approval| &approval.request)
@@ -401,7 +401,7 @@ fn approvals_changed(
         // Steering can release a foreground Job without resolving its approval.
         Some("inputs_accepted") => approvals.iter().any(|approval| {
             approval.blocks_turn
-                && approval.request.id.starts_with("script:")
+                && approval.kind == ApprovalKind::Script
                 && agent == Some(approval.request.conversation.as_str())
         }),
         _ => false,
@@ -415,81 +415,98 @@ impl RunResult {
         approvals: &[PendingApproval],
         receipt: impl AsyncFn(&str) -> ReceiptLookup,
     ) -> Result<bool, kuku_client::Error> {
-        // A delegation can put its sender in Waiting while its worker is still running.
         let agent = &snapshot.agent;
-        let mut pending: Vec<_> = agent
-            .pending_delegations
-            .iter()
-            .map(|(request, target)| (&agent.address, request, target))
-            .collect();
-        let mut seen = std::collections::HashSet::new();
-        let mut check_queue = Vec::new();
-        while let Some((sender, request, address)) = pending.pop() {
-            let Some(worker) = snapshot.agents.iter().find(|item| &item.address == address) else {
-                continue;
+        if agent.status != AgentStatus::Waiting {
+            return Ok(false);
+        }
+        if self.permission.is_some() || self.questions.iter().any(|q| q.required) {
+            self.questions.sort_by_key(|q| !q.required);
+            return Ok(true);
+        }
+
+        // Only the awaited delegation result satisfies this wait. A sibling's
+        // result can already be in the inbox while its request is still pending.
+        let mut sender = &agent.address;
+        let mut next = agent
+            .waiting_for_delegation
+            .as_ref()
+            .and_then(|id| agent.pending_delegations.get_key_value(id));
+        let mut queued = Vec::new();
+        for _ in 0..snapshot.agents.len() {
+            let Some((request, address)) = next else {
+                break;
+            };
+            let Some(worker) = snapshot.agents.iter().find(|a| &a.address == address) else {
+                break;
             };
             let assigned = worker.assignment.as_ref().is_some_and(|assignment| {
                 &assignment.sender == sender && &assignment.request == request
             });
-            if !assigned && (agent.status != AgentStatus::Waiting || worker.pending_inputs == 0) {
+            if !assigned {
+                if worker.pending_inputs == 0 {
+                    break;
+                }
+                queued.push((request, address));
+            }
+            if worker.status == AgentStatus::Waiting
+                && let Some(id) = &worker.waiting_for_delegation
+            {
+                sender = &worker.address;
+                next = worker.pending_delegations.get_key_value(id);
                 continue;
             }
+
+            // Recovery can leave an assignment idle after saving a permission
+            // reply. An unassigned idle worker can still be awaiting capacity.
+            let inactive = match worker.status {
+                AgentStatus::Interrupted => Some("was interrupted"),
+                AgentStatus::Stopped => Some("stopped"),
+                AgentStatus::Idle if worker.assignment.is_some() => Some("is idle"),
+                _ => None,
+            };
             let permission = worker
                 .permission
                 .as_ref()
                 .filter(|_| worker.status == AgentStatus::Waiting)
                 .or_else(|| blocking_script_approval(approvals, address, worker.turn));
-            // Required questions follow a retry. Older optional questions can
-            // belong to a different assignment.
+            // Required questions follow a retry. Older optional questions
+            // can belong to a different assignment.
             let questions = worker.questions.iter().filter(|q| {
                 q.agent == worker.address && (q.required || Some(q.turn) == worker.turn)
             });
-            let blocked = permission.is_some()
-                || (worker.status == AgentStatus::Waiting && questions.clone().any(|q| q.required));
-            if !assigned {
-                if blocked {
-                    check_queue.push((request, address));
+            let question =
+                worker.status == AgentStatus::Waiting && questions.clone().any(|q| q.required);
+            if inactive.is_none() && permission.is_none() && !question {
+                break;
+            }
+
+            // A different assignment may precede our task or follow its
+            // result. Verify each queued request before reporting a wait.
+            for &(request, target) in &queued {
+                if !receipt(request).await?.is_some_and(|ack| {
+                    ack.receipt.command_id == *request
+                        && ack.receipt.agent == *target
+                        && ack.status == Some(InputStatus::Queued)
+                }) {
+                    return Ok(false);
                 }
-                continue;
             }
-            if !seen.insert(address) {
-                continue;
-            }
-            if blocked {
-                self.questions.extend(questions.cloned());
-                if self.permission.is_none() {
-                    self.permission = permission.cloned();
-                }
-                self.blocked_by_worker = true;
-            }
-            pending.extend(
-                worker
-                    .pending_delegations
-                    .iter()
-                    .map(|(request, target)| (&worker.address, request, target)),
-            );
-        }
-        self.questions.sort_by_key(|q| !q.required);
-        if self.blocked_by_worker
-            || self.permission.is_some()
-            || (agent.status == AgentStatus::Waiting && self.questions.iter().any(|q| q.required))
-        {
-            return Ok(true);
-        }
-        // An unmatched assignment can precede our task or follow its result.
-        // Only a queued receipt proves that the unrelated wait blocks us.
-        for (request, address) in check_queue {
-            if let Some(ack) = receipt(request).await?
-                && ack.receipt.command_id == *request
-                && ack.receipt.agent == *address
-                && ack.status == Some(InputStatus::Queued)
-            {
-                self.blocked_by_worker = true;
+            self.blocked_by_worker = true;
+            if let Some((_, target)) = queued.first() {
+                // Keep all earlier work beyond the first queue private.
                 self.waiting_reason = Some(format!(
-                    "The task for Agent '{address}' is queued. Check that Agent for a pending question or approval on earlier work."
+                    "The task for Agent '{target}' is queued. Check that Agent for a pending question, approval, or interruption on earlier work."
                 ));
-                return Ok(true);
+            } else if let Some(reason) = inactive {
+                self.waiting_reason = Some(format!(
+                    "Agent '{address}' {reason} with an unfinished delegated task. Inspect that Agent before resuming."
+                ));
+            } else {
+                self.questions.extend(questions.cloned());
+                self.questions.sort_by_key(|q| !q.required);
+                self.permission = permission.cloned();
             }
+            return Ok(true);
         }
         Ok(false)
     }
@@ -512,7 +529,7 @@ pub(super) async fn observe_command(
     let mut snapshot = connection.client.snapshot(target).await?;
     let mut approvals = connection.client.pending_approvals(target).await?;
     let mut approvals_through = snapshot.cursor;
-    let script = replied_to.filter(|approval| approval.request.id.starts_with("script:"));
+    let script = replied_to.filter(|approval| approval.kind == ApprovalKind::Script);
     let mut job = match script.and_then(|approval| approval.job_id.as_deref()) {
         Some(id) => Some(connection.client.job(target, id).await?),
         None => None,
@@ -577,7 +594,7 @@ pub(super) async fn observe_command(
                 continue;
             }
         } else if caught_up && !cleaning_up && checked_snapshot != Some(snapshot.cursor) {
-            // A heartbeat or redundant reconnect cannot change a queue blocker.
+            // Reuse the check while replaying frames covered by this snapshot.
             checked_snapshot = Some(snapshot.cursor);
             if observed.boundary.is_some()
                 && let Some(renderer) = renderer.as_deref_mut().filter(|r| r.needs_preview())
@@ -641,7 +658,8 @@ pub(super) async fn observe_command(
                         let withdrawal = submit(connection, &Command {
                             target: target.clone(),
                             command_id: new_id(),
-                            action: Action::Withdraw { input_command_id: receipt.command_id.clone(), draft: None },
+                            recovery: None,
+                            action: Action::Withdraw { input_command_id: receipt.command_id.clone() },
                         }).await?;
                         match withdrawal.status {
                             Some(InputStatus::Withdrawn) => return Err(RunOutcome::InputWithdrawn.into()),
@@ -664,19 +682,20 @@ pub(super) async fn observe_command(
                 agent,
                 state_changed: true,
                 operation,
+                settlement,
                 ..
             } => {
-                // A rewind can retire an input, and stopping withdraws queued
-                // question replies. Neither has a separate delivery frame.
+                // History changes and stops can retire a queued question reply
+                // without a delivery frame. Closing can settle without agent_stopped.
                 let operation = operation.as_deref();
-                let may_withdraw = match operation {
-                    Some("message_rewind") => replied_to.is_none(),
-                    Some("agent_stopped") => {
-                        observed.turn.is_none()
-                            && matches!(&command.action, Action::ReplyQuestion { .. })
-                    }
-                    _ => false,
-                };
+                let may_retire_reply = matches!(operation, Some("agent_stopped" | "history_jump"))
+                    || settlement
+                        .as_ref()
+                        .is_some_and(|end| end.status == AgentStatus::Stopped);
+                let may_withdraw = operation == Some("message_rewind") && replied_to.is_none()
+                    || may_retire_reply
+                        && observed.turn.is_none()
+                        && matches!(&command.action, Action::ReplyQuestion { .. });
                 if may_withdraw
                     && observed.boundary.is_none()
                     && agent.as_deref() == Some(&receipt.agent)
@@ -710,6 +729,10 @@ pub(super) async fn observe_command(
                     write_json(&json!({"type":"lagged","skipped":skipped}))?;
                 }
                 snapshot = connection.client.snapshot(target).await?;
+                // Recovery can interrupt a Turn or a Job without appending an event.
+                // The new snapshot must be checked even at the same journal cursor.
+                checked_snapshot = None;
+                checked_jobs = None;
                 approvals = connection.client.pending_approvals(target).await?;
                 approvals_through = snapshot.cursor;
                 if let Some(current) = &mut job {
@@ -744,6 +767,16 @@ mod tests {
                 "turn":turn,"status":status,"last_output":"unrelated answer"}
         }))
         .unwrap()
+    }
+
+    fn waiting_for_review() -> Snapshot {
+        let mut snapshot = snapshot(6, AgentStatus::Waiting);
+        snapshot
+            .agent
+            .pending_delegations
+            .insert("review".into(), "worker".into());
+        snapshot.agent.waiting_for_delegation = Some("review".into());
+        snapshot
     }
 
     fn committed(id: u64, mut data: Value) -> Observation {
@@ -947,7 +980,8 @@ mod tests {
             "tool":"write_file","risk":"write","summary":"write","candidate":"file","source":"ask"})
         };
         let first = PendingApproval {
-            request: serde_json::from_value(permission("first")).unwrap(),
+            kind: ApprovalKind::Tool,
+            request: serde_json::from_value(permission("script:first")).unwrap(),
             job_id: None,
             blocks_turn: true,
         };
@@ -987,11 +1021,7 @@ mod tests {
         let receipt = receipt("input", 4);
         let mut observed = InputObservation::new(&receipt, None);
         observed.observe(admission(6, 6, &[4]), None).unwrap();
-        let mut snapshot = snapshot(6, AgentStatus::Waiting);
-        snapshot
-            .agent
-            .pending_delegations
-            .insert("review".into(), "worker".into());
+        let mut snapshot = waiting_for_review();
         snapshot.agents = serde_json::from_value(json!([{
             "address":"worker","creation_event_id":7,"turn":9,"status":"waiting","pending_inputs":0,
             "assignment":{"sender":"main","request":"unrelated"},
@@ -1050,10 +1080,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn only_the_awaited_delegation_can_report_a_workers_question() {
+        let input = receipt("input", 4);
+        let mut observed = InputObservation::new(&input, None);
+        observed.observe(admission(6, 6, &[4]), None).unwrap();
+        let mut snapshot = waiting_for_review();
+        snapshot
+            .agent
+            .pending_delegations
+            .insert("parallel".into(), "peer".into());
+        snapshot.agents = serde_json::from_value(json!([{
+            "address":"worker","creation_event_id":7,"turn":9,"status":"running","pending_inputs":0,
+            "assignment":{"sender":"main","request":"review"}
+        },{
+            "address":"peer","creation_event_id":10,"turn":12,"status":"waiting","pending_inputs":0,
+            "assignment":{"sender":"main","request":"parallel"},
+            "questions":[{"agent":"peer","turn":12,"tool_call_id":"ask","id":"later",
+                "text":"Later question","options":["yes"],"required":true}]
+        }]))
+        .unwrap();
+        for request in [Some("review"), None, Some("unknown")] {
+            snapshot.agent.waiting_for_delegation = request.map(str::to_owned);
+            assert!(
+                result_without_lookup(&mut observed, &snapshot)
+                    .await
+                    .is_none()
+            );
+        }
+        snapshot.agent.waiting_for_delegation = Some("parallel".into());
+        let waiting = result_without_lookup(&mut observed, &snapshot)
+            .await
+            .unwrap();
+        assert_eq!(3, waiting.outcome().exit_status());
+        assert_eq!(1, waiting.questions.len());
+        assert_eq!("later", waiting.questions[0].id);
+    }
+
     fn script_permission(agent: &str, turn: u64, job: &str, blocks_turn: bool) -> PendingApproval {
         serde_json::from_value(json!({
+            "kind":"script",
             "request":{
-                "id":format!("script:{agent}:{turn}:{job}/action_1"),
+                "id":format!("opaque-{agent}-{turn}-{job}"),
                 "conversation":agent,"turn":turn,"tool_call_id":job,
                 "tool":"write_file","risk":"write","summary":"write","candidate":"file","source":"ask"
             },
@@ -1066,11 +1134,7 @@ mod tests {
         let receipt = receipt("input", 4);
         let mut observed = InputObservation::new(&receipt, None);
         observed.observe(admission(6, 6, &[4]), None).unwrap();
-        let mut snapshot = snapshot(6, AgentStatus::Waiting);
-        snapshot
-            .agent
-            .pending_delegations
-            .insert("review".into(), "worker".into());
+        let mut snapshot = waiting_for_review();
         snapshot.agents = serde_json::from_value(json!([{
             "address":"worker","creation_event_id":7,"turn":9,"status":"running","pending_inputs":0,
             "assignment":{"sender":"main","request":"review"}
@@ -1165,15 +1229,180 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_work_needs_a_blocked_delegation_chain_and_its_own_receipt() {
+        let input = receipt("input", 4);
+        let mut observed = InputObservation::new(&input, None);
+        observed.observe(admission(6, 6, &[4]), None).unwrap();
+        let mut snapshot = waiting_for_review();
+        snapshot.agents = serde_json::from_value(json!([{
+            "address":"worker","creation_event_id":7,"turn":9,"status":"waiting","pending_inputs":1,
+            "pending_delegations":{"old":"helper","parallel":"peer"},"waiting_for_delegation":"old"
+        },{
+            "address":"helper","creation_event_id":10,"turn":12,"status":"waiting","pending_inputs":0,
+            "assignment":{"sender":"worker","request":"old"},
+            "questions":[{"agent":"helper","turn":12,"tool_call_id":"ask","id":"private",
+                "text":"Private choice","options":["secret"],"required":true}]
+        },{
+            "address":"peer","creation_event_id":13,"turn":15,"status":"running","pending_inputs":0,
+            "assignment":{"sender":"worker","request":"parallel"}
+        }])).unwrap();
+        // An unrelated question, an optional question or a worker still making
+        // progress cannot establish that the new delivery is blocked.
+        snapshot.agents[1].assignment.as_mut().unwrap().request = "unrelated".into();
+        assert!(
+            result_without_lookup(&mut observed, &snapshot)
+                .await
+                .is_none()
+        );
+        snapshot.agents[1].assignment.as_mut().unwrap().request = "old".into();
+        snapshot.agents[1].questions[0].required = false;
+        assert!(
+            result_without_lookup(&mut observed, &snapshot)
+                .await
+                .is_none()
+        );
+        snapshot.agents[1].questions[0].required = true;
+        snapshot.agents[0].waiting_for_delegation = Some("parallel".into());
+        assert!(
+            result_without_lookup(&mut observed, &snapshot)
+                .await
+                .is_none()
+        );
+        snapshot.agents[0].waiting_for_delegation = Some("old".into());
+        snapshot.agents[0].status = AgentStatus::Running;
+        assert!(
+            result_without_lookup(&mut observed, &snapshot)
+                .await
+                .is_none()
+        );
+        snapshot.agents[0].status = AgentStatus::Waiting;
+
+        let mut ack = Acknowledgement {
+            receipt: Receipt {
+                agent: "worker".into(),
+                ..receipt("review", 16)
+            },
+            replayed: false,
+            status: Some(InputStatus::Accepted),
+        };
+        assert!(
+            observed
+                .result(&snapshot, &[], async |_| Ok(Some(ack.clone())))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        ack.status = Some(InputStatus::Queued);
+        // A later assignment to the helper can block other tasks while the
+        // result for this worker is already waiting in its inbox.
+        let assignment = snapshot.agents[1].assignment.take();
+        snapshot.agents[1].pending_inputs = 1;
+        assert!(
+            observed
+                .result(&snapshot, &[], async |request| {
+                    let mut found = ack.clone();
+                    if request == "old" {
+                        found.receipt = Receipt {
+                            agent: "helper".into(),
+                            ..receipt("old", 11)
+                        };
+                        found.status = Some(InputStatus::Accepted);
+                    }
+                    Ok(Some(found))
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
+        snapshot.agents[1].assignment = assignment;
+        snapshot.agents[1].pending_inputs = 0;
+        // The peer has finished first. Its result cannot unblock the wait for "old".
+        snapshot.agents[2].assignment = None;
+        snapshot.agents[2].status = AgentStatus::Idle;
+        for script in [false, true] {
+            let mut approvals = Vec::new();
+            if script {
+                snapshot.agents[1].status = AgentStatus::Running;
+                snapshot.agents[1].questions.clear();
+                approvals.push(script_permission("helper", 12, "private", false));
+                assert!(
+                    result_with_approvals(&mut observed, &snapshot, &approvals)
+                        .await
+                        .is_none()
+                );
+                approvals[0].blocks_turn = true;
+            }
+            let waiting = observed
+                .result(&snapshot, &approvals, async |request| {
+                    assert_eq!("review", request);
+                    Ok(Some(ack.clone()))
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(3, waiting.outcome().exit_status());
+            assert!(
+                waiting
+                    .waiting_reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("worker")
+            );
+            assert!(waiting.questions.is_empty() && waiting.permission.is_none());
+            let output = serde_json::to_string(&waiting).unwrap();
+            assert!(!output.contains("helper") && !output.contains("private"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovered_inactive_descendant_cannot_make_progress_on_its_own() {
+        let input = receipt("input", 4);
+        let mut observed = InputObservation::new(&input, None);
+        observed.observe(admission(6, 6, &[4]), None).unwrap();
+        let mut snapshot = waiting_for_review();
+        snapshot.agents = serde_json::from_value(json!([{
+            "address":"worker","creation_event_id":7,"turn":9,"status":"waiting","pending_inputs":0,
+            "assignment":{"sender":"main","request":"review"},
+            "pending_delegations":{"verify":"helper"},"waiting_for_delegation":"verify"
+        },{
+            "address":"helper","creation_event_id":10,"turn":12,"status":"running","pending_inputs":0,
+            "assignment":{"sender":"worker","request":"verify"}
+        }])).unwrap();
+        assert!(
+            result_without_lookup(&mut observed, &snapshot)
+                .await
+                .is_none()
+        );
+        for (status, detail) in [
+            (AgentStatus::Interrupted, "interrupted"),
+            (AgentStatus::Idle, "idle"),
+        ] {
+            snapshot.agents[1].status = status;
+            let waiting = result_without_lookup(&mut observed, &snapshot)
+                .await
+                .unwrap();
+            assert_eq!(3, waiting.outcome().exit_status());
+            assert_eq!(AgentStatus::Waiting, waiting.agent_status);
+            assert!(waiting.permission.is_none() && waiting.questions.is_empty());
+            let reason = waiting.waiting_reason.unwrap();
+            assert!(reason.contains("helper") && reason.contains(detail));
+        }
+        snapshot.agents[1].assignment = None;
+        snapshot.agents[1].pending_inputs = 1;
+        // Idle without a matching assignment can just mean a queued task.
+        assert!(
+            result_without_lookup(&mut observed, &snapshot)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn a_queued_delegation_reports_the_blocker_without_disclosing_the_other_task() {
         let receipt = receipt("input", 4);
         let mut observed = InputObservation::new(&receipt, None);
         observed.observe(admission(6, 6, &[4]), None).unwrap();
-        let mut snapshot = snapshot(6, AgentStatus::Waiting);
-        snapshot
-            .agent
-            .pending_delegations
-            .insert("review".into(), "worker".into());
+        let mut snapshot = waiting_for_review();
         snapshot.agents = serde_json::from_value(json!([{
             "address":"worker","creation_event_id":7,"turn":9,"status":"waiting","pending_inputs":1,
             "assignment":{"sender":"other","request":"private-task"},
@@ -1189,7 +1418,6 @@ mod tests {
             },
             replayed: false,
             status: Some(InputStatus::Queued),
-            warnings: Vec::new(),
         };
         snapshot.agent.status = AgentStatus::Running;
         assert!(

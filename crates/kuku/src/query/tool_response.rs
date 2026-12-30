@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::event::{EventPayload, ModelStopReason};
+use crate::util::json::has_out_of_range_integer;
 
 use super::types::{ToolCall, TurnState};
 
@@ -64,6 +65,11 @@ pub(super) fn validate_tool_calls(
         };
         let args = if buffer.is_empty() {
             serde_json::json!({})
+        } else if has_out_of_range_integer(buffer.as_bytes()) {
+            return Err(ToolResponseError::InvalidArguments {
+                index,
+                problem: ToolArgumentProblem::IntegerOutOfRange,
+            });
         } else {
             serde_json::from_str(&buffer).map_err(|error| ToolResponseError::InvalidArguments {
                 index,
@@ -108,6 +114,7 @@ pub(super) enum ToolResponseError {
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub(super) enum ToolArgumentProblem {
     InvalidJson { line: usize, column: usize },
+    IntegerOutOfRange,
     NonObject,
 }
 
@@ -125,6 +132,12 @@ impl ToolResponseError {
             }
             Self::InvalidCompletionMapping => {
                 "The model sent completion events that could not be matched to its tool calls."
+            }
+            Self::InvalidArguments {
+                problem: ToolArgumentProblem::IntegerOutOfRange,
+                ..
+            } => {
+                "A tool argument contained an integer outside the supported range of -9223372036854775808 to 18446744073709551615. If the tool accepts a string, quote the original digits."
             }
             Self::InvalidArguments { .. } => {
                 "The model sent tool arguments that were not a valid JSON object."

@@ -52,27 +52,37 @@ pub(crate) fn admission_body(registry: &SkillRegistry, name: &str) -> Option<Str
     ))
 }
 
-pub(crate) fn has_admission(message: &CanonicalMessage, body: &str) -> bool {
-    // A portable Session may extract the same built-in bundle elsewhere.
-    // The complete revision marker, bundle ID and instructions must still match.
-    fn pinned_builtin(text: &str) -> Option<&str> {
-        let (location, revision) = text.strip_prefix("<!-- loaded: ")?.split_once('\n')?;
-        location.strip_suffix(" -->")?;
-        revision.strip_prefix("<!-- skill-revision: builtin ")
+/// A portable Session can extract a built-in elsewhere. Keep its complete
+/// revision, bundle ID and instructions, and every other Skill's location.
+pub(crate) fn admission_key(text: &str) -> Option<&str> {
+    let loaded = text.strip_prefix("<!-- loaded: ")?;
+    if let Some((location, revision)) = loaded.split_once('\n')
+        && location.ends_with(" -->")
+        && revision.starts_with("<!-- skill-revision: builtin ")
+    {
+        return Some(revision);
     }
+    Some(text)
+}
 
-    let pinned = pinned_builtin(body);
-    let matches = |text: &str| {
-        text == body || pinned.is_some_and(|expected| pinned_builtin(text) == Some(expected))
-    };
-    message.blocks.iter().any(|block| match block {
-        MessageBlock::Text(text) => matches(text),
-        // The provider replay intentionally strips most structured tool facts.
-        // Match the actual full body rather than metadata erased by that projection.
-        MessageBlock::ToolResult(result) => {
-            result.status == "ok" && !result.truncated && matches(&result.model_content)
+// Replay can strip tool metadata. Only the complete visible body counts.
+pub(crate) fn admitted_body(block: &MessageBlock) -> Option<&str> {
+    admission_key(match block {
+        MessageBlock::Text(text) => text,
+        MessageBlock::ToolResult(result) if result.status == "ok" && !result.truncated => {
+            &result.model_content
         }
-        _ => false,
+        _ => return None,
+    })
+}
+
+pub(crate) fn has_admission(message: &CanonicalMessage, body: &str) -> bool {
+    admission_key(body).is_some_and(|expected| {
+        message
+            .blocks
+            .iter()
+            .filter_map(admitted_body)
+            .any(|key| key == expected)
     })
 }
 

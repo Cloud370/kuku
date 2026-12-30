@@ -204,7 +204,8 @@ def two_workspaces_and_disconnect(client):
             f"Restored terminal must show one durable response (count={screen.count(final)})\n{screen}"
         )
         reopened.press("/sidebar\r")  # Inspect all usage fields at full width.
-        compact = reopened.expect("TPS")["screen"].splitlines()[-1]
+        # The sidebar already shows TPS before the full-width footer is painted.
+        compact = reopened.expect("TPS", absent=("Avg. TTFT",))["screen"].splitlines()[-1]
         assert "main" in compact and "Context" in compact and "Cache hit 0%" in compact, compact
         for direction in ("in", "out"):
             assert re.search(rf"\d(?:[.\d]*[KMB])? {direction}\b", compact), compact
@@ -1186,6 +1187,17 @@ def project_memory(client):
         terminal.expect(title, also=("Enter Confirm", *details))
         terminal.press("\r")
 
+    def confirm_edit(terminal, title, *previous):
+        terminal.submit(replacement)
+        guard = "Release Enter or press Tab"
+        terminal.expect(title, also=(guard, replacement, *previous), absent=("Enter Confirm",))
+        terminal.press("\r")
+        # Wait for the Tab redraw so the extra Enter has definitely been handled.
+        terminal.press("\t")
+        terminal.expect(title, also=("Enter Confirm", replacement, *previous), absent=(guard,))
+        assert not on_disk(replacement) and all(on_disk(note) for note in previous)
+        terminal.press("\r")
+
     with client.terminal(workspace) as terminal:
         terminal.expect("New session", state="Ready")
         update(terminal, "deny-note", "Always include the branch", approval="n", blocked=True)
@@ -1250,9 +1262,7 @@ def project_memory(client):
         terminal.press("\t")
         terminal.expect("On disk", also=(first, "E Correct", "F Forget", "R Reload"))
         terminal.press("e\x03")
-        terminal.submit(replacement)
-        terminal.expect("Correct memory", also=(first, replacement, "Enter Confirm"))
-        terminal.press("\r")
+        confirm_edit(terminal, "Correct memory", first)
         terminal.expect("Corrected · Project · " + replacement)
         terminal.exit_cleanly()
 
@@ -1282,9 +1292,7 @@ def project_memory(client):
         update(terminal, "disabled-note", "Always include the author", blocked=True)
         terminal.press("/memory\rn")
         terminal.expect("Add project memory")
-        terminal.submit(replacement)
-        terminal.expect("Enter Confirm", also=(replacement,))
-        terminal.press("\r")
+        confirm_edit(terminal, "Add project memory")
         terminal.expect("Saved · Project · " + replacement)
         assert on_disk(replacement)
         terminal.exit_cleanly()

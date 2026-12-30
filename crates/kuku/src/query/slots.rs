@@ -252,6 +252,7 @@ pub(super) fn spawn_command_slot(
 
     let (job, completion) = ForegroundJob::start(pending, queued, Some(output.id.clone()));
     let execution = job.execution();
+    let first_stop = job.stop_handle();
     let detached = job.detached_flag();
     let cancel = Arc::new(Notify::new());
     let stop = cancel.clone();
@@ -295,10 +296,11 @@ pub(super) fn spawn_command_slot(
             });
 
             let notify_started = || worker.admitted();
-            let capture = output.command_capture(None).with_admission(
+            let capture = output.command_capture(None).with_job(
                 worker.admission_deadline(),
                 &notify_started,
                 worker.output_activity.clone(),
+                &first_stop,
             );
             let result =
                 run_command_to(&args, &workspace, Some(tool_tx), Some(cancel_cmd), capture).await;

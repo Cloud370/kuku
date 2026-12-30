@@ -205,7 +205,9 @@ async fn ordinary_batch_authorization_and_capture_keep_only_the_bound_assistant_
     let session = start(
         root.path(),
         tool,
-        &["denied", "redirect", "default", "long", "crash", "later"],
+        &[
+            "denied", "redirect", "default", "limited", "long", "crash", "later",
+        ],
     )
     .await;
     timeout(WAIT, session.wait_for_agent("main"))
@@ -217,6 +219,11 @@ async fn ordinary_batch_authorization_and_capture_keep_only_the_bound_assistant_
     assert!(!text.contains("private thoughts") && !text.contains("unrelated text"));
     assert_eq!(facts["output_ref"]["bytes"], "Reply default".len());
     assert_eq!(facts["data"]["stopReason"], "end_turn");
+    let (limited, facts) = result(&session, "limited", "error");
+    assert_eq!(limited.matches("Reply limited").count(), 1);
+    assert!(!limited.contains("private thoughts") && !limited.contains("unrelated text"));
+    assert_eq!(facts["data"]["stopReason"], "max_tokens");
+    assert_eq!(facts["data"]["incomplete"], true);
     let (preview, facts) = result(&session, "long", "ok");
     assert!(preview.len() < 40000);
     assert_eq!(facts["output_ref"]["bytes"], 40006);
@@ -231,7 +238,7 @@ async fn ordinary_batch_authorization_and_capture_keep_only_the_bound_assistant_
             .unwrap()
             .lines()
             .collect::<Vec<_>>(),
-        ["default", "long", "crash"]
+        ["default", "limited", "long", "crash"]
     );
     session.close().await.unwrap();
     client.close().await.unwrap();

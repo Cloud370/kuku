@@ -1,10 +1,10 @@
 use super::{
-    FileRestore, RevertPlan, apply_message_rewind_files, compute_message_rewind_plan,
-    filter_rolled_back_events, message_rewind_file_read, message_rewind_file_read_with_flags,
-    message_rewind_file_write, plan_file_rewind, te, ts, ui,
+    PlannedFile, apply_verified_file_rewind, file_plan, filter_rolled_back_events,
+    message_rewind_file_read, message_rewind_file_read_with_flags, message_rewind_file_write, te,
+    ts, ui,
 };
 use crate::conversation::address::ConversationAddress;
-use crate::event::{EventPayload, EventStore, StoredEvent};
+use crate::event::{EventPayload, StoredEvent};
 use crate::tool::builtin::common::FileScope;
 use crate::tool::{ToolResultEnvelope, builtin};
 use serde_json::json;
@@ -143,29 +143,13 @@ fn assert_real_tool_rewind(workspace_alias: &Path, session_dir: &Path) {
     );
     events.push(tool_result_event(6, 1, &conversation, "edit", edit));
 
-    let journal = session_dir.join("events.jsonl");
-    let mut store = EventStore::open(&journal).unwrap();
-    store
-        .append_batch(|_| Ok(events.into_iter().map(|event| event.payload).collect()))
-        .unwrap();
-    drop(store);
-    let preview = plan_file_rewind(&journal, workspace_alias, "main", 2).unwrap();
-    assert_eq!(preview.preview.changes[0].lines, Some((1, 1)));
-    assert!(preview.preview.skipped.is_empty());
-    let plan = preview.plan;
-    assert_eq!(
-        plan.restores.len(),
-        1,
-        "deletes={:?}, unrecoverable={:?}",
-        plan.deletes,
-        plan.unrecoverable
-    );
-    assert_eq!(plan.restores[0].path, canonical_file);
-    assert_eq!(plan.restores[0].old_content, "before\n");
-    assert_eq!(plan.restores[0].new_content_on_plan, "after edit\n");
-    assert!(plan.deletes.is_empty());
-    assert!(plan.unrecoverable.is_empty());
-    apply_message_rewind_files(&plan, workspace_alias, session_dir, 7).unwrap();
+    let plan = file_plan(events, 2, workspace_alias).unwrap();
+    assert_eq!(plan.preview.changes[0].lines, Some((1, 1)));
+    assert!(plan.preview.skipped.is_empty());
+    assert_eq!(plan.files.len(), 1);
+    assert_eq!(plan.files[0].path, canonical_file);
+    assert_eq!(plan.files[0].restore.as_deref(), Some("before\n"));
+    apply_verified_file_rewind(&plan.files, workspace_alias, session_dir, 7).unwrap();
 
     assert_eq!(std::fs::read(&canonical_file).unwrap(), b"before\n");
     assert_eq!(std::fs::read(&file_alias).unwrap(), b"before\n");
@@ -298,16 +282,10 @@ fn assert_real_mutation_backed_rewind(workspace_alias: &Path, session_dir: &Path
         target_write,
     ));
 
-    let plan = compute_message_rewind_plan(&events, "main", 10, workspace_alias).unwrap();
-    assert_eq!(
-        plan.restores.len(),
-        1,
-        "unrecoverable={:?}",
-        plan.unrecoverable
-    );
-    assert_eq!(plan.restores[0].old_content, "after edit\n");
-    assert_eq!(plan.restores[0].new_content_on_plan, "after target\n");
-    apply_message_rewind_files(&plan, workspace_alias, session_dir, 12).unwrap();
+    let plan = file_plan(events, 10, workspace_alias).unwrap();
+    assert_eq!(plan.files.len(), 1);
+    assert_eq!(plan.files[0].restore.as_deref(), Some("after edit\n"));
+    apply_verified_file_rewind(&plan.files, workspace_alias, session_dir, 12).unwrap();
     assert_eq!(std::fs::read(&file_alias).unwrap(), b"after edit\n");
 }
 
@@ -328,12 +306,20 @@ fn assert_message_rewind_ignores_invalid_read(full: bool, cached: bool) {
             full,
             cached,
         ),
-        message_rewind_file_write(3, 1, "main", "a.txt", &file, "changed", false),
+        message_rewind_file_write(
+            3,
+            1,
+            "main",
+            "a.txt",
+            &file,
+            "changed",
+            Some("not a safe before-image"),
+        ),
     ];
-    let plan = compute_message_rewind_plan(&events, "main", 1, workspace.path()).unwrap();
-    assert!(plan.restores.is_empty());
-    assert_eq!(plan.unrecoverable, vec![file.clone()]);
-    apply_message_rewind_files(&plan, workspace.path(), session_dir.path(), 10).unwrap();
+    let plan = file_plan(events, 1, workspace.path()).unwrap();
+    assert!(plan.files.is_empty());
+    assert_eq!(plan.preview.skipped, ["a.txt"]);
+    apply_verified_file_rewind(&plan.files, workspace.path(), session_dir.path(), 10).unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"changed");
 }
 
@@ -377,10 +363,12 @@ fn assert_real_created_file_deletion(workspace_alias: &Path, session_dir: &Path)
         write,
     ));
 
-    let plan = compute_message_rewind_plan(&events, "main", 2, workspace_alias).unwrap();
-    assert_eq!(plan.deletes, vec![canonical_file.clone()]);
-    assert!(plan.unrecoverable.is_empty());
-    apply_message_rewind_files(&plan, workspace_alias, session_dir, 4).unwrap();
+    let plan = file_plan(events, 2, workspace_alias).unwrap();
+    assert_eq!(plan.files.len(), 1);
+    assert_eq!(plan.files[0].path, canonical_file);
+    assert!(plan.files[0].restore.is_none());
+    assert!(plan.preview.skipped.is_empty());
+    apply_verified_file_rewind(&plan.files, workspace_alias, session_dir, 4).unwrap();
     assert!(!canonical_file.exists());
 }
 
@@ -485,12 +473,12 @@ fn message_rewind_prefers_canonical_path_for_agent_subdirectory() {
             "config.txt",
             &subdir.join("config.txt"),
             "after",
-            false,
+            Some("before"),
         ),
     ];
 
-    let plan = compute_message_rewind_plan(&events, "main", 1, workspace.path()).unwrap();
-    apply_message_rewind_files(&plan, workspace.path(), session_dir.path(), 4).unwrap();
+    let plan = file_plan(events, 1, workspace.path()).unwrap();
+    apply_verified_file_rewind(&plan.files, workspace.path(), session_dir.path(), 4).unwrap();
 
     assert_eq!(
         "root",
@@ -523,7 +511,7 @@ fn message_rewind_ignores_disjoint_external_agent_workspace_changes() {
             "selected.txt",
             &selected,
             "selected after",
-            false,
+            Some("selected before"),
         ),
         message_rewind_file_write(
             4,
@@ -532,12 +520,12 @@ fn message_rewind_ignores_disjoint_external_agent_workspace_changes() {
             "unrelated.txt",
             &unrelated,
             "other Agent after",
-            false,
+            Some("other Agent before"),
         ),
     ];
 
-    let plan = compute_message_rewind_plan(&events, "main", 1, workspace.path()).unwrap();
-    apply_message_rewind_files(&plan, workspace.path(), session_dir.path(), 5).unwrap();
+    let plan = file_plan(events, 1, workspace.path()).unwrap();
+    apply_verified_file_rewind(&plan.files, workspace.path(), session_dir.path(), 5).unwrap();
 
     assert_eq!(
         "selected before",
@@ -613,34 +601,18 @@ fn message_rewind_rolls_back_partial_file_apply_failure() {
     let second = workspace.path().join("second.txt");
     std::fs::write(&first, "first after").unwrap();
     std::fs::write(&second, "second after").unwrap();
-    let plan = RevertPlan {
-        restores: vec![
-            FileRestore {
-                path: first.clone(),
-                old_content: "first before".into(),
-                old_hash: String::new(),
-                new_content_on_plan: "first after".into(),
-            },
-            FileRestore {
-                path: second.clone(),
-                old_content: "second before".into(),
-                old_hash: String::new(),
-                new_content_on_plan: "second after".into(),
-            },
-        ],
-        deletes: Vec::new(),
-        unrecoverable: Vec::new(),
-        sensitive_files: Vec::new(),
+    let file = |path, content: &str, previous: &str| PlannedFile {
+        path,
+        expected_hash: crate::tool::builtin::common::content_hash(content.as_bytes()),
+        restore: Some(previous.into()),
     };
-
-    let error = super::super::apply::apply_message_rewind_files_inner(
-        &plan,
-        workspace.path(),
-        session_dir.path(),
-        9,
-        Some(1),
-    )
-    .unwrap_err();
+    let files = [
+        file(first.clone(), "first after", "first before"),
+        file(second.clone(), "second after", "second before"),
+    ];
+    let error =
+        super::super::apply::apply_files(&files, workspace.path(), session_dir.path(), 9, Some(1))
+            .unwrap_err();
 
     assert!(error.to_string().contains("injected file restore failure"));
     assert_eq!("first after", std::fs::read_to_string(first).unwrap());

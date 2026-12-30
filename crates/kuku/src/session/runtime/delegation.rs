@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::record::{Record, State, StopMode};
+use super::record::{AgentState, Record, State, StopMode};
 use super::{
     Activation, AgentAssignment, AgentStatus, DelegationStatus, Input, InputSource, InputStatus,
     InputTiming, Receipt, Session,
@@ -19,6 +19,27 @@ pub(super) const RESULT_PREFIX: &str = "delegation-result:";
 pub(super) struct DelegatedPreview {
     text: String,
     output: Option<OutputReference>,
+}
+
+impl AgentState {
+    pub(super) fn head_delegation(&self) -> Option<(&str, &str)> {
+        match &self.inbox.front()?.input.source {
+            InputSource::Delegation { agent, request } => Some((agent, request)),
+            _ => None,
+        }
+    }
+
+    // Only a worker awaiting first admission can share its head delivery's slot.
+    pub(super) fn scheduled_delegation(&self) -> Option<(&str, &str)> {
+        if self.active_epoch.is_none()
+            || self.snapshot.status != AgentStatus::Running
+            || self.manual_compaction.is_some()
+            || self.continuing_turn()
+        {
+            return None;
+        }
+        self.head_delegation()
+    }
 }
 
 impl Session {
@@ -36,26 +57,14 @@ impl Session {
                 .snapshot
                 .assignment
                 .as_ref()
-                .map(|task| (&task.sender, &task.request))
-                .or_else(|| {
-                    // The worker owns the head delivery from scheduling up to
-                    // first admission. Nothing later in the inbox is assigned.
-                    if agent.active_epoch.is_none() || agent.continuing_turn() {
-                        return None;
-                    }
-                    match &agent.inbox.front()?.input.source {
-                        InputSource::Delegation { agent, request } => Some((agent, request)),
-                        _ => None,
-                    }
-                });
-            if let Some((sender, request)) = parent
-                && state
-                    .agents
-                    .get(sender)
-                    .and_then(|a| a.snapshot.pending_delegations.get(request))
-                    == Some(address)
-            {
-                children.entry(sender).or_default().push(address);
+                .map(|task| (task.sender.as_str(), task.request.as_str()))
+                .or_else(|| agent.scheduled_delegation())
+                .and_then(|request| state.delegation_sender(request, address));
+            if let Some(parent) = parent {
+                children
+                    .entry(&parent.snapshot.address)
+                    .or_default()
+                    .push(address);
             } else {
                 roots.push(address.as_str());
             }
@@ -235,11 +244,23 @@ impl DelegatedPreview {
 }
 
 impl State {
+    pub(super) fn delegation_sender(
+        &self,
+        (sender, request): (&str, &str),
+        recipient: &str,
+    ) -> Option<&AgentState> {
+        self.agents.get(sender).filter(|agent| {
+            agent
+                .snapshot
+                .pending_delegations
+                .get(request)
+                .is_some_and(|target| target == recipient)
+        })
+    }
+
     fn awaits_result(&self, assignment: &AgentAssignment, recipient: &str) -> bool {
-        self.agents
-            .get(&assignment.sender)
-            .and_then(|sender| sender.snapshot.pending_delegations.get(&assignment.request))
-            .is_some_and(|target| target == recipient)
+        self.delegation_sender((&assignment.sender, &assignment.request), recipient)
+            .is_some()
     }
 
     pub(super) fn settle_delegations(

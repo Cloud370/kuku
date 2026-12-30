@@ -23,6 +23,26 @@ pub(super) struct Prompt {
     pub limit: Option<usize>,
 }
 
+pub(super) enum SessionCall<'a> {
+    Use(&'a watch::Sender<bool>, Option<Prompt>),
+    Close(&'a watch::Sender<bool>),
+}
+
+// The caller owns the attempt while queued, then the driver owns it until
+// the peer responds. Only an acknowledged close permanently retires clones.
+struct Closing {
+    closed: watch::Sender<bool>,
+    released: bool,
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if !self.released {
+            self.closed.send_replace(false);
+        }
+    }
+}
+
 type Reply = Result<(Value, Output)>;
 
 pub(super) struct Connection {
@@ -62,7 +82,7 @@ impl Connection {
                 } else {
                     Error::Cleanup
                 };
-                let _ = call.reply.send(Err(error));
+                call.complete(Err(error));
             }
         });
         Self {
@@ -79,12 +99,27 @@ impl Connection {
         &self,
         method: &'static str,
         params: Value,
-        closed: Option<&watch::Sender<bool>>,
-        prompt: Option<Prompt>,
+        session: Option<SessionCall<'_>>,
     ) -> Reply {
-        if closed.is_some_and(|signal| *signal.borrow()) {
-            return Err(Error::Closed);
-        }
+        let (closed, prompt, closing) = match session {
+            None => (None, None, None),
+            Some(SessionCall::Use(signal, prompt)) => {
+                if *signal.borrow() {
+                    return Err(Error::Closed);
+                }
+                (Some(signal), prompt, None)
+            }
+            Some(SessionCall::Close(signal)) => {
+                if signal.send_replace(true) {
+                    return Err(Error::Closed);
+                }
+                let closing = Closing {
+                    closed: signal.clone(),
+                    released: false,
+                };
+                (None, None, Some(closing))
+            }
+        };
         let deadline = Instant::now() + self.timeout;
         let cancellation = prompt.as_ref().and_then(|p| p.cancellation.as_ref());
         let slot = tokio::select! {
@@ -109,6 +144,7 @@ impl Connection {
             deadline,
             prompt,
             cancel,
+            closing,
             reply,
             output,
             stopping: false,
@@ -158,12 +194,20 @@ struct Call {
     deadline: Instant,
     prompt: Option<Prompt>,
     cancel: Option<watch::Receiver<bool>>,
+    closing: Option<Closing>,
     reply: oneshot::Sender<Reply>,
     output: Output,
     stopping: bool,
 }
 
 impl Call {
+    fn complete(mut self, result: Result<Value>) {
+        if let Some(mut closing) = self.closing.take() {
+            closing.released = result.is_ok();
+        }
+        let _ = self.reply.send(result.map(|value| (value, self.output)));
+    }
+
     fn session(&self) -> Option<&str> {
         self.prompt
             .as_ref()
@@ -177,7 +221,8 @@ impl Call {
         }
         tokio::select! {
             _ = sleep_until(self.deadline) => Err(Error::Timeout),
-            _ = self.reply.closed() => Ok(()),
+            // A dispatched close must settle even if its caller stops waiting.
+            _ = self.reply.closed(), if self.closing.is_none() => Ok(()),
             _ = cancelled(self.prompt.as_ref().and_then(|p| p.cancellation.as_ref())) => Ok(()),
             _ = async {
                 if let Some(cancel) = &mut self.cancel {
@@ -301,7 +346,7 @@ impl Driver {
     }
 
     async fn dispatch(&mut self, mut call: Call) -> Result<()> {
-        if call.reply.is_closed() {
+        if call.reply.is_closed() && call.closing.is_none() {
             return Ok(());
         }
         if call
@@ -314,11 +359,11 @@ impl Driver {
                 .as_ref()
                 .is_some_and(|rx| rx.has_changed().unwrap_or(true))
         {
-            let _ = call.reply.send(Err(Error::Cancelled));
+            call.complete(Err(Error::Cancelled));
             return Ok(());
         }
         if Instant::now() >= call.deadline {
-            let _ = call.reply.send(Err(Error::QueueTimeout));
+            call.complete(Err(Error::QueueTimeout));
             return Ok(());
         }
         self.id += 1;
@@ -329,7 +374,7 @@ impl Driver {
             Err(error @ Error::Invalid(_)) => {
                 // The frame writer rejects oversized JSON before writing any bytes.
                 let call = self.active.take().expect("dispatching request");
-                let _ = call.reply.send(Err(error));
+                call.complete(Err(error));
                 Ok(())
             }
             result => result,
@@ -415,8 +460,10 @@ impl Driver {
         if self.permission.is_some() {
             self.decide(None).await?;
         }
-        let call = self.active.take().expect("paired response");
-        let _ = call.reply.send(result.map(|value| (value, call.output)));
+        self.active
+            .take()
+            .expect("paired response")
+            .complete(result);
         Ok(())
     }
 

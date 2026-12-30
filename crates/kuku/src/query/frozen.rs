@@ -30,7 +30,7 @@ mod instructions;
 mod memory;
 mod skill_catalog;
 
-use admission::{append_input_skills, model_history, select_turns};
+use admission::{admit_skills, model_history, select_turns};
 use commit::commit_context;
 
 pub(super) struct PreparedContext {
@@ -234,7 +234,8 @@ pub(super) async fn prepare(
     let date_in_policy = segment.policy_date.as_deref() == Some(&current_date);
     if rebuild {
         // Corrections, tool directories and Skill notices belong to this selection.
-        messages.retain(|entry| {
+        messages.retain_mut(|entry| {
+            memory::reset_corrections(entry);
             !matches!(
                 entry.origin,
                 MessageOrigin::Memory | MessageOrigin::ToolDirectory
@@ -369,7 +370,13 @@ pub(super) async fn prepare(
     if skills.index.is_some_and(|index| index <= current_input) {
         current_input += 1;
     }
-    let input_skills = append_input_skills(pending, &mut messages, &segment.prelude)?;
+    let (input_skills, _) = admit_skills(
+        pending,
+        &mut messages,
+        &segment.prelude,
+        handoff,
+        skills.confirmed.as_deref(),
+    )?;
     let request = OwnedRequestBase::new(
         Arc::clone(&segment),
         model_history(&messages, pending.turn),

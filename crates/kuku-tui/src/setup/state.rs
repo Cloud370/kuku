@@ -143,9 +143,8 @@ pub(super) struct SetupState {
     pub(super) trials: ProbeBatch,
     pub(super) probe_repaint_at: Option<std::time::Instant>,
     pub(super) models: Models,
-    pub(super) reasoning: Option<String>,
+    pub(super) selected_reasoning: Option<String>,
     pub(super) output: RequestedOutput,
-    pub(super) reasoning_changed: bool,
     pub(super) selected_service: Option<(String, Option<String>)>,
     pub(super) output_changed: bool,
     pub(super) step: SetupStep,
@@ -214,9 +213,8 @@ impl SetupState {
             trials: ProbeBatch::default(),
             probe_repaint_at: None,
             models: Models::default(),
-            reasoning: None,
+            selected_reasoning: None,
             output: RequestedOutput::Text,
-            reasoning_changed: false,
             selected_service: None,
             output_changed: false,
             model: Editor::default(),
@@ -812,13 +810,8 @@ impl SetupState {
             SetupIntent::Add if matches!(choice, ConnectionChoice::Existing(_)) => String::new(),
             _ => original.map_or_else(|| settings.model_for(&choice), |model| model.model.clone()),
         });
-        self.reasoning = initial_model.map(|tier| {
-            tier.reasoning_effort
-                .clone()
-                .unwrap_or_else(|| tier.think.as_str().into())
-        });
+        self.selected_reasoning = None;
         self.output = initial_model.map_or(RequestedOutput::Text, |tier| tier.output);
-        self.reasoning_changed = false;
         self.selected_service = None;
         self.output_changed = false;
         self.environment.set_text(settings.environment_for(&choice));

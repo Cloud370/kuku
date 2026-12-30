@@ -85,7 +85,7 @@ fn handoff_and_checkpoint_keep_channels_next_to_surviving_user_messages() {
     check(&handoff);
 
     let segment = Arc::new(snapshot_fixture().0);
-    let mut request = OwnedRequestBase::new(
+    let task = OwnedRequestBase::new(
         Arc::clone(&segment),
         model_history(&messages, 5),
         &messages[9].message,
@@ -115,12 +115,12 @@ fn handoff_and_checkpoint_keep_channels_next_to_surviving_user_messages() {
         catalog_changes: vec![],
     };
     commit.apply_checkpoint(
-        &mut request,
         5,
         "summary".into(),
         &HashSet::from([2, 3, 7, 9]),
         messages.len(),
     );
+    let request = commit.compacted_request(&task, 5);
     check(&commit.messages[1..]);
     assert_eq!(commit.checkpointed_messages, 4);
     assert_eq!(request.current_user_index(), 6);

@@ -11,7 +11,7 @@ In an open conversation, click **Memory** or enter `/memory`. Use **Tab** to cyc
 
 ## Correct or forget a note
 
-Press **N** to add a project note. In **On disk**, select a list item and press **E** to correct it or **F** to forget it. When adding or correcting, press **Enter** to preview the change. Press **Enter** on the preview to confirm. For global notes, use `main`. An active Agent can also handle a clear request to correct or forget a specific note, subject to the project mode and tool permissions.
+Press **N** to add a project note. In **On disk**, select a list item and press **E** to correct it or **F** to forget it. When adding or correcting, press **Enter** to preview the change. When the preview appears, use **PgUp/PgDn** to scroll if needed. Release **Enter** and press it again to confirm. If your terminal only reports key presses, follow the prompt and press **Tab** then **Enter** instead. If the notes fail to load, your draft stays open. Fix the read error and press **Ctrl+R** in the editor or **R** in the preview to reload the notes. For global notes, use `main`. An active Agent can also handle a clear request to correct or forget a specific note, subject to the project mode and tool permissions.
 
 You can also edit the [Markdown files](../reference/file-layout.md) directly. Use a unique, single-line bullet for each item you want to manage from the terminal. Headings are optional. Local edits preserve unrelated text, including tables and quotations. See [what reaches an Agent](../how-it-works/memory.md#what-reaches-an-agent) for when changes enter its context.
 

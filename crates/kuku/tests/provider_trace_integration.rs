@@ -209,6 +209,75 @@ async fn openai_adapters_write_redacted_provider_traces() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn full_trace_only_records_requests_admitted_by_the_dispatch_budget() {
+    let Some(env) = TestEnv::enter(
+        module_path!(),
+        stringify!(full_trace_only_records_requests_admitted_by_the_dispatch_budget),
+    ) else {
+        return;
+    };
+    let server = MockServer::start();
+    let request = server.mock(|when, then| {
+        when.method(POST).path("/chat/completions");
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(openai_sse_response(serde_json::json!({
+                "choices": [{"message":{"content":"ok"}, "finish_reason":"stop"}]
+            })));
+    });
+    let key = env.home.join("key");
+    common::write_fixture_key(&key);
+    let config = provider_config(
+        ProviderFormat::OpenAiChat,
+        "test-chat",
+        server.base_url(),
+        ApiKey::File(key.clone()),
+    );
+    let mut options = SessionOptions::new(&env.workspace, &env.home, config);
+    options.provider_trace = ProviderTraceMode::Full;
+    options.limits.max_requests_per_open = Some(1);
+    let session = open_main(options).await;
+    std::fs::remove_file(&key).unwrap();
+    let failed = send_and_wait(&session, "input", "allowed input", AgentStatus::Interrupted).await;
+    assert_eq!(failed.usage.model_requests, 0);
+    assert!(failed.last_error.unwrap().contains("credentials"));
+    common::write_fixture_key(&key);
+    session.advance("main").unwrap();
+    assert_eq!(
+        session.wait_for_agent("main").await.unwrap().status,
+        AgentStatus::Idle
+    );
+
+    let blocked = format!("undispatched input {}", "x".repeat(40_000));
+    let rejected = send_and_wait(&session, "blocked", &blocked, AgentStatus::Interrupted).await;
+    assert!(
+        rejected
+            .last_error
+            .unwrap()
+            .contains("model request limit exhausted")
+    );
+    assert_eq!(rejected.usage.model_requests, 1);
+    let events = session.events(0, 128).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.payload.kind_name() == "runtime.model_dispatched")
+            .count(),
+        1
+    );
+    session.close().await.unwrap();
+    request.assert_hits(1);
+    let raw = trace_contents(&env.home, session.id());
+    assert!(raw.contains("allowed input") && !raw.contains("undispatched input"));
+    assert_eq!(
+        raw.lines()
+            .filter(|line| serde_json::from_str::<Value>(line).unwrap()["direction"] == "request")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn http_failure_trace_keeps_a_bounded_redacted_body_only_in_full_mode() {
     let Some(env) = TestEnv::enter(
         module_path!(),

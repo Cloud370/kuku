@@ -53,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 用 `Input.channel` 标明用户从哪里发送了这条消息，例如 `kuku TUI`。来源不明时留空。渠道不授予权限。宿主可以通过 `SessionOptions.host_guidance` 简要说明本次打开会话期间如何处理回复，最多 4096 字节。下次打开时可更新，或用 `None` 清除。两项都可能发送给模型并写入会话日志，请勿放入密钥。
 
-只处理一段对话的宿主可以在等待或消息排队时调用 `session.foreground_wait("main")?`。处理一次返回的 `ForegroundWait`，答复或有新事件后再检查。它沿当前任务和匹配的委派请求查找待办，包含前台脚本的审批，跳过独立的后台 Job。`Blocked` 表示要先处理阻塞，`None` 表示眼下无需用户决策。
+只处理一段对话的宿主可以在等待或消息排队时调用 `session.foreground_wait("main")?`。处理一次返回的 `ForegroundWait`，答复或有新事件后再检查。它沿当前任务和匹配的委派请求查找待办。`ForegroundWait::Permission` 携带 `Box<PendingApproval>`，覆盖直接工具和前台脚本，跳过独立的后台 Job。`Blocked` 表示要先处理阻塞，`None` 表示眼下无需用户决策。例如，进程异常退出后若返回 `Blocked`，请先检查受委派的 Agent 是否需要恢复，再等下一条事件。
 
 保存 Session ID（`session.id().to_owned()`）和这次输入的 `command_id`。重连时设置 `options.session_id = Some(session_id)`，使用同一数据目录打开 Session，再用 `session.receipt(command_id)?` 取回原回执。还需校验输入内容时用 `input_receipt(&input)`。回执包含 `command_id`、`agent` 和提交游标 `event_id`。
 
@@ -181,7 +181,7 @@ impl Harness for ReadOnly {
 
 ## 恢复待审批操作
 
-输入进入等待时，读取 `session.pending_approvals()`。每项都包含具体的 `request`、可选的 `job_id` 和 `blocks_turn`。自动转为 Job 的工作仍可能阻塞当前轮次，用 `blocks_turn` 把它与独立的后台工作区分开。核对原 Agent（`conversation`）、`turn` 和审批人选中的确切请求 `id`。先展示 `tool`、`arguments`、`workspace`，有 `binding` 时也一并展示，再请审批人决定。每次决定使用新的命令 ID，仅在重试同一答复时复用。
+输入进入等待时，读取 `session.pending_approvals()`。每项都包含具体的 `request`、类型 `kind`（`ApprovalKind::Tool` 或 `ApprovalKind::Script`）、可选的 `job_id` 和 `blocks_turn`。自动转为 Job 的工作仍可能阻塞当前轮次，用 `blocks_turn` 把它与独立的后台工作区分开。核对原 Agent（`conversation`）、`turn` 和审批人选中的确切请求 `id`。先展示 `tool`、`arguments`、`workspace`，有 `binding` 时也一并展示，再请审批人决定。每次决定使用新的命令 ID，仅在重试同一答复时复用。
 
 ```rust
 async fn respond(
@@ -231,7 +231,7 @@ async fn respond(
 | `active_execution_groups()` | 按委派关系列出仍有成员在执行的各组 Agent 地址。排在其他任务之后的委派不会加入当前任务所在的组。 |
 | `advance_needs_capacity(address)` | 预估显式推进是否需要执行名额。这个判断不授予任何操作权限。 |
 | `input_retry_needs_capacity(&receipt)` | 核对原输入后，判断重发是否可能唤醒 Agent。返回 `false` 时，宿主可直接返回原回执。 |
-| `pending_wakes()` | 查看可以唤醒 Agent 的消息、问题答复、匹配的委派结果和 Job 完成通知。每个 Agent 至多返回一个 `Receipt`。 |
+| `pending_wakes()` | 查看可唤醒 Agent 的排队输入，包括新用户消息、问题答复、匹配的委派结果和 Job 完成通知。每个 Agent 至多返回一个 `Receipt`。 |
 | `wake_input(&receipt)` | 复核入箱记录并激活对应 Agent。回执失效或 Agent 当前无法运行时返回 `false` |
 | `manage_memory(command_id, address, action).await` | 提交 `kuku::memory::MemoryAction`，取得持久回执 |
 | `cancel(address).await` / `close().await` | 等待所属清理与持久结算 |
@@ -249,6 +249,8 @@ async fn respond(
 答复入箱后，进程可能在执行前退出。重开 Session 时，查看 `AgentView.pending_wakes` 或调用 `pending_wakes()`。为就绪的 Agent 取得执行名额后，调用 `wake_input(&receipt)`。它会复核回执、等待条件和权限，不会绕过 Job 审阅、重启已停止或已中断的工作，也不会重复投递。
 
 默认情况下，请求唤醒的 Agent 消息、匹配的委派回信和 Job 完成通知都能唤醒符合条件的 Agent。宿主自行管理并发名额时，把控制 Agent 消息的 `SessionOptions.message_activation` 和控制结果通知的 `SessionOptions.background_activation` 都设为 `Activation::Enqueue`，拿到名额后再调用 `wake_input`。服务端采用这种方式。正在运行的 Agent 仍能在下一步接收消息。指定 `wake: false` 的消息会留在队列中，等 Agent 因其他原因运行时再处理。
+
+如果宿主发送消息或答复问题时没有预留新名额，请使用 `session.with_deferred_input_wakes()` 返回的句柄。即使接收方在投递前刚好完成委派，新任务也会留在队列中，宿主可通过 `pending_wakes()` 找到它，取得名额后再唤醒。
 
 设 `SessionOptions.allow_memory_writes = true` 后，`main` 的工具配置可以启用 [`update_memory`](tools.md#update_memory)。默认值为 `false`。该工具受权限模式、宿主授权和项目策略约束。用 `AgentSnapshot.memory` 读取已提供的文档、近期改动和项目模式。用 `Session::read_memory_documents(data_dir, workspace, &agent)` 读取磁盘上的当前文档，用 `kuku::memory::MemoryMode::for_workspace(data_dir, workspace)` 读取当前策略。用户通过 `manage_memory` 管理笔记时，`Edit` 与 `SetMode` 均须传入读取文档时的工作区。使用该快照的 `agent.config.workspace`，未设置时使用 Session 工作区的规范绝对路径。`Edit` 还需传入文档版本。`Accept`、`Reject` 和 `Undo` 使用稳定的变更 ID。[协议字段](server-api.md#memory-操作)
 
@@ -274,9 +276,9 @@ async fn respond(
 
 `Session::read_agents` 从日志重建离线恢复状态，将没有终结事实的 `Running` 映射为 `Interrupted`，即使另一个运行时仍然活跃。查询当前活状态应使用已打开 Session 的 `agent` 或 `agents`。
 
-`SessionHistory::read_with_turns(events_path)` 一次读取历史可见性、Turn 编号和对应的已提交游标。用 `page_before` 分页读取事件，用 `includes` 判断事件是否属于当前历史，用 `rewind_page` 分页查看一次消息回退的内容。`Session::agents_with_cursor` 和 `Session::read_agents_with_cursor` 一次返回 Agent 列表和游标。`session_files` 从文件系统发现日志，`SessionFile::listing` 读取会话选择器需要的标题、状态和等待中的 Agent。
+`SessionHistory::read_with_turns(events_path)` 一次读取历史可见性、Turn 编号和对应的已提交游标。用 `page_before` 分页读取事件，用 `includes` 判断事件是否属于当前历史，用 `rewind_page` 分页查看一次消息回退的内容。`Session::agents_with_cursor` 和 `Session::read_agents_with_cursor` 一次返回 Agent 列表和游标。`session_files` 从文件系统发现日志。`SessionFile::workspace` 直接返回工作区路径，无需读取日志正文。`SessionFile::listing` 读取会话选择器需要的标题、状态和等待中的 Agent。
 
-用 `Session::jump_history` 切换到已结束的一轮并保留当前文件。目标在当前历史中时，`Session::preview_file_rewind` 返回工作区相对路径、可用的增删行数、跳过的文件和指纹。用户确认预览后，将指纹传给 `Session::jump_history_with_file_restore`。如果方案已经变化，SDK 会在应用前拒绝。恢复只使用直接调用内置 `write_file` 和 `edit_file` 产生的可核验记录。脚本和 Shell 的改动不在恢复范围内。[Session 行为](../how-it-works/sessions.md#消息回退)
+`Session::rewind_message(command_id, address, event_id, expected_text)` 返回 `Receipt`，工作区文件保持不变。异步的 `rewind_message_command` 可省略原文，并能暂停当前执行。用 `Session::jump_history` 切换到已结束的一轮并保留当前文件。目标在当前历史中时，`Session::preview_file_rewind` 返回工作区相对路径、可用的增删行数、跳过的文件和指纹。用户确认预览后，将指纹传给 `Session::jump_history_with_file_restore`。如果方案已经变化，SDK 会在应用前拒绝。恢复只使用直接调用内置 `write_file` 和 `edit_file` 产生的可核验记录。脚本和 Shell 的改动不在恢复范围内。[Session 行为](../how-it-works/sessions.md#消息回退)
 
 ## 宿主适配器
 

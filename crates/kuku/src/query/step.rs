@@ -128,17 +128,21 @@ pub(super) async fn finish_streaming(
     let elapsed_us = timing.as_ref().and_then(|timing| timing.elapsed_us);
     let ttft_us = timing.and_then(|timing| timing.ttft_us);
     let cost = accounting.cost(usage.as_ref().filter(|_| valid_terminal));
-    let measurement = EventPayload::Unknown(serde_json::json!({
-        "kind": "runtime.model_usage", "ts": now_timestamp()?,
-        "agent": pending.conversation.as_str(), "turn": pending.turn,
-        "request_id": request_id, "attempt": provider_attempt, "usage": usage, "elapsed_us": elapsed_us, "cost": cost,
-        "ttft_us": ttft_us, "thinking_duration_ms": thinking_duration_ms,
-    }));
+    let mut measurement = pending.usage_fact(
+        &now_timestamp()?,
+        &request_id,
+        provider_attempt,
+        &mut usage,
+        cost,
+    )?;
+    measurement["elapsed_us"] = elapsed_us.into();
+    measurement["ttft_us"] = ttft_us.into();
+    measurement["thinking_duration_ms"] = thinking_duration_ms.into();
     let facts = provider_replay
         .into_iter()
         .filter(|_| final_stop_reason != ModelStopReason::InvalidResponse)
         .chain(argument_rejection)
-        .chain([measurement, response]);
+        .chain([EventPayload::Unknown(measurement), response]);
     let proposed = is_success && !tool_calls.is_empty();
     let batch = if proposed {
         Some(super::batch::propose(

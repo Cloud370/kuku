@@ -574,6 +574,86 @@ async fn setup_ignores_stale_values_in_order_and_rejects_malformed_or_duplicate_
 }
 
 #[tokio::test]
+async fn new_validates_the_selected_model_before_creating_a_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cwd = root.join("work");
+    configure(root, "http://127.0.0.1:9");
+    let path = root.join("config.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    // A route may be resolvable by the provider but too large for AgentConfig.
+    fs::write(&path, original.replace("first", &"x".repeat(513))).unwrap();
+    let mut client = Peer::start(root, &[]).await;
+    client
+        .request("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+        .await;
+    client.expect_error(-32603).await;
+    assert_eq!(
+        client.call("session/list", json!({"cwd":cwd})).await["sessions"],
+        json!([])
+    );
+    client.close().await;
+
+    let config = original.replace(
+        r#"connection = "local", model = "first""#,
+        r#"connection = "anthropic", model = "missing_limit""#,
+    );
+    fs::write(
+        path,
+        format!(
+            r#"{config}
+[provider.anthropic]
+format = "anthropic"
+base_url = "http://127.0.0.1:9"
+api_key = "acp-fixture-key"
+[model.anthropic.missing_limit]
+think = "off"
+"#
+        ),
+    )
+    .unwrap();
+    let mut client = Peer::start(root, &[]).await;
+    for _ in 0..2 {
+        client
+            .request("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+            .await;
+        client.expect_error(-32603).await;
+    }
+    assert_eq!(
+        client.call("session/list", json!({"cwd":cwd})).await["sessions"],
+        json!([])
+    );
+    let setup = client
+        .call(
+            "session/new",
+            json!({"cwd":cwd,"mcpServers":[],
+                "configOptions":[{"configId":"model","value":"model.local.second"}]
+            }),
+        )
+        .await;
+    assert_eq!(
+        option(&setup, "model")["currentValue"],
+        "model.local.second"
+    );
+    let id = &setup["sessionId"];
+    client.call("session/close", json!({"sessionId":id})).await;
+    let page = client.call("session/list", json!({"cwd":cwd})).await;
+    assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(&page["sessions"][0]["sessionId"], id);
+    let resumed = client
+        .call(
+            "session/resume",
+            json!({"cwd":cwd,"sessionId":id,"mcpServers":[]}),
+        )
+        .await;
+    assert_eq!(
+        option(&resumed, "model")["currentValue"],
+        "model.local.second"
+    );
+    client.close().await;
+}
+
+#[tokio::test]
 async fn kuku_client_drives_a_real_kuku_process_and_reopens_its_session() {
     use kuku_acp::client::StdioAgent;
     use std::sync::{Arc, Mutex};

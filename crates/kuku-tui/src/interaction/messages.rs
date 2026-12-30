@@ -222,8 +222,6 @@ impl App {
                         kuku_client::Action::RewindMessage {
                             target_event_id,
                             text: None,
-                            draft_images: Vec::new(),
-                            restore_files: false,
                         },
                     );
                 }

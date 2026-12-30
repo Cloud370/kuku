@@ -180,7 +180,7 @@ impl SetupState {
                     self.step = SetupStep::RecoveryActions;
                 } else {
                     self.models.default = Some(model);
-                    self.reasoning_changed = false;
+                    self.selected_reasoning = None;
                     self.output_changed = false;
                     self.return_to_review();
                 }
@@ -220,7 +220,7 @@ impl SetupState {
                 self.models.selected.remove(&model);
                 if primary {
                     self.models.default = None;
-                    self.reasoning_changed = false;
+                    self.selected_reasoning = None;
                     self.output_changed = false;
                 }
                 self.trials.skip_model(&model);

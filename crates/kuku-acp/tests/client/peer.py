@@ -95,7 +95,7 @@ def prompt(request, session, text):
     update("another-session", "unrelated text")
     update(session, "Reply ")
     update(session, "x" * 40000 if text == "long" else text)
-    send(id=request, result={"stopReason": "end_turn"})
+    send(id=request, result={"stopReason": "max_tokens" if text == "limited" else "end_turn"})
 
 
 def main():
@@ -107,7 +107,7 @@ def main():
     assert first["params"]["protocolVersion"] == 1
     assert first["params"]["clientCapabilities"] == {"session": {"configOptions": {"boolean": {}}}}
     caps = {"loadSession": mode == "normal"}
-    if mode == "resume-only":
+    if mode in ("resume-only", "reject-close"):
         caps["sessionCapabilities"] = {"options": {}, "list": {}, "resume": {}, "close": {}}
     if mode == "wrong-workspace":
         caps["sessionCapabilities"] = {"list": {}}
@@ -119,6 +119,8 @@ def main():
         "agentInfo": {"name": mode, "version": "1"},
     })
     previous = first["id"]
+    opened = set()
+    reject_close = mode == "reject-close"
     while True:
         frame = receive()
         request, method, params = frame["id"], frame["method"], frame["params"]
@@ -149,7 +151,13 @@ def main():
                 "currentValue": value, "options": [{"value": value, "name": value}],
             }]})
         elif method == "session/close":
-            assert mode == "resume-only" and params == {"sessionId": "loaded"}
+            assert "close" in caps["sessionCapabilities"]
+            assert set(params) == {"sessionId"} and params["sessionId"] in opened
+            if reject_close:
+                reject_close = False
+                send(id=request, error={"code": -32603, "message": "retry"})
+                continue
+            opened.remove(params["sessionId"])
             send(id=request, result={})
         elif method in ("session/new", "session/load", "session/resume"):
             assert params["mcpServers"] == []
@@ -158,9 +166,13 @@ def main():
                 assert caps["loadSession"]
                 update(params["sessionId"], "history")
             elif method == "session/resume":
-                assert mode == "resume-only" and params["sessionId"] == "loaded"
+                assert "resume" in caps["sessionCapabilities"] and params["sessionId"] == "loaded"
+                if params["sessionId"] in opened:
+                    send(id=request, error={"code": -32600, "message": "busy"})
+                    continue
             else:
                 setup["sessionId"] = "fresh"
+            opened.add(setup.get("sessionId") or params["sessionId"])
             send(id=request, result=setup)
         elif method == "session/set_config_option":
             if isinstance(params["value"], bool):
@@ -170,7 +182,7 @@ def main():
             ]})
         else:
             assert method == "session/prompt"
-            assert params["sessionId"] in ("fresh", "loaded")
+            assert params["sessionId"] in opened
             assert set(params) == {"sessionId", "prompt"}
             block, = params["prompt"]
             assert block["type"] == "text"

@@ -400,7 +400,7 @@ async fn input_with_removed_queued_skill_can_be_rewound_after_reopen() {
         matches!(&event.payload, EventPayload::TurnInterrupted { turn, .. } if Some(*turn) == failed.turn)
     }));
     reopened
-        .rewind_message("rewind", "main", target.id, ORIGINAL, false)
+        .rewind_message("rewind", "main", target.id, ORIGINAL)
         .unwrap();
     assert_eq!(
         reopened.input_status("main", "queued").unwrap(),

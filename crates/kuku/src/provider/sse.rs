@@ -38,10 +38,14 @@ pub(crate) fn parse_sse_frame(frame: &str) -> Option<SseFrame> {
     }
 }
 
-pub(crate) fn stream_sse_events(
+pub(super) trait SseParser: Send {
+    fn feed(&mut self, frame: &str) -> Result<Vec<ProviderChunk>, ProviderFailure>;
+    fn finish(&mut self) -> Result<Vec<ProviderChunk>, ProviderFailure>;
+}
+
+pub(super) fn stream_sse_events(
     transport: TransportResponse,
-    mut on_frame: impl FnMut(&str) -> Result<Vec<ProviderChunk>, ProviderFailure> + Send + 'static,
-    mut on_eof: impl FnMut() -> Result<Vec<ProviderChunk>, ProviderFailure> + Send + 'static,
+    parser: impl SseParser + 'static,
 ) -> ProviderChunkStream {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<ReceivedChunk, ProviderFailure>>(16);
     tokio::spawn(async move {
@@ -50,15 +54,7 @@ pub(crate) fn stream_sse_events(
             trace,
             contains_images,
         } = transport;
-        let outcome = run_sse_loop(
-            response,
-            trace.as_ref(),
-            contains_images,
-            &mut on_frame,
-            &mut on_eof,
-            &tx,
-        )
-        .await;
+        let outcome = run_sse_loop(response, trace.as_ref(), contains_images, parser, &tx).await;
         if let Some(trace) = &trace {
             if let Err(failure) = &outcome {
                 trace.failure(failure.kind, None);
@@ -77,8 +73,7 @@ async fn run_sse_loop(
     response: wreq::Response,
     trace: Option<&ProviderTrace>,
     contains_images: bool,
-    on_frame: &mut (impl FnMut(&str) -> Result<Vec<ProviderChunk>, ProviderFailure> + Send),
-    on_eof: &mut (impl FnMut() -> Result<Vec<ProviderChunk>, ProviderFailure> + Send),
+    mut parser: impl SseParser,
     tx: &tokio::sync::mpsc::Sender<Result<ReceivedChunk, ProviderFailure>>,
 ) -> Result<(), ProviderFailure> {
     use tokio_stream::StreamExt;
@@ -94,17 +89,17 @@ async fn run_sse_loop(
         // Frames decoded from the same body chunk arrived together.
         received_at = Instant::now();
         for frame in decoder.feed(&bytes.map_err(|error| transport_error(&error))?)? {
-            if !emit_frame(&frame, received_at, trace, contains_images, on_frame, tx).await? {
+            if !emit_frame(&frame, received_at, trace, contains_images, &mut parser, tx).await? {
                 return Ok(());
             }
         }
     }
     if let Some(frame) = decoder.finish()? {
-        if !emit_frame(&frame, received_at, trace, contains_images, on_frame, tx).await? {
+        if !emit_frame(&frame, received_at, trace, contains_images, &mut parser, tx).await? {
             return Ok(());
         }
     }
-    forward_chunks(on_eof(), received_at, trace, contains_images, tx).await?;
+    forward_chunks(parser.finish(), received_at, trace, contains_images, tx).await?;
     Ok(())
 }
 
@@ -113,7 +108,7 @@ async fn emit_frame(
     received_at: Instant,
     trace: Option<&ProviderTrace>,
     contains_images: bool,
-    on_frame: &mut (impl FnMut(&str) -> Result<Vec<ProviderChunk>, ProviderFailure> + Send),
+    parser: &mut impl SseParser,
     tx: &tokio::sync::mpsc::Sender<Result<ReceivedChunk, ProviderFailure>>,
 ) -> Result<bool, ProviderFailure> {
     if frame.trim().is_empty() {
@@ -123,7 +118,7 @@ async fn emit_frame(
     if let Some(trace) = trace {
         trace.frame(frame);
     }
-    forward_chunks(on_frame(frame), received_at, trace, contains_images, tx).await
+    forward_chunks(parser.feed(frame), received_at, trace, contains_images, tx).await
 }
 
 async fn forward_chunks(
@@ -281,6 +276,46 @@ mod tests {
         assert!(decoder.feed(b"data: \xff\n\n").is_err());
     }
 
+    async fn responses_stream(url: String) -> ProviderChunkStream {
+        let response =
+            super::super::http_client::api_client(&crate::config::ProviderProxy::Environment)
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .unwrap();
+        super::super::openai_responses::stream_response(TransportResponse {
+            response,
+            trace: None,
+            contains_images: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn terminal_frame_without_a_separator_is_processed_before_eof() {
+        use tokio_stream::StreamExt;
+
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.path("/tail");
+                then.body(concat!(
+                    "data: {\"type\":\"response.created\"}\n\n",
+                    r#"data: {"type":"response.completed","response":{"status":"completed","output":[]}}"#,
+                ));
+            })
+            .await;
+        let mut stream = responses_stream(server.url("/tail")).await;
+        let start = stream.next().await.unwrap().unwrap();
+        let stop = stream.next().await.unwrap().unwrap();
+        let end = stream.next().await.unwrap().unwrap();
+        assert!(matches!(start.chunk, ProviderChunk::StreamStart { .. }));
+        assert!(matches!(stop.chunk, ProviderChunk::StopReason { .. }));
+        assert!(matches!(end.chunk, ProviderChunk::StreamEnd));
+        assert_eq!(stop.received_at, end.received_at);
+        assert!(stream.next().await.is_none());
+    }
+
     #[tokio::test]
     async fn dropping_a_stream_closes_a_stalled_http_response() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -299,22 +334,7 @@ mod tests {
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
             assert_eq!(0, socket.read(&mut buffer).await.unwrap());
         });
-        let response =
-            super::super::http_client::api_client(&crate::config::ProviderProxy::Environment)
-                .unwrap()
-                .get(format!("http://{address}/stall"))
-                .send()
-                .await
-                .unwrap();
-        let stream = stream_sse_events(
-            super::TransportResponse {
-                response,
-                trace: None,
-                contains_images: false,
-            },
-            |_| Ok(Vec::new()),
-            || Ok(Vec::new()),
-        );
+        let stream = responses_stream(format!("http://{address}/stall")).await;
         drop(stream);
         tokio::time::timeout(std::time::Duration::from_secs(2), server)
             .await

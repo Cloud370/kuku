@@ -131,6 +131,109 @@ async fn step_cancellation_returns_to_the_session_before_dispatch() {
 }
 
 #[tokio::test]
+async fn blocked_output_lookup_stops_with_its_running_command_and_settles_each_call() {
+    use crate::query::batch::{Origin, propose};
+    use crate::query::types::ToolCall;
+    use serde_json::json;
+
+    for (tool, args) in [
+        ("read_output", json!({"name":"log"})),
+        ("search_output", json!({"name":"log","text":"needle"})),
+    ] {
+        let mut fixture = Fixture::with_options(|options| {
+            options.workspace_host = crate::WorkspaceExecutionHost::new(1, 1).unwrap();
+            options.limits.workspace_io.output_timeout_ms =
+                std::num::NonZeroU64::new(30_000).unwrap();
+            options.limits.job_foreground_wait_ms = 30_000;
+        })
+        .await;
+        let session = fixture.session().clone();
+        session
+            .save_named_value(
+                "main",
+                "log",
+                crate::NamedValueSource::Text("needle".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        let _reader = session
+            .workspace_execution_host()
+            .output_reads()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let command = if cfg!(windows) {
+            json!({"program":"cmd.exe","args":["/D","/C","echo ready && ping -n 16 127.0.0.1 >nul"]})
+        } else {
+            json!({"program":"sh","args":["-c","echo ready; exec sleep 15"]})
+        };
+        let calls = [
+            ("command", "run_command", command),
+            ("lookup", tool, args),
+            ("queued", "list_jobs", json!({})),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, name, args))| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            args,
+            index: index as u64,
+        })
+        .collect();
+        fixture.run.batch.queue =
+            propose(&mut fixture.run.work, "tools", calls, Origin::Model, []).unwrap();
+        fixture.advance().await;
+        // Wait for evidence from the process itself before entering the lookup.
+        let (id, event) = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.run.batch.slot_event_rx.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(id, "command");
+        assert!(matches!(event, SlotEvent::Output(_)));
+        let stop = fixture.stop.clone();
+        let (exit, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(biased; fixture.drive(), async {
+                assert!(matches!(&session.events(0, 256).unwrap().last().unwrap().payload,
+                    EventPayload::Unknown(value) if value["kind"] == "runtime.tool_dispatched"
+                        && value["tool_call_id"] == "lookup"
+                ));
+                stop.send(Some(StopSource::User)).unwrap();
+            })
+        })
+        .await
+        .expect("cancellation waited for output capacity");
+        assert!(matches!(exit, Ok(WorkerExit::Cancelled)));
+        let events = fixture.events();
+        let mut results = Vec::new();
+        for event in &events {
+            if let EventPayload::ToolResult {
+                tool_call_id,
+                status,
+                structured,
+                ..
+            } = &event.payload
+            {
+                let facts = structured.as_ref().unwrap();
+                assert_eq!(status, "cancelled", "{event:?}");
+                assert_eq!(facts["stop_source"], "user");
+                if tool_call_id == "command" {
+                    assert_eq!(facts["termination"], "cancelled");
+                    assert_eq!(facts["cleanup_incomplete"], false);
+                }
+                results.push(tool_call_id.as_str());
+            }
+        }
+        results.sort_unstable();
+        assert_eq!(results, ["command", "lookup", "queued"]);
+    }
+}
+
+#[tokio::test]
 async fn stopping_during_an_inline_write_records_the_actual_result_once() {
     let mut fixture = Fixture::new().await;
     fixture
@@ -144,6 +247,9 @@ async fn stopping_during_an_inline_write_records_the_actual_result_once() {
         .await;
     let session = fixture.session().clone();
     let writer = session.hold_value_writer().await;
+    fixture.add_slot("peer", WorkspaceAccess::Exclusive);
+    let peer = fixture.run.batch.slots["peer"].cancel.clone();
+    let tx = fixture.run.batch.slot_event_tx.clone();
     let stop = fixture.stop.clone();
     let (exit, ()) = tokio::join!(
         biased;
@@ -155,6 +261,10 @@ async fn stopping_during_an_inline_write_records_the_actual_result_once() {
                     && value["tool_call_id"] == "save"
             ));
             stop.send(Some(StopSource::Host)).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), peer.notified()).await
+                .expect("peer cancellation waited for the inline write");
+            tx.send(("peer".into(), SlotEvent::Done(ToolResultEnvelope::cancelled("stopped"))))
+                .await.unwrap();
             drop(writer);
         }
     );

@@ -22,9 +22,7 @@ use super::state::{SetupIntent, SetupState, SetupStep, edit_field};
 use super::{ConnectionChoice, CredentialSource};
 
 mod capabilities;
-pub(super) use capabilities::{
-    CUSTOM_TIERS_ROW, automatic_reasoning, has_configured_reasoning, same_service_tier,
-};
+pub(super) use capabilities::{CUSTOM_TIERS_ROW, ModelSelection, Reasoning, same_service_tier};
 mod pricing;
 
 pub(super) const PROTOCOLS: [ProviderFormat; 3] = [
@@ -518,7 +516,7 @@ impl SetupState {
         }).collect()
     }
 
-    fn planned_trials(&self, settings: &Settings) -> Vec<Probe> {
+    pub(super) fn planned_trials(&self, settings: &Settings) -> Vec<Probe> {
         let Ok(mut connection) = self.connection(settings) else {
             return Vec::new();
         };
@@ -526,39 +524,31 @@ impl SetupState {
         let primary = self.primary_model();
         let subscription = connection.options.subscription.is_some();
         let models = self.model_ids().into_iter().flatten().map(|model| {
-            let existing = match self.choice() {
-                ConnectionChoice::Existing(name) => settings.resolved.as_ref().and_then(|config| {
-                    let id = ModelRef::new(name, &model);
-                    let fields = config.model(&id)?;
-                    let effort = inspect_model(config, &super::config::model_agent_config(&id))
+            let is_primary = primary.as_ref() == Some(&model);
+            // API-key baselines omit automatic effort. Subscription tests use the
+            // displayed level for the primary model, including prior probe evidence.
+            let selection = self.model_selection(settings, &model, is_primary, || {
+                if subscription && is_primary {
+                    self.capabilities(settings)
+                } else {
+                    None
+                }
+            });
+            let effort = match selection.reasoning {
+                Reasoning::Saved { route, .. } => settings.resolved.as_ref().and_then(|config| {
+                    inspect_model(config, &super::config::model_agent_config(&route))
                         .ok()
-                        .and_then(|selection| selection.settings.reasoning_effort);
-                    Some((fields, effort))
+                        .and_then(|selection| selection.settings.reasoning_effort)
                 }),
-                _ => None,
+                Reasoning::Selected(effort) => {
+                    (effort != ThinkLevel::ProviderDefault.as_str()).then(|| effort.to_owned())
+                }
+                Reasoning::Automatic(effort) => effort,
             };
-            let inferred = subscription
-                && existing
-                    .as_ref()
-                    .is_none_or(|(fields, _)| !has_configured_reasoning(fields));
-            let effort = if primary.as_ref() == Some(&model) && (self.reasoning_changed || inferred)
-            {
-                self.displayed_reasoning(settings)
-                    .filter(|effort| effort != ThinkLevel::ProviderDefault.as_str())
-            } else {
-                existing.as_ref().and_then(|(_, effort)| effort.clone())
-            };
-            let service_tier = if primary.as_ref() == Some(&model) {
-                self.service_override(&model)
-                    .map(|tier| tier.map(str::to_owned))
-            } else {
-                None
-            }
-            .unwrap_or_else(|| existing.and_then(|(route, _)| route.service_tier.clone()));
             TrialSelection {
                 model,
                 effort,
-                service_tier,
+                service_tier: selection.service_tier.map(str::to_owned),
             }
         });
         plan_model_trials(Arc::new(connection), models)
@@ -896,8 +886,10 @@ impl SetupState {
     pub(super) fn choose_thinking(&mut self, key: KeyEvent, settings: &Settings) {
         let choices = self.thinking_choices(settings);
         if key.code == KeyCode::Enter {
-            self.reasoning = choices.get(self.models.cursor).cloned();
-            self.reasoning_changed = true;
+            self.selected_reasoning = choices
+                .get(self.models.cursor)
+                .or_else(|| choices.first())
+                .cloned();
             self.step = SetupStep::ReviewSettings;
         } else {
             self.models.move_cursor(key.code, choices.len());

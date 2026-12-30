@@ -36,8 +36,8 @@ pub(crate) use questions::{AskUser, TextBoundary};
 pub(crate) use receipts::validate_agent_title;
 pub(crate) use record::task_preview;
 pub(crate) use retention::{OutputReservation, ScriptOutputPin, ScriptOutputPins};
-pub use script_permissions::PendingApproval;
 pub(crate) use script_permissions::ScriptOwner;
+pub use script_permissions::{ApprovalKind, PendingApproval};
 pub(crate) use selection::resolve_agent_model;
 pub(crate) use values::OutputSelector;
 
@@ -201,6 +201,7 @@ pub struct Session {
     pub(crate) inner: Arc<SessionInner>,
     // Turn handles pin one selection for discovery, permission checks and execution.
     pub(crate) tool_adapters: crate::adapter::ToolSnapshot,
+    defer_input_wakes: bool,
 }
 
 impl std::fmt::Debug for Session {
@@ -335,6 +336,7 @@ impl Session {
         let model_budget = crate::query::ModelBudget::new(options.limits.max_requests_per_open);
         let session = Self {
             tool_adapters: Arc::clone(&host_tools),
+            defer_input_wakes: false,
             inner: Arc::new(SessionInner {
                 id,
                 script_permission_replies: Mutex::new(HashMap::new()),
@@ -491,7 +493,7 @@ impl Session {
     ) -> Result<Receipt> {
         let digest =
             receipts::create_agent_fingerprint(command_id, address, &config, title.as_deref())?;
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = self.state_for_config(Some(&config));
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(command_id, &digest)? {
             return Ok(receipt);
@@ -586,7 +588,7 @@ impl Session {
     ) -> Result<Receipt> {
         validate_key(command_id)?;
         let digest = fingerprint(&("configure_agent", address, &config))?;
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = self.state_for_config(Some(&config));
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(command_id, &digest)? {
             return Ok(receipt);
@@ -718,13 +720,10 @@ impl Session {
         };
         let size_check = self.validate_input_size(&input.text, values);
         let target = input.target.clone();
-        let wake = self.wakes_inline(&input);
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = self.state_for_config(config.as_ref());
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(&input.command_id, &digest)? {
-            if wake {
-                self.activate_delivery(&mut state, &receipt, false)?;
-            }
+            self.activate_delivery(&mut state, &receipt, false)?;
             return Ok(receipt);
         }
         size_check?;
@@ -791,48 +790,34 @@ impl Session {
         )?;
         self.validate_steering_skill(state.agent(&target)?, &input)?;
         let key = input.command_id.clone();
-        let record = if let Some(target_event_id) = original_message {
-            let selection = self.validate_message_rewind(&state, &target, target_event_id, None)?;
-            Record::MessageRewind {
-                command: record::Command {
+        if let Some(target_event_id) = original_message {
+            self.commit_message_rewind(
+                &mut state,
+                record::Command {
                     command_id: key.clone(),
                     fingerprint: digest,
                 },
-                address: target.clone(),
+                &target,
                 target_event_id,
-                target_turn: selection.target_turn,
-                restore_files: false,
-                removed_receipt_ids: selection.removed_receipt_ids,
-                removed_result_request_ids: selection.removed_result_request_ids,
-                abandoned_turn: selection.abandoned_turn,
-                warnings: Vec::new(),
-                replacement: Some(Box::new(record::InputWithValues {
+                None,
+                Some(Box::new(record::InputWithValues {
                     input,
                     values: values.to_vec(),
                 })),
-            }
+            )?;
         } else {
-            Record::InputDelivered {
-                fingerprint: digest,
-                input,
-                config,
-                values: values.to_vec(),
-            }
-        };
-        self.commit(&mut state, record)?;
-        let receipt = state.commands[&key].1.clone();
-        if original_message.is_some() {
-            controls::refresh_cancelled_turn_blocker(
-                self.events_path(),
-                &target,
-                state.agent_mut(&target)?,
-                u64::MAX,
-                None,
+            self.commit(
+                &mut state,
+                Record::InputDelivered {
+                    fingerprint: digest,
+                    input,
+                    config,
+                    values: values.to_vec(),
+                },
             )?;
         }
-        if wake {
-            self.activate_delivery(&mut state, &receipt, true)?;
-        }
+        let receipt = state.commands[&key].1.clone();
+        self.activate_delivery(&mut state, &receipt, true)?;
         Ok(receipt)
     }
 
@@ -843,7 +828,7 @@ impl Session {
         new_input: bool,
     ) -> Result<()> {
         let address = &receipt.agent;
-        if state.input_status(address, &receipt.command_id)? != InputStatus::Queued {
+        if !self.wakes_on_delivery(state, receipt)? {
             return Ok(());
         }
         if state
@@ -995,14 +980,14 @@ impl Session {
         &self,
         after: &str,
         limit: usize,
-        row: impl Fn(&AgentSnapshot) -> T,
+        row: impl Fn(&AgentSnapshot, bool) -> T,
     ) -> (Vec<T>, Option<String>) {
         page_after(
             &self.inner.state.lock().unwrap().agents,
             after,
             "",
             limit,
-            |agent| row(&agent.snapshot),
+            |agent| row(&agent.snapshot, agent.pending_permission().is_some()),
         )
     }
 
@@ -1362,7 +1347,7 @@ impl Session {
                 .pending_wake(state, Some(options), Some(event))
                 .cloned()
         {
-            self.activate_delivery(state, &receipt, true)?;
+            self.start_ready(state, address, driver::Trigger::Delivery(&receipt))?;
         }
         Ok(())
     }

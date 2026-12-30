@@ -87,6 +87,8 @@ External tools put the actual inline value in `data`, which can be `null`. If `d
 
 Keep large record IDs as strings when the tool accepts them. JavaScript can round integers outside ±9,007,199,254,740,991. For those replies, read the original digits as text from the indicated range. The script gets a `hint` explaining why `data` was omitted. To send a larger numeric ID, call the tool directly using its original digits.
 
+The supported range for integer literals in model tool arguments and MCP results is −9,223,372,036,854,775,808 through 18,446,744,073,709,551,615. An out-of-range integer in the arguments prevents the batch from running. An out-of-range integer in a result causes kuku to reject that result. Use JSON strings for longer IDs.
+
 ### What needs approval
 
 The risk label describes the tool. [Permissions](../how-it-works/permissions.md) decide whether an action can run. For example, `list_jobs` and `cancel_job` both have the `session` label, but only the first is read-only.
@@ -124,7 +126,7 @@ Relative paths start in the Agent's workspace. If you know the file, open it dir
 - `find_files({path: "docs", limit: 10})` lists immediate entries as strings in `paths`. A glob such as `find_files({pattern: "docs/**/*.md"})` searches recursively. `max_depth: 0` means direct children, `1` adds one level. Common build and dependency directories are skipped. Keep the trailing `/` on directories when passing `next_after` as `after`. `page_count` counts this page, `entry_count` the scan.
 - `stat_file({path: "README.md", version: true})` checks existence, size when available and type (`file`, `directory`, `other` or `missing`). Only set `version: true` when you need a regular file's SHA-256 `content_hash`.
 
-**Search by content.** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` searches by regex. Set `path` to one file or directory. A line with several hits counts once.
+**Search by content.** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` searches by regex. Set `path` to one file or directory. A line with several hits counts once. All three views list files in path order. Within each file, hits follow line order.
 
 Both `find_files.pattern` and `search_text.include` start at `path`. With `path: "src"`, `"*.rs"` matches Rust files anywhere under `src`, `"./*.rs"` matches only its direct children, and `"api/*.rs"` matches files directly under `src/api`. Use returned paths as they are.
 
@@ -156,7 +158,7 @@ Numbered pages covering the current version without gaps count as a full read fo
 | Create or overwrite | `write_file` creates missing parent directories in the workspace. Overwriting requires the same full-file knowledge as `replace_all`. A partial edit alone cannot establish it. |
 | Remove a regular file | Supply `expected_version`, or use a version the Agent has already seen or written in full. For a binary file, use `stat_file({path, version: true})` and pass its `content_hash`. A final symlink is rejected. |
 
-A clipped line or an evicted page can hide a second match. If kuku cannot rule that out, use a longer, unique `old_text` or read the complete current version before retrying.
+An end sample can reveal a second match but cannot select a location for editing. A clipped line or an evicted page can also hide a match. If the target is ambiguous, read the intended lines with `start_line` and include enough surrounding text in `old_text` to identify one occurrence.
 
 For example, `edit_file({path: "settings.toml", old_text: "retries = 2", new_text: "retries = 3"})` preserves unrelated changes. To require an unchanged file, add `expected_version` from a read or confirmed write. Use the returned `sha256:` string or all 64 hexadecimal digits. For edits and overwrites this check is additional to the requirements above.
 

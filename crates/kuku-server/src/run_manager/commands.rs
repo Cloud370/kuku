@@ -1,10 +1,12 @@
 use kuku::execution::OutputReference;
 use kuku::session::{AgentConfig, AgentStatus, Input, InputStatus, Receipt, Session};
+use kuku_client::{Action, Timing};
 use sha2::{Digest, Sha256};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::{CommandExecution, OpenSession, RunManager};
 use crate::error_mapping::{ApiError, Result};
-use crate::wire::{Command, CommandResult, SendTiming};
+use crate::wire::CommandResult;
 
 pub(crate) const INTERNAL_CREATE_PREFIX: &str = "http:agent:";
 
@@ -12,60 +14,49 @@ impl RunManager {
     pub(super) async fn execute_command(
         &self,
         open: &mut OpenSession,
-        request: CommandExecution<'_>,
+        request: CommandExecution,
+        mut reserved: Option<OwnedSemaphorePermit>,
     ) -> Result<CommandResult> {
         let CommandExecution {
-            address,
-            command_id,
             command,
             input,
             images,
             replay_only,
         } = request;
+        let address = command.agent.as_str();
+        let command_id = command.command_id.as_str();
+        let channel = command.channel.as_deref();
         let replayed = open.session.receipt(command_id)?.is_some();
         if replay_only && !replayed {
             return Err(ApiError::receipt_not_found());
         }
-        if replayed
-            && let Command::ReplyQuestion {
-                request_id,
-                text,
-                channel,
-            } = &command
-        {
+        if replayed && let Action::ReplyQuestion { request_id, text } = &command.action {
             // A lost response must not wake a later assignment or re-run a queued answer.
             let receipt = open
                 .session
                 .reply_question_receipt_with_channel(
-                    command_id,
-                    address,
-                    request_id,
-                    text,
-                    channel.as_deref(),
+                    command_id, address, request_id, text, channel,
                 )?
                 .ok_or_else(ApiError::receipt_not_found)?;
             let status = input_status(&open.session, &receipt);
             return Ok(CommandResult::new(receipt, true, status));
         }
-        let original_message = match &command {
-            Command::Send {
-                original_message, ..
-            } => *original_message,
+        let original_input = match (&command.action, &input) {
+            (
+                Action::Send {
+                    original_message,
+                    values,
+                    ..
+                },
+                Some(input),
+            ) => match original_message {
+                Some(event_id) => open
+                    .session
+                    .edited_input_receipt(input, values, *event_id)?,
+                None => open.session.input_receipt_with_values(input, values)?,
+            },
             _ => None,
         };
-        let original_input = input
-            .as_ref()
-            .map(|input| match original_message {
-                Some(event_id) => {
-                    open.session
-                        .edited_input_receipt(input, command.values(), event_id)
-                }
-                None => open
-                    .session
-                    .input_receipt_with_values(input, command.values()),
-            })
-            .transpose()?
-            .flatten();
         let needs_capacity = if let Some(receipt) = original_input {
             if replay_only || !open.session.input_retry_needs_capacity(&receipt)? {
                 let status = input_status(&open.session, &receipt);
@@ -73,26 +64,40 @@ impl RunManager {
             }
             true
         } else {
-            !replayed && activating(&command, &open.session, address)
+            !replayed && activating(&command.action, &open.session, address)
         };
-        if needs_capacity && !open.capacity.covers(address) {
+        if needs_capacity && !open.reserve_wake(address, &mut reserved) {
             open.capacity.reserve(address, self.acquire_permit()?);
         }
-        let stops_execution = matches!(command, Command::Cancel { .. } | Command::Interrupt { .. });
-        let result = match command {
-            Command::Send {
+        let stops_execution = matches!(
+            command.action,
+            Action::Cancel { .. } | Action::Interrupt { .. }
+        );
+        // An active recipient can finish a delegation between the capacity check
+        // and delivery (e.g. while saving images). Without a reservation, leave
+        // any new wake for the monitor, even if the recipient is now idle.
+        let queued = (!needs_capacity
+            && matches!(
+                command.action,
+                Action::Send { .. } | Action::ReplyQuestion { .. }
+            ))
+        .then(|| open.session.with_deferred_input_wakes());
+        let delivery = queued.as_ref().unwrap_or(&open.session);
+        let result = match command.action {
+            Action::Send {
                 create,
                 config_patch,
                 create_agent_if_missing,
+                original_message,
                 values,
                 ..
             } => {
                 let input = input.expect("send has input");
                 if replayed {
-                    deliver(&open.session, input, &values, original_message)
+                    deliver(delivery, input, &values, original_message)
                 } else {
                     send(
-                        &open.session,
+                        delivery,
                         input,
                         create.as_deref(),
                         config_patch.as_deref(),
@@ -103,39 +108,33 @@ impl RunManager {
                     .await
                 }
             }
-            Command::CreateAgent { config, title } => open
+            Action::CreateAgent { config, title } => open
                 .session
                 .create_agent_with_title(command_id, address, *config, title),
-            Command::RenameAgent { title } => {
-                open.session.rename_agent(command_id, address, &title)
-            }
-            Command::Configure { config } => {
+            Action::RenameAgent { title } => open.session.rename_agent(command_id, address, &title),
+            Action::Configure { config } => {
                 open.session.configure_agent(command_id, address, *config)
             }
-            Command::SetContextLimit { session, tokens } => open
+            Action::SetContextLimit { session, tokens } => open
                 .session
                 .set_context_limit(command_id, address, session, tokens),
-            Command::Memory { action } => {
+            Action::Memory { action } => {
                 open.session
                     .manage_memory(command_id, address, action)
                     .await
             }
-            Command::ReplyQuestion {
-                request_id,
-                text,
-                channel,
-            } => open.session.reply_question_with_channel(
+            Action::ReplyQuestion { request_id, text } => delivery.reply_question_with_channel(
                 command_id,
                 address,
                 &request_id,
                 text,
-                channel.as_deref(),
+                channel,
             ),
-            Command::ReplyPermission { request_id, allow } => {
+            Action::ReplyPermission { request_id, allow } => {
                 open.session
                     .reply_permission(command_id, address, &request_id, allow)
             }
-            Command::Withdraw { input_command_id } => {
+            Action::Withdraw { input_command_id } => {
                 if !replayed
                     && let Some(source) = open.session.queued_source(address, &input_command_id)?
                     && !kuku_client::can_withdraw_input(&source)
@@ -151,10 +150,9 @@ impl RunManager {
                     Some(withdrawal.status),
                 ));
             }
-            Command::ReplaceQueued {
+            Action::ReplaceQueued {
                 input_command_id,
                 text,
-                channel,
                 image_markers,
             } => open.session.replace_queued_input(
                 command_id,
@@ -163,29 +161,20 @@ impl RunManager {
                 kuku::session::QueuedEdit {
                     text: &text,
                     source: &kuku::InputSource::User,
-                    channel: channel.as_deref(),
+                    channel,
                     image_markers: &image_markers,
                 },
             ),
-            Command::RewindMessage {
+            Action::RewindMessage {
                 target_event_id,
                 text,
-                restore_files,
             } => {
-                let (receipt, warnings) = open
-                    .session
-                    .rewind_message_command(
-                        command_id,
-                        address,
-                        target_event_id,
-                        text.as_deref(),
-                        restore_files,
-                    )
-                    .await?;
-                return Ok(CommandResult::new(receipt, replayed, None).with_warnings(warnings));
+                open.session
+                    .rewind_message_command(command_id, address, target_event_id, text.as_deref())
+                    .await
             }
-            Command::Compact => open.session.compact_command(command_id, address),
-            Command::HistoryJump {
+            Action::Compact => open.session.compact_command(command_id, address),
+            Action::HistoryJump {
                 target_event_id,
                 file_restore,
             } => {
@@ -198,12 +187,12 @@ impl RunManager {
                     )
                     .await
             }
-            Command::RestoreContext => open.session.restore_context_command(command_id, address),
-            Command::Advance => open.session.advance_command(command_id, address),
-            Command::ReviewJobCleanup { job_id } => open
+            Action::RestoreContext => open.session.restore_context_command(command_id, address),
+            Action::Advance => open.session.advance_command(command_id, address),
+            Action::ReviewJobCleanup { job_id } => open
                 .session
                 .review_job_cleanup(command_id, address, &job_id),
-            Command::Cancel {
+            Action::Cancel {
                 execution_id,
                 requester,
             } => {
@@ -211,7 +200,7 @@ impl RunManager {
                     .cancel_execution(command_id, address, execution_id, requester)
                     .await
             }
-            Command::Interrupt {
+            Action::Interrupt {
                 execution_id,
                 requester,
             } => {
@@ -247,10 +236,10 @@ pub(crate) fn input_status(session: &Session, receipt: &Receipt) -> Option<Input
         .ok()
 }
 
-fn activating(command: &Command, session: &Session, address: &str) -> bool {
+fn activating(action: &Action, session: &Session, address: &str) -> bool {
     let agent = session.agent(address).ok();
-    match command {
-        Command::Send {
+    match action {
+        Action::Send {
             original_message,
             timing,
             ..
@@ -259,17 +248,17 @@ fn activating(command: &Command, session: &Session, address: &str) -> bool {
                 && (matches!(agent.status, AgentStatus::Idle | AgentStatus::Stopped)
                     || agent.status == AgentStatus::Waiting
                         && agent.permission.is_none()
-                        && matches!(timing, SendTiming::Steer)
+                        && matches!(timing, Timing::Steer)
                     || agent.status == AgentStatus::Interrupted
                         && (!agent.resume_blocked || original_message.is_some()))
         }),
-        Command::ReplyPermission { request_id, .. } => agent.is_some_and(|agent| {
+        Action::ReplyPermission { request_id, .. } => agent.is_some_and(|agent| {
             agent.status == AgentStatus::Waiting
                 && agent
                     .permission
                     .is_some_and(|request| request.id == *request_id)
         }),
-        Command::ReplyQuestion { request_id, .. } => agent.is_some_and(|agent| {
+        Action::ReplyQuestion { request_id, .. } => agent.is_some_and(|agent| {
             matches!(agent.status, AgentStatus::Waiting | AgentStatus::Idle)
                 && agent.permission.is_none()
                 && agent
@@ -277,25 +266,25 @@ fn activating(command: &Command, session: &Session, address: &str) -> bool {
                     .iter()
                     .any(|request| request.id == *request_id)
         }),
-        Command::Advance | Command::ReviewJobCleanup { .. } => {
+        Action::Advance | Action::ReviewJobCleanup { .. } => {
             session.advance_needs_capacity(address).unwrap_or(false)
         }
-        Command::Compact => agent.is_some_and(|agent| {
+        Action::Compact => agent.is_some_and(|agent| {
             matches!(agent.status, AgentStatus::Idle | AgentStatus::Interrupted)
                 && agent.pending_inputs == 0
         }),
-        Command::CreateAgent { .. }
-        | Command::RenameAgent { .. }
-        | Command::Configure { .. }
-        | Command::SetContextLimit { .. }
-        | Command::Memory { .. }
-        | Command::Withdraw { .. }
-        | Command::ReplaceQueued { .. }
-        | Command::RewindMessage { .. }
-        | Command::HistoryJump { .. }
-        | Command::RestoreContext
-        | Command::Cancel { .. }
-        | Command::Interrupt { .. } => false,
+        Action::CreateAgent { .. }
+        | Action::RenameAgent { .. }
+        | Action::Configure { .. }
+        | Action::SetContextLimit { .. }
+        | Action::Memory { .. }
+        | Action::Withdraw { .. }
+        | Action::ReplaceQueued { .. }
+        | Action::RewindMessage { .. }
+        | Action::HistoryJump { .. }
+        | Action::RestoreContext
+        | Action::Cancel { .. }
+        | Action::Interrupt { .. } => false,
     }
 }
 

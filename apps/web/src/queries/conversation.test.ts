@@ -7,8 +7,9 @@ const target: Target = { workspace: "/workspace", session: "s1", agent: "main" }
 const reviewer = { ...target, agent: "reviewer" };
 const encoder = new TextEncoder();
 const approval: PendingApproval = {
+  kind: "script",
   request: {
-    id: "script:reviewer:1:call:1",
+    id: "opaque-reviewer",
     conversation: "reviewer",
     tool: "write_file",
     risk: "write",
@@ -36,7 +37,7 @@ function snapshot(selected: Target, cursor: number): Snapshot {
       usage: { input_tokens: null, output_tokens: null },
     },
     agents: [
-      { address: selected.agent, creation_event_id: 1, status: "running", turn: 1, execution_id: 5, pending_inputs: 0, pending_delegations: {}, questions: [] },
+      { address: selected.agent, creation_event_id: 1, status: "running", turn: 1, execution_id: 5, pending_inputs: 0, pending_delegations: {}, waiting_for_delegation: null, questions: [] },
     ],
     pending: [],
     selection: null,

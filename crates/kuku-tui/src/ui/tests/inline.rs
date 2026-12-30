@@ -244,10 +244,9 @@ fn withdrawing_a_task_names_the_request_and_notifies_its_sender() {
     );
     assert!(app.effects.is_empty());
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert!(matches!(
-        saved_input(&app).action,
-        Action::Withdraw { draft: None, .. }
-    ));
+    let command = saved_input(&app);
+    assert!(matches!(command.action, Action::Withdraw { .. }));
+    assert!(command.recovery.is_none());
 }
 
 fn begin_withdrawal(app: &mut App) -> kuku_client::Command {
@@ -316,9 +315,10 @@ fn interrupted_agent_can_show_and_confirm_withdrawal_of_a_blocking_agent_message
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let command = saved_input(&app);
     assert!(
-        matches!(&command.action, Action::Withdraw { input_command_id, draft: None }
+        matches!(&command.action, Action::Withdraw { input_command_id }
         if input_command_id == "queued-agent-message")
     );
+    assert!(command.recovery.is_none());
     acknowledge_withdrawal(&mut app, &command, Some(InputStatus::Withdrawn));
     assert_eq!("my unsent text", app.pane().draft.text());
 
@@ -398,7 +398,6 @@ fn acknowledge_withdrawal(
             },
             replayed: false,
             status,
-            warnings: vec![],
         }),
     ));
 }
@@ -508,6 +507,29 @@ fn confirmed_withdrawal_restores_text_to_its_original_pane_after_snapshot_remova
 }
 
 #[test]
+fn reopening_restores_a_confirmed_withdrawal_before_opening_the_original_pane() {
+    let mut original = app();
+    let command = begin_withdrawal(&mut original);
+    let mut reopened = app();
+    reopened.update(Update::Pending(Ok(vec![command.clone()])));
+    reopened.update(Update::Checked(
+        command.command_id.clone(),
+        Ok(Some(Acknowledgement {
+            receipt: Receipt {
+                command_id: command.command_id,
+                event_id: 101,
+                agent: command.target.agent,
+            },
+            replayed: true,
+            status: Some(InputStatus::Withdrawn),
+        })),
+    ));
+    assert!(reopened.pane().draft.text().is_empty());
+    reopened.select(original.active.clone(), true, "Main".into());
+    assert_eq!("queued text 0", reopened.pane().draft.text());
+}
+
+#[test]
 fn withdrawal_never_overwrites_a_draft_or_restores_an_unwithdrawn_input() {
     let mut typed = app();
     let command = begin_withdrawal(&mut typed);
@@ -571,7 +593,6 @@ fn pending_queue_mutations_block_duplicate_edits_and_withdrawals() {
             input_command_id: "queue-1".into(),
             text: "first edit".into(),
             image_markers: vec![],
-            draft_images: vec![],
         },
     );
     assert!(app.queue_mutation_pending("queue-1"));
@@ -667,7 +688,7 @@ fn first_watch_retry_reconfirms_waiting_requests_without_a_new_commit() {
     load(&mut app, waiting.clone());
     let selection = app.selection();
     let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":permission,"job_id":null,"blocks_turn":true}
+        {"kind":"tool","request":permission,"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     app.update(Update::WatchReconnecting(
@@ -792,7 +813,7 @@ fn drawer_enter_cannot_apply_the_default_approval() {
         });
         let mut app = drawer_request(json!(null), request.clone());
         let list = serde_json::from_value(json!([
-            {"request":request,"job_id":null,"blocks_turn":true}
+            {"kind":"tool","request":request,"job_id":null,"blocks_turn":true}
         ]))
         .unwrap();
         app.update(Update::PendingApprovals(app.selection(), Ok(list)));
@@ -930,7 +951,6 @@ fn question_reply_is_single_pending_action_and_acknowledgement_invalidates_snaps
             },
             replayed: false,
             status: Some(InputStatus::Queued),
-            warnings: vec![],
         }),
     ));
     assert!(
@@ -1023,7 +1043,7 @@ fn settled_approval_modal_cannot_change_mode_or_reply_from_a_lagging_list() {
     let waiting = snapshot(&app, "waiting", json!(null), permission.clone());
     load(&mut app, waiting);
     let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":permission,"job_id":null,"blocks_turn":true}
+        {"kind":"tool","request":permission,"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list.clone())));
@@ -1058,14 +1078,14 @@ fn approval_reply_pending_and_acknowledged_are_not_reusable() {
     let mut app = app();
     app.permission_mode = Some(kuku_client::PermissionMode::Ask);
     let permission = json!({
-        "id":"p-ack", "conversation":"main", "turn":1,
+        "id":"script:p-ack", "conversation":"main", "turn":1,
         "tool_call_id":"write", "tool":"write_file", "risk":"high",
         "summary":"Change file", "candidate":"diff", "source":"permission_mode"
     });
     let waiting = snapshot(&app, "waiting", json!(null), permission.clone());
     load(&mut app, waiting);
     let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":permission,"job_id":null,"blocks_turn":true}
+        {"kind":"tool","request":permission,"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list)));
@@ -1075,12 +1095,12 @@ fn approval_reply_pending_and_acknowledged_are_not_reusable() {
     key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     let command = saved_input(&app);
     assert!(
-        matches!(&command.action, Action::ReplyPermission { request_id, allow: true } if request_id == "p-ack")
+        matches!(&command.action, Action::ReplyPermission { request_id, allow: true } if request_id == "script:p-ack")
     );
     app.effects.clear();
     assert!(!app.open_approvals());
-    assert!(!app.open_approval("p-ack"));
-    assert!(!app.activate_request_id(app.selection().target, "p-ack".into()));
+    assert!(!app.open_approval("script:p-ack"));
+    assert!(!app.activate_request_id(app.selection().target, "script:p-ack".into()));
     assert!(app.effects.is_empty());
     app.update(Update::Sent(
         command.command_id.clone(),
@@ -1092,12 +1112,11 @@ fn approval_reply_pending_and_acknowledged_are_not_reusable() {
             },
             replayed: false,
             status: None,
-            warnings: vec![],
         }),
     ));
     assert!(app.approvals().is_empty());
     assert!(app.pane().permission().is_none());
-    assert!(!app.activate_request_id(app.selection().target, "p-ack".into()));
+    assert!(!app.activate_request_id(app.selection().target, "script:p-ack".into()));
 }
 
 fn with_peer_approval() -> App {
@@ -1116,7 +1135,7 @@ fn with_peer_approval() -> App {
     .unwrap();
     load(&mut app, waiting);
     let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":permission,"job_id":null,"blocks_turn":true}
+        {"kind":"tool","request":permission,"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list)));
@@ -1193,6 +1212,128 @@ fn peer_commit_invalidates_approval_and_deferred_full_reply_before_refresh() {
             .any(|effect| matches!(effect, crate::jobs::Job::Save(command)
         if matches!(command.action, Action::ReplyPermission { .. })))
     );
+}
+
+#[test]
+fn mismatched_refresh_cannot_supply_another_recipients_questions() {
+    let mut app = app();
+    let initial = snapshot(&app, "idle", json!(null), json!(null));
+    load(&mut app, initial);
+    let mut other = snapshot(
+        &app,
+        "waiting",
+        json!({"id":"other","agent":"main","turn":1,"tool_call_id":"ask","text":"Wrong session?"}),
+        json!(null),
+    );
+    other.session_id = "another-session".into();
+    other.cursor = 100;
+    app.update(Update::Refreshed(app.selection(), Ok(other)));
+    assert_eq!(app.pane().snapshot.as_ref().unwrap().cursor, 52);
+    assert!(app.open_questions().next().is_none());
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(app.question_prompt().is_none());
+}
+
+#[test]
+fn question_closed_before_its_first_snapshot_cannot_be_offered_or_answered() {
+    for first_load in [false, true] {
+        let mut app = app();
+        if !first_load {
+            let mut initial = snapshot(&app, "running", json!(null), json!(null));
+            initial.cursor = 50;
+            load(&mut app, initial);
+        }
+        app.update(Update::WatchConnected(app.selection()));
+        for (id, operation) in [(51, "question_requested"), (52, "question_replied")] {
+            app.update(Update::Observation(
+                app.selection(),
+                serde_json::from_value(json!({
+                    "type":"committed","id":id,"agent":"main","kind":"runtime.operation",
+                    "operation":operation,"state_changed":true,"request_id":"q-1"
+                }))
+                .unwrap(),
+            ));
+        }
+        let mut stale = snapshot(
+            &app,
+            "waiting",
+            json!({"id":"q-1","agent":"main","turn":1,"tool_call_id":"ask","text":"Stale target?"}),
+            json!(null),
+        );
+        stale.cursor = 51;
+        let mut sibling = stale.agent.questions[0].clone();
+        sibling.id = "q-2".into();
+        sibling.text = "Current target?".into();
+        if first_load {
+            stale.agent.questions.push(sibling);
+            load(&mut app, stale);
+        } else {
+            app.update(Update::Refreshed(app.selection(), Ok(stale)));
+        }
+        assert!(!screen(&mut app, 90, 22).contains("Stale target?"));
+        app.effects.clear();
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        if first_load {
+            assert_eq!(
+                app.open_questions()
+                    .map(|q| q.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["q-2"]
+            );
+            assert!(screen(&mut app, 90, 22).contains("Current target?"));
+            event(&mut app, Event::Paste("use Rust".into()));
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(
+                matches!(saved_input(&app).action, Action::ReplyQuestion { request_id, .. } if request_id == "q-2")
+            );
+        } else {
+            assert!(app.open_questions().next().is_none());
+            assert!(app.question_prompt().is_none());
+            assert!(
+                !app.effects
+                    .iter()
+                    .any(|job| matches!(job, crate::jobs::Job::Save(_)))
+            );
+        }
+    }
+}
+
+#[test]
+fn stopping_or_rewinding_hides_late_peer_questions_until_the_cursor_catches_up() {
+    for operation in ["agent_stopped", "message_rewind", "history_jump"] {
+        let mut app = app();
+        let initial = snapshot(&app, "running", json!(null), json!(null));
+        load(&mut app, initial);
+        app.update(Update::Observation(
+            app.selection(),
+            serde_json::from_value(json!({
+                "type":"committed","id":54,"agent":"reviewer","kind":"runtime.operation",
+                "operation":operation,"state_changed":true
+            }))
+            .unwrap(),
+        ));
+        let mut state = snapshot(&app, "running", json!(null), json!(null));
+        state.cursor = 53;
+        state.agents.push(
+            serde_json::from_value(json!({
+                "address":"reviewer","creation_event_id":2,"status":"waiting","pending_inputs":0,
+                "questions":[{"id":"q-old","agent":"reviewer","turn":1,"tool_call_id":"ask",
+                              "text":"Old question?","options":["A"],"required":true}]
+            }))
+            .unwrap(),
+        );
+        app.update(Update::Refreshed(app.selection(), Ok(state.clone())));
+        assert!(app.open_questions().next().is_none());
+        assert!(
+            app.related_agents
+                .roster()
+                .all(|agent| agent.questions.is_empty())
+        );
+        state.cursor = 55;
+        state.agents[0].questions[0].id = "q-new".into();
+        app.update(Update::Refreshed(app.selection(), Ok(state)));
+        assert_eq!(app.open_questions().next().unwrap().id, "q-new");
+    }
 }
 
 #[test]
@@ -1324,7 +1465,72 @@ fn unrelated_permission_and_peer_question_commits_do_not_invalidate_pending_answ
 }
 
 #[test]
-fn retained_question_in_non_answerable_snapshot_never_submits() {
+fn a_retained_optional_question_can_be_answered_before_the_agent_resumes() {
+    for (owner, operation) in [("main", "agent_stopped"), ("reviewer", "turn_settled")] {
+        let mut app = app();
+        let question = json!({
+            "id":"old","agent":owner,"turn":1,"tool_call_id":"later",
+            "text":"Feedback on the earlier task?","options":["Yes"],"required":false
+        });
+        let mut state = if owner == "main" {
+            snapshot(&app, "running", question, json!(null))
+        } else {
+            let mut state = snapshot(&app, "idle", json!(null), json!(null));
+            state.agents.push(
+                serde_json::from_value(json!({
+                    "address":owner,"creation_event_id":2,"status":"running","pending_inputs":0,
+                    "questions":[question]
+                }))
+                .unwrap(),
+            );
+            state
+        };
+        load(&mut app, state.clone());
+        app.pane_mut().draft.insert("keep composing");
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        event(&mut app, Event::Paste("Yes, keep this".into()));
+        let settlement =
+            (operation == "turn_settled").then(|| json!({"status":"stopped","turn":2}));
+        app.update(Update::Observation(
+            app.selection(),
+            serde_json::from_value(json!({
+                "type":"committed","id":54,"agent":owner,"kind":"runtime.operation",
+                "operation":operation,"state_changed":true,"settlement":settlement
+            }))
+            .unwrap(),
+        ));
+        state.cursor = 53;
+        app.update(Update::Refreshed(app.selection(), Ok(state.clone())));
+        assert!(app.open_questions().next().is_none());
+        state.cursor = 54;
+        if owner == "main" {
+            state.agent.status = kuku_client::AgentStatus::Stopped;
+            state.agent.execution_id = None;
+        } else {
+            state.agents[0].status = kuku_client::AgentStatus::Stopped;
+        }
+        app.update(Update::Refreshed(app.selection(), Ok(state)));
+        assert_eq!(app.open_questions().next().unwrap().id, "old");
+        let view = screen(&mut app, 90, 24);
+        assert!(
+            view.contains("Optional") && view.contains("Yes, keep this"),
+            "{view}"
+        );
+        app.effects.clear();
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let command = saved_input(&app);
+        assert_eq!(command.target.agent, owner);
+        assert!(
+            matches!(command.action, Action::ReplyQuestion { request_id, text }
+            if request_id == "old" && text == "Yes, keep this")
+        );
+        assert_eq!(app.pending.len(), 1);
+        assert_eq!(app.pane().draft.text(), "keep composing");
+    }
+}
+
+#[test]
+fn retained_required_question_in_non_answerable_snapshot_never_submits() {
     for status in ["interrupted", "stopped"] {
         let mut app = app();
         let question = json!({
@@ -1485,11 +1691,11 @@ fn permission_click_keeps_its_decision_before_and_after_approvals_load() {
             load(&mut app, waiting);
             let approvals = |app: &mut App| {
                 let list = serde_json::from_value(json!([
-                    {"request":{"id":"script:other","conversation":"worker","turn":1,
+                    {"kind":"script","request":{"id":"opaque-other","conversation":"worker","turn":1,
                         "tool_call_id":"script","tool":"run_js","risk":"write",
                         "summary":"Other file","candidate":"path","source":"script"},
                         "job_id":"job-23","blocks_turn":false},
-                    {"request":permission,"job_id":null,"blocks_turn":true}
+                    {"kind":"tool","request":permission,"job_id":null,"blocks_turn":true}
                 ]))
                 .unwrap();
                 app.update(Update::PendingApprovals(app.selection(), Ok(list)));
@@ -1768,9 +1974,11 @@ fn a_deleted_queue_image_atom_is_absent_from_the_replacement() {
     assert!(matches!(&app.modal, Some(Modal::Prompt(prompt)) if prompt.editor.atom_count() == 1));
     key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert!(matches!(&saved_input(&app).action,
-        Action::ReplaceQueued { text, image_markers, draft_images, .. }
-            if text == "literal [Image #1] actual " && image_markers.is_empty() && draft_images.is_empty()));
+    let command = saved_input(&app);
+    assert!(matches!(&command.action,
+        Action::ReplaceQueued { text, image_markers, .. }
+            if text == "literal [Image #1] actual " && image_markers.is_empty()));
+    assert!(command.recovery.is_none());
 }
 
 #[test]
@@ -2015,11 +2223,11 @@ mod mouse {
         load(&mut app, state);
         if loaded {
             let list = serde_json::from_value(json!([
-                {"request":{"id":"script:other","conversation":"worker","turn":1,
+                {"kind":"script","request":{"id":"opaque-other","conversation":"worker","turn":1,
                     "tool_call_id":"script","tool":"run_js","risk":"write",
                     "summary":"Other file","candidate":"path","source":"script"},
                     "job_id":"job-23","blocks_turn":false},
-                {"request":request,"job_id":null,"blocks_turn":true}
+                {"kind":"tool","request":request,"job_id":null,"blocks_turn":true}
             ]))
             .unwrap();
             app.update(Update::PendingApprovals(app.selection(), Ok(list)));
@@ -2159,7 +2367,7 @@ mod mouse {
         let command = saved_input(&app);
         assert_eq!(command.target.agent, "worker");
         assert!(matches!(command.action,
-            Action::ReplyPermission { request_id, allow: false } if request_id == "script:other"));
+            Action::ReplyPermission { request_id, allow: false } if request_id == "opaque-other"));
     }
 
     #[test]

@@ -60,6 +60,35 @@ enum SlotWait {
     Drain,
 }
 
+impl super::batch::ToolBatch {
+    fn stop_slots(&mut self, source: StopSource) {
+        for slot in self.slots.values_mut() {
+            slot.request_stop(source);
+        }
+    }
+
+    // An inline write can still commit after a stop. Notify its peers promptly,
+    // then keep polling the same operation until its actual result is available.
+    pub(super) async fn await_inline<T>(
+        &mut self,
+        mut stop: watch::Receiver<Option<StopSource>>,
+        operation: impl Future<Output = T>,
+    ) -> T {
+        if self.slots.is_empty() {
+            return operation.await;
+        }
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            source = stop.wait_for(Option::is_some) => {
+                self.stop_slots(source.ok().and_then(|source| *source).unwrap_or(StopSource::Unknown));
+            }
+            result = &mut operation => return result,
+        }
+        operation.await
+    }
+}
+
 impl TurnState {
     pub(super) fn publish(&mut self, event: UiEvent) {
         let address = self.conversation.as_str();
@@ -147,8 +176,8 @@ impl TurnWorker {
                 return Ok(Break(WorkerExit::Permission(request.clone())));
             }
             if let Some(call) = self.batch.queue.pop_front() {
-                // Once dispatched, an inline operation owns a result just like
-                // a slot. Let it finish and journal that result before stopping.
+                // Inline work observes cancellation while retaining ownership
+                // of its dispatched result through the journal barrier.
                 super::runtime_tools::advance(&mut self.work, call, &mut self.batch, None).await?;
                 return Ok(Continue(()));
             }
@@ -272,9 +301,7 @@ impl TurnWorker {
     }
 
     pub(crate) async fn cleanup(&mut self, source: StopSource) -> Result<()> {
-        for slot in self.batch.slots.values_mut() {
-            slot.request_stop(source);
-        }
+        self.batch.stop_slots(source);
         // Vacate the execution before draining slots. A stopped foreground job must
         // finish under its current owner and cannot be promoted while draining.
         self.work.flush_runtime_logs();

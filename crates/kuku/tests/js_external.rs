@@ -1010,15 +1010,16 @@ async fn pending_pair(
     assert_eq!(
         direct.pending_approvals(),
         [kuku::PendingApproval {
+            kind: kuku::ApprovalKind::Tool,
             request: first.clone(),
             job_id: None,
             blocks_turn: true
         }]
     );
     let script = start(script, &selected).await;
-    let nested = until(&script, || script.pending_approvals().pop())
-        .await
-        .request;
+    let approval = until(&script, || script.pending_approvals().pop()).await;
+    assert_eq!(approval.kind, kuku::ApprovalKind::Script);
+    let nested = approval.request;
     assert_eq!(first.tool_call_id, "direct");
     assert_eq!(nested.tool_call_id, "script");
     assert!(nested.id.ends_with("script/action_1"));

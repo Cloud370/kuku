@@ -51,6 +51,7 @@ async fn agent_title_commands_preserve_target_and_retry_identity_after_restart()
     let create = Command {
         target: target.clone(),
         command_id: "create-reviewer".into(),
+        recovery: None,
         action: Action::CreateAgent {
             config: Box::default(),
             title: Some("检查变更".into()),
@@ -65,6 +66,7 @@ async fn agent_title_commands_preserve_target_and_retry_identity_after_restart()
     let rename = Command {
         target: target.clone(),
         command_id: "rename-reviewer".into(),
+        recovery: None,
         action: Action::RenameAgent {
             title: "发布前检查".into(),
         },
@@ -101,6 +103,7 @@ async fn agent_title_commands_preserve_target_and_retry_identity_after_restart()
     let latest = Command {
         target: target.clone(),
         command_id: "rename-again".into(),
+        recovery: None,
         action: Action::RenameAgent {
             title: "发布检查记录".into(),
         },

@@ -1,5 +1,7 @@
 use crate::i18n::ui;
-use kuku_client::{Acknowledgement, Action, Command, Error, InputStatus, Target, Timing, new_id};
+use kuku_client::{
+    Acknowledgement, Action, Command, DraftRecovery, Error, InputStatus, Target, Timing, new_id,
+};
 
 use crate::jobs::Job;
 
@@ -133,6 +135,15 @@ impl App {
     }
 
     pub(crate) fn issue(&mut self, address: Address, action: Action) {
+        self.issue_with_recovery(address, action, None);
+    }
+
+    pub(crate) fn issue_with_recovery(
+        &mut self,
+        address: Address,
+        action: Action,
+        recovery: Option<DraftRecovery>,
+    ) {
         if !self.require_service() {
             return;
         }
@@ -147,6 +158,7 @@ impl App {
             target: self.target(&address),
             command_id: new_id(),
             action,
+            recovery,
         };
         if matches!(command.action, Action::Send { .. })
             && let Some(pane) = self.panes.get_mut(&address)
@@ -267,10 +279,7 @@ impl App {
                     .get_mut(&Address::from_target(&item.command.target))
                 {
                     pane.deliveries.remove(id);
-                    if let Action::Withdraw {
-                        input_command_id, ..
-                    } = &item.command.action
-                    {
+                    if let Action::Withdraw { input_command_id } = &item.command.action {
                         pane.deliveries.withdrawal(input_command_id, None);
                     }
                 }
@@ -296,13 +305,13 @@ impl App {
 
     pub(crate) fn restore_rejected(&mut self, id: &str) {
         if let Some(item) = self.pending.get(id) {
-            if let Action::ReplaceQueued {
-                text, draft_images, ..
-            } = &item.command.action
-            {
+            if let Action::ReplaceQueued { text, .. } = &item.command.action {
                 let address = Address::from_target(&item.command.target);
                 let text = text.clone();
-                let images = draft_images.clone();
+                let images = match &item.command.recovery {
+                    Some(DraftRecovery::ReplaceImages(images)) => images.clone(),
+                    _ => Vec::new(),
+                };
                 self.select(address, true, String::new());
                 self.pane_mut().restore_draft_images(&text, images);
                 self.message(ui().receipt_copied());
@@ -383,10 +392,7 @@ impl App {
                         .get_mut(&Address::from_target(&item.command.target))
                     {
                         pane.deliveries.remove(id);
-                        if let Action::Withdraw {
-                            input_command_id, ..
-                        } = &item.command.action
-                        {
+                        if let Action::Withdraw { input_command_id } = &item.command.action {
                             pane.deliveries.withdrawal(input_command_id, None);
                         }
                         if matches!(item.command.action, Action::Send { .. }) {
@@ -632,8 +638,13 @@ impl App {
                 }
             }
             Action::ReplyPermission { request_id, .. } => {
-                if !request_id.starts_with("script:")
-                    && let Some(pane) = self.panes.get_mut(&address)
+                // Only the exact direct request occupies the pane's permission slot.
+                if let Some(pane) = self.panes.get_mut(&address)
+                    && pane
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.agent.permission.as_ref())
+                        .is_some_and(|request| request.id == request_id)
                 {
                     pane.note_permission_change(ack.receipt.event_id, Some("permission_replied"));
                 }
@@ -648,13 +659,12 @@ impl App {
                     self.refresh();
                 }
             }
-            Action::Withdraw {
-                input_command_id,
-                draft,
-            } => {
+            Action::Withdraw { input_command_id } => {
+                // Receipt recovery can finish before the original pane has been opened.
+                let pane = self.panes.entry(address).or_default();
+                pane.exists = true;
                 if ack.status == Some(InputStatus::Withdrawn)
-                    && let Some(draft) = draft
-                    && let Some(pane) = self.panes.get_mut(&address)
+                    && let Some(DraftRecovery::Withdraw(draft)) = item.command.recovery
                 {
                     if pane.draft.text().is_empty() && pane.value_attachments.is_empty() {
                         pane.restore_draft_images(&draft.text, draft.images);
@@ -663,17 +673,13 @@ impl App {
                     }
                 }
                 if ack.status.is_some() {
-                    if let Some(pane) = self.panes.get_mut(&address) {
-                        pane.record_submission(
-                            ack.receipt.event_id,
-                            SubmissionStatus::from_receipt(ack.status),
-                        );
-                    }
+                    pane.record_submission(
+                        ack.receipt.event_id,
+                        SubmissionStatus::from_receipt(ack.status),
+                    );
                 }
-                if let Some(pane) = self.panes.get_mut(&address) {
-                    pane.deliveries
-                        .acknowledge_withdrawal(&input_command_id, ack.status);
-                }
+                pane.deliveries
+                    .acknowledge_withdrawal(&input_command_id, ack.status);
                 let message = match ack.status {
                     Some(InputStatus::Accepted) => ui().receipt_accepted(),
                     Some(InputStatus::Queued) => ui().receipt_queued(),
@@ -709,22 +715,14 @@ impl App {
             Action::RewindMessage { .. } | Action::HistoryJump { .. } => {
                 if active {
                     self.refresh_rewind_history(ack.receipt.event_id);
-                    if ack.warnings.is_empty() {
-                        self.confirmation(ui().receipt_branch_switched());
-                    } else {
-                        self.problem(ack.warnings.join(" · "));
-                    }
+                    self.confirmation(ui().receipt_branch_switched());
                 }
             }
             Action::Memory { action } => {
-                if active {
-                    if !ack.warnings.is_empty() {
-                        self.problem(ack.warnings.join(" · "));
-                    } else if let kuku_client::MemoryAction::SetMode { mode, .. } = action {
-                        self.confirmation(
-                            ui().receipt_memory(crate::interaction::memory::mode_label(mode)),
-                        );
-                    }
+                if active && let kuku_client::MemoryAction::SetMode { mode, .. } = action {
+                    self.confirmation(
+                        ui().receipt_memory(crate::interaction::memory::mode_label(mode)),
+                    );
                 }
             }
             Action::Compact | Action::RestoreContext => {}
@@ -813,7 +811,6 @@ mod tests {
                 },
                 replayed: false,
                 status: None,
-                warnings: vec![],
             }),
         ));
     }
@@ -905,7 +902,6 @@ mod tests {
                 },
                 replayed: false,
                 status: None,
-                warnings: vec![],
             }),
         ));
         assert_eq!(Activity::Stopping, app.pane().activity());
@@ -1063,7 +1059,6 @@ mod tests {
                 },
                 replayed: true,
                 status: Some(InputStatus::Accepted),
-                warnings: vec![],
             })),
         ));
         assert!(reopened.pane().deliveries.rows().is_empty());
@@ -1093,14 +1088,14 @@ mod tests {
             transparent: false,
             source_dir: None,
         };
-        app.issue(
+        app.issue_with_recovery(
             app.active.clone(),
             Action::ReplaceQueued {
                 input_command_id: "admitted".into(),
                 text: "edited text\nwith a newline [Image #1]".into(),
                 image_markers: vec![marker],
-                draft_images: vec![image],
             },
+            Some(kuku_client::DraftRecovery::ReplaceImages(vec![image])),
         );
         let Some(Job::Save(command)) = app.effects.pop() else {
             panic!("saved command")
@@ -1153,7 +1148,6 @@ mod tests {
                 },
                 replayed: false,
                 status: Some(InputStatus::Queued),
-                warnings: vec![],
             }),
         ));
         assert!(app.pane().deliveries.rows().is_empty());

@@ -366,7 +366,7 @@ async fn a_deep_message_rewind_only_charges_visible_history_after_reopen() {
         matches!(&event.payload, EventPayload::MessageUser { delivery, .. } if delivery.command_id == "cut")
     }).unwrap();
     session
-        .rewind_message("rewind", "main", target.id, &hidden, false)
+        .rewind_message("rewind", "main", target.id, &hidden)
         .unwrap();
     original.session_id = Some(session.id().into());
     session.close().await.unwrap();
@@ -741,7 +741,7 @@ async fn memory_changes_outlive_rewound_messages_and_hidden_tool_results() {
         matches!(&event.payload, EventPayload::MessageUser { text, .. } if text == CHANGE)
     ).unwrap();
     session
-        .rewind_message("rewind", "main", target.id, CHANGE, false)
+        .rewind_message("rewind", "main", target.id, CHANGE)
         .unwrap();
     session
         .jump_history("jump-reader", "reader", reader_point.event_id)
@@ -1003,6 +1003,143 @@ async fn memory_save_correction_undo_and_forget_only_extend_the_wire_prefix() {
             .contains("<kuku_checkpoint>")
     );
     assert_eq!(memory_notices(&requests[1]), expected);
+}
+
+#[tokio::test]
+async fn checkpoint_keeps_a_saved_memory_correction_after_a_truncated_receipt() {
+    checkpoint_after_correction(false).await;
+}
+
+#[tokio::test]
+async fn checkpoint_after_a_route_change_does_not_reinstate_an_undone_correction() {
+    checkpoint_after_correction(true).await;
+}
+
+async fn checkpoint_after_correction(undo_and_switch: bool) {
+    const QUOTE: &str = "Change my global note for all projects";
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut config, path) = options(&server, workspace.path(), data.path());
+    config.allow_memory_writes = true;
+    if undo_and_switch {
+        add_alternate_connection(&mut config);
+    } else {
+        config.limits.max_batch_evidence_bytes = 1024;
+    }
+    let before = format!("ORIGINAL_{}", "abc ".repeat(145).trim());
+    let after = format!("CORRECTED_{}", "def ".repeat(145).trim());
+    let file = kuku::session::global_memory_path(data.path());
+    std::fs::write(&file, format!("- {before}\n")).unwrap();
+    let correct = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .is_some_and(|text| text.ends_with(QUOTE))
+                    && common::capture_http_request(request)
+            });
+            let args = json!({"scope":"global","before":before,"text":after,"quote":QUOTE});
+            let call = json!({"id":"correct","type":"function","function":{
+                "name":"update_memory","arguments":args.to_string()
+            }});
+            then.status(200)
+                .body(response(json!({"tool_calls":[call]}), "tool_calls"));
+        })
+        .await;
+    let answer = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"done"}), "stop"));
+        })
+        .await;
+    let session = Session::open(config.clone()).await.unwrap();
+    let mut selection = agent();
+    selection.tools = Some(vec!["update_memory".into()]);
+    session
+        .create_agent("create", "main", selection.clone())
+        .unwrap();
+    let goal = format!("{}\n{after}\n{QUOTE}", "Some history. ".repeat(1400));
+    session.send(Input::new("goal", "main", goal)).unwrap();
+    idle(&session, "main").await;
+    correct.assert_hits_async(1).await;
+    assert!(std::fs::read_to_string(&file).unwrap().contains(&after));
+    config.session_id = Some(session.id().into());
+    session.close().await.unwrap();
+
+    let session = Session::open(config).await.unwrap();
+    if undo_and_switch {
+        let id = session
+            .agent("main")
+            .unwrap()
+            .memory
+            .updates
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        session
+            .manage_memory("undo", "main", kuku::memory::MemoryAction::Undo { id })
+            .await
+            .unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains(&before));
+        selection.connection = Some("other".into());
+        selection.model = Some("context-fixture".into());
+        session
+            .configure_agent("switch", "main", selection)
+            .unwrap();
+        session
+            .send(Input::new("fresh", "main", "Use the current notes."))
+            .unwrap();
+        idle(&session, "main").await;
+    }
+    session.compact_command("compact", "main").unwrap();
+    idle(&session, "main").await;
+    session
+        .send(Input::new("next", "main", "Resume work"))
+        .unwrap();
+    idle(&session, "main").await;
+    session.close().await.unwrap();
+    answer
+        .assert_hits_async(3 + usize::from(undo_and_switch))
+        .await;
+    let requests = common::take_http_requests(&path);
+    let [initial, follow, .., resumed] = requests.as_slice() else {
+        panic!("expected correction, follow-up, checkpoint and resumed task");
+    };
+    let added = assert_wire_prefix(initial, follow);
+    let receipt = added
+        .iter()
+        .find(|message| message["tool_call_id"] == "correct")
+        .unwrap();
+    let receipt: Value = serde_json::from_str(receipt["content"].as_str().unwrap()).unwrap();
+    assert!(
+        resumed["messages"]
+            .to_string()
+            .contains("<kuku_checkpoint>")
+    );
+    if undo_and_switch {
+        assert_eq!(receipt["text"], after);
+        assert!(
+            requests[2]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["tool_call_id"] == "correct")
+        );
+        assert!(resumed["messages"].to_string().contains(&before));
+        assert!(memory_notices(resumed).is_empty());
+        assert!(!resumed["messages"].to_string().contains(&after));
+        return;
+    }
+    assert_eq!(receipt["batch_truncated"], true);
+    let expected = [json!({"scope":"global","before":before,"after":after})];
+    assert_eq!(memory_notices(follow), expected);
+    assert_eq!(memory_notices(resumed), expected);
 }
 
 #[tokio::test]
@@ -1788,13 +1925,7 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
     );
     std::fs::remove_dir_all(skill).unwrap();
     session
-        .rewind_message(
-            "rewind",
-            "main",
-            unconfirmed_source_head,
-            "retry-input",
-            false,
-        )
+        .rewind_message("rewind", "main", unconfirmed_source_head, "retry-input")
         .unwrap();
     session
         .send(Input::new("after-rewind", "main", "after-rewind"))

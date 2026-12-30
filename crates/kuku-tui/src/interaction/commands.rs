@@ -93,6 +93,9 @@ impl App {
                 let teach = input.name != command.name() && command != CommandMenu::Quit;
                 let hint = teach.then(|| format!("/{} → /{}", input.name, command.name()));
                 self.pane_mut().draft.take_text();
+                if command == CommandMenu::Previous && self.previous_needs_guard() {
+                    self.guard_agent_enter();
+                }
                 self.perform(invocation);
                 if let Some(hint) = hint {
                     if self.taught_commands.insert(command) {
@@ -119,6 +122,12 @@ impl App {
             self.modal = None;
             self.exit();
         }
+    }
+
+    // A failed switch can still expose a draft or attachments, but an empty
+    // interrupted session must leave Enter available for Continue.
+    pub(super) fn previous_needs_guard(&self) -> bool {
+        self.previous_agent().is_some() || self.has_composer_draft()
     }
 
     pub(super) fn run_picker_command(&mut self, command: CommandMenu) {

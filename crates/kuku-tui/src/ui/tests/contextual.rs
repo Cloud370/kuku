@@ -446,6 +446,48 @@ fn clicking_reconnect_only_focuses_it_and_enter_preserves_the_draft() {
 }
 
 #[test]
+fn unavailable_previous_leaves_enter_to_continue_an_empty_session() {
+    let mut app = app();
+    load_snapshot(&mut app, "interrupted", false);
+    app.pane_mut().draft.set_text("/previous".into());
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.previous_agent().is_none());
+    assert!(screen(&mut app, 96, 30).contains("Enter continue"));
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.effects.iter().any(|effect| matches!(effect,
+        Job::Save(command) if matches!(command.action, Action::Advance)
+    )));
+}
+
+#[test]
+fn resuming_an_empty_interrupted_session_drops_the_previous_modals_enter_guard() {
+    use crate::menu::{Choice, ChoiceKind};
+
+    let mut app = app();
+    app.wait_for_enter_release = true;
+    app.picker(
+        PickerKind::Sessions,
+        vec![Choice::new(
+            "Paused",
+            "",
+            ChoiceKind::Session {
+                id: "interrupted-session".into(),
+                title: "Paused".into(),
+                exists: true,
+            },
+        )],
+    );
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.active.session, "interrupted-session");
+    load_snapshot(&mut app, "interrupted", false);
+    assert!(screen(&mut app, 96, 30).contains("Enter continue"));
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.effects.iter().any(|effect| matches!(effect,
+        Job::Save(command) if matches!(command.action, Action::Advance)
+    )));
+}
+
+#[test]
 fn enter_from_queue_focus_advances_without_opening_the_editor() {
     let mut app = app();
     load_snapshot(&mut app, "stopped", true);
@@ -671,8 +713,8 @@ fn approvals_with_peer_first(main_listed: bool) -> crate::app::App {
         },
     ));
     let mut approvals: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":request("alpha"),"job_id":null,"blocks_turn":true},
-        {"request":request("main"),"job_id":null,"blocks_turn":true}
+        {"kind":"tool","request":request("alpha"),"job_id":null,"blocks_turn":true},
+        {"kind":"tool","request":request("main"),"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     if !main_listed {
@@ -853,7 +895,6 @@ fn interrupt_with_unknown_receipt_checks_once_without_resubmitting_the_command()
             },
             replayed: true,
             status: None,
-            warnings: vec![],
         })),
     ));
     let settled = screen(&mut app, 86, 24);

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
+use axum::response::Response;
 use kuku::event::EventStore;
 use kuku::session::{MessageRewind, SessionHistory};
 use serde::Deserialize;
@@ -26,7 +26,7 @@ pub(super) async fn history(
     State(state): State<Arc<AppState>>,
     AxumPath((id, rewind_event_id)): AxumPath<(String, u64)>,
     Params(query): Params<Query>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
     let limit = query.limit.unwrap_or(events::HISTORY_DEFAULT_LIMIT);
@@ -48,8 +48,7 @@ pub(super) async fn history(
             })?;
         let (entries, next_before) = group_page(&history, rewind, query.before, limit, &turns)?;
         let response = json!({"ok":true,"entries":entries,"next_before":next_before});
-        events::validate_response_bytes(&response)?;
-        Ok(Json(response))
+        events::history_response(&response)
     })
     .await
 }
@@ -61,10 +60,7 @@ fn group_page(
     limit: usize,
     turns: &TurnLookup,
 ) -> Result<(Vec<Value>, Option<u64>)> {
-    let mut entries = Vec::new();
-    let mut bytes = 0;
-    let max_item_bytes =
-        events::HISTORY_PAGE_BYTES.saturating_sub(events::HISTORY_RESPONSE_OVERHEAD);
+    let mut result = events::HistoryPage::new(limit);
     let mut oldest = None;
     let next_before = 'pages: loop {
         let (page, next) = history.rewind_page(rewind, before, events::READ_PAGE_SIZE)?;
@@ -72,22 +68,9 @@ fn group_page(
             let Some(entry) = history_entry_for_agent(event, turns, &rewind.agent) else {
                 continue;
             };
-            if entries.len() == limit {
+            if !result.push_entry(entry)? {
                 break 'pages oldest;
             }
-            let size = serde_json::to_vec(&entry).map_err(kuku::Error::from)?.len();
-            if size > max_item_bytes {
-                return Err(ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "history_entry_too_large",
-                    "history item exceeds the response byte limit",
-                ));
-            }
-            if !entries.is_empty() && bytes + size > max_item_bytes {
-                break 'pages oldest;
-            }
-            bytes += size;
-            entries.push(entry);
             oldest = Some(event.id);
         }
         before = next;
@@ -95,7 +78,6 @@ fn group_page(
             break None;
         }
     };
-    entries.reverse();
-    events::add_tool_names(&mut entries);
+    let (entries, _) = result.finish_older();
     Ok((entries, next_before))
 }

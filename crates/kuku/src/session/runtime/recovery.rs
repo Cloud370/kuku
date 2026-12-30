@@ -259,6 +259,13 @@ impl AgentState {
 }
 
 impl State {
+    pub(super) fn has_undispatched_calls(&self, turn: u64) -> bool {
+        self.pending_calls
+            .range((turn, String::new())..)
+            .take_while(|((owner, _), _)| *owner == turn)
+            .any(|(_, call)| call.state.awaiting_dispatch())
+    }
+
     pub(super) fn validate_permission(
         &self,
         agent: &str,

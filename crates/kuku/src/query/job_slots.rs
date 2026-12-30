@@ -66,7 +66,11 @@ impl JobExecution {
     }
 
     pub(super) fn can_start(&self) -> bool {
-        Instant::now() < self.admit_by
+        if Instant::now() < self.admit_by {
+            return true;
+        }
+        let _ = self.stop.set(crate::StopSource::Timeout);
+        false
     }
 
     pub(super) fn admission_deadline(&self) -> Instant {

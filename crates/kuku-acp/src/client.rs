@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use transport::{Connection, Prompt};
+use transport::{Connection, Prompt, SessionCall};
 
 /// Diagnostic messages omit command arguments, environment and peer error text.
 #[derive(Debug, thiserror::Error)]
@@ -193,7 +193,7 @@ impl StdioAgent {
         let init = connection.request("initialize", json!({
             "protocolVersion": 1, "clientCapabilities": {"session":{"configOptions":{"boolean":{}}}},
             "clientInfo": {"name": "kuku", "version": kuku::BUILD_VERSION},
-        }), None, None).await;
+        }), None).await;
         let initialization = match init {
             Ok((value, _)) if value["protocolVersion"] == 1 => value,
             other => {
@@ -332,12 +332,7 @@ impl Client {
     }
 
     async fn request(&self, method: &'static str, params: Value) -> Result<Value> {
-        Ok(self
-            .0
-            .connection
-            .request(method, params, None, None)
-            .await?
-            .0)
+        Ok(self.0.connection.request(method, params, None).await?.0)
     }
 
     /// Retire this connection for all handles and await process tree cleanup.
@@ -350,7 +345,7 @@ struct Remote {
     client: Client,
     id: String,
     setup: Value,
-    // Every change cancels the active prompt. True also retires queued and future calls.
+    // Every change cancels the active prompt. True gates calls during and after close.
     closed: watch::Sender<bool>,
 }
 
@@ -387,8 +382,7 @@ impl Session {
             .request(
                 "session/set_config_option",
                 params,
-                Some(&self.0.closed),
-                None,
+                Some(SessionCall::Use(&self.0.closed, None)),
             )
             .await?
             .0;
@@ -418,12 +412,14 @@ impl Session {
             .request(
                 "session/prompt",
                 params,
-                Some(&self.0.closed),
-                Some(Prompt {
-                    session_id: self.id().to_owned(),
-                    cancellation,
-                    limit,
-                }),
+                Some(SessionCall::Use(
+                    &self.0.closed,
+                    Some(Prompt {
+                        session_id: self.id().to_owned(),
+                        cancellation,
+                        limit,
+                    }),
+                )),
             )
             .await
     }
@@ -441,12 +437,15 @@ impl Session {
         if !self.0.client.supports("close") {
             return Err(Error::Unsupported("session/close"));
         }
-        if self.0.closed.send_replace(true) {
-            return Err(Error::Closed);
-        }
         self.0
             .client
-            .request("session/close", json!({"sessionId": self.id()}))
+            .0
+            .connection
+            .request(
+                "session/close",
+                json!({"sessionId": self.id()}),
+                Some(SessionCall::Close(&self.0.closed)),
+            )
             .await?;
         Ok(())
     }

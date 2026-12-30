@@ -80,7 +80,14 @@ impl AgentState {
                 return None;
             }
             let ready = match &input.source {
-                InputSource::Agent(_) | InputSource::QuestionReply { .. } => true,
+                // A host may have queued a delivery without reserving a worker.
+                // Any current wait has already checked this exact input above.
+                InputSource::Agent(_)
+                | InputSource::QuestionReply { .. }
+                | InputSource::User
+                | InputSource::Host(_)
+                | InputSource::External(_)
+                | InputSource::Delegation { .. } => true,
                 InputSource::Result { agent, request, .. } => {
                     // Question waits allow independent work. The reply must
                     // still belong to an outstanding request of this Turn.
@@ -90,10 +97,6 @@ impl AgentState {
                     job.finished_at == Some(entry.receipt.event_id)
                         && job.status != JobStatus::Interrupted
                 }),
-                InputSource::User
-                | InputSource::Host(_)
-                | InputSource::External(_)
-                | InputSource::Delegation { .. } => false,
             };
             ready.then_some(&entry.receipt)
         })
@@ -221,8 +224,8 @@ impl Session {
         Ok(TextBoundary::Finish)
     }
 
-    /// Find queued Agent messages, question replies, matching delegation results
-    /// and Job completions ready for activation, including after reopen.
+    /// Find queued inputs ready for activation, including independent work after
+    /// a delegation, question replies, matching results and Job completions.
     /// Returns at most one per Agent.
     pub fn pending_wakes(&self) -> Vec<Receipt> {
         self.inner
@@ -232,7 +235,7 @@ impl Session {
             .pending_wakes(Some(&self.inner.options))
     }
 
-    /// Recheck a queued reply after the host obtains execution capacity.
+    /// Recheck a queued input after the host obtains execution capacity.
     /// Returns false if the receipt is stale or the Agent cannot run.
     pub fn wake_input(&self, receipt: &Receipt) -> Result<bool> {
         let mut state = self.inner.state.lock().unwrap();
@@ -244,7 +247,11 @@ impl Session {
         if pending != Some(receipt) {
             return Ok(false);
         }
-        self.activate_delivery(&mut state, receipt, false)?;
+        self.start_ready(
+            &mut state,
+            &receipt.agent,
+            super::driver::Trigger::Delivery(receipt),
+        )?;
         Ok(state.agent(&receipt.agent)?.active_epoch.is_some())
     }
 

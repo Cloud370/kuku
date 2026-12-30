@@ -442,7 +442,6 @@ mod tests {
             files.push(CollectedFile {
                 relative,
                 original: None,
-                modified: None,
             });
         }
         let search = FileSearch::new("hit", 1024, deadline).unwrap();

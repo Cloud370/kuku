@@ -884,7 +884,6 @@ fn queued_receipt_before_snapshot(text: &str) -> (App, Box<kuku_client::Snapshot
             receipt: receipt.clone(),
             status: Some(InputStatus::Queued),
             replayed: false,
-            warnings: Vec::new(),
         }),
     ));
     let mut input = Input::new(command.command_id, "main", text);

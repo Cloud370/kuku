@@ -7,13 +7,15 @@ use super::{App, PendingStage, ServiceStatus};
 impl App {
     /// A draft waiting for an explicit Tab owns the next forward Tab.
     pub(crate) fn guarded_draft(&self) -> bool {
+        self.wait_for_enter_release && self.composer_focused() && self.has_composer_draft()
+    }
+
+    pub(crate) fn has_composer_draft(&self) -> bool {
         let pane = self.pane();
-        self.wait_for_enter_release
-            && self.composer_focused()
-            && (!pane.draft.text().is_empty()
-                || !pane.value_attachments.is_empty()
-                || pane.draft.is_recalling()
-                || pane.original_message().is_some())
+        !pane.draft.text().is_empty()
+            || !pane.value_attachments.is_empty()
+            || pane.draft.is_recalling()
+            || pane.original_message().is_some()
     }
 
     pub(crate) fn cache_warning(&self) -> Option<&kuku::session::runtime::CacheWarning> {

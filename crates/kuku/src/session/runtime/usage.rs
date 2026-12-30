@@ -204,36 +204,29 @@ impl AgentUsage {
             usage.latest_request = Some(latest.clone());
             self.totals.latest_request = Some(latest);
         }
-        let complete = report.input_tokens.is_some() && report.output_tokens.is_some();
-        let (measured_output_tokens, measured_elapsed_us) = match (report.output_tokens, elapsed_us)
-        {
-            (Some(output), Some(elapsed)) => (output, elapsed),
-            _ => (0, 0),
-        };
-        let costs = match cost {
-            RequestCost::Reported { nanodollars } => CostTotals {
-                reported_nanodollars: nanodollars,
-                reported_requests: 1,
-                ..CostTotals::default()
-            },
-            RequestCost::Estimated { nanodollars, .. } => CostTotals {
-                estimated_nanodollars: nanodollars,
-                estimated_requests: 1,
-                ..CostTotals::default()
-            },
-            RequestCost::Unknown => CostTotals::default(),
-        };
-        let delta = UsageTotals {
-            measured_output_tokens,
-            measured_elapsed_us,
-            ttft_total_us: ttft_us.unwrap_or_default(),
-            ttft_requests: u64::from(ttft_us.is_some()),
-            costs,
-            ..reported_counts(&report)
-        };
+        // A counter can fit this Turn but overflow the Agent's lifetime sum.
+        // Keep the request sample above and reduce each scope independently.
         for total in [&mut self.totals, usage] {
+            let mut report = report.clone();
+            filter_token_overflow(total, &mut report);
+            // Estimates already use the exact per-request sample. A saturated
+            // token counter does not invalidate a representable charge.
+            let costs = checked_cost(total, &cost).unwrap_or_default();
+            let (measured_output_tokens, measured_elapsed_us) =
+                match (report.output_tokens, elapsed_us) {
+                    (Some(output), Some(elapsed)) => (output, elapsed),
+                    _ => (0, 0),
+                };
+            let delta = UsageTotals {
+                measured_output_tokens,
+                measured_elapsed_us,
+                ttft_total_us: ttft_us.unwrap_or_default(),
+                ttft_requests: u64::from(ttft_us.is_some()),
+                costs,
+                ..reported_counts(&report)
+            };
             add_totals(total, &delta)?;
-            if complete {
+            if report.input_tokens.is_some() && report.output_tokens.is_some() {
                 total.unreported_requests -= 1;
             }
         }
@@ -271,7 +264,83 @@ fn reported_counts(report: &ProviderUsage) -> UsageTotals {
     }
 }
 
+// Preserve independent measurements when a provider counter cannot be
+// represented in a total. Paired cache and throughput samples are
+// derived from these same counters and can never exceed their totals.
+fn filter_token_overflow(totals: &UsageTotals, report: &mut ProviderUsage) -> bool {
+    let mut overflow = false;
+    for (total, count) in [
+        (totals.input_tokens, &mut report.input_tokens),
+        (totals.output_tokens, &mut report.output_tokens),
+        (
+            totals.cache_read_input_tokens,
+            &mut report.cache_read_input_tokens,
+        ),
+        (
+            totals.cache_creation_input_tokens,
+            &mut report.cache_creation_input_tokens,
+        ),
+    ] {
+        if count.is_some_and(|value| total.unwrap_or(0).checked_add(value).is_none()) {
+            *count = None;
+            overflow = true;
+        }
+    }
+    overflow
+}
+
+fn checked_cost(totals: &UsageTotals, cost: &RequestCost) -> Option<CostTotals> {
+    Some(match cost {
+        RequestCost::Reported { nanodollars } => {
+            totals
+                .costs
+                .reported_nanodollars
+                .checked_add(*nanodollars)?;
+            CostTotals {
+                reported_nanodollars: *nanodollars,
+                reported_requests: 1,
+                ..Default::default()
+            }
+        }
+        RequestCost::Estimated { nanodollars, .. } => {
+            totals
+                .costs
+                .estimated_nanodollars
+                .checked_add(*nanodollars)?;
+            CostTotals {
+                estimated_nanodollars: *nanodollars,
+                estimated_requests: 1,
+                ..Default::default()
+            }
+        }
+        RequestCost::Unknown => CostTotals::default(),
+    })
+}
+
 impl Session {
+    // One worker owns all attempts for this Agent. Mark overflow in either
+    // scope before committing, and return only the Turn delta to its worker.
+    pub(crate) fn check_attempt_usage(
+        &self,
+        address: &str,
+        report: &mut Option<ProviderUsage>,
+        cost: &RequestCost,
+    ) -> Result<bool> {
+        if report.is_none() && matches!(cost, RequestCost::Unknown) {
+            return Ok(false);
+        }
+        let state = self.inner.state.lock().unwrap();
+        let agent = state.agent(address)?;
+        let totals = &agent.snapshot.usage;
+        let turn = &agent.model_usage.totals;
+        let mut overflow = false;
+        if let Some(report) = report {
+            overflow = filter_token_overflow(totals, &mut report.clone());
+            overflow |= filter_token_overflow(turn, report);
+        }
+        Ok(overflow || checked_cost(totals, cost).is_none() || checked_cost(turn, cost).is_none())
+    }
+
     pub(crate) fn preview_attempt_usage(
         &self,
         address: &str,
@@ -292,7 +361,9 @@ impl Session {
                 .get(request)
                 .is_some_and(|a| !a.finished && a.number == u64::from(attempt))
         {
-            ledger.live_report = Some(report.clone());
+            let mut report = report.clone();
+            filter_token_overflow(&ledger.totals, &mut report);
+            ledger.live_report = Some(report);
         }
     }
 
@@ -512,8 +583,7 @@ pub(super) struct MemoryPrelude {
 impl MemoryPrelude {
     fn apply(self, agent: &mut AgentState, origin: Option<u64>) {
         agent.memory_origin = origin;
-        agent.memory_versions =
-            super::memory::Versions::from_context(&self.workspace, &self.memory);
+        agent.memory_versions.supply(&self.workspace, &self.memory);
         let memory = std::sync::Arc::make_mut(&mut agent.snapshot.memory);
         memory.supplied = self.memory;
         memory.unavailable = self.memory_unavailable;
@@ -575,14 +645,23 @@ fn reduce_model_fact(state: &mut State, event: &StoredEvent) -> Result<()> {
         }
         return Ok(());
     }
+    if value["kind"] == "runtime.context_admitted"
+        && value["agent"] == "main"
+        && let Some(agent) = state.agents.get_mut("main")
+    {
+        agent.memory_versions.admit_correction(value);
+    }
     if crate::context::runtime::context_confirmation(value)
         && let Some(agent) = value["agent"]
             .as_str()
             .and_then(|address| state.agents.get_mut(address))
-        && let Some((id, prelude)) = agent.pending_memory.take()
-        && value["segment"] == id
     {
-        (*prelude)?.apply(agent, Some(id));
+        if let Some((id, prelude)) = agent.pending_memory.take()
+            && value["segment"] == id
+        {
+            (*prelude)?.apply(agent, Some(id));
+        }
+        agent.memory_versions.confirm_corrections(value);
     }
     let Some(
         kind @ ("runtime.step_prepared"

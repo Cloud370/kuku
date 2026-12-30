@@ -11,10 +11,10 @@ use crate::provider::types::{ProviderRequest, ResolvedProvider};
 
 pub(super) const IMAGE_TOKENS: u32 = 1_200;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct OwnedRequestBase {
     segment: Arc<FrozenSegment>,
-    history: Arc<Vec<CanonicalMessage>>,
+    history: Vec<CanonicalMessage>,
     current_user_index: usize,
     max_output_tokens: Option<u32>,
     include_prefix: bool,
@@ -40,7 +40,7 @@ impl OwnedRequestBase {
         }
         Ok(Self {
             segment,
-            history: Arc::new(history),
+            history,
             current_user_index,
             max_output_tokens,
             include_prefix: true,
@@ -76,13 +76,18 @@ impl OwnedRequestBase {
         }
     }
 
-    pub(super) fn replace_checkpoint_history(
-        &mut self,
+    pub(super) fn with_checkpoint_history(
+        &self,
         history: Vec<CanonicalMessage>,
         current_user_index: usize,
-    ) {
-        self.history = Arc::new(history);
-        self.current_user_index = current_user_index;
+    ) -> Self {
+        Self {
+            segment: Arc::clone(&self.segment),
+            history,
+            current_user_index,
+            max_output_tokens: self.max_output_tokens,
+            include_prefix: self.include_prefix,
+        }
     }
 
     pub(super) fn checkpoint_request(
@@ -94,11 +99,8 @@ impl OwnedRequestBase {
         let current_user_index = history.len();
         history.push(CanonicalMessage::user_text(instruction));
         Self {
-            segment: Arc::clone(&self.segment),
-            history: Arc::new(history),
-            current_user_index,
-            max_output_tokens: self.max_output_tokens,
             include_prefix: reuse_prefix,
+            ..self.with_checkpoint_history(history, current_user_index)
         }
     }
 
@@ -478,12 +480,7 @@ mod tests {
         assert_eq!(cold.history, [CanonicalMessage::user_text("summarize")]);
         assert!(isolated.estimated_input_tokens(None) < summary.estimated_input_tokens(None));
 
-        let mut replacement = task.clone();
-        assert!(std::ptr::eq(
-            replacement.request().history,
-            original.history
-        ));
-        replacement.replace_checkpoint_history(
+        let replacement = task.with_checkpoint_history(
             vec![CanonicalMessage::user_text("checkpoint"), current.clone()],
             1,
         );
@@ -492,10 +489,15 @@ mod tests {
             replacement.request().history[replacement.current_user_index()],
             current
         );
-        assert_eq!(
+        assert!(std::ptr::eq(
             replacement.request().prelude_messages,
             original.prelude_messages
-        );
+        ));
+        assert!(std::ptr::eq(replacement.request().tools, original.tools));
+        assert!(std::ptr::eq(
+            replacement.request().system_prompt,
+            original.system_prompt
+        ));
         assert_eq!(task.request().history, [current]);
         assert_eq!(task.request().max_output_tokens, Some(1_024));
     }
@@ -515,7 +517,7 @@ mod tests {
             },
         )]);
         let skill = CanonicalMessage::user_text("skill instructions");
-        let mut task = OwnedRequestBase::new(
+        let task = OwnedRequestBase::new(
             Arc::new(segment),
             vec![input.clone(), skill.clone()],
             &input,
@@ -530,7 +532,7 @@ mod tests {
             summary.request().history[summary.current_user_index()],
             CanonicalMessage::user_text("summarize")
         );
-        task.replace_checkpoint_history(
+        let task = task.with_checkpoint_history(
             vec![
                 CanonicalMessage::user_text("checkpoint"),
                 input.clone(),
@@ -539,7 +541,7 @@ mod tests {
             1,
         );
         assert_eq!(task.request().history[task.current_user_index()], input);
-        task.replace_checkpoint_history(vec![input, skill.clone()], 1);
+        let task = task.with_checkpoint_history(vec![input, skill.clone()], 1);
         assert_eq!(task.request().history[task.current_user_index()], skill);
     }
 

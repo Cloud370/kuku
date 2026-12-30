@@ -258,11 +258,13 @@ fn record_failure(
     let turn = pending.turn;
     let address = pending.conversation.as_str();
     let ts = now_timestamp()?;
-    let usage = EventPayload::Unknown(serde_json::json!({
-        "kind": "runtime.model_usage", "ts": ts, "agent": address, "turn": turn,
-        "request_id": streaming.request_id, "attempt": streaming.provider_attempt,
-        "usage": streaming.usage, "cost": streaming.accounting.cost(None),
-    }));
+    let usage = EventPayload::Unknown(pending.usage_fact(
+        &ts,
+        &streaming.request_id,
+        streaming.provider_attempt,
+        &mut streaming.usage.clone(),
+        streaming.accounting.cost(None),
+    )?);
     let error = EventPayload::ModelError {
         conversation: address.into(),
         turn,

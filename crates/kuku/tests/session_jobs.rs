@@ -1035,7 +1035,7 @@ async fn same_script_keeps_one_command_capture_across_foreground_and_automatic_j
     )).expect("the durable event should identify the Job delivery");
     assert!(
         slow_session
-            .rewind_message("rewind-job", AGENT, job_input.id, wake, false)
+            .rewind_message("rewind-job", AGENT, job_input.id, wake)
             .is_err()
     );
     assert_eq!(

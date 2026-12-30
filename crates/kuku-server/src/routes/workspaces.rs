@@ -52,18 +52,24 @@ pub(super) struct CompletionQuery {
 }
 
 pub(super) async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Value>> {
-    let mut workspaces = BTreeSet::new();
-    if let Ok(workspace) = kuku::session::current_workspace() {
-        if workspace.to_str().is_some() {
-            workspaces.insert(workspace);
+    let permit = super::manager(&state).await.catalog_permit().await;
+    super::journal_task(move || {
+        let _permit = permit;
+        let files = kuku::session::session_files(&state.kuku_home, None)?;
+        // Resolve each directory once, then merge aliases of the same workspace.
+        let paths: BTreeSet<_> = files.iter().map(|file| file.workspace()).collect();
+        let mut workspaces: BTreeSet<_> = paths
+            .into_iter()
+            .filter_map(|path| resolve_workspace(path).ok())
+            .collect();
+        if let Ok(current) = kuku::session::current_workspace() {
+            if current.to_str().is_some() {
+                workspaces.insert(current);
+            }
         }
-    }
-    for session in kuku::list_sessions(&state.kuku_home, None)? {
-        if let Ok(workspace) = resolve_workspace(&session.workspace) {
-            workspaces.insert(workspace);
-        }
-    }
-    Ok(Json(json!({"ok":true,"workspaces":workspaces})))
+        Ok(Json(json!({"ok":true,"workspaces":workspaces})))
+    })
+    .await
 }
 
 pub(super) async fn resolve(Params(query): Params<WorkspaceQuery>) -> Result<Json<Value>> {

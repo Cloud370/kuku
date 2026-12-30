@@ -175,6 +175,10 @@ impl Output {
             Some("end_turn") if !self.incomplete => (ToolStatus::Ok, "ACP prompt completed"),
             Some("end_turn") => (ToolStatus::Error, "ACP reply incomplete"),
             Some("cancelled") => (ToolStatus::Cancelled, "ACP prompt cancelled"),
+            Some("max_tokens") => (
+                ToolStatus::Error,
+                "ACP reply reached the output token limit",
+            ),
             _ => (ToolStatus::Error, "ACP prompt stopped before completion"),
         };
         // Text-only providers receive the captured preview without the JSON facts.
@@ -183,6 +187,11 @@ impl Output {
                 0,
                 "ACP reply incomplete (non-text content or byte limit).\n",
             );
+        }
+        if reason == "max_tokens" {
+            self.incomplete = true;
+            self.text
+                .insert_str(0, "ACP reply incomplete (max_tokens).\n");
         }
         ToolOutput {
             status,

@@ -47,6 +47,17 @@ fn mock_round_delayed(
     stop_reason: &str,
     delay: std::time::Duration,
 ) {
+    mock_round_matching(server, round, None, content, stop_reason, delay);
+}
+
+fn mock_round_matching(
+    server: &MockServer,
+    round: usize,
+    prompt: Option<&str>,
+    content: Value,
+    stop_reason: &str,
+    delay: std::time::Duration,
+) {
     let matcher: fn(&httpmock::prelude::HttpMockRequest) -> bool = match round {
         0 => |request| tool_round(request) == 0,
         1 => |request| tool_round(request) == 1,
@@ -56,9 +67,13 @@ fn mock_round_delayed(
         _ => panic!("unsupported fixture round"),
     };
     server.mock(move |when, then| {
-        when.method(Method::POST)
+        let when = when
+            .method(Method::POST)
             .path("/v1/messages")
             .matches(matcher);
+        if let Some(prompt) = prompt {
+            when.body_contains(prompt);
+        }
         then.status(200)
             .delay(delay)
             .header("content-type", "text/event-stream")
@@ -197,12 +212,12 @@ fn json_lines(output: &Output) -> Vec<Value> {
         .collect()
 }
 
-async fn expect_main_output(
+async fn wait_for_main(
     home: &Path,
     config: &Path,
     workspace: &Path,
     session_id: &str,
-    expected: &str,
+    ready: impl Fn(&kuku_client::Snapshot) -> bool,
 ) {
     let service = LocalService::resolve(home, Some(config)).unwrap();
     let client = kuku_client::Client::local(&service).await.unwrap();
@@ -212,27 +227,39 @@ async fn expect_main_output(
         agent: "main".into(),
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let snapshot = client.snapshot(&target).await.unwrap();
-            if snapshot.agent.status == AgentStatus::Idle {
-                assert_eq!(Some(expected), snapshot.agent.last_output.as_deref());
-                break;
-            }
-            // The worker's reply can already be durable while the host is
-            // reserving capacity to resume its sender. No human input is due.
-            if snapshot.agent.status == AgentStatus::Waiting {
-                assert!(!snapshot.agent.pending_delegations.is_empty());
-                assert!(snapshot.agent.pending_inputs > 0);
-                assert!(snapshot.agent.permission.is_none());
-                assert!(snapshot.agent.questions.is_empty());
-            } else {
-                assert_eq!(AgentStatus::Running, snapshot.agent.status);
-            }
+        while !ready(&client.snapshot(&target).await.unwrap()) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("server must complete the original run after the CLI process exits");
+    .expect("server must reach the expected state after the CLI process exits");
+}
+
+async fn expect_main_output(
+    home: &Path,
+    config: &Path,
+    workspace: &Path,
+    session_id: &str,
+    expected: &str,
+) {
+    wait_for_main(home, config, workspace, session_id, |snapshot| {
+        if snapshot.agent.status == AgentStatus::Idle {
+            assert_eq!(Some(expected), snapshot.agent.last_output.as_deref());
+            return true;
+        }
+        // The worker's reply can already be durable while the host is
+        // reserving capacity to resume its sender. No human input is due.
+        if snapshot.agent.status == AgentStatus::Waiting {
+            assert!(!snapshot.agent.pending_delegations.is_empty());
+            assert!(snapshot.agent.pending_inputs > 0);
+            assert!(snapshot.agent.permission.is_none());
+            assert!(snapshot.agent.questions.is_empty());
+        } else {
+            assert_eq!(AgentStatus::Running, snapshot.agent.status);
+        }
+        false
+    })
+    .await;
 }
 
 async fn stop_managed(home: &Path) {
@@ -699,12 +726,9 @@ async fn optional_question_does_not_set_a_waiting_exit_status() {
     stop_managed(home.path()).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cli_reports_the_question_blocking_a_delegated_task() {
-    let primary = MockServer::start_async().await;
-    let secondary = MockServer::start_async().await;
+fn mock_delegated_question(primary: &MockServer, secondary: &MockServer) {
     mock_round(
-        &primary,
+        primary,
         0,
         json!([{
             "type":"tool_use","id":"delegate-worker","name":"delegate",
@@ -713,13 +737,13 @@ async fn cli_reports_the_question_blocking_a_delegated_task() {
         "tool_use",
     );
     mock_round(
-        &primary,
+        primary,
         1,
         json!([{"type":"text","text":"Checking."}]),
         "end_turn",
     );
     mock_round(
-        &secondary,
+        secondary,
         0,
         json!([{
             "type":"tool_use","id":"ask","name":"ask_user","input":{"question":"Which color?","options":["red","blue"],"required":true}
@@ -727,11 +751,18 @@ async fn cli_reports_the_question_blocking_a_delegated_task() {
         "tool_use",
     );
     mock_round(
-        &secondary,
+        secondary,
         1,
         json!([{"type":"text","text":"Waiting for your choice."}]),
         "end_turn",
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_reports_the_question_blocking_a_delegated_task() {
+    let primary = MockServer::start_async().await;
+    let secondary = MockServer::start_async().await;
+    mock_delegated_question(&primary, &secondary);
     let workspace = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let config = config_file(home.path(), primary.port(), secondary.port());
@@ -788,6 +819,135 @@ async fn cli_reports_the_question_blocking_a_delegated_task() {
     )
     .await;
     stop_managed(home.path()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_reports_a_queued_delegation_without_exposing_an_earlier_workers_question() {
+    check_queued_delegation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_reports_a_queued_delegation_when_a_later_result_arrives_first() {
+    check_queued_delegation(true).await;
+}
+
+async fn check_queued_delegation(out_of_order: bool) {
+    let primary = MockServer::start_async().await;
+    let secondary = MockServer::start_async().await;
+    let tasks = [
+        ("caller", "main", "assign another task"),
+        ("later", "caller", "queue behind the first caller"),
+    ];
+    let respond = |prompt: &str, round, block: Value| {
+        let stop_reason = if block["type"] == "text" {
+            "end_turn"
+        } else {
+            "tool_use"
+        };
+        mock_round_matching(
+            &primary,
+            round,
+            Some(prompt),
+            json!([block]),
+            stop_reason,
+            std::time::Duration::ZERO,
+        );
+    };
+    for (_, target, prompt) in tasks {
+        respond(
+            prompt,
+            0,
+            json!({
+                "type":"tool_use","id":"queue","name":"delegate",
+                "input":{"to":target,"task":"review the plan"}
+            }),
+        );
+    }
+    if out_of_order {
+        // Dispatch in separate Steps so the worker's request is always first.
+        respond(
+            "delegate color selection",
+            1,
+            json!({
+                "type":"tool_use","id":"delegate-peer","name":"delegate",
+                "input":{"name":"peer","task":"private peer task"}
+            }),
+        );
+        respond(
+            "private peer task",
+            0,
+            json!({"type":"text","text":"Private peer answer."}),
+        );
+        mock_round(
+            &primary,
+            2,
+            json!([{"type":"text","text":"Checking both."}]),
+            "end_turn",
+        );
+    }
+    mock_delegated_question(&primary, &secondary);
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = config_file(home.path(), primary.port(), secondary.port());
+    let previous = result_with_code(
+        &invoke(
+            workspace.path(),
+            home.path(),
+            &config,
+            &["--json", "delegate color selection"],
+        ),
+        3,
+    );
+    assert_eq!("worker", previous["questions"][0]["agent"]);
+    let id = previous["session_id"].as_str().unwrap();
+    if out_of_order {
+        wait_for_main(home.path(), &config, workspace.path(), id, |view| {
+            let arrived = view.pending.iter().any(|entry| {
+                matches!(&entry.input.source,
+                kuku_client::InputSource::Result { agent, .. } if agent == "peer")
+            });
+            if arrived && view.agent.status == AgentStatus::Waiting {
+                let awaited = view.agent.waiting_for_delegation.as_ref().unwrap();
+                assert_eq!("worker", view.agent.pending_delegations[awaited]);
+                assert_eq!(2, view.agent.pending_delegations.len());
+                return true;
+            }
+            false
+        })
+        .await;
+    }
+    let reports = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut reports = Vec::new();
+        for (sender, target, prompt) in tasks {
+            let mut command =
+                tokio::process::Command::from(run_cli(workspace.path(), home.path(), &config));
+            let output = command
+                .args(["--session", id, "--agent", sender, "--json", prompt])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            reports.push((target, output));
+        }
+        reports
+    })
+    .await;
+    stop_managed(home.path()).await;
+    for (target, output) in reports.expect("new callers must not wait for the earlier answer") {
+        let waiting = result_with_code(&output, 3);
+        assert_eq!("waiting", waiting["status"]);
+        assert_eq!("accepted", waiting["input_status"]);
+        assert!(
+            waiting["waiting_reason"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("'{target}' is queued"))
+        );
+        assert_eq!(json!([]), waiting["questions"]);
+        assert!(waiting["permission"].is_null());
+        assert!(!waiting.to_string().contains("Which color?"));
+        assert!(!waiting.to_string().contains("Private peer answer."));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

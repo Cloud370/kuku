@@ -109,7 +109,7 @@ async fn rewind_after_resume_removes_the_retry_and_its_selected_skill() {
     let session = Session::open(options.clone()).await.unwrap();
     assert_eq!(session.agent("main").unwrap().pending_inputs, 2);
     session
-        .rewind_message("rewind", "main", target.id, &second.text, false)
+        .rewind_message("rewind", "main", target.id, &second.text)
         .unwrap();
     assert_eq!(session.agent("main").unwrap().pending_inputs, 1);
     session.close().await.unwrap();
@@ -276,7 +276,6 @@ async fn rewinding_an_interrupted_turn_allows_sending_without_advance() {
             "main",
             target.id,
             "do not resend this prompt",
-            false,
         )
         .unwrap();
     let rewound = reopened.agent("main").unwrap();
@@ -373,7 +372,7 @@ fn rewinding_after_worker_loss_stays_sendable_after_reopen() {
                 session.input_status("main", &original.command_id).unwrap()
             );
             session
-                .rewind_message("rewind", "main", target, &original.text, false)
+                .rewind_message("rewind", "main", target, &original.text)
                 .unwrap();
             assert_eq!(AgentStatus::Idle, session.agent("main").unwrap().status);
             assert_eq!(
@@ -451,13 +450,7 @@ async fn history_switch_restores_each_branches_model_context_after_reopen() {
         matches!(&event.payload, EventPayload::MessageUser { text, .. } if text == "original branch prompt")
     }).unwrap();
     session
-        .rewind_message(
-            "rewind",
-            "main",
-            original.id,
-            "original branch prompt",
-            false,
-        )
+        .rewind_message("rewind", "main", original.id, "original branch prompt")
         .unwrap();
     session
         .send(Input::new("alternate", "main", "alternate branch prompt"))

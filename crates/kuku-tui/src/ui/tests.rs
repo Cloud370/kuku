@@ -213,7 +213,6 @@ fn queued_receipt(command: &Command, event_id: u64) -> Acknowledgement {
         },
         replayed: false,
         status: Some(InputStatus::Queued),
-        warnings: vec![],
     }
 }
 
@@ -729,6 +728,49 @@ fn agent_selection_enter_cannot_send_the_restored_draft() {
         let command = saved_input(&app);
         assert_eq!(command.target.agent, "main");
         assert!(matches!(command.action, Action::Send { text, .. } if text == "unsent main"));
+    }
+}
+
+#[test]
+fn previous_and_resume_do_not_send_a_draft_on_consecutive_enter_presses() {
+    for resume in [false, true] {
+        let mut app = team();
+        let main = app.active.clone();
+        if resume {
+            app.new_draft();
+            app.picker(
+                PickerKind::Sessions,
+                vec![Choice::new(
+                    "Review",
+                    "",
+                    ChoiceKind::Session {
+                        id: main.session.clone(),
+                        title: "Review".into(),
+                        exists: true,
+                    },
+                )],
+            );
+        } else {
+            key(&mut app, KeyCode::Right, KeyModifiers::ALT);
+            event(&mut app, Event::Paste("/previous".into()));
+        }
+        app.effects.clear();
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.active, main);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(app.pane().draft.text(), "unsent main");
+        assert!(app.pending.is_empty());
+        assert!(
+            !app.effects
+                .iter()
+                .any(|job| matches!(job, Job::Save(_) | Job::Send(_)))
+        );
+        key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(saved_input(&app).action, Action::Send { text, .. } if text == "unsent main!")
+        );
     }
 }
 

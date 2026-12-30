@@ -21,14 +21,14 @@ afterEach(() => {
 it("follows a peer's script approval into a Job and replies to its exact owner", async () => {
   const target = { workspace: "/work", session: "s1", agent: "main" };
   const request = {
-    id: "script:worker:5:call:1",
+    id: "opaque-worker",
     conversation: "worker",
     tool: "write_file",
     risk: "write",
     summary: "Write report",
     workspace: "/work/reports",
   };
-  let approvals: PendingApproval[] = [{ request, job_id: null, blocks_turn: true }];
+  let approvals: PendingApproval[] = [{ kind: "script", request, job_id: null, blocks_turn: true }];
   const commands: unknown[] = [];
   let emit!: (event: Observation) => void;
   vi.stubGlobal("fetch", (path: string, init?: RequestInit) => {
@@ -75,12 +75,12 @@ it("follows a peer's script approval into a Job and replies to its exact owner",
     </QueryClientProvider>,
   );
   expect(await screen.findByText("worker · write_file")).toBeTruthy();
-  approvals = [{ request, job_id: "job-5", blocks_turn: true }];
+  approvals = [{ kind: "script", request, job_id: "job-5", blocks_turn: true }];
   act(() => {
     emit({ type: "committed", id: 9, agent: "worker", kind: "tool.result" });
   });
   expect(await screen.findByText(/Job job-5 · Turn waiting/)).toBeTruthy();
-  approvals = [{ request, job_id: "job-5", blocks_turn: false }];
+  approvals = [{ kind: "script", request, job_id: "job-5", blocks_turn: false }];
   act(() => {
     emit({
       type: "committed", id: 10, agent: "worker", kind: "runtime.operation",

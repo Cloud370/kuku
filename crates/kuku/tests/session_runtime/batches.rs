@@ -207,6 +207,7 @@ enum ArgumentReply {
     Read,
     Write,
     Pair,
+    PartialFailure,
     Done,
 }
 
@@ -276,6 +277,20 @@ impl ModelAdapter for ToolArgumentModel {
                         r#"{"key":"second"}"#,
                     );
                     ModelStopReason::ToolUse
+                }
+                ArgumentReply::PartialFailure => {
+                    events.extend([
+                        ModelEvent::TextDelta {
+                            text: "second partial".into(),
+                        },
+                        ModelEvent::ServerError {
+                            code: "overloaded_error".into(),
+                            message: "fixture unavailable".into(),
+                        },
+                    ]);
+                    return Ok(
+                        Box::pin(tokio_stream::iter(events.into_iter().map(Ok))) as ModelStream
+                    );
                 }
                 ArgumentReply::Done => {
                     events.push(ModelEvent::TextDelta {
@@ -578,6 +593,42 @@ async fn argument_regeneration_defers_steering_and_route_changes_to_the_next_har
 }
 
 #[tokio::test]
+async fn argument_regeneration_keeps_the_new_stream_error_and_partial_reply() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut settings = options(&server, workspace.path(), data.path());
+    settings.model_adapter = Some(Arc::new(ToolArgumentModel {
+        requests: Mutex::new(Vec::new()),
+        replies: &[ArgumentReply::Invalid, ArgumentReply::PartialFailure],
+    }));
+    let session = Session::open(settings).await.unwrap();
+    session
+        .create_agent("create", "main", AgentConfig::default())
+        .unwrap();
+    session
+        .send(Input::new("input", "main", "Read the evidence file."))
+        .unwrap();
+    let snapshot = settled(&session, "main").await;
+    assert_eq!(snapshot.status, AgentStatus::Interrupted);
+    assert_eq!(snapshot.usage.model_requests, 2);
+    assert!(snapshot.last_error.unwrap().contains("fixture unavailable"));
+    let events = session.events(0, 128).unwrap();
+    assert!(events.iter().any(|event| matches!(&event.payload,
+        EventPayload::ModelError { request_id, kind, .. }
+            if request_id == "req_2" && kind == "provider_unavailable")));
+    assert!(events.iter().any(|event| matches!(&event.payload,
+        EventPayload::TurnInterrupted { reason, partial_reply: Some(reply), .. }
+            if reason == "provider_unavailable" && reply.text == "second partial")));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::ToolCall { .. }))
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn malformed_tool_arguments_regenerate_per_step_with_the_same_admitted_context() {
     use ArgumentReply::{Done, Invalid, NonObject, Read, Write};
 
@@ -625,10 +676,21 @@ async fn malformed_tool_arguments_regenerate_per_step_with_the_same_admitted_con
             .send(Input::new("input", "main", "Read the evidence file."))
             .unwrap();
         if reopened {
-            assert_eq!(
-                AgentStatus::Interrupted,
-                settled(&session, "main").await.status
+            let snapshot = settled(&session, "main").await;
+            assert_eq!(AgentStatus::Interrupted, snapshot.status);
+            assert!(
+                snapshot
+                    .last_error
+                    .unwrap()
+                    .contains("model request limit exhausted")
             );
+            let events = session.events(0, 128).unwrap();
+            assert!(events.iter().any(|event| matches!(&event.payload,
+                EventPayload::ToolResult { tool_call_id, status, .. }
+                    if tool_call_id == "valid-read" && status == "ok")));
+            assert!(events.iter().any(|event| matches!(&event.payload,
+                EventPayload::TurnInterrupted { reason, partial_reply: None, .. }
+                    if reason == "invalid_request")));
             settings.session_id = Some(session.id().into());
             settings.limits.max_requests_per_open = Some(5);
             session.close().await.unwrap();

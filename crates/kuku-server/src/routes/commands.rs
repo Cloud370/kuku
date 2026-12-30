@@ -5,6 +5,7 @@ use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use kuku::session::{AgentConfig, Session};
+use kuku_client::Action;
 use serde::Deserialize;
 
 use super::Params;
@@ -12,7 +13,7 @@ use super::{SessionTarget, WorkspaceQuery, manager, session_options};
 use crate::AppState;
 use crate::error_mapping::{ApiError, Result};
 use crate::run_manager::{INTERNAL_CREATE_PREFIX, input_status};
-use crate::wire::{Command, CommandRequest, CommandResult};
+use crate::wire::{CommandRequest, CommandResult};
 
 #[derive(Deserialize)]
 pub(super) struct SubmitQuery {
@@ -30,16 +31,10 @@ pub(super) async fn submit(
     validate_command_id(&body.command_id)?;
     let target = SessionTarget::new(&state, &body.workspace, &id)?;
     let mut options = session_options(&state, target.workspace, id);
-    options.prompts_dir = validate_command(&options.workspace, &mut body.command)?;
+    options.prompts_dir = validate_command(&options.workspace, &mut body.action)?;
     let result = manager(&state)
         .await
-        .command(
-            options,
-            &body.agent,
-            &body.command_id,
-            body.command,
-            query.replay_only,
-        )
+        .command(options, body, query.replay_only)
         .await?;
     Ok(Json(result))
 }
@@ -80,9 +75,9 @@ fn validate_command_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<PathBuf>> {
-    match command {
-        Command::Send {
+fn validate_command(workspace: &FsPath, action: &mut Action) -> Result<Option<PathBuf>> {
+    match action {
+        Action::Send {
             text,
             values,
             images,
@@ -133,14 +128,13 @@ fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<
                 return super::workspaces::resolve_workspace(prompts_dir).map(Some);
             }
         }
-        Command::Configure { config } | Command::CreateAgent { config, .. } => {
+        Action::Configure { config } | Action::CreateAgent { config, .. } => {
             validate_agent_workspace(workspace, config)?;
         }
-        Command::ReplaceQueued {
+        Action::ReplaceQueued {
             input_command_id,
             text,
             image_markers,
-            ..
         } => {
             validate_command_id(input_command_id)?;
             if image_markers.len() > kuku::execution::MAX_INPUT_IMAGES {
@@ -153,20 +147,20 @@ fn validate_command(workspace: &FsPath, command: &mut Command) -> Result<Option<
                 ));
             }
         }
-        Command::RenameAgent { .. }
-        | Command::ReplyQuestion { .. }
-        | Command::ReplyPermission { .. }
-        | Command::Withdraw { .. }
-        | Command::RewindMessage { .. }
-        | Command::HistoryJump { .. }
-        | Command::SetContextLimit { .. }
-        | Command::Memory { .. }
-        | Command::Compact
-        | Command::RestoreContext
-        | Command::ReviewJobCleanup { .. }
-        | Command::Advance
-        | Command::Cancel { .. }
-        | Command::Interrupt { .. } => {}
+        Action::RenameAgent { .. }
+        | Action::ReplyQuestion { .. }
+        | Action::ReplyPermission { .. }
+        | Action::Withdraw { .. }
+        | Action::RewindMessage { .. }
+        | Action::HistoryJump { .. }
+        | Action::SetContextLimit { .. }
+        | Action::Memory { .. }
+        | Action::Compact
+        | Action::RestoreContext
+        | Action::ReviewJobCleanup { .. }
+        | Action::Advance
+        | Action::Cancel { .. }
+        | Action::Interrupt { .. } => {}
     }
     Ok(None)
 }

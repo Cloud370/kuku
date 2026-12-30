@@ -432,10 +432,14 @@ base_url = "${URL}"
 api_key = "$MY_CONFIG_KEY"
 [model.anthropic."${MODEL}"]
 max_output_tokens = 8192
+think = "$THINK" # managed externally
+service_tier = "$TIER" # keep this tier
 "#
     );
     let environment = |name: &str| match name {
         MODEL => Ok("fixture-env-model".into()),
+        "THINK" => Ok("provider-default".into()),
+        "TIER" => Ok("auto".into()),
         FORMAT => Ok("anthropic".into()),
         CONNECTION => Ok("anthropic".into()),
         URL => Ok("https://fixture-url.invalid/v1".into()),
@@ -458,6 +462,9 @@ max_output_tokens = 8192
     assert!(output.contains(&format!("format = \"${FORMAT}\"")));
     assert!(output.contains(&format!("base_url = \"${URL}\"")));
     assert!(output.contains("api_key = \"$MY_CONFIG_KEY\""));
+    assert!(output.contains(r#"think = "$THINK" # managed externally"#));
+    assert!(output.contains(r#"service_tier = "$TIER" # keep this tier"#));
+    assert!(!output.contains("reasoning_effort"));
     assert_eq!(
         saved.default_model,
         ModelRef::new("anthropic", "fixture-env-model")
@@ -531,6 +538,106 @@ async fn settings_edit_inline_model_and_provider_tables() {
     );
 }
 
+fn assert_text_trial(
+    state: &SetupState,
+    settings: &Settings,
+    id: &str,
+    expected_effort: Option<&str>,
+    expected_tier: Option<&str>,
+) {
+    use kuku::adapter::{ModelTrial, Probe};
+
+    let plan = state.planned_trials(settings);
+    let trial = plan.iter().find_map(|probe| match probe {
+        Probe::Trial {
+            model,
+            check:
+                ModelTrial::Text {
+                    effort,
+                    service_tier,
+                },
+            ..
+        } if model == id => Some((effort.as_deref(), service_tier.as_deref())),
+        _ => None,
+    });
+    assert_eq!(trial, Some((expected_effort, expected_tier)));
+}
+
+#[tokio::test]
+async fn primary_model_edits_preserve_other_routes_and_distinguish_clearing_a_tier() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("models.toml");
+    let model = "claude-sonnet-4-6";
+    let fixture = STANDARD_CONFIG
+        .replace(
+            "[model.anthropic.primary-model]",
+            "[model.anthropic.primary-model]\nreasoning_effort = \"low\"\nservice_tier = \"auto\"",
+        )
+        .replace("primary-model", model)
+        .replace(
+            "think = \"off\"",
+            "think = \"off\"\nservice_tier = \"standard_only\" # retain",
+        );
+    fs::write(&config, fixture).unwrap();
+    let settings = Settings::load(options(directory.path(), Some(config.clone())))
+        .await
+        .unwrap();
+    let mut state = SetupState::new(&settings);
+    state
+        .models
+        .selected
+        .extend([model.into(), "secondary".into()]);
+    let current = state.displayed_selection(&settings).unwrap();
+    assert_eq!(current.reasoning.value(), Some("low"));
+    assert_eq!(current.service_tier, Some("auto"));
+    assert_text_trial(&state, &settings, model, Some("low"), Some("auto"));
+
+    state.selected_service = Some((model.into(), Some("standard_only".into())));
+    state.selected_reasoning = Some("medium".into());
+    assert_text_trial(
+        &state,
+        &settings,
+        model,
+        Some("medium"),
+        Some("standard_only"),
+    );
+
+    state.selected_reasoning = None;
+    state.selected_service = Some((model.into(), None));
+    state.models.default = Some("secondary".into());
+    let current = state.displayed_selection(&settings).unwrap();
+    assert_eq!(current.reasoning.value(), Some("off"));
+    assert_eq!(current.service_tier, Some("standard_only"));
+    assert_text_trial(&state, &settings, model, Some("low"), Some("auto"));
+
+    state.models.default = Some(model.into());
+    state.selected_reasoning = Some("provider-default".into());
+    let current = state.displayed_selection(&settings).unwrap();
+    assert_eq!(current.reasoning.value(), Some("provider-default"));
+    assert_eq!(current.service_tier, None);
+    assert_text_trial(&state, &settings, model, None, None);
+    // The SDK maps the saved portable "off" to the provider's "none".
+    assert_text_trial(
+        &state,
+        &settings,
+        "secondary",
+        Some("none"),
+        Some("standard_only"),
+    );
+    let (saved, _) = save(&settings, &state).unwrap();
+    let primary = saved.model(saved.default_model()).unwrap();
+    assert_eq!(
+        primary.reasoning_effort.as_deref(),
+        Some("provider-default")
+    );
+    assert_eq!(primary.service_tier, None);
+    assert!(
+        fs::read_to_string(config)
+            .unwrap()
+            .contains(r#"service_tier = "standard_only" # retain"#)
+    );
+}
+
 #[tokio::test]
 async fn preset_save_adds_an_inline_provider_without_overwriting_existing() {
     let directory = tempfile::tempdir().unwrap();
@@ -551,7 +658,18 @@ async fn preset_save_adds_an_inline_provider_without_overwriting_existing() {
     state.load_selection(&settings);
     select_environment(&mut state);
     state.environment.set_text("OPENAI_SETUP_KEY".into());
-    save(&settings, &state).unwrap();
+    let selection = state.displayed_selection(&settings).unwrap();
+    assert_eq!(selection.reasoning.value(), Some("medium"));
+    assert_text_trial(&state, &settings, preset.default_model(), None, None);
+    let (saved, _) = save(&settings, &state).unwrap();
+    assert_eq!(
+        saved
+            .model(saved.default_model())
+            .unwrap()
+            .reasoning_effort
+            .as_deref(),
+        selection.reasoning.value()
+    );
 
     let output = fs::read_to_string(&config).unwrap();
     assert!(output.contains("provider = {"));

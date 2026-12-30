@@ -330,36 +330,85 @@ async fn anthropic_first_overload_error_retries_before_any_stream_effect() {
 
 #[tokio::test]
 async fn response_failed_with_usage_is_preflighted_as_rate_limit() {
+    retry_after_reported_usage(&[12], 24, None).await;
+}
+
+#[tokio::test]
+async fn response_failed_with_usage_at_counter_limit_keeps_retry_replayable() {
+    retry_after_reported_usage(&[u64::MAX], u64::MAX, Some(2)).await;
+}
+
+#[tokio::test]
+async fn response_failed_with_usage_overflow_during_retry_keeps_later_measurements() {
+    retry_after_reported_usage(&[12, u64::MAX], 24, Some(2)).await;
+}
+
+async fn retry_after_reported_usage(
+    failed_inputs: &[u64],
+    expected: u64,
+    overflow_attempt: Option<usize>,
+) {
+    use kuku::config::{ModelPricing, TokenRates};
+
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let first = server
-        .mock_async(|when, then| {
-            when.method(POST).path("/responses");
-            then.status(200)
-                .header("content-type", "text/event-stream")
-                .body(concat!(
-                    "event: response.failed\n",
-                    r#"data: {"type":"response.failed","response":{"id":"failed_with_usage","status":"failed","usage":{"input_tokens":12,"output_tokens":0},"error":{"code":"rate_limit_error","message":"retry later"}}}"#,
-                    "\n\n"
-                ));
-        })
-        .await;
-    let session = open_session(openai_options(
+    let mut options = openai_options(
         &server,
         workspace.path(),
         data.path(),
         ProviderFormat::OpenAiResponses,
-    ))
-    .await;
-    session
-        .send(Input::new("retry", "main", "retry response failure"))
-        .unwrap();
-    let waiting = wait_for_retry_phase(&mut session.observe(0), "waiting").await;
-    assert_eq!("rate_limited", waiting["failed_kind"]);
-    assert_eq!(Value::Null, waiting["status"]);
-    first.assert_hits_async(1).await;
-    first.delete_async().await;
+    );
+    if expected == u64::MAX {
+        // Use a direct endpoint for configured rates. Keep the other retry
+        // cases on the gateway fixture, which requires route-specific prices.
+        let provider = &mut options.config.providers.get_mut("openai").unwrap().options;
+        provider.profile = ProviderProfile::Compatible;
+        provider.model_pricing.insert(
+            options.config.default_model.model.clone(),
+            ModelPricing::Configured {
+                rates: TokenRates {
+                    input: Some(1.0),
+                    output: Some(2.0),
+                    ..Default::default()
+                },
+            },
+        );
+    }
+    let session = open_session(options.clone()).await;
+    options.session_id = Some(session.id().into());
+    let mut observer = session.observe(0);
+    for (index, input) in failed_inputs.iter().enumerate() {
+        let failed = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/responses");
+                then.status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(format!(
+                        "event: response.failed\ndata: {}\n\n",
+                        json!({
+                            "type":"response.failed",
+                            "response":{
+                                "id":"failed_with_usage","status":"failed",
+                                "usage":{"input_tokens":input,"output_tokens":0},
+                                "error":{"code":"rate_limit_error","message":"retry later"}
+                            }
+                        })
+                    ));
+            })
+            .await;
+        if index == 0 {
+            session
+                .send(Input::new("retry", "main", "retry response failure"))
+                .unwrap();
+        }
+        let waiting = wait_for_retry_phase(&mut observer, "waiting").await;
+        assert_eq!("rate_limited", waiting["failed_kind"]);
+        assert_eq!(Value::Null, waiting["status"]);
+        assert_eq!(index + 1, waiting["failed_attempt"]);
+        failed.assert_hits_async(1).await;
+        failed.delete_async().await;
+    }
     let retry = server
         .mock_async(|when, then| {
             when.method(POST).path("/responses");
@@ -382,24 +431,71 @@ async fn response_failed_with_usage_is_preflighted_as_rate_limit() {
     );
     assert_eq!(Some("response retried"), snapshot.last_output.as_deref());
     let usage = snapshot.usage;
-    assert_eq!(2, usage.model_requests);
-    assert_eq!(0, usage.unreported_requests);
-    assert_eq!(Some(24), usage.input_tokens);
+    assert_eq!(failed_inputs.len() as u64 + 1, usage.model_requests);
+    assert_eq!(
+        u64::from(overflow_attempt.is_some()),
+        usage.unreported_requests
+    );
+    assert_eq!(Some(expected), usage.input_tokens);
+    assert_eq!(overflow_attempt.is_none(), usage.input_tokens_complete());
+    assert!(usage.output_tokens_complete());
     assert_eq!(Some(2), usage.output_tokens);
     assert_eq!(
         Some(12),
         usage.latest_request.as_ref().unwrap().input_tokens
     );
+    assert_eq!(usage.latest_context.as_ref().unwrap().input_tokens, 12);
+    let events = session.events(0, 128).unwrap();
+    let reports = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::Unknown(value) if value["kind"] == "runtime.model_usage" => Some(value),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reports.len(), failed_inputs.len() + 1);
+    for (index, report) in reports.iter().enumerate() {
+        assert_eq!(report["attempt"], index + 1);
+        assert_eq!(
+            report["usage_error"] == "counter_overflow",
+            overflow_attempt == Some(index + 1)
+        );
+        assert_eq!(
+            report["usage"]["input_tokens"],
+            failed_inputs.get(index).copied().unwrap_or(12)
+        );
+    }
     assert_eq!(1, usage.ttft_requests);
     assert_eq!(2, usage.measured_output_tokens);
     assert_eq!(0, usage.costs.reported_requests);
     retry.assert_hits_async(1).await;
+    let usage = if expected == u64::MAX {
+        // Token overflow must not hide this request's charge or the next one.
+        assert_eq!(reports.last().unwrap()["cost"]["nanodollars"], 16_000);
+        assert_eq!(usage.costs.estimated_requests, 1);
+        assert_eq!(usage.costs.estimated_nanodollars, 16_000);
+        session
+            .send(Input::new("next", "main", "another request"))
+            .unwrap();
+        let next = settle(&session).await;
+        assert_eq!(next.status, AgentStatus::Idle);
+        assert_eq!(next.usage.input_tokens, Some(u64::MAX));
+        assert_eq!(next.usage.costs.estimated_requests, 2);
+        assert_eq!(next.usage.costs.estimated_nanodollars, 32_000);
+        retry.assert_hits_async(2).await;
+        next.usage
+    } else {
+        usage
+    };
     let path = session.events_path().to_owned();
     session.close().await.unwrap();
     assert_eq!(
         usage,
         Session::read_view(&path, "main").unwrap().snapshot.usage
     );
+    let reopened = Session::open(options).await.unwrap();
+    assert_eq!(usage, reopened.agent("main").unwrap().usage);
+    reopened.close().await.unwrap();
 }
 
 #[tokio::test]

@@ -8,6 +8,8 @@ Before this change, the CLI opened its own Session through the SDK, and the serv
 
 ## Ownership and client contract
 
+The Rust client and server share the definition of each submitted action. Drafts and original attachments kept for recovery belong to the local pending command. The server validates the submitted fields and supplies approval kinds so clients can match opaque request IDs.
+
 | Owner | Responsibility |
 |---|---|
 | Session SDK | Own one journal writer per Session and one execution chain per Agent, including the inbox, Step preparation, tool settlement, waiting, cancellation and recovery. Embedders can call the SDK directly. |
@@ -71,7 +73,7 @@ For [offline replay](../contributing/testing-advanced.md#tui-recording-and-repla
 
 In the message picker, align source and turn with a bounded excerpt. Use readable Markdown text and the tool target or summary. Keep raw data available through the selected message. Only the active row has a selection background.
 
-Use the same actions for keyboard, pointer, feedback and help. Keep frequent choices, questions and confirmations beside the composer. Open initial model setup as a centered dialog over the workspace. If existing settings fail validation, preserve the file and point to `kuku config validate` without echoing its contents. Fit the current step to the terminal, keep navigation in a consistent footer and let long authorization details use the space they need. Fit lists to the available space. Reserve a dedicated view for material that needs independent reading room. Returning restores the original focus, draft, selection and reading position. Pending updates are bound to their workspace, Session, Agent and operation.
+Use the same actions for keyboard, pointer, feedback and help. Keep frequent choices, questions and confirmations beside the composer. Open initial model setup as a centered dialog over the workspace. Display, test requests and saving share the same model selection rules. Keep explicit probe overrides separate and distinguish clearing a service tier from leaving it unchanged. If existing settings fail validation, preserve the file and point to `kuku config validate` without echoing its contents. Fit the current step to the terminal, keep navigation in a consistent footer and let long authorization details use the space they need. Fit lists to the available space. Reserve a dedicated view for material that needs independent reading room. Returning restores the original focus, draft, selection and reading position. Pending updates are bound to their workspace, Session, Agent and operation.
 
 Use the same status markers in the Job preview and the sidebar. Group the task name, owner and result together above the command and log. In Jobs and output details, preserve the original line breaks across stream changes.
 

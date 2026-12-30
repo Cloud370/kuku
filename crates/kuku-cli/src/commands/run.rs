@@ -56,7 +56,9 @@ impl fmt::Display for RunOutcome {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Completed => "Agent completed",
-            Self::Waiting => "Agent is waiting. Use `kuku reply` with the pending request ID",
+            Self::Waiting => {
+                "Agent is waiting. If a request ID is shown, respond with `kuku reply`"
+            }
             Self::Failed => "Agent execution was interrupted before completion",
             Self::Cancelled => "Agent cancelled after cleanup",
             Self::CancelledBeforeSubmission => "Run cancelled before submitting input",
@@ -181,6 +183,7 @@ pub async fn reply(args: ReplyArgs, options: &ConnectionArgs) -> CliResult {
     let command = Command {
         target,
         command_id: args.command_id.unwrap_or_else(new_id),
+        recovery: None,
         action,
     };
     if has_explicit_id {
@@ -255,8 +258,10 @@ async fn committed_approval(
         if let Some(entry) = page.entries.into_iter().find(|entry| {
             entry.kind == HistoryKind::Permission && entry.details["request"]["id"] == request_id
         }) {
+            let mut details = serde_json::Value::Object(entry.details);
             return Ok(PendingApproval {
-                request: serde_json::from_value(entry.details["request"].clone())?,
+                kind: serde_json::from_value(details["approval_kind"].take())?,
+                request: serde_json::from_value(details["request"].take())?,
                 job_id: None,
                 blocks_turn: true,
             });
@@ -302,6 +307,7 @@ async fn prepare_run(
     let command = Command {
         target,
         command_id: args.command_id.clone().unwrap_or_else(new_id),
+        recovery: None,
         action: Action::Send {
             text: text.clone(),
             timing: Timing::Steer,
@@ -511,6 +517,7 @@ async fn request_cancel(connection: &Connection, target: &Target, execution_id: 
         &Command {
             target: target.clone(),
             command_id: new_id(),
+            recovery: None,
             action: Action::Cancel {
                 execution_id,
                 requester: kuku_client::StopRequester::User,

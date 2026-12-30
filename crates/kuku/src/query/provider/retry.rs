@@ -208,6 +208,7 @@ pub(super) async fn preflight_stream(
 
     pending.unsettled_usage = Some(AttemptUsage::new(request_id, attempt));
     let mut prefix = Vec::new();
+    let mut started = false;
     while let Some(item) = stream.next().await {
         let failure = match item {
             Err(failure) => failure,
@@ -215,7 +216,7 @@ pub(super) async fn preflight_stream(
                 ProviderChunk::ServerError { code, message } => {
                     classify_stream_error(code, message)
                 }
-                ProviderChunk::StreamStart { .. } if !prefix.is_empty() => {
+                ProviderChunk::StreamStart { .. } if started => {
                     crate::provider::prepare::invalid_response(
                         "provider emitted duplicate stream-start metadata",
                     )
@@ -223,6 +224,7 @@ pub(super) async fn preflight_stream(
                 ProviderChunk::StreamStart { .. }
                 | ProviderChunk::Report { .. }
                 | ProviderChunk::StreamUsage { .. } => {
+                    started |= matches!(received.chunk, ProviderChunk::StreamStart { .. });
                     pending.observe_attempt(&received.chunk);
                     pending
                         .unsettled_usage
@@ -251,7 +253,11 @@ pub(super) async fn preflight_stream(
 }
 
 impl AttemptUsage {
-    fn interrupted_fact(&self, pending: &TurnState, ts: &str) -> crate::event::EventPayload {
+    fn interrupted_fact(
+        &self,
+        pending: &TurnState,
+        ts: &str,
+    ) -> Result<(crate::event::EventPayload, Option<crate::ProviderUsage>)> {
         // Tokens alone do not establish whether an interrupted call was billed.
         // Apply the route's reporting policy without estimating a charge.
         let cost = self
@@ -273,10 +279,9 @@ impl AttemptUsage {
                 )
             })
             .unwrap_or_default();
-        crate::event::EventPayload::Unknown(serde_json::json!({
-            "kind":"runtime.model_usage", "ts":ts, "agent":pending.conversation.as_str(), "turn":pending.turn,
-            "request_id":self.request_id, "attempt":self.attempt, "usage":self.usage, "cost":cost,
-        }))
+        let mut usage = self.usage.clone();
+        let fact = pending.usage_fact(ts, &self.request_id, self.attempt, &mut usage, cost)?;
+        Ok((crate::event::EventPayload::Unknown(fact), usage))
     }
 }
 
@@ -288,11 +293,9 @@ impl TurnState {
         if attempt.usage.is_none() && attempt.cost_usd.is_none() {
             return Ok(());
         }
-        self.session.commit_attempt_accounting(
-            self.conversation.as_str(),
-            self.execution,
-            attempt.interrupted_fact(self, &crate::query::helpers::now_timestamp()?),
-        )
+        let (fact, _) = attempt.interrupted_fact(self, &crate::query::helpers::now_timestamp()?)?;
+        self.session
+            .commit_attempt_accounting(self.conversation.as_str(), self.execution, fact)
     }
 }
 
@@ -317,11 +320,12 @@ fn record_failed_prefix(pending: &mut TurnState, prefix: Vec<ReceivedChunk>) -> 
             "request_id":attempt.request_id, "attempt":attempt.attempt, "report":report,
         })));
     }
-    facts.push(attempt.interrupted_fact(pending, &ts));
+    let (fact, usage) = attempt.interrupted_fact(pending, &ts)?;
+    facts.push(fact);
     pending
         .session
         .commit_model_facts(agent, pending.execution, facts)?;
-    if let Some(usage) = &attempt.usage {
+    if let Some(usage) = &usage {
         crate::query::step::accumulate_usage(&mut pending.cumulative, usage)?;
     }
     Ok(())

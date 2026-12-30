@@ -1,10 +1,8 @@
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::fmt::Write;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::SystemTime;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -51,7 +49,6 @@ enum SearchView {
 struct CollectedFile {
     relative: String,
     original: Option<Box<Path>>,
-    modified: Option<SystemTime>,
 }
 
 impl CollectedFile {
@@ -369,7 +366,6 @@ pub(crate) fn search_text(
         workspace: &resolved.workspace,
         absolute_paths: resolved.external,
         include: include.as_ref(),
-        view: view_kind,
         files: Vec::new(),
         blocked: 0,
         unreadable_entries: 0,
@@ -389,14 +385,7 @@ pub(crate) fn search_text(
         unreadable_entries,
         ..
     } = candidates;
-    if view_kind == SearchView::Lines {
-        files.sort_unstable_by(|left, right| {
-            (Reverse(left.modified), &left.relative)
-                .cmp(&(Reverse(right.modified), &right.relative))
-        });
-    } else {
-        files.sort_unstable_by(|left, right| left.relative.cmp(&right.relative));
-    }
+    files.sort_unstable_by(|left, right| left.relative.cmp(&right.relative));
 
     let by_file = view_kind != SearchView::Lines;
     let body_budget = preview_bytes.saturating_sub(if view_kind == SearchView::Count {
@@ -634,7 +623,6 @@ struct SearchFiles<'a> {
     workspace: &'a Path,
     absolute_paths: bool,
     include: Option<&'a FileGlob<'a>>,
-    view: SearchView,
     files: Vec<CollectedFile>,
     blocked: usize,
     unreadable_entries: usize,
@@ -725,18 +713,7 @@ impl SearchFiles<'_> {
         self.files
             .try_reserve(1)
             .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
-        let modified = (self.view == SearchView::Lines)
-            .then(|| {
-                fs::metadata(path)
-                    .and_then(|metadata| metadata.modified())
-                    .ok()
-            })
-            .flatten();
-        self.files.push(CollectedFile {
-            relative,
-            original,
-            modified,
-        });
+        self.files.push(CollectedFile { relative, original });
         Ok(())
     }
 }
@@ -1019,6 +996,22 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        // Make the first path older so mtime ordering would disagree across views.
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join("README.md"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let first_page = search_text(
+            &serde_json::json!({"pattern": "TODO", "limit": 1}),
+            dir.path(),
+        );
+        assert_eq!(
+            "README.md",
+            first_page.structured.unwrap()["matches"][0]["path"]
+        );
 
         let files = search_text(
             &serde_json::json!({"pattern": "TODO", "view": "files"}),

@@ -174,6 +174,7 @@ impl ToolIoObserver {
         if let Some(inner) = self.runtime.upgrade() {
             let session = Session {
                 tool_adapters: Arc::clone(&inner.host_tools),
+                defer_input_wakes: false,
                 inner,
             };
             let mut state = session.inner.state.lock().unwrap();

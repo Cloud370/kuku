@@ -125,7 +125,7 @@ fn rewind_input(session: &Session, receipt: &Receipt) {
         })
         .expect("admitted user message");
     session
-        .rewind_message("rewind", &receipt.agent, id, &text, false)
+        .rewind_message("rewind", &receipt.agent, id, &text)
         .unwrap();
     assert_eq!(
         session
