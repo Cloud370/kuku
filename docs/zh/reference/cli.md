@@ -88,7 +88,7 @@ TUI 和 `kuku run` 都通过 kuku 服务提交任务。本地客户端复用所�
 
 打开 **Messages** 并选中自己的消息。选 **Rewind before message** 可直接回退到该消息之前。选 **Edit message** 后，原文和附件会载入草稿，原消息卡保持可见。空闲且输入框为空时，也可双按 `Esc`，直接在正文用上下键选消息。滚轮或 Page Up / Page Down 滚动正文，`Enter` 载入草稿。按 `Esc` 恢复原草稿和阅读位置。发送新版时才从所选消息之前切分支，并提示到哪里找保存的原分支。
 
-按 `Enter` 载入旧消息或 **Input history** 的搜索结果后，先松开再发送。终端只上报按键按下时，草稿会提示 **Tab then Enter to send**。按 `Tab` 或编辑草稿，再按 `Enter` 发送。如果在松开前取消，恢复的原草稿也受同样保护。
+按 `Enter` 载入旧消息、选择 **Input history** 的搜索结果，或切换 Agent、Session 后恢复草稿（包括 `/previous`）时，请先松开按键再发送。终端只上报按键按下时，草稿会提示 **Tab then Enter to send**。按 `Tab` 或编辑草稿，再按 `Enter` 发送。如果在松开前取消，恢复的原草稿也受同样保护。
 
 ### 常用快捷键与控件
 

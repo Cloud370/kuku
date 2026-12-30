@@ -89,7 +89,7 @@ Workspace files stay unchanged by default. When rewinding to an earlier Turn on 
 
 Open **Messages** and select one of your messages. Choose **Rewind before message** to move directly to the conversation before it. Choose **Edit message** to load its text and attachments into the draft. The selected card stays in view. To select directly in the transcript, double tap `Esc` from an idle, empty composer. Use Up and Down to select a card, the wheel or Page Up / Page Down to scroll, and `Enter` to load the draft. `Esc` restores the prior draft and reading position. Sending the edit starts a branch immediately before the selected message and shows where to find the saved branch.
 
-When `Enter` loads a past message or a result from **Input history**, release it before sending. On a terminal that only reports key presses, the draft shows **Tab then Enter to send**. Press `Tab` or edit the draft, then press `Enter`. The same hint protects the prior draft if you cancel before releasing `Enter`.
+Release `Enter` before sending if it just loaded a past message, selected a result from **Input history**, or restored a draft when you switched Agents or Sessions (including `/previous`). On a terminal that only reports key presses, the draft shows **Tab then Enter to send**. Press `Tab` or edit the draft, then press `Enter`. The same hint protects the prior draft if you cancel before releasing `Enter`.
 
 ### Keybindings and controls
 

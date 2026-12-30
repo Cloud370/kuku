@@ -1196,6 +1196,128 @@ fn peer_commit_invalidates_approval_and_deferred_full_reply_before_refresh() {
 }
 
 #[test]
+fn mismatched_refresh_cannot_supply_another_recipients_questions() {
+    let mut app = app();
+    let initial = snapshot(&app, "idle", json!(null), json!(null));
+    load(&mut app, initial);
+    let mut other = snapshot(
+        &app,
+        "waiting",
+        json!({"id":"other","agent":"main","turn":1,"tool_call_id":"ask","text":"Wrong session?"}),
+        json!(null),
+    );
+    other.session_id = "another-session".into();
+    other.cursor = 100;
+    app.update(Update::Refreshed(app.selection(), Ok(other)));
+    assert_eq!(app.pane().snapshot.as_ref().unwrap().cursor, 52);
+    assert!(app.open_questions().next().is_none());
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(app.question_prompt().is_none());
+}
+
+#[test]
+fn question_closed_before_its_first_snapshot_cannot_be_offered_or_answered() {
+    for first_load in [false, true] {
+        let mut app = app();
+        if !first_load {
+            let mut initial = snapshot(&app, "running", json!(null), json!(null));
+            initial.cursor = 50;
+            load(&mut app, initial);
+        }
+        app.update(Update::WatchConnected(app.selection()));
+        for (id, operation) in [(51, "question_requested"), (52, "question_replied")] {
+            app.update(Update::Observation(
+                app.selection(),
+                serde_json::from_value(json!({
+                    "type":"committed","id":id,"agent":"main","kind":"runtime.operation",
+                    "operation":operation,"state_changed":true,"request_id":"q-1"
+                }))
+                .unwrap(),
+            ));
+        }
+        let mut stale = snapshot(
+            &app,
+            "waiting",
+            json!({"id":"q-1","agent":"main","turn":1,"tool_call_id":"ask","text":"Stale target?"}),
+            json!(null),
+        );
+        stale.cursor = 51;
+        let mut sibling = stale.agent.questions[0].clone();
+        sibling.id = "q-2".into();
+        sibling.text = "Current target?".into();
+        if first_load {
+            stale.agent.questions.push(sibling);
+            load(&mut app, stale);
+        } else {
+            app.update(Update::Refreshed(app.selection(), Ok(stale)));
+        }
+        assert!(!screen(&mut app, 90, 22).contains("Stale target?"));
+        app.effects.clear();
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        if first_load {
+            assert_eq!(
+                app.open_questions()
+                    .map(|q| q.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["q-2"]
+            );
+            assert!(screen(&mut app, 90, 22).contains("Current target?"));
+            event(&mut app, Event::Paste("use Rust".into()));
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(
+                matches!(saved_input(&app).action, Action::ReplyQuestion { request_id, .. } if request_id == "q-2")
+            );
+        } else {
+            assert!(app.open_questions().next().is_none());
+            assert!(app.question_prompt().is_none());
+            assert!(
+                !app.effects
+                    .iter()
+                    .any(|job| matches!(job, crate::jobs::Job::Save(_)))
+            );
+        }
+    }
+}
+
+#[test]
+fn stopping_or_rewinding_hides_late_peer_questions_until_the_cursor_catches_up() {
+    for operation in ["agent_stopped", "message_rewind", "history_jump"] {
+        let mut app = app();
+        let initial = snapshot(&app, "running", json!(null), json!(null));
+        load(&mut app, initial);
+        app.update(Update::Observation(
+            app.selection(),
+            serde_json::from_value(json!({
+                "type":"committed","id":54,"agent":"reviewer","kind":"runtime.operation",
+                "operation":operation,"state_changed":true
+            }))
+            .unwrap(),
+        ));
+        let mut state = snapshot(&app, "running", json!(null), json!(null));
+        state.cursor = 53;
+        state.agents.push(
+            serde_json::from_value(json!({
+                "address":"reviewer","creation_event_id":2,"status":"waiting","pending_inputs":0,
+                "questions":[{"id":"q-old","agent":"reviewer","turn":1,"tool_call_id":"ask",
+                              "text":"Old question?","options":["A"],"required":true}]
+            }))
+            .unwrap(),
+        );
+        app.update(Update::Refreshed(app.selection(), Ok(state.clone())));
+        assert!(app.open_questions().next().is_none());
+        assert!(
+            app.related_agents
+                .roster()
+                .all(|agent| agent.questions.is_empty())
+        );
+        state.cursor = 55;
+        state.agents[0].questions[0].id = "q-new".into();
+        app.update(Update::Refreshed(app.selection(), Ok(state)));
+        assert_eq!(app.open_questions().next().unwrap().id, "q-new");
+    }
+}
+
+#[test]
 fn committed_question_settlement_blocks_stale_answer_before_snapshot_refresh() {
     for operation in ["question_replied", "agent_stopped"] {
         let mut app = app();
@@ -1324,7 +1446,72 @@ fn unrelated_permission_and_peer_question_commits_do_not_invalidate_pending_answ
 }
 
 #[test]
-fn retained_question_in_non_answerable_snapshot_never_submits() {
+fn a_retained_optional_question_can_be_answered_before_the_agent_resumes() {
+    for (owner, operation) in [("main", "agent_stopped"), ("reviewer", "turn_settled")] {
+        let mut app = app();
+        let question = json!({
+            "id":"old","agent":owner,"turn":1,"tool_call_id":"later",
+            "text":"Feedback on the earlier task?","options":["Yes"],"required":false
+        });
+        let mut state = if owner == "main" {
+            snapshot(&app, "running", question, json!(null))
+        } else {
+            let mut state = snapshot(&app, "idle", json!(null), json!(null));
+            state.agents.push(
+                serde_json::from_value(json!({
+                    "address":owner,"creation_event_id":2,"status":"running","pending_inputs":0,
+                    "questions":[question]
+                }))
+                .unwrap(),
+            );
+            state
+        };
+        load(&mut app, state.clone());
+        app.pane_mut().draft.insert("keep composing");
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        event(&mut app, Event::Paste("Yes, keep this".into()));
+        let settlement =
+            (operation == "turn_settled").then(|| json!({"status":"stopped","turn":2}));
+        app.update(Update::Observation(
+            app.selection(),
+            serde_json::from_value(json!({
+                "type":"committed","id":54,"agent":owner,"kind":"runtime.operation",
+                "operation":operation,"state_changed":true,"settlement":settlement
+            }))
+            .unwrap(),
+        ));
+        state.cursor = 53;
+        app.update(Update::Refreshed(app.selection(), Ok(state.clone())));
+        assert!(app.open_questions().next().is_none());
+        state.cursor = 54;
+        if owner == "main" {
+            state.agent.status = kuku_client::AgentStatus::Stopped;
+            state.agent.execution_id = None;
+        } else {
+            state.agents[0].status = kuku_client::AgentStatus::Stopped;
+        }
+        app.update(Update::Refreshed(app.selection(), Ok(state)));
+        assert_eq!(app.open_questions().next().unwrap().id, "old");
+        let view = screen(&mut app, 90, 24);
+        assert!(
+            view.contains("Optional") && view.contains("Yes, keep this"),
+            "{view}"
+        );
+        app.effects.clear();
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let command = saved_input(&app);
+        assert_eq!(command.target.agent, owner);
+        assert!(
+            matches!(command.action, Action::ReplyQuestion { request_id, text }
+            if request_id == "old" && text == "Yes, keep this")
+        );
+        assert_eq!(app.pending.len(), 1);
+        assert_eq!(app.pane().draft.text(), "keep composing");
+    }
+}
+
+#[test]
+fn retained_required_question_in_non_answerable_snapshot_never_submits() {
     for status in ["interrupted", "stopped"] {
         let mut app = app();
         let question = json!({

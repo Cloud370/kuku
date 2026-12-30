@@ -59,6 +59,9 @@ impl App {
             if key.code == KeyCode::Enter {
                 self.wait_for_enter_release = false;
                 self.agent_enter_guard = false;
+                if let Some(Modal::Memory(panel)) = &mut self.modal {
+                    panel.wait_for_enter_release = false;
+                }
             }
             return;
         }
@@ -156,6 +159,9 @@ impl App {
                     // The previous frame's option positions are no longer reliable.
                     self.request_hit = None;
                     self.modal_selection.approval_hit = None;
+                    if let Some(Modal::Memory(panel)) = &mut self.modal {
+                        panel.review_shown = false;
+                    }
                 }
             }
             Event::FocusGained => {}
@@ -665,7 +671,13 @@ impl App {
                 }
             }
             ChoiceKind::Session { id, title, exists } => {
-                self.select(Address::main(id), exists, title)
+                self.select(Address::main(id), exists, title);
+                // A previous modal (such as memory confirmation) may still
+                // guard its own composer on terminals without key releases.
+                if !self.has_composer_draft() {
+                    self.wait_for_enter_release = false;
+                    self.agent_enter_guard = false;
+                }
             }
             ChoiceKind::Agent { target, .. } => self.select_agent(target),
             ChoiceKind::RenameAgent => self.rename_agent(),

@@ -4,7 +4,7 @@ use kuku::config::ModelRef;
 use crate::app::speed::SpeedAction;
 use crate::app::{App, Modal};
 use crate::keys::Shortcut;
-use crate::menu::{ChoiceKind, MessageAction, PickerKind};
+use crate::menu::{ChoiceKind, CommandMenu, MessageAction, PickerKind};
 
 impl App {
     pub(super) fn picker_key(&mut self, key: KeyEvent) {
@@ -50,7 +50,10 @@ impl App {
                     let kind = picker.kind.clone();
                     let ticket = picker.ticket.id;
                     let recalled = matches!(&choice, ChoiceKind::InputDraft(_));
-                    let agent = matches!(&choice, ChoiceKind::Agent { .. });
+                    let agent = matches!(&choice, ChoiceKind::Agent { .. })
+                        || matches!(&choice, ChoiceKind::Command(CommandMenu::Previous))
+                            && self.previous_needs_guard();
+                    let session = matches!(&choice, ChoiceKind::Session { .. });
                     let branches = matches!(&choice, ChoiceKind::HistoryJumpReview(_));
                     let editing = matches!(
                         &choice,
@@ -60,7 +63,7 @@ impl App {
                         }
                     );
                     self.choose(kind, choice, ticket);
-                    if agent {
+                    if agent || session && self.has_composer_draft() {
                         self.guard_agent_enter();
                     } else if recalled || editing && self.pane().loading_message_edit() || branches
                     {

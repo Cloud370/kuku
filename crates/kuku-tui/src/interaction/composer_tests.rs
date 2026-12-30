@@ -554,6 +554,38 @@ fn exit_phrases_multiline_and_attached_input_still_submit() {
 }
 
 #[test]
+fn submitting_previous_without_a_peer_protects_attached_values() {
+    let mut app = connected_app();
+    app.pane_mut().value_attachments.push((
+        "notes".into(),
+        OutputReference {
+            id: "saved-notes".into(),
+            offset: 0,
+            bytes: 12,
+        },
+    ));
+    let screen = Buffer::empty(ratatui::layout::Rect::default());
+    app.event(Event::Paste("/previous".into()), &screen);
+    let press = |app: &mut App, code| {
+        app.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), &screen);
+    };
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.pane().draft.text().is_empty());
+    assert!(app.guarded_draft());
+    assert!(app.pending.is_empty());
+    assert_eq!(app.pane().value_attachments.len(), 1);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        app.effects
+            .iter()
+            .any(|job| matches!(job, Job::Save(command)
+        if matches!(&command.action, Action::Send { values, .. } if values.len() == 1)))
+    );
+}
+
+#[test]
 fn composer_lists_keep_alignment_draft_selection_and_reading_position() {
     for width in [60, 120] {
         let mut app = connected_app();

@@ -75,7 +75,7 @@ impl App {
         }
         if let Some(pane) = self.panes.get_mut(&address) {
             if pane.draft.content_revision() != draft {
-                if from_composer_view {
+                if from_composer_view && !self.agent_enter_guard {
                     self.wait_for_enter_release = false;
                 }
                 pane.draft_changed();

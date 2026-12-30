@@ -873,6 +873,16 @@ mod tests {
     }
 
     #[test]
+    fn previous_without_a_peer_cannot_send_the_draft_under_the_command_menu() {
+        let mut app = connected();
+        app.pane_mut().draft.set_text("still editing".into());
+        command(&mut app, "previous");
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.pane().draft.text(), "still editing");
+        assert!(app.pending.is_empty());
+    }
+
+    #[test]
     fn duplicate_titles_search_work_and_model_but_previous_and_send_use_addresses() {
         let mut app = connected();
         let agents = json!([
@@ -910,6 +920,10 @@ mod tests {
         assert_eq!("audit draft", app.pane().draft.text());
         assert_eq!("audit draf".len(), app.pane().draft.cursor());
         assert!(app.pending.is_empty());
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.pending.is_empty());
+        assert_eq!("audit draft", app.pane().draft.text());
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(app.effects.last(), Some(Job::Save(command))
             if command.target.agent == "audit"

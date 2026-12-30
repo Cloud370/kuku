@@ -598,6 +598,7 @@ impl App {
             operation: Some(operation),
             entry,
             request_id,
+            settlement,
             ..
         } = &event
         {
@@ -619,13 +620,22 @@ impl App {
                     }
                 }
             }
-            if matches!(operation.as_str(), "question_replied" | "agent_stopped") {
+            if operation == "question_replied" {
                 let request = request_id.as_deref().or_else(|| {
                     entry
                         .as_ref()
                         .and_then(|entry| entry.details.get("request_id")?.as_str())
                 });
                 self.close_questions(&address, request, *id);
+            } else if matches!(
+                operation.as_str(),
+                "agent_stopped" | "message_rewind" | "history_jump"
+            ) || settlement
+                .as_ref()
+                .is_some_and(|end| end.status == AgentStatus::Stopped)
+            {
+                // Only the snapshot at this cursor knows which older questions survived.
+                self.close_questions(&address, None, *id);
             }
         }
         self.related_agents.observe(&event, &active_agent);

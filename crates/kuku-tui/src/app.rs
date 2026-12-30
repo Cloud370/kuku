@@ -843,7 +843,7 @@ impl App {
                     && let Some(Modal::Memory(panel)) = &mut self.modal
                     && panel.ticket == ticket
                 {
-                    panel.documents = Some(match result {
+                    panel.documents_loaded(match result {
                         Ok(current) if current.workspace == panel.workspace => {
                             Ok(current.documents)
                         }
@@ -1106,17 +1106,20 @@ impl App {
         }
     }
 
+    fn snapshot_matches_selection(&self, snapshot: &Snapshot) -> bool {
+        snapshot.session_id == self.active.session
+            && snapshot.agent.address == self.active.agent
+            && snapshot.workspace == self.workspace
+    }
+
     fn loaded(&mut self, mut snapshot: Box<Snapshot>, page: HistoryPage) {
-        let active = self.active.clone();
-        if snapshot.session_id != active.session
-            || snapshot.agent.address != active.agent
-            || snapshot.workspace != self.workspace
-        {
+        if !self.snapshot_matches_selection(&snapshot) {
             self.problem(ui().app_wrong_agent());
             return;
         }
+        let active = self.active.clone();
         self.related_agents.invalidate(snapshot.cursor);
-        self.questions.confirm(&snapshot);
+        self.questions.reconcile(&mut snapshot);
         self.related_agents.snapshot_roster(&snapshot);
         self.related_agents
             .snapshot_activity(&snapshot, &active.agent);
@@ -1215,24 +1218,23 @@ impl App {
 
     fn refreshed(&mut self, result: Result<Box<Snapshot>, Error>) {
         let active = self.active.clone();
-        if let Ok(snapshot) = &result
-            && snapshot.session_id == active.session
-            && snapshot.agent.address == active.agent
-            && snapshot.workspace == self.workspace
-        {
-            self.questions.confirm(snapshot);
-            self.related_agents.snapshot_roster(snapshot);
-            if matches!(self.pane().watch, Watch::Connected | Watch::Connecting) {
-                self.related_agents
-                    .snapshot_activity(snapshot, &active.agent);
-            }
-        }
         let pane = self.pane_mut();
         pane.refresh_in_flight = false;
         let refresh_due = pane.refresh_due.take();
         let mut requests_reconfirmed = false;
         let execution_started = match result {
+            Ok(snapshot) if !self.snapshot_matches_selection(&snapshot) => {
+                self.problem(ui().app_wrong_agent());
+                None
+            }
             Ok(mut snapshot) => {
+                self.questions.reconcile(&mut snapshot);
+                self.related_agents.snapshot_roster(&snapshot);
+                if matches!(self.pane().watch, Watch::Connected | Watch::Connecting) {
+                    self.related_agents
+                        .snapshot_activity(&snapshot, &active.agent);
+                }
+                let pane = self.pane_mut();
                 if pane.request_state_unconfirmed
                     && !pane.opening
                     && matches!(pane.watch, Watch::Connected)

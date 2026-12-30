@@ -255,6 +255,7 @@ fn difference(lines: &mut Vec<Line<'static>>, before: &Option<String>, after: &O
 
 pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel) {
     panel.rows = (Rect::ZERO, 0);
+    panel.review_shown = false;
     if area.is_empty() {
         return;
     }
@@ -262,21 +263,39 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
     let mut footer = vec![];
     let mut lines = Vec::new();
     let mut body = area;
-    if let View::Edit { new, editor } = &mut panel.view {
-        let title = if *new {
+    if let View::Edit { new } = panel.view {
+        let title = if new {
             ui().memory_add()
         } else {
             ui().memory_correct()
         };
+        let hints = match &panel.documents {
+            Some(Err(error)) => vec![
+                Line::raw(ui().memory_edit_retry()),
+                Line::styled(single_line(error), emphasis(ERROR)),
+            ],
+            None => vec![
+                Line::raw(ui().memory_check()),
+                Line::raw(ui().memory_loading()),
+            ],
+            _ => vec![Line::raw(ui().memory_check())],
+        };
+        let hints = wrap(hints, width);
         let [label, field, help] = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Min(0),
-            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(hints.len().min(4) as u16),
         ])
         .areas(area);
         frame.render_widget(Paragraph::new(title), label);
-        super::render_editor(frame, field, editor, true, ui().memory_placeholder());
-        frame.render_widget(Paragraph::new(ui().memory_check()), help);
+        super::render_editor(
+            frame,
+            field,
+            &mut panel.editor,
+            true,
+            ui().memory_placeholder(),
+        );
+        frame.render_widget(Paragraph::new(hints), help);
         return;
     }
     match &panel.view {
@@ -397,6 +416,7 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
             };
             footer.push(ui().memory_keys(controls));
         }
+        View::Mode(_) if !matches!(panel.documents, Some(Ok(_))) => {}
         View::Mode(selected) => {
             lines.push(Line::raw(ui().memory_write()));
             lines.push(Line::raw(single_line_path(&panel.workspace)));
@@ -406,7 +426,8 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
                 } else {
                     String::new()
                 };
-                let label = format!("{}{}", mode_label(value), current);
+                let marker = if index == *selected { "›" } else { " " };
+                let label = format!("{marker} {}{}", mode_label(value), current);
                 lines.push(if index == *selected {
                     Line::styled(label, focused_row())
                 } else {
@@ -458,7 +479,25 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
                 _ => ui().memory_sent(),
             };
             lines.insert(1, Line::raw(effect));
-            footer.push(ui().memory_confirm().into());
+            footer.push(if panel.wait_for_enter_release {
+                ui().memory_confirm_guarded().into()
+            } else {
+                ui().memory_confirm().into()
+            });
+        }
+    }
+    if panel.reviewing() {
+        let blocked = match &panel.documents {
+            None => Some(ui().memory_loading().to_owned()),
+            Some(Err(error)) => Some(ui().memory_error(single_line(error))),
+            Some(Ok(_)) if panel.expired_review() => Some(ui().memory_expired().to_owned()),
+            Some(Ok(_)) => {
+                panel.review_shown = true;
+                None
+            }
+        };
+        if let Some(message) = blocked {
+            footer = vec![message];
         }
     }
     let help = footer
@@ -466,11 +505,11 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, panel: &mut MemoryPanel)
         .map(|text| Line::styled(text, Style::new().fg(MUTED)))
         .collect();
     let help = wrap(help, width);
-    let [details, hints] = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(help.len().min(4) as u16),
-    ])
-    .areas(body);
+    let hint_rows = help.len().min(4) as u16;
+    let [details, hints] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(hint_rows)]).areas(body);
+    // A resize can leave room for the title but clip the confirmation prompt.
+    panel.review_shown &= !details.is_empty() && hints.height == hint_rows;
     let wrapped = wrap(lines, width);
     panel.page = usize::from(details.height);
     panel.top = panel.top.min(wrapped.len().saturating_sub(panel.page));
