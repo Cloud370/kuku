@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::models::{ModelSelection, Reasoning};
 use super::state::{SetupState, valid_env_name, valid_stored_key};
 use super::{ConnectionChoice, CredentialSource, ProviderPreset};
 use kuku::adapter::{SubscriptionAccountInfo, inspect_model, validate_model_config};
@@ -744,15 +745,13 @@ fn save_with_lookup(
     });
     let mut validate_routes = Vec::new();
     for model in models {
-        let is_primary = model == primary;
-        let id = ModelRef::new(&provider_name, &model);
-        let old = settings.model(&id);
+        let selection = state.model_selection(settings, &model, model == primary, || {
+            kuku::adapter::inspect_connection_model(&connection, &model).ok()
+        });
+        let id = ModelRef::new(&provider_name, model);
         let path = model_config_key(&document, &id, environment);
         let fields = model_entry(&mut document, &path)?;
-        if save_model(fields, old, &model, state, is_primary, &connection)
-            || old.is_none()
-            || connection_changed
-        {
+        if save_model(fields, selection, &connection) || connection_changed {
             validate_routes.push(id);
         }
     }
@@ -804,50 +803,29 @@ pub(super) fn save_model_document(
 
 fn save_model(
     fields: &mut dyn toml_edit::TableLike,
-    old: Option<&ModelConfig>,
-    model: &str,
-    state: &SetupState,
-    primary: bool,
-    connection: &kuku::config::ProviderConfig,
+    selection: ModelSelection<'_>,
+    connection: &ProviderConfig,
 ) -> bool {
-    let changed = old.is_none();
-    let manual = primary && state.reasoning_changed;
-    let automatic = if !manual
-        && (changed || old.is_none_or(|route| !super::models::has_configured_reasoning(route)))
-        && (changed
-            || !is_environment_reference(fields.get("think"))
-                && !is_environment_reference(fields.get("reasoning_effort")))
-    {
-        kuku::adapter::inspect_connection_model(connection, model)
-            .ok()
-            .and_then(|caps| super::models::automatic_reasoning(&caps).map(str::to_owned))
-    } else {
-        None
+    let effort = match &selection.reasoning {
+        Reasoning::Saved { .. } => None,
+        Reasoning::Selected(effort) => Some(*effort),
+        Reasoning::Automatic(effort) => effort.as_deref().filter(|_| {
+            !is_environment_reference(fields.get("think"))
+                && !is_environment_reference(fields.get("reasoning_effort"))
+        }),
     };
-    if manual || automatic.is_some() {
+    if let Some(effort) = effort {
         fields.insert("think", value(ThinkLevel::ProviderDefault.as_str()));
-        let effort = if manual {
-            Some(
-                state
-                    .reasoning
-                    .as_deref()
-                    .unwrap_or(ThinkLevel::ProviderDefault.as_str()),
-            )
-        } else {
-            automatic.as_deref()
-        };
-        set_optional(fields, "reasoning_effort", effort);
+        fields.insert("reasoning_effort", value(effort));
     }
-    if let Some(tier) = primary.then(|| state.service_override(model)).flatten() {
-        set_optional(fields, "service_tier", tier);
-    } else if changed {
-        fields.remove("service_tier");
+    if selection.write_service {
+        set_optional(fields, "service_tier", selection.service_tier);
     }
-    if changed || (primary && state.output_changed) {
+    if let Some(output) = selection.output {
         set_optional(
             fields,
             "output",
-            (primary && state.output == RequestedOutput::Image).then_some("image"),
+            (output == RequestedOutput::Image).then_some("image"),
         );
     }
     let set_anthropic_limit = connection.format == ProviderFormat::Anthropic
@@ -859,10 +837,7 @@ fn save_model(
     if set_anthropic_limit {
         fields.insert("max_output_tokens", value(8192));
     }
-    manual
-        || set_anthropic_limit
-        || automatic.is_some()
-        || (primary && (state.output_changed || state.service_override(model).is_some()))
+    effort.is_some() || selection.write_service || selection.output.is_some() || set_anthropic_limit
 }
 
 pub(super) fn entry<'a>(

@@ -96,10 +96,14 @@ async fn chatgpt_test_model_uses_the_displayed_automatic_thinking_level() {
     state.load_selection(&settings);
     state.model.set_text("gpt-5".into());
     assert_eq!(
-        state.displayed_reasoning(&settings).as_deref(),
+        state
+            .displayed_selection(&settings)
+            .unwrap()
+            .reasoning
+            .value(),
         Some("medium")
     );
-    assert!(!state.reasoning_changed);
+    assert!(state.selected_reasoning.is_none());
 
     state.test_model(&settings);
     assert!(matches!(&state.trials.rows()[0].probe, Probe::Trial {

@@ -1,7 +1,7 @@
 use crate::i18n::ui;
 use crossterm::event::{KeyCode, KeyEvent};
 use kuku::ProviderCapabilities;
-use kuku::config::{ModelConfig, ModelRef, ProviderConfig, ThinkLevel};
+use kuku::config::{ModelRef, ProviderConfig, RequestedOutput, ThinkLevel};
 
 use crate::setup::service_tier::valid_tier;
 
@@ -20,7 +20,7 @@ pub(in crate::setup) fn same_service_tier(left: Option<&str>, right: Option<&str
         )
 }
 
-pub(in crate::setup) fn automatic_reasoning(capabilities: &ProviderCapabilities) -> Option<&str> {
+fn automatic_reasoning(capabilities: &ProviderCapabilities) -> Option<&str> {
     const ORDER: [&str; 8] = [
         "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
     ];
@@ -48,60 +48,96 @@ pub(in crate::setup) fn automatic_reasoning(capabilities: &ProviderCapabilities)
         .filter(|effort| efforts.contains(effort))
 }
 
-pub(in crate::setup) fn has_configured_reasoning(route: &ModelConfig) -> bool {
-    route.reasoning_effort.is_some() || route.think != ThinkLevel::ProviderDefault
+pub(in crate::setup) enum Reasoning<'a> {
+    Saved { route: ModelRef, effort: &'a str },
+    Selected(&'a str),
+    Automatic(Option<String>),
+}
+
+impl Reasoning<'_> {
+    pub(in crate::setup) fn value(&self) -> Option<&str> {
+        match self {
+            Self::Saved { effort, .. } | Self::Selected(effort) => Some(effort),
+            Self::Automatic(effort) => effort.as_deref(),
+        }
+    }
+}
+
+pub(in crate::setup) struct ModelSelection<'a> {
+    pub(in crate::setup) reasoning: Reasoning<'a>,
+    pub(in crate::setup) service_tier: Option<&'a str>,
+    pub(in crate::setup) write_service: bool,
+    pub(in crate::setup) output: Option<RequestedOutput>,
 }
 
 impl SetupState {
-    pub(in crate::setup) fn displayed_reasoning(&self, settings: &Settings) -> Option<String> {
-        if self.reasoning_changed {
-            self.reasoning.clone()
-        } else if let ConnectionChoice::Existing(name) = self.choice()
-            && let Some(model) = self.primary_model()
-            && let Some(settings) = settings.model(&ModelRef::new(name, model))
-            && has_configured_reasoning(settings)
+    pub(in crate::setup) fn model_selection<'a>(
+        &'a self,
+        settings: &'a Settings,
+        model: &str,
+        primary: bool,
+        capabilities: impl FnOnce() -> Option<ProviderCapabilities>,
+    ) -> ModelSelection<'a> {
+        let route = match self.choice() {
+            ConnectionChoice::Existing(name) => Some(ModelRef::new(name, model)),
+            _ => None,
+        };
+        let saved = route.as_ref().and_then(|id| settings.model(id));
+        let reasoning = if primary && let Some(effort) = self.selected_reasoning.as_deref() {
+            Reasoning::Selected(effort)
+        } else if let Some((route, fields)) = route.zip(saved)
+            && (fields.reasoning_effort.is_some() || fields.think != ThinkLevel::ProviderDefault)
         {
-            settings
-                .reasoning_effort
-                .clone()
-                .or_else(|| Some(settings.think.as_str().into()))
+            Reasoning::Saved {
+                route,
+                effort: fields
+                    .reasoning_effort
+                    .as_deref()
+                    .unwrap_or(fields.think.as_str()),
+            }
         } else {
-            automatic_reasoning(&self.capabilities(settings)?).map(str::to_owned)
+            Reasoning::Automatic(
+                capabilities().and_then(|caps| automatic_reasoning(&caps).map(str::to_owned)),
+            )
+        };
+        // Some(None) explicitly clears the tier for this model.
+        let service = self
+            .selected_service
+            .as_ref()
+            .filter(|(id, _)| primary && id == model)
+            .map(|(_, tier)| tier.as_deref());
+        ModelSelection {
+            reasoning,
+            service_tier: service.unwrap_or_else(|| saved?.service_tier.as_deref()),
+            write_service: service.is_some() || saved.is_none(),
+            output: (saved.is_none() || (primary && self.output_changed)).then_some(if primary {
+                self.output
+            } else {
+                RequestedOutput::Text
+            }),
         }
+    }
+
+    pub(in crate::setup) fn displayed_selection<'a>(
+        &'a self,
+        settings: &'a Settings,
+    ) -> Option<ModelSelection<'a>> {
+        let model = self.primary_model()?;
+        Some(self.model_selection(settings, &model, true, || self.capabilities(settings)))
     }
 
     pub(in crate::setup) fn open_thinking(&mut self, settings: &Settings) {
         self.models.cursor = self
-            .displayed_reasoning(settings)
+            .displayed_selection(settings)
+            .as_ref()
+            .and_then(|selection| selection.reasoning.value())
             .and_then(|current| {
                 self.thinking_choices(settings)
                     .iter()
-                    .position(|choice| choice == &current)
+                    .position(|choice| choice == current)
             })
             .unwrap_or(0);
         self.step = SetupStep::Thinking;
-    }
-
-    pub(in crate::setup) fn service_override(&self, model: &str) -> Option<Option<&str>> {
-        let (selected_model, tier) = self.selected_service.as_ref()?;
-        (selected_model == model).then_some(tier.as_deref())
-    }
-
-    pub(in crate::setup) fn displayed_service<'a>(
-        &'a self,
-        settings: &'a Settings,
-    ) -> Option<&'a str> {
-        let model = self.primary_model()?;
-        if let Some(tier) = self.service_override(&model) {
-            return tier;
-        }
-        let ConnectionChoice::Existing(name) = self.choice() else {
-            return None;
-        };
-        settings
-            .model(&ModelRef::new(name, model))?
-            .service_tier
-            .as_deref()
     }
 
     pub(in crate::setup) fn service_choices(&self, settings: &Settings) -> Vec<Option<String>> {
@@ -117,7 +153,9 @@ impl SetupState {
     }
 
     pub(in crate::setup) fn open_service(&mut self, settings: &Settings) {
-        let service = self.displayed_service(settings);
+        let service = self
+            .displayed_selection(settings)
+            .and_then(|s| s.service_tier);
         self.models.cursor = self
             .service_choices(settings)
             .iter()

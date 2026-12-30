@@ -558,15 +558,16 @@ fn render_review_settings(
         Line::styled(ui().setup_settings(), emphasis(ACCENT)),
     );
     *row += 1;
-    let effort = state.displayed_reasoning(settings);
-    let effort = effort
-        .as_deref()
+    let selection = state.displayed_selection(settings);
+    let effort = selection
+        .as_ref()
+        .and_then(|selection| selection.reasoning.value())
         .filter(|effort| *effort != "provider-default");
     let output = match state.output {
         kuku::config::RequestedOutput::Text => ui().setup_text(),
         kuku::config::RequestedOutput::Image => ui().setup_image_requested(),
     };
-    let service = crate::text::service_tier_label(state.displayed_service(settings));
+    let service = crate::text::service_tier_label(selection.as_ref().and_then(|s| s.service_tier));
     review_menu(frame, area, row, state, mode, |action| match action {
         ReviewAction::Thinking => Some(effort.unwrap_or(ui().setup_provider_default())),
         ReviewAction::Service => Some(service.as_str()),
