@@ -1,4 +1,5 @@
 use super::super::chunk::ProviderChunk;
+use super::super::sse::SseParser;
 use super::AnthropicSseParser;
 use crate::config::ProviderProfile;
 use crate::event::ModelStopReason;

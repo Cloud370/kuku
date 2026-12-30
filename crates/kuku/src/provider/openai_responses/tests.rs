@@ -3,6 +3,7 @@ use serde_json::json;
 use crate::event::ModelStopReason;
 
 use super::super::chunk::ProviderChunk;
+use super::super::sse::SseParser;
 use super::OpenAiResponsesSseParser;
 
 #[test]

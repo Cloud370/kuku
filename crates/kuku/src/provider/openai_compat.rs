@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
@@ -15,7 +14,7 @@ use super::replay::{
     validate_replay_size,
 };
 use super::report::ReportAccumulator;
-use super::sse::{parse_sse_frame, stream_sse_events};
+use super::sse::{SseParser, parse_sse_frame, stream_sse_events};
 use super::transport::TransportResponse;
 use super::types::{PreparedProviderRequest, ProviderFailure, ProviderRequest, ResolvedProvider};
 
@@ -196,17 +195,8 @@ pub(super) fn stream_response(
     prepared: &PreparedProviderRequest,
     transport: TransportResponse,
 ) -> super::ProviderChunkStream {
-    let parser = Arc::new(Mutex::new(OpenAiCompatSseParser::new(
-        config.capabilities.profile,
-        &prepared.model,
-    )));
-    let frame_parser = Arc::clone(&parser);
-    let eof_parser = Arc::clone(&parser);
-    stream_sse_events(
-        transport,
-        move |frame| frame_parser.lock().unwrap().feed(frame),
-        move || eof_parser.lock().unwrap().finish(),
-    )
+    let parser = OpenAiCompatSseParser::new(config.capabilities.profile, &prepared.model);
+    stream_sse_events(transport, parser)
 }
 
 struct ChatToolCall {
@@ -252,7 +242,9 @@ impl OpenAiCompatSseParser {
             reports: ReportAccumulator::default(),
         }
     }
+}
 
+impl SseParser for OpenAiCompatSseParser {
     fn feed(&mut self, frame: &str) -> Result<Vec<ProviderChunk>, ProviderFailure> {
         if frame.is_empty() {
             return Ok(self.take_chunks());
@@ -372,6 +364,16 @@ impl OpenAiCompatSseParser {
         Ok(self.take_chunks())
     }
 
+    fn finish(&mut self) -> Result<Vec<ProviderChunk>, ProviderFailure> {
+        if self.saw_done {
+            Ok(self.take_chunks())
+        } else {
+            Err(super::prepare::invalid_response(TRUNCATED_STREAM_MESSAGE))
+        }
+    }
+}
+
+impl OpenAiCompatSseParser {
     fn tool_delta(&mut self, delta: &Value) -> Result<(), ProviderFailure> {
         let Some(index) = delta.get("index").and_then(Value::as_u64) else {
             self.invalidate_tool_stream();
@@ -585,21 +587,6 @@ impl OpenAiCompatSseParser {
             }
         }
         Ok(())
-    }
-
-    fn finish(&mut self) -> Result<Vec<ProviderChunk>, ProviderFailure> {
-        if self.saw_done {
-            return Ok(self.take_chunks());
-        }
-
-        Err(ProviderFailure {
-            kind: crate::provider::types::ProviderFailureKind::InvalidResponse,
-            message: TRUNCATED_STREAM_MESSAGE.to_string(),
-            status: None,
-            provider_request_id: None,
-            retry_after: None,
-            retryable: false,
-        })
     }
 
     fn take_chunks(&mut self) -> Vec<ProviderChunk> {

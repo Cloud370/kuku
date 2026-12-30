@@ -1,6 +1,5 @@
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
 
 use crate::config::ProviderFormat;
 use crate::event::ModelStopReason;
@@ -8,7 +7,7 @@ use crate::event::ModelStopReason;
 use super::chunk::ProviderChunk;
 use super::replay::{MAX_REPLAY_ITEMS, ReplayBudget, validate_replay_size};
 use super::report::ReportAccumulator;
-use super::sse::{parse_sse_frame, stream_sse_events};
+use super::sse::{SseParser, parse_sse_frame, stream_sse_events};
 use super::transport::TransportResponse;
 use super::types::ProviderFailure;
 
@@ -25,14 +24,7 @@ pub(crate) use render::render_body_with_images;
 const TRUNCATED_STREAM_MESSAGE: &str = "provider stream ended before response.completed";
 
 pub(super) fn stream_response(transport: TransportResponse) -> super::ProviderChunkStream {
-    let parser = Arc::new(Mutex::new(OpenAiResponsesSseParser::new()));
-    let frame_parser = Arc::clone(&parser);
-    let eof_parser = Arc::clone(&parser);
-    stream_sse_events(
-        transport,
-        move |frame| frame_parser.lock().unwrap().feed(frame),
-        move || eof_parser.lock().unwrap().finish(),
-    )
+    stream_sse_events(transport, OpenAiResponsesSseParser::new())
 }
 
 struct ResponseFunctionCall {
@@ -223,7 +215,9 @@ impl OpenAiResponsesSseParser {
             (None, _) => true,
         }
     }
+}
 
+impl SseParser for OpenAiResponsesSseParser {
     fn feed(&mut self, frame: &str) -> Result<Vec<ProviderChunk>, ProviderFailure> {
         if frame.is_empty() {
             return Ok(self.take_chunks());
@@ -590,6 +584,16 @@ impl OpenAiResponsesSseParser {
         Ok(self.take_chunks())
     }
 
+    fn finish(&mut self) -> Result<Vec<ProviderChunk>, ProviderFailure> {
+        if self.terminal_event.is_some() {
+            Ok(self.take_chunks())
+        } else {
+            Err(super::prepare::invalid_response(TRUNCATED_STREAM_MESSAGE))
+        }
+    }
+}
+
+impl OpenAiResponsesSseParser {
     fn push_usage(&mut self, response: &Value) -> Result<(), ProviderFailure> {
         if let Some(report) = self.reports.observe(response)? {
             self.chunks.push(ProviderChunk::Report { report });
@@ -771,21 +775,6 @@ impl OpenAiResponsesSseParser {
         } else {
             ModelStopReason::ToolUse
         }
-    }
-
-    fn finish(&mut self) -> Result<Vec<ProviderChunk>, ProviderFailure> {
-        if self.terminal_event.is_some() {
-            return Ok(self.take_chunks());
-        }
-
-        Err(ProviderFailure {
-            kind: crate::provider::types::ProviderFailureKind::InvalidResponse,
-            message: TRUNCATED_STREAM_MESSAGE.to_string(),
-            status: None,
-            provider_request_id: None,
-            retry_after: None,
-            retryable: false,
-        })
     }
 
     fn take_chunks(&mut self) -> Vec<ProviderChunk> {

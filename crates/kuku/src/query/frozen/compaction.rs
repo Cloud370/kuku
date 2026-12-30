@@ -352,7 +352,6 @@ impl ContextCommit {
 
     pub(in crate::query) fn apply_checkpoint(
         &mut self,
-        request: &mut OwnedRequestBase,
         turn: u64,
         checkpoint: String,
         retained: &HashSet<usize>,
@@ -423,14 +422,9 @@ impl ContextCommit {
         self.new_segment = true;
         self.prefix_context_head = 0;
         self.reason = "compaction";
-        request.replace_checkpoint_history(model_history(&self.messages, turn), self.current_input);
     }
 
-    pub(in crate::query) fn restore_selected_skills(
-        &mut self,
-        pending: &TurnState,
-        request: &mut OwnedRequestBase,
-    ) -> crate::Result<()> {
+    pub(in crate::query) fn restore_selected_skills(&mut self, pending: &TurnState) -> Result<()> {
         let restored = super::skill_catalog::append_notice(
             pending,
             &self.segment,
@@ -449,37 +443,29 @@ impl ContextCommit {
             true,
             self.confirmed_skills.as_deref(),
         )?;
-        if restored.is_none() && !repaired {
-            return Ok(());
+        if restored.is_some() || repaired {
+            self.input_skills.extend(selected);
+            self.input_skills.sort();
+            self.input_skills.dedup();
         }
-        self.input_skills.extend(selected);
-        self.input_skills.sort();
-        self.input_skills.dedup();
-        request.replace_checkpoint_history(
-            model_history(&self.messages, pending.turn),
-            self.current_input,
-        );
         Ok(())
     }
 
-    pub(in crate::query) fn fill_checkpoint(
-        &mut self,
-        request: &mut OwnedRequestBase,
+    pub(in crate::query) fn compacted_request(
+        &self,
+        task: &OwnedRequestBase,
         turn: u64,
-        checkpoint: String,
-    ) {
+    ) -> OwnedRequestBase {
+        task.with_checkpoint_history(model_history(&self.messages, turn), self.current_input)
+    }
+
+    pub(in crate::query) fn fill_checkpoint(&mut self, checkpoint: String) {
         Arc::make_mut(&mut self.messages)[0].message = CanonicalMessage::user_text(checkpoint);
-        request.replace_checkpoint_history(model_history(&self.messages, turn), self.current_input);
     }
 
     /// Only an automatic checkpoint can shorten an as-yet unsampled result.
     /// Keep the native assistant, its exact arguments and every matching ID.
-    pub(in crate::query) fn limit_pending_results(
-        &mut self,
-        request: &mut OwnedRequestBase,
-        turn: u64,
-        limit: usize,
-    ) -> bool {
+    pub(in crate::query) fn limit_pending_results(&mut self, limit: usize) -> bool {
         let mut changed = false;
         let mut calls = ToolCalls::default();
         for entry in Arc::make_mut(&mut self.messages) {
@@ -496,12 +482,6 @@ impl ContextCommit {
                 };
                 changed |= calls.limit_result(entry.turn, result, limit);
             }
-        }
-        if changed {
-            request.replace_checkpoint_history(
-                model_history(&self.messages, turn),
-                self.current_input,
-            );
         }
         changed
     }
@@ -738,24 +718,46 @@ fn checkpoint_fixture(messages: Vec<AdmittedMessage>) -> ContextCommit {
 
 #[test]
 fn a_dependency_reply_keeps_the_unsent_image_required_through_compaction() {
-    let input = |id, origin, text: &str| AdmittedMessage {
+    use crate::context::{ToolResult, ToolUse};
+
+    let entry = |id, origin, message| AdmittedMessage {
         turn: id,
         origin,
         instructions: None,
         admitted_at: id,
-        message: CanonicalMessage::user_text(text),
+        message,
     };
-    let mut image = input(2, MessageOrigin::Input, "Describe this.");
-    image.message.blocks.push(MessageBlock::InputImage(
+    let call = CanonicalMessage::assistant(vec![MessageBlock::ToolUse(ToolUse {
+        id: "old-image".into(),
+        name: "view_image".into(),
+        args: serde_json::json!({"path": "old.png"}),
+    })]);
+    let mut result = ToolResult {
+        tool_call_id: "old-image".into(),
+        status: "ok".into(),
+        summary: "old image".into(),
+        model_content: "old image".into(),
+        structured: Some(serde_json::json!({"kind": "image_view"})),
+        truncated: false,
+    };
+    let receipt = CanonicalMessage::user(vec![MessageBlock::ToolResult(result.clone())]);
+    let mut image = CanonicalMessage::user_text("Describe this.");
+    image.blocks.push(MessageBlock::InputImage(
         serde_json::from_value(
             serde_json::json!({"mime":"image/png","digest":"fixture","bytes":8}),
         )
         .unwrap(),
     ));
     let mut context = checkpoint_fixture(vec![
-        input(1, MessageOrigin::Input, "old"),
-        image,
-        input(3, MessageOrigin::Delivery, "review result"),
+        entry(1, MessageOrigin::Input, CanonicalMessage::user_text("old")),
+        entry(1, MessageOrigin::Response, call.clone()),
+        entry(1, MessageOrigin::ToolResults, receipt.clone()),
+        entry(2, MessageOrigin::Input, image),
+        entry(
+            3,
+            MessageOrigin::Delivery,
+            CanonicalMessage::user_text("review result"),
+        ),
     ]);
     let selection = super::Preparation::Step {
         pending_image: true,
@@ -763,9 +765,9 @@ fn a_dependency_reply_keeps_the_unsent_image_required_through_compaction() {
     let index = selection
         .current_input(&context.messages, 3, &HashSet::from([2]))
         .unwrap();
-    assert_eq!(index, 1);
+    assert_eq!(index, 3);
     context.current_input = index;
-    let mut request = OwnedRequestBase::new(
+    let task = OwnedRequestBase::new(
         Arc::clone(&context.segment),
         model_history(&context.messages, 3),
         &context.messages[index].message,
@@ -773,16 +775,19 @@ fn a_dependency_reply_keeps_the_unsent_image_required_through_compaction() {
         index,
     )
     .unwrap();
-    context.apply_checkpoint(&mut request, 3, "summary".into(), &HashSet::from([1, 2]), 3);
-    assert_eq!(request.current_user_index(), 1);
+    context.apply_checkpoint(3, "summary".into(), &HashSet::from([1, 2, 3, 4]), 5);
+    let request = context.compacted_request(&task, 3);
+    assert_eq!(context.messages[2].message, receipt);
+    result.structured = None;
+    let history = request.request().history;
+    assert_eq!(history[1], call);
+    assert_eq!(history[2].blocks, [MessageBlock::ToolResult(result)]);
+    assert_eq!(request.current_user_index(), 3);
     assert!(matches!(
-        request.request().history[1].blocks.last(),
+        history[3].blocks.last(),
         Some(MessageBlock::InputImage(_))
     ));
-    assert_eq!(
-        request.request().history[2],
-        CanonicalMessage::user_text("review result")
-    );
+    assert_eq!(history[4], CanonicalMessage::user_text("review result"));
 }
 
 #[test]

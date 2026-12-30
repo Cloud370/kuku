@@ -1,7 +1,6 @@
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
 
 use crate::config::{ProviderFormat, ProviderProfile};
 use crate::context::{CanonicalMessage, MessageBlock, Role};
@@ -15,7 +14,7 @@ use super::replay::{
     AssistantReplay, MAX_REPLAY_ITEMS, ReplayBudget, assistant_replay, validate_replay_size,
 };
 use super::report::ReportAccumulator;
-use super::sse::{parse_sse_frame, stream_sse_events};
+use super::sse::{SseParser, parse_sse_frame, stream_sse_events};
 use super::transport::TransportResponse;
 use super::types::{PreparedProviderRequest, ProviderFailure, ProviderRequest, ResolvedProvider};
 
@@ -168,18 +167,12 @@ pub(super) fn stream_response(
     prepared: &PreparedProviderRequest,
     transport: TransportResponse,
 ) -> super::ProviderChunkStream {
-    let parser = Arc::new(Mutex::new(AnthropicSseParser::for_request(
+    let parser = AnthropicSseParser::for_request(
         config.capabilities.profile,
         &config.model,
         prepared.body.as_json(),
-    )));
-    let frame_parser = Arc::clone(&parser);
-    let eof_parser = Arc::clone(&parser);
-    stream_sse_events(
-        transport,
-        move |frame| frame_parser.lock().unwrap().feed(frame),
-        move || eof_parser.lock().unwrap().finish(),
-    )
+    );
+    stream_sse_events(transport, parser)
 }
 
 pub(super) fn supports_summarized_thinking(profile: ProviderProfile, model: &str) -> bool {
@@ -277,7 +270,9 @@ impl AnthropicSseParser {
         };
         self.chunks.push(ProviderChunk::ThinkingDelta { text });
     }
+}
 
+impl SseParser for AnthropicSseParser {
     fn feed(&mut self, frame: &str) -> Result<Vec<ProviderChunk>, ProviderFailure> {
         if frame.is_empty() {
             return Ok(self.take_chunks());
@@ -570,6 +565,16 @@ impl AnthropicSseParser {
         Ok(self.take_chunks())
     }
 
+    fn finish(&mut self) -> Result<Vec<ProviderChunk>, ProviderFailure> {
+        if self.saw_terminal {
+            Ok(self.take_chunks())
+        } else {
+            Err(super::prepare::invalid_response(TRUNCATED_STREAM_MESSAGE))
+        }
+    }
+}
+
+impl AnthropicSseParser {
     fn complete_content(&self) -> bool {
         self.content_blocks.len() == self.completed_blocks.len()
     }
@@ -620,21 +625,6 @@ impl AnthropicSseParser {
             }
         }
         Ok(())
-    }
-
-    fn finish(&mut self) -> Result<Vec<ProviderChunk>, ProviderFailure> {
-        if self.saw_terminal {
-            return Ok(self.take_chunks());
-        }
-
-        Err(ProviderFailure {
-            kind: crate::provider::types::ProviderFailureKind::InvalidResponse,
-            message: TRUNCATED_STREAM_MESSAGE.to_string(),
-            status: None,
-            provider_request_id: None,
-            retry_after: None,
-            retryable: false,
-        })
     }
 
     fn take_chunks(&mut self) -> Vec<ProviderChunk> {

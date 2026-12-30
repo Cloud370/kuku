@@ -146,17 +146,10 @@ pub(super) async fn compact(
     };
     let instruction = format!("{instruction}{running_jobs}");
     let mut candidate = context.clone();
-    let mut next = task.clone();
     candidate.record_checkpoint_files(pending, source_end)?;
     let empty_checkpoint = task.render_checkpoint(&candidate.summary_with_files(&running_jobs))?;
-    candidate.apply_checkpoint(
-        &mut next,
-        pending.turn,
-        empty_checkpoint,
-        &retained,
-        source_end,
-    );
-    candidate.restore_selected_skills(pending, &mut next)?;
+    candidate.apply_checkpoint(pending.turn, empty_checkpoint, &retained, source_end);
+    candidate.restore_selected_skills(pending)?;
     let fits_tokens =
         |tokens| tokens <= budget && before_tokens.saturating_sub(tokens) >= minimum_savings;
     let fits_bytes = |bytes| {
@@ -171,23 +164,23 @@ pub(super) async fn compact(
     };
     // Release previously delivered directory rules before touching a pending
     // batch. Only a hard limit can require a bounded result preview.
-    let turn = pending.turn;
     let mut limits = EXCERPT_BYTES.into_iter();
-    let mut reduce = |candidate: &mut ContextCommit, next: &mut OwnedRequestBase| {
-        recent_instructions.release_lowest_priority(candidate, next, turn)
-            || (!manual
-                && !pressure
-                && limits.any(|limit| candidate.limit_pending_results(next, turn, limit)))
+    let mut reduce = |candidate: &mut ContextCommit| {
+        recent_instructions.release_lowest_priority(candidate)
+            || (!manual && !pressure && limits.any(|limit| candidate.limit_pending_results(limit)))
     };
     let check_body = matches!(trigger, Trigger::RequestBytes) || *tool_image_tokens > 0;
+    // Derive the model view only for a capacity check. The admissions alone
+    // survive the summary request, so a failed attempt leaves the task intact.
     loop {
+        let next = candidate.compacted_request(task, pending.turn);
         let tokens = next.estimated_input_tokens(None);
         if fits_tokens(tokens)
             && (!check_body || prepare_candidate(pending, &next, tokens).is_some())
         {
             break;
         }
-        if !reduce(&mut candidate, &mut next) {
+        if !reduce(&mut candidate) {
             return Ok(Outcome::Keep);
         }
     }
@@ -359,9 +352,10 @@ pub(super) async fn compact(
     if completed && summary.usable() {
         let text = format!("{}{running_jobs}", summary.text.trim());
         let summary_with_files = candidate.summary_with_files(&text);
-        let text = next.render_checkpoint(&summary_with_files)?;
-        candidate.fill_checkpoint(&mut next, pending.turn, text);
+        let text = task.render_checkpoint(&summary_with_files)?;
+        candidate.fill_checkpoint(text);
         loop {
+            let next = candidate.compacted_request(task, pending.turn);
             let tokens = next.estimated_input_tokens(None);
             if fits_tokens(tokens)
                 && let Some((body, after_tokens)) = prepare_candidate(pending, &next, tokens)
@@ -409,7 +403,7 @@ pub(super) async fn compact(
                     Err(error) => return Err(error),
                 }
             }
-            if !reduce(&mut candidate, &mut next) {
+            if !reduce(&mut candidate) {
                 break;
             }
         }
