@@ -16,9 +16,18 @@ pub(crate) struct ReplayBudget {
 
 impl ReplayBudget {
     pub(crate) fn add(&mut self, value: &Value) -> Result<(), ProviderFailure> {
+        self.add_with_minimum(value, 0)
+    }
+
+    pub(super) fn add_with_minimum(
+        &mut self,
+        value: &Value,
+        minimum_bytes: usize,
+    ) -> Result<(), ProviderFailure> {
         let bytes = serde_json::to_vec(value)
             .map_err(|_| invalid_response("could not encode native replay data"))?
-            .len();
+            .len()
+            .max(minimum_bytes);
         self.bytes = self
             .bytes
             .checked_add(bytes)

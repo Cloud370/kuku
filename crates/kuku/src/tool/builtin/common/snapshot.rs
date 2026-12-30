@@ -379,13 +379,8 @@ fn model_page_bytes(structured: &Value) -> Option<(Range<usize>, usize)> {
 
 fn model_coverage(structured: &Value, require_full: bool) -> Option<ReadCoverage> {
     let prefix = structured["prefix_end_byte"].as_u64();
-    if structured["context_visible"] == false || prefix.is_some() {
-        let start = usize::try_from(structured["start_byte"].as_u64()?).ok()?;
-        let end = usize::try_from(prefix.or_else(|| structured["end_byte"].as_u64())?).ok()?;
-        return (!require_full && start < end)
-            .then(|| ReadCoverage::Ranges(vec![ObservedSpan::Clipped(start..end)]));
-    }
-    if structured["is_full_file_snapshot"] == true {
+    let clipped = structured["context_visible"] == false || prefix.is_some();
+    if !clipped && structured["is_full_file_snapshot"] == true {
         return Some(ReadCoverage::Full);
     }
     if require_full {
@@ -393,21 +388,31 @@ fn model_coverage(structured: &Value, require_full: bool) -> Option<ReadCoverage
     }
     // A match may cross page boundaries. Collect every visible span of the
     // current version before checking occurrences against the merged ranges.
-    let raw = visible_snapshot_raw_text(structured)?;
-    let span = match structured["start_byte"].as_u64() {
-        Some(start) => {
-            let start = usize::try_from(start).ok()?;
-            ObservedSpan::Bytes(start..start.checked_add(raw.len())?)
+    let span = if clipped {
+        let start = usize::try_from(structured["start_byte"].as_u64()?).ok()?;
+        let end = usize::try_from(prefix.or_else(|| structured["end_byte"].as_u64())?).ok()?;
+        ObservedSpan::Clipped(start..end)
+    } else {
+        let raw = visible_snapshot_raw_text(structured)?;
+        match structured["start_byte"].as_u64() {
+            Some(start) => {
+                let start = usize::try_from(start).ok()?;
+                ObservedSpan::Bytes(start..start.checked_add(raw.len())?)
+            }
+            None => ObservedSpan::Lines {
+                start: usize::try_from(structured["start_line"].as_u64()?).ok()?,
+                len: raw.len(),
+            },
         }
-        None => ObservedSpan::Lines {
-            start: usize::try_from(structured["start_line"].as_u64()?).ok()?,
-            len: raw.len(),
-        },
     };
     let mut spans = vec![span];
-    if let Some(evicted) = structured["context_evicted"].as_array() {
-        let start = usize::try_from(evicted.first()?.as_u64()?).ok()?;
-        let end = usize::try_from(evicted.get(1)?.as_u64()?).unwrap_or(usize::MAX);
+    // These ranges can disprove uniqueness, never select a replacement.
+    for key in ["end_sample_bytes", "context_evicted"] {
+        let Some(range) = structured[key].as_array() else {
+            continue;
+        };
+        let start = usize::try_from(range.first()?.as_u64()?).ok()?;
+        let end = usize::try_from(range.get(1)?.as_u64()?).unwrap_or(usize::MAX);
         spans.push(ObservedSpan::Clipped(start..end));
     }
     Some(ReadCoverage::Ranges(spans))

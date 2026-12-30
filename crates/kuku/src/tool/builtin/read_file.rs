@@ -182,7 +182,6 @@ fn read_file_impl(
             .map(|end| end + 1)
     };
     if matches!(read_by, ReadBy::Model) {
-        view.model_content.push_str(&view.end_sample);
         if let Some(line) = sampled_line {
             let detail = if retry_sample {
                 "A larger page is available."
@@ -259,6 +258,9 @@ fn read_file_impl(
     if view.prefix_bytes != 0 {
         // The prefix can expose another match, but is never a complete line.
         structured["prefix_end_byte"] = (view.start_byte + view.prefix_bytes).into();
+    }
+    if let Some(start) = view.end_sample_start {
+        structured["end_sample_bytes"] = [start, view.size_bytes].into();
     }
     structured["raw_text"] = view.raw_text.into();
     let summary = if let Some((event_id, end_line)) = prior.zip(end_line) {
@@ -671,7 +673,7 @@ mod tests {
 
     #[test]
     fn preview_samples_the_end_but_only_the_contiguous_page_counts_as_evidence() {
-        use super::super::common::{WriteEvidence, WriteSnapshotLookup};
+        use super::super::common::{EditMatch, WriteEvidence, WriteSnapshotLookup};
 
         let dir = workspace();
         let path = dir.path().join("sample.txt");
@@ -698,6 +700,11 @@ mod tests {
         assert_eq!(facts["end_line"], 80);
         assert_eq!(facts["line_count"], 80);
         assert_eq!(facts["raw_text"], "界\r\n".repeat(80));
+        let tail = "x\r\nx\r\nx\r\nlast\r\n";
+        assert_eq!(
+            facts["end_sample_bytes"],
+            serde_json::json!([source.len() - tail.len(), source.len()])
+        );
         assert_eq!(facts["is_full_file_snapshot"], false);
 
         let next = read_file(
@@ -722,9 +729,11 @@ mod tests {
             panic!("expected the visible page");
         };
         assert_eq!(snapshot.edit_matches(&source, "界").count(), 80);
-        for old in ["middle", "last"] {
-            assert!(snapshot.edit_matches(&source, old).next().is_none());
-        }
+        assert!(snapshot.edit_matches(&source, "middle").next().is_none());
+        assert!(matches!(
+            snapshot.edit_matches(&source, "last").next(),
+            Some(EditMatch::Uncertain)
+        ));
         assert!(matches!(
             evidence.find(&canonical, true, &hash),
             WriteSnapshotLookup::Rejected(crate::tool::ToolErrorReason::FullSnapshotRequired)

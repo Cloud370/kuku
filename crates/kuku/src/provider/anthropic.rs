@@ -1,3 +1,4 @@
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -6,6 +7,7 @@ use crate::config::{ProviderFormat, ProviderProfile};
 use crate::context::{CanonicalMessage, MessageBlock, Role};
 use crate::event::ModelStopReason;
 use crate::execution::ModelImage;
+use crate::util::json::has_out_of_range_integer;
 
 use super::chunk::ProviderChunk;
 use super::media::{ImageTargets, ToolImageTarget};
@@ -203,6 +205,35 @@ struct AnthropicSseParser {
     reports: ReportAccumulator,
 }
 
+// Only overflowing integers need the original wire representation. Normal
+// inputs keep the compact encoding and the same budget as other blocks.
+fn initial_tool_input(frame: &str, input: &Value) -> Result<String, ProviderFailure> {
+    if !has_out_of_range_integer(frame.as_bytes()) {
+        return Ok(input.to_string());
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Start<'a> {
+        #[serde(borrow)]
+        content_block: Block<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Block<'a> {
+        #[serde(borrow)]
+        input: &'a RawValue,
+    }
+
+    let start: Start<'_> = serde_json::from_str(frame)
+        .map_err(|_| super::prepare::invalid_response("invalid initial tool input"))?;
+    let raw = start.content_block.input.get();
+    // Ignore out-of-range integers in unrelated event metadata.
+    Ok(if has_out_of_range_integer(raw.as_bytes()) {
+        raw.to_owned()
+    } else {
+        input.to_string()
+    })
+}
+
 impl AnthropicSseParser {
     fn for_request(profile: ProviderProfile, model: &str, body: &Value) -> Self {
         Self::new(
@@ -286,7 +317,21 @@ impl AnthropicSseParser {
                         self.invalidate_tool_stream();
                         return Ok(self.take_chunks());
                     };
-                    self.replay_budget.add(block)?;
+                    let kind = block["type"].as_str();
+                    let initial_input = match (kind, block["input"].as_object()) {
+                        (Some("tool_use"), None) => {
+                            self.invalidate_tool_stream();
+                            return Ok(self.take_chunks());
+                        }
+                        (Some("tool_use"), Some(input)) if !input.is_empty() => {
+                            Some(initial_tool_input(&frame.data, &block["input"])?)
+                        }
+                        _ => None,
+                    };
+                    // Whitespace and escapes can make the buffered wire arguments
+                    // much larger than the decoded block.
+                    self.replay_budget
+                        .add_with_minimum(block, initial_input.as_ref().map_or(0, String::len))?;
                     if self.content_blocks.len() >= MAX_REPLAY_ITEMS {
                         return Err(super::prepare::invalid_request(
                             "too many native content blocks",
@@ -296,7 +341,7 @@ impl AnthropicSseParser {
                         self.invalidate_tool_stream();
                         return Ok(self.take_chunks());
                     }
-                    match block.get("type").and_then(Value::as_str) {
+                    match kind {
                         Some("text") => {
                             if let Some(text) = block
                                 .get("text")
@@ -313,10 +358,6 @@ impl AnthropicSseParser {
                         ),
                         Some("redacted_thinking") => self.chunks.push(ProviderChunk::Reasoning),
                         Some("tool_use") => {
-                            let Some(input) = block.get("input").and_then(Value::as_object) else {
-                                self.invalidate_tool_stream();
-                                return Ok(self.take_chunks());
-                            };
                             self.tool_blocks.insert(index);
                             let id = block
                                 .get("id")
@@ -330,10 +371,10 @@ impl AnthropicSseParser {
                                 .to_string();
                             self.chunks
                                 .push(ProviderChunk::ToolCallStart { index, id, name });
-                            if !input.is_empty() {
+                            if let Some(input) = initial_input {
                                 self.chunks.push(ProviderChunk::ToolCallArgDelta {
                                     index,
-                                    fragment: serde_json::to_string(input).expect("input is JSON"),
+                                    fragment: input,
                                 });
                             }
                         }
@@ -698,6 +739,39 @@ mod tests {
             chunks.as_slice(),
             [ProviderChunk::ContentBlockStop { index: 0 }]
         ));
+    }
+
+    #[test]
+    fn initial_tool_arguments_preserve_wire_tokens_within_the_replay_budget() {
+        let frame = |input: &str| {
+            format!(
+                r#"data: {{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"call","name":"probe","input":{input}}}}}"#
+            )
+        };
+        let mut parser = AnthropicSseParser::new(true, false);
+        let input = r#"{ "z":123456789012345678901234567890, "ratio":1.20e-4, "text":"\u0061" }"#;
+        let chunks = parser.feed(&frame(input)).unwrap();
+        assert!(matches!(chunks.as_slice(), [
+            ProviderChunk::ToolCallStart { .. },
+            ProviderChunk::ToolCallArgDelta { index: 0, fragment }
+        ] if fragment == input));
+
+        let mut parser = AnthropicSseParser::new(true, false);
+        // The replay limit is on the decoded block, not its wire encoding.
+        let escaped = format!(r#"{{"text":"{}"}}"#, r"\u4e2d".repeat(88_000));
+        let chunks = parser.feed(&frame(&escaped)).unwrap();
+        assert!(
+            matches!(&chunks[1], ProviderChunk::ToolCallArgDelta { fragment, .. }
+            if fragment == &format!(r#"{{"text":"{}"}}"#, "中".repeat(88_000)))
+        );
+
+        let mut parser = AnthropicSseParser::new(true, false);
+        let padded = format!(
+            r#"{{"id":{}123456789012345678901234567890}}"#,
+            " ".repeat(1024 * 1024)
+        );
+        let error = parser.feed(&frame(&padded)).unwrap_err();
+        assert!(error.message.contains("byte limit"));
     }
 
     #[test]

@@ -1339,6 +1339,8 @@ impl FileSnapshot {
                         "canonical_path":facts["canonical_path"], "content_hash":facts["content_hash"],
                         "start_byte":facts["start_byte"],
                         "end_byte":facts.get("prefix_end_byte").unwrap_or(&facts["end_byte"]),
+                        "end_sample_bytes":facts["end_sample_bytes"],
+                        "context_evicted":cache.evicted_range(self, cursor),
                     })),
                 },
             });
@@ -1458,8 +1460,11 @@ impl SnapshotCache {
         {
             // A supplied full write has no page bounds and covers the file.
             let start = facts["start_byte"].as_u64().unwrap_or(0);
-            let end = facts["prefix_end_byte"]
+            // The bounded eviction marker spans every displayed range, including
+            // a separate end sample that could contain another occurrence.
+            let end = facts["end_sample_bytes"][1]
                 .as_u64()
+                .or_else(|| facts["prefix_end_byte"].as_u64())
                 .or_else(|| facts["end_byte"].as_u64())
                 .unwrap_or(u64::MAX);
             let pages = self

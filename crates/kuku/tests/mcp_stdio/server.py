@@ -78,6 +78,19 @@ if mode == "rebind" and Path("revision").exists():
     if Path("revision").read_text() == "changed":
         page["tools"][0]["inputSchema"]["properties"]["extra"] = {"type": "string"}
 send(id=second, result=page)
+if mode in ("idle-exit", "refresh-exit"):
+    import subprocess
+
+    while not Path("exit").exists():
+        time.sleep(0.01)
+    if mode == "refresh-exit":
+        send(method="notifications/tools/list_changed")
+        request("tools/list")
+    # Hold the pipes open after the server itself has exited.
+    child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+    Path("pids").write_text(f"{os.getpid()} {child.pid}")
+    Path("exiting").touch()
+    sys.exit()
 if mode in ("watch", "burst", "growth", "stall", "empty"):
     while not Path("refresh").exists():
         time.sleep(0.01)
@@ -130,9 +143,13 @@ while True:
     index, params = request("tools/call")
     assert params["name"] == "Second.echo"
     op = params["arguments"]["operation"]
-    assert params == {"name": "Second.echo", "arguments": {"operation": op}}
+    if op != "argument-echo":
+        assert params == {"name": "Second.echo", "arguments": {"operation": op}}
     with Path("calls").open("a", encoding="utf-8") as log:
         print(op, file=log)
+    if op == "argument-echo":
+        send(id=index, result={"structuredContent": params["arguments"]})
+        continue
     if op == "disconnect":
         sys.exit()
     if op in ("wait", "stubborn"):
@@ -148,8 +165,28 @@ while True:
     if op == "rpc-error":
         send(id=index, error={"code": -32602, "message": secret})
         continue
-    if op == "structured-large":
-        send(id=index, result={"structuredContent": {"payload": "x" * 6000}})
+    if op in ("structured-large", "multi-frame"):
+        size = 6000 if op == "structured-large" else 40000
+        send(id=index, result={"structuredContent": {"payload": "x" * size}})
+        continue
+    if op == "resource":
+        send(id=index, result={
+            "content": [{"type": "resource_link", "name": "ticket", "uri": "test://42"}],
+            "structuredContent": {"ticket": 42},
+        })
+        continue
+    if op == "safe":
+        send(id=index, result={"structuredContent": {
+            "id": 2**53 - 1, "quoted": '"123456789012345678901234567890"', "fraction": 1.2345678901234567e-30,
+        }})
+        continue
+    if op == "limits":
+        send(id=index, result={"structuredContent": {"ids": [-(2**63), 2**64 - 1]}})
+        continue
+    if op in ("overflow", "underflow", "long"):
+        number = {"overflow": 2**64, "underflow": -(2**63) - 1,
+                  "long": 123456789012345678901234567890}[op]
+        send(id=index, result={"structuredContent": {"items": [{"id": number}]}})
         continue
     if op in ("changed", "broken-refresh"):
         send(method="notifications/tools/list_changed")
@@ -159,6 +196,8 @@ while True:
         "structuredContent": {"operation": op},
         "isError": op == "tool-error",
     })
+    if op == "final-reply":
+        sys.exit()
     if op in ("changed", "broken-refresh"):
         request_id, params = request("tools/list")
         assert params == {}

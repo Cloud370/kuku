@@ -176,6 +176,11 @@ impl Worker {
                 }
             }
         };
+        // Record the VM deadline before cancelling pending host actions and
+        // finalizing console output. A later Job cancellation may race both.
+        if matches!(finish, Finish::TimedOut) {
+            host.timed_out();
+        }
         execution.stop();
         drop(self.requests);
         drop(self.replies);
@@ -230,7 +235,7 @@ impl Drop for StopOnDrop {
 
 // A rounded identifier can point to a different record, even when it
 // passes the remote schema. Check the serialized payload before authorization.
-fn contains_unsafe_integer(value: &Value) -> bool {
+pub(crate) fn contains_unsafe_integer(value: &Value) -> bool {
     match value {
         Value::Number(n) => n
             .as_f64()

@@ -6,7 +6,7 @@ use std::time::Instant;
 use serde::Serialize;
 use serde_json::ser::{CompactFormatter, Formatter};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_stream::StreamExt;
 
@@ -20,7 +20,7 @@ use crate::tool::builtin::run_command::ModelOutputAccess;
 use crate::tool::builtin::run_command::output::{
     MAX_FRAME_BYTES, OutputLimits, OutputRead, OutputStream, OutputWriter, read_output,
 };
-use crate::tool::run_js::MAX_SAFE_INTEGER;
+use crate::tool::run_js::{MAX_SAFE_INTEGER, contains_unsafe_integer};
 use crate::tool::{ToolFaults, ToolResultEnvelope};
 use crate::{ModelRequest, Result};
 
@@ -330,7 +330,20 @@ async fn capture_tool_result(
     };
     write_bytes(&mut writer, result.content.as_bytes()).await?;
     let captured = match result.data.take() {
-        Some(data) => capture_json(data, &mut writer, inline_bytes, has_text, script).await?,
+        Some(data) => {
+            // The direct model view only receives text. An MCP text prefix
+            // (possibly just an omission notice) cannot stand in for the data.
+            let retain_inline = !has_text || (!script && registered.mcp.is_some());
+            capture_json(
+                data,
+                &mut writer,
+                inline_bytes,
+                has_text,
+                script,
+                retain_inline,
+            )
+            .await?
+        }
         None => JsonCapture::default(),
     };
     let metadata = writer.finish(result.cleanup_incomplete).await?;
@@ -492,46 +505,54 @@ async fn capture_json(
     inline_bytes: usize,
     has_text: bool,
     script: bool,
+    retain_inline: bool,
 ) -> Result<JsonCapture> {
-    let (sender, mut receiver) = mpsc::channel(1);
-    let encode = tokio::task::spawn_blocking(move || -> Result<JsonCapture> {
-        let mut frames = JsonFrames {
-            sender,
-            pending: Vec::new(),
-            frame_bytes: MAX_FRAME_BYTES.max(inline_bytes + 1),
-            streamed: false,
-        };
-        let mut unsafe_integer = false;
-        data.serialize(&mut serde_json::Serializer::with_formatter(
-            &mut frames,
-            CheckIntegers(&mut unsafe_integer),
-        ))?;
-        let inline =
-            !(script && unsafe_integer) && !frames.streamed && frames.pending.len() <= inline_bytes;
-        // With no text body the JSON is the output itself, including when
-        // small enough to deliver the original value alongside the reference.
-        if !has_text || !inline {
-            frames.flush()?;
+    // A single frame can be delivered after the encoding task has returned,
+    // even when the inline budget is smaller.
+    let (data, bytes, unsafe_integer) = tokio::task::spawn_blocking(move || {
+        let limit = inline_bytes.max(MAX_FRAME_BYTES);
+        let bytes = crate::util::json::write_bounded_json(&data, limit, Vec::new()).ok();
+        let unsafe_integer = bytes.is_some() && script && contains_unsafe_integer(&data);
+        (data, bytes, unsafe_integer)
+    })
+    .await
+    .map_err(io::Error::other)?;
+    let inline = !unsafe_integer && bytes.as_ref().is_some_and(|b| b.len() <= inline_bytes);
+    let retain = retain_inline || !inline;
+    if has_text && retain {
+        write_bytes(writer, STRUCTURED_HEADER).await?;
+    }
+    if let Some(bytes) = bytes {
+        if retain {
+            write_bytes(writer, &bytes).await?;
         }
-        Ok(JsonCapture {
+        return Ok(JsonCapture {
             inline: inline.then_some(data),
             unsafe_integer,
-        })
-    });
-    let mut needs_header = has_text;
+        });
+    }
+    if writer.quota_truncated() {
+        return Ok(JsonCapture::default());
+    }
+
+    // Only a streamed result needs a producer that can wait for disk I/O.
+    // Never block a Tokio pool thread on a consumer that needs the same pool
+    // for file writes. The enclosing host operation bounds producer concurrency.
+    let (sender, mut receiver) = mpsc::channel(1);
+    let (finish, encoded) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("kuku-tool-json".into())
+        .spawn(move || {
+            let _ = finish.send(stream_json(data, sender));
+        })?;
     while let Some(frame) = receiver.recv().await {
-        if needs_header {
-            write_bytes(writer, STRUCTURED_HEADER).await?;
-            needs_header = false;
-        }
         write_bytes(writer, &frame).await?;
         if writer.quota_truncated() {
             break;
         }
     }
     drop(receiver);
-    let encoded = encode.await.map_err(io::Error::other)?;
-    match encoded {
+    match encoded.await.map_err(io::Error::other)? {
         Err(crate::Error::Json(error))
             if writer.quota_truncated()
                 && error.io_error_kind() == Some(io::ErrorKind::BrokenPipe) =>
@@ -547,20 +568,35 @@ async fn capture_json(
     }
 }
 
+fn stream_json(data: Value, sender: mpsc::Sender<Vec<u8>>) -> Result<JsonCapture> {
+    let mut frames = JsonFrames {
+        sender,
+        pending: Vec::new(),
+    };
+    let mut unsafe_integer = false;
+    data.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut frames,
+        CheckIntegers(&mut unsafe_integer),
+    ))?;
+    frames.flush()?;
+    Ok(JsonCapture {
+        inline: None,
+        unsafe_integer,
+    })
+}
+
 struct JsonFrames {
     sender: mpsc::Sender<Vec<u8>>,
     pending: Vec<u8>,
-    frame_bytes: usize,
-    streamed: bool,
 }
 
 impl Write for JsonFrames {
     fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
         let count = bytes.len();
         while !bytes.is_empty() {
-            let take = bytes.len().min(self.frame_bytes - self.pending.len());
+            let take = bytes.len().min(MAX_FRAME_BYTES - self.pending.len());
             self.pending.extend_from_slice(&bytes[..take]);
-            if self.pending.len() == self.frame_bytes {
+            if self.pending.len() == MAX_FRAME_BYTES {
                 self.flush()?;
             }
             bytes = &bytes[take..];
@@ -573,8 +609,6 @@ impl Write for JsonFrames {
             self.sender
                 .blocking_send(std::mem::take(&mut self.pending))
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-            self.frame_bytes = MAX_FRAME_BYTES;
-            self.streamed = true;
         }
         Ok(())
     }

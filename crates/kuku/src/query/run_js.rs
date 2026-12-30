@@ -175,6 +175,11 @@ impl ScriptHost for WorkspaceHost {
     fn started(&self) {
         self.job.admitted();
     }
+
+    fn timed_out(&self) {
+        let _ = self.owner.stop.set(crate::StopSource::Timeout);
+    }
+
     fn methods(&self) -> Vec<ToolDefinition> {
         self.methods.clone()
     }

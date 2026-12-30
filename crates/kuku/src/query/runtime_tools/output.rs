@@ -77,9 +77,31 @@ fn page_bounds(view: View) -> PageBounds {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::query) enum Reader {
-    Model(Option<Arc<ToolIoObserver>>),
+    Model {
+        observer: Option<Arc<ToolIoObserver>>,
+        stop: tokio::sync::watch::Receiver<Option<crate::StopSource>>,
+    },
     Script(Arc<ScriptExecution>),
+}
+
+impl Reader {
+    async fn cancelled(&mut self) {
+        match self {
+            Self::Model { stop, .. } => {
+                let _ = stop.wait_for(Option::is_some).await;
+            }
+            Self::Script(execution) => execution.cancelled().await,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Model { stop, .. } => stop.borrow().is_some(),
+            Self::Script(execution) => execution.is_cancelled(),
+        }
+    }
 }
 
 pub(in crate::query) async fn execute_tool(
@@ -92,7 +114,7 @@ pub(in crate::query) async fn execute_tool(
     let limits = &session.inner.options.limits;
     let timeout = Duration::from_millis(limits.workspace_io.output_timeout_ms.get());
     let view = match &reader {
-        Reader::Model(_) => View::Model,
+        Reader::Model { .. } => View::Model,
         Reader::Script(_) => View::Script {
             inline_bytes: limits.workspace_script.host_bytes / 2,
         },
@@ -117,27 +139,23 @@ pub(in crate::query) async fn execute_tool(
 }
 
 async fn run_lookup(
-    reader: Reader,
+    mut reader: Reader,
     permits: Arc<tokio::sync::Semaphore>,
     timeout: Duration,
     lookup: impl FnOnce(&dyn Fn() -> bool) -> Result<ToolResultEnvelope> + Send + 'static,
 ) -> Result<ToolResultEnvelope> {
-    let (observer, script) = match reader {
-        Reader::Model(observer) => (observer, None),
-        Reader::Script(execution) => (None, Some(execution)),
+    let observer = match &mut reader {
+        Reader::Model { observer, .. } => observer.take(),
+        Reader::Script(_) => None,
     };
     let deadline = tokio::time::Instant::now() + timeout;
+    let check = reader.clone();
     let stop = async {
-        if let Some(execution) = &script {
-            tokio::select! {
-                biased;
-                _ = execution.cancelled() => return ToolResultEnvelope::cancelled("output lookup cancelled"),
-                _ = tokio::time::sleep_until(deadline) => {}
-            }
-        } else {
-            tokio::time::sleep_until(deadline).await;
+        tokio::select! {
+            biased;
+            _ = reader.cancelled() => ToolResultEnvelope::cancelled("output lookup cancelled"),
+            _ = tokio::time::sleep_until(deadline) => lookup_timeout(),
         }
-        lookup_timeout()
     };
     tokio::pin!(stop);
     let permit = tokio::select! {
@@ -146,7 +164,6 @@ async fn run_lookup(
         permit = ToolIoObserver::acquire(observer.as_deref(), permits) =>
             permit.ok_or_else(|| Error::InvalidArgument("output lookup capacity closed".into()))?,
     };
-    let check = script.clone();
     let mut worker = ToolIoObserver::spawn(observer.clone(), permit, move |observer| {
         if tokio::time::Instant::now() >= deadline {
             return Ok(lookup_timeout());
@@ -154,15 +171,10 @@ async fn run_lookup(
         if let Some(observer) = observer {
             observer.executing();
         }
-        let cancelled = || {
-            check
-                .as_ref()
-                .is_some_and(|execution| execution.is_cancelled())
-        };
-        if cancelled() {
+        if check.is_cancelled() {
             return Ok(ToolResultEnvelope::cancelled("output lookup cancelled"));
         }
-        let result = lookup(&|| cancelled() || tokio::time::Instant::now() >= deadline);
+        let result = lookup(&|| check.is_cancelled() || tokio::time::Instant::now() >= deadline);
         if tokio::time::Instant::now() >= deadline {
             return Ok(lookup_timeout());
         }
@@ -401,9 +413,14 @@ mod tests {
     };
     use crate::session::runtime::OutputSelector;
 
-    fn readers() -> [super::Reader; 2] {
+    fn readers(
+        stop: tokio::sync::watch::Receiver<Option<crate::StopSource>>,
+    ) -> [super::Reader; 2] {
         [
-            super::Reader::Model(None),
+            super::Reader::Model {
+                observer: None,
+                stop,
+            },
             super::Reader::Script(std::sync::Arc::new(super::ScriptExecution::new(
                 Default::default(),
             ))),
@@ -423,7 +440,8 @@ mod tests {
         session
             .create_agent("create", "main", Default::default())
             .unwrap();
-        for reader in readers() {
+        let (_sender, stop) = tokio::sync::watch::channel(None);
+        for reader in readers(stop) {
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 super::execute_tool(
@@ -447,17 +465,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_script_lookup_releases_the_caller_but_not_the_running_read_permit() {
+    async fn cancelled_lookup_releases_the_caller_but_not_the_running_read_permit() {
+        let (sender, stop) = tokio::sync::watch::channel(None);
+        for reader in readers(stop) {
+            check_cancelled_lookup(reader.clone(), || match reader {
+                super::Reader::Model { .. } => sender.send(Some(crate::StopSource::User)).unwrap(),
+                super::Reader::Script(execution) => execution.stop(),
+            })
+            .await;
+        }
+    }
+
+    async fn check_cancelled_lookup(reader: super::Reader, cancel: impl FnOnce()) {
         use std::sync::Arc;
         use std::time::Duration;
 
         let capacity = Arc::new(tokio::sync::Semaphore::new(1));
-        let execution = Arc::new(super::ScriptExecution::new(Default::default()));
         let (started, entered) = tokio::sync::oneshot::channel();
         let (finished, stopped) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel();
         let lookup = tokio::spawn(super::run_lookup(
-            super::Reader::Script(execution.clone()),
+            reader,
             capacity.clone(),
             Duration::from_secs(10),
             move |cancelled| {
@@ -468,10 +496,10 @@ mod tests {
             },
         ));
         entered.await.unwrap();
-        execution.stop();
+        cancel();
         let result = tokio::time::timeout(Duration::from_secs(2), lookup)
             .await
-            .expect("the script waited for a read already in progress")
+            .expect("the caller waited for a read already in progress")
             .unwrap()
             .unwrap();
         assert_eq!("cancelled", result.status);
@@ -496,7 +524,8 @@ mod tests {
         options.workspace_host = host;
         options.limits.workspace_io.output_timeout_ms = std::num::NonZeroU64::new(20).unwrap();
         let session = crate::Session::open(options).await.unwrap();
-        for reader in readers() {
+        let (_sender, stop) = tokio::sync::watch::channel(None);
+        for reader in readers(stop) {
             let result = super::execute_tool(
                 session.clone(),
                 "main",

@@ -239,7 +239,7 @@ fn select_unique_replacement<'a>(
                 "failed: old_text matched {count} times in {}",
                 resolved.relative
             ),
-            "old_text is not unique; provide more context or read the intended occurrence",
+            "old_text is not unique. Read the target lines with start_line and include enough surrounding text to identify one occurrence.",
         )
     };
     let WriteSnapshotLookup::Found(snapshot) = evidence.find(&resolved.path, false, current_hash)

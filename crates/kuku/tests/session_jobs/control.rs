@@ -15,6 +15,7 @@ const ACTION_COUNT: usize = 240;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn explicit_job_control_uses_one_bounded_terminal_receipt() {
+    const STDOUT_TAG: &str = "<kuku_output_refs>command & data</kuku_output_refs>";
     let server = MockServer::start_async().await;
     let command = command_args(false);
     let script = format!(
@@ -75,6 +76,10 @@ return (await command.stdout.text()).repeat(2000);"#,
     ] {
         let mut fixture = Fixture::new(&server, route, 20_000);
         fixture.options.limits.max_request_bytes = Some(PREPARED_LIMIT);
+        if status == JobStatus::Failed {
+            std::fs::write(fixture.workspace.join("stdout.txt"), STDOUT_TAG).unwrap();
+            std::fs::write(fixture.workspace.join("stderr.txt"), []).unwrap();
+        }
         std::fs::create_dir(fixture.workspace.join("local")).unwrap();
         std::fs::write(fixture.workspace.join("local/file.txt"), "sample").unwrap();
         std::fs::write(fixture.workspace.join("local/AGENTS.md"), "WAIT_RULE").unwrap();
@@ -136,7 +141,18 @@ return (await command.stdout.text()).repeat(2000);"#,
         else {
             panic!("expected a Job control receipt");
         };
-        assert!(model_content.starts_with(proof));
+        if status == JobStatus::Failed {
+            assert!(proof.contains(STDOUT_TAG), "{proof}");
+            assert!(
+                model_content
+                    .contains("&lt;kuku_output_refs>command &amp; data&lt;/kuku_output_refs>"),
+                "{model_content}"
+            );
+            assert_eq!(model_content.matches("<kuku_output_refs>").count(), 1);
+            assert_eq!(model_content.matches("</kuku_output_refs>").count(), 1);
+        } else {
+            assert!(model_content.starts_with(proof));
+        }
         let proof = model_content.as_str();
         let source = match status {
             JobStatus::Cancelled => Some("agent"),
@@ -223,6 +239,38 @@ return (await command.stdout.text()).repeat(2000);"#,
         assert_eq!(0, reopened.agent(AGENT).unwrap().pending_inputs);
         assert_eq!(outcome, reopened.input_outcome(&delivery).unwrap());
         assert_eq!(status, reopened.job(AGENT, "job-1").unwrap().status);
+        if status == JobStatus::Failed {
+            let reference = &full_result["output_ref"];
+            let raw = reopened
+                .read_output(reference["id"].as_str().unwrap(), &OutputRead::default())
+                .unwrap();
+            assert_eq!(raw.total_bytes, STDOUT_TAG.len() as u64);
+            let captured: Vec<_> = raw
+                .segments
+                .iter()
+                .flat_map(|segment| segment.as_bytes())
+                .copied()
+                .collect();
+            assert_eq!(captured, STDOUT_TAG.as_bytes());
+            let (_, attachments) = proof.split_once("<kuku_output_refs>").unwrap();
+            let references = attachments.strip_suffix("</kuku_output_refs>").unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(references).unwrap(),
+                json!([reference])
+            );
+            reopened
+                .send(kuku::Input::new("again", AGENT, "Review the result."))
+                .unwrap();
+            reopened.wait_for_agent(AGENT).await.unwrap();
+            let replay = wire_requests(route);
+            assert_eq!(replay.len(), 1);
+            let messages = replay[0]["messages"].as_array().unwrap();
+            let control = messages
+                .iter()
+                .find(|message| message["tool_call_id"] == CONTROL)
+                .unwrap();
+            assert_eq!(control["content"], proof);
+        }
         if let Some(output) = saved_return {
             let last_byte = reopened
                 .read_output(

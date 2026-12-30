@@ -3,6 +3,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use crate::context::replay::{escaped, input_model_text};
 use crate::query::batch::JobControls;
 use crate::session::runtime::{JobControl, StepWait};
 use crate::tool::{ToolDefinition, ToolResultEnvelope};
@@ -122,7 +123,8 @@ pub(in crate::query) async fn control(
             retained.insert("instruction_dirs".into(), json!(dirs));
         }
         result.structured = (!retained.is_empty()).then(|| retained.into());
-        let model_content = crate::context::replay::input_model_text(&delivery.text, &outputs);
+        let text = escaped(&delivery.text);
+        let model_content = input_model_text(&text, &outputs);
         job.command = None;
         let mut value = serde_json::to_value(&job)?;
         value["kind"] = json!(control.result_kind());

@@ -942,6 +942,60 @@ async fn wait_for_process_exit(pid: u32) {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn blocked_output_write_keeps_both_frames_and_does_not_delay_process_stop() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            for expected in [CommandTermination::Cancelled, CommandTermination::TimedOut, CommandTermination::Exited] {
+                let dir = workspace();
+                let outputs = dir.path().join("outputs");
+                let (tx, mut rx) = mpsc::channel(4);
+                let cancel = Arc::new(Notify::new());
+                let tail = if expected == CommandTermination::Exited { "exit 7" } else { "exec sleep 15" };
+                let seconds = if expected == CommandTermination::TimedOut { 1 } else { 10 };
+                let args = shell_args(&format!(
+                    "printf before; while [ ! -f emit ]; do sleep 0.01; done; printf during >&2; echo $$ > emitted.pid; {tail}"
+                ), seconds);
+                let worker = run_command_with_output(
+                    &args, dir.path(), Some(tx), Some(cancel.clone()), &outputs, "capture", OutputLimits::default(),
+                );
+                let (result, ()) = tokio::join!(biased; worker, async {
+                    let first = timeout(Duration::from_secs(3), rx.recv()).await.unwrap();
+                    assert!(matches!(first, Some(CommandEvent::Stdout(text)) if text == "before"));
+                    let (release, held) = std::sync::mpsc::channel();
+                    let blocker = tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(6)));
+                    std::fs::write(dir.path().join("emit"), []).unwrap();
+                    let pid = wait_for_pid(&dir.path().join("emitted.pid")).await;
+                    assert!(rx.try_recv().is_err());
+                    if expected == CommandTermination::Cancelled {
+                        cancel.notify_one();
+                    }
+                    wait_for_process_exit(pid).await;
+                    // A late cancel must not reclassify a timeout or an observed exit.
+                    cancel.notify_one();
+                    release.send(()).unwrap();
+                    blocker.await.unwrap().unwrap();
+                });
+                let facts = CommandExecutionFacts::from_structured(result.structured.as_ref().unwrap()).unwrap();
+                assert_eq!(facts.termination, expected, "{result:?}");
+                assert!(facts.capture_complete && !facts.cleanup_incomplete);
+                let page = read_output(&outputs, "capture", OutputRead::default()).unwrap();
+                assert!(page.complete && !page.has_more && !page.capture_truncated);
+                let frames: Vec<_> = page.segments.iter()
+                    .map(|part| (part.stream, part.offset, part.as_bytes())).collect();
+                assert_eq!(frames, [
+                    (OutputStream::Stdout, 0, b"before".as_slice()),
+                    (OutputStream::Stderr, 6, b"during".as_slice()),
+                ]);
+            }
+        });
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelling_a_command_stops_its_descendant_process() {
     let dir = workspace();

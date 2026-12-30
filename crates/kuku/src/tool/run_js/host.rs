@@ -52,6 +52,7 @@ pub(crate) trait ScriptHost: Send + Sync {
         true
     }
     fn started(&self) {}
+    fn timed_out(&self) {}
     fn retain_return(
         &self,
         _json: String,

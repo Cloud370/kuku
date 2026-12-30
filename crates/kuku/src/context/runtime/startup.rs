@@ -707,22 +707,36 @@ mod tests {
         use crate::tool::builtin::test_helpers::stored_read_event;
         use crate::tool::builtin::{edit_file, read_file};
 
-        for (count, first_line) in [(3, 1), (3, 2), (MAX_CACHED_FILE_SNAPSHOTS + 1, 1)] {
+        for (count, first_line) in [
+            (3, Some(1)),
+            (3, Some(2)),
+            (3, None),
+            (MAX_CACHED_FILE_SNAPSHOTS + 1, Some(1)),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let scope = FileScope::Unprepared(dir.path());
             let owner = &ConversationAddress::MAIN;
-            let original = "same\nsame\n";
-            for path in ["a.txt", "b.txt"] {
-                std::fs::write(dir.path().join(path), original).unwrap();
-            }
+            // With a default preview the second match is visible only in the end sample.
+            let preview = format!("first\nsame\n{}same\n", "other\n".repeat(98));
+            let original = if first_line.is_none() {
+                preview.as_str()
+            } else {
+                "same\nsame\n"
+            };
+            std::fs::write(dir.path().join("a.txt"), original).unwrap();
+            std::fs::write(dir.path().join("b.txt"), "same\nsame\n").unwrap();
             let mut startup = super::AgentStartup::new(1024 * 1024);
             let mut admitted = Vec::new();
             for index in 0..count {
                 let id = index as u64 + 1;
                 let file = if index + 1 == count { "b.txt" } else { "a.txt" };
-                let line = if index == 0 { first_line } else { 2 };
+                let line = if index == 0 { first_line } else { Some(2) };
+                let args = match line {
+                    Some(line) => json!({"path":file,"start_line":line,"limit":1,"reread":true}),
+                    None => json!({"path":file}),
+                };
                 let read = read_file(
-                    &json!({"path":file,"start_line":line,"limit":1,"reread":true}),
+                    &args,
                     scope,
                     owner,
                     &[],
@@ -733,6 +747,9 @@ mod tests {
                 assert_eq!("ok", read.status);
                 let mut event =
                     stored_read_event(id, &read.model_content, read.structured.unwrap());
+                if let EventPayload::ToolResult { truncated, .. } = &mut event.payload {
+                    *truncated = read.truncated;
+                }
                 startup.snapshots.observe_result(&mut event, true).unwrap();
                 admitted.push(AdmittedMessage {
                     turn: 1,
@@ -743,21 +760,40 @@ mod tests {
                         tool_call_id: format!("tool_{id}"),
                         status: read.status,
                         summary: read.summary,
-                        model_content: read.model_content,
+                        // A shortened preview keeps its original byte bounds only.
+                        model_content: if line.is_none() {
+                            "[shortened]".into()
+                        } else {
+                            read.model_content
+                        },
                         structured: None,
                         truncated: read.truncated,
                     })]),
                 });
-            }
-            if count == 3 {
-                // Fit two pages and their selection metadata, but not a third.
-                startup.budget = startup.snapshots.entries[&3].event_bytes * 2 + 256;
             }
             let mut cursor = ContextCursor {
                 admitted: admitted.into(),
                 ..ContextCursor::default()
             };
             cursor.index_prepared_results(true);
+            let edit = |path, events: &[StoredEvent]| {
+                edit_file(
+                    &json!({"path":path,"old_text":"same","new_text":"changed"}),
+                    scope,
+                    owner,
+                    events,
+                    crate::WorkspaceIoLimits::default().text_bytes,
+                    &|| false,
+                )
+            };
+            if first_line.is_none() {
+                let events = startup.workspace_events(dir.path(), &cursor, "").unwrap();
+                assert_eq!("error", edit("a.txt", &events).status);
+            }
+            if count == 3 {
+                // Fit two pages and their selection metadata, but not a third.
+                startup.budget = startup.snapshots.entries[&3].event_bytes * 2 + 256;
+            }
             let events = startup.workspace_events(dir.path(), &cursor, "").unwrap();
             assert_eq!(count - 1, events.len());
             assert_eq!(2, events[0].id);
@@ -767,31 +803,21 @@ mod tests {
                 events,
                 restored.workspace_events(dir.path(), &cursor, "").unwrap()
             );
-            let edit = |path| {
-                edit_file(
-                    &json!({"path":path,"old_text":"same","new_text":"changed"}),
-                    scope,
-                    owner,
-                    &events,
-                    crate::WorkspaceIoLimits::default().text_bytes,
-                    &|| false,
-                )
-            };
-            if first_line == 1 {
-                assert_eq!("error", edit("a.txt").status);
+            if first_line != Some(2) {
+                assert_eq!("error", edit("a.txt", &events).status);
                 assert_eq!(
                     original,
                     std::fs::read_to_string(dir.path().join("a.txt")).unwrap()
                 );
             } else {
                 // Rereading the same page still locates just the second occurrence.
-                assert_eq!("ok", edit("a.txt").status);
+                assert_eq!("ok", edit("a.txt", &events).status);
                 assert_eq!(
                     "same\nchanged\n",
                     std::fs::read_to_string(dir.path().join("a.txt")).unwrap()
                 );
             }
-            assert_eq!("ok", edit("b.txt").status);
+            assert_eq!("ok", edit("b.txt", &events).status);
             assert_eq!(
                 "same\nchanged\n",
                 std::fs::read_to_string(dir.path().join("b.txt")).unwrap()

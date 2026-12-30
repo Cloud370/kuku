@@ -31,6 +31,16 @@ mod context {
     };
 }
 
+mod util {
+    #[allow(
+        dead_code,
+        reason = "the adapter tests only need the shared integer check"
+    )]
+    pub(crate) mod json {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/util/json.rs"));
+    }
+}
+
 mod event {
     pub use kuku::event::ModelStopReason;
 }

@@ -287,6 +287,48 @@ fn exact_edit_checks_all_visible_pages_of_the_current_version_before_disambiguat
 }
 
 #[test]
+fn an_end_sample_vetoes_a_duplicate_edit_without_granting_coverage() {
+    let dir = workspace();
+    let path = dir.path().join("README.md");
+    let original = format!(
+        "same label\n{}last section\nsame label",
+        "filler\n".repeat(98)
+    );
+    std::fs::write(&path, &original).unwrap();
+    let read = |args: Value, id| {
+        let result = crate::tool::builtin::read_file(
+            &args,
+            FileScope::Unprepared(dir.path()),
+            &crate::conversation::address::ConversationAddress::MAIN,
+            &[],
+            id,
+            &crate::RuntimeLimits::default(),
+            &|| false,
+        );
+        let mut facts = result.structured.unwrap();
+        facts["context_visible"] = true.into();
+        stored_read_event(id, &result.model_content, facts)
+    };
+    let preview = read(serde_json::json!({"path":"README.md"}), 1);
+    let args = serde_json::json!({"path":"README.md","old_text":"same label","new_text":"changed"});
+    let result = edit_file(&args, dir.path(), std::slice::from_ref(&preview));
+    assert_eq!(result.status, "error");
+    assert!(result.model_content.contains("start_line"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+    // Locating the target does not erase the earlier read. Include its context.
+    let page = read(serde_json::json!({"path":"README.md","start_line":100}), 2);
+    let history = [preview, page];
+    assert_eq!(edit_file(&args, dir.path(), &history).status, "error");
+    let precise = serde_json::json!({"path":"README.md","old_text":"last section\nsame label","new_text":"last section\nchanged"});
+    assert_eq!(edit_file(&precise, dir.path(), &history).status, "ok");
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        original.replace("last section\nsame label", "last section\nchanged")
+    );
+}
+
+#[test]
 fn oversized_line_prefix_can_veto_but_never_locate_a_duplicate_edit() {
     let dir = workspace();
     let path = dir.path().join("README.md");

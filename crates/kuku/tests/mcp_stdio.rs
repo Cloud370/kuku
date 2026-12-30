@@ -98,8 +98,40 @@ async fn idle_pings_do_not_exhaust_the_in_flight_reply_limit() {
     let root = tempfile::tempdir().unwrap();
     let tools = server(root.path(), "idle").connect().await.unwrap();
     marker(root.path(), "alive").await;
+    assert_eq!(tools.tools().len(), 2);
     drop(tools);
     marker(root.path(), "closed").await;
+}
+
+#[tokio::test]
+async fn an_exited_server_retires_its_catalog_even_when_a_descendant_holds_stdout() {
+    for mode in ["idle-exit", "refresh-exit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tools = server(root, mode).connect().await.unwrap();
+        assert_eq!(tools.tools().len(), 2);
+        fs::write(root.join("exit"), "").unwrap();
+        marker(root, "exiting").await;
+        timeout(Duration::from_secs(5), async {
+            while !tools.tools().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let pids = fs::read_to_string(root.join("pids")).unwrap();
+                let (leader, child) = pids.split_once(' ').unwrap();
+                while Path::new(&format!("/proc/{leader}")).exists()
+                    || fs::read_to_string(format!("/proc/{child}/stat"))
+                        .is_ok_and(|stat| !stat.contains(") Z "))
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode} did not retire and clean up the server"));
+        assert!(!root.join("calls").exists());
+    }
 }
 
 #[derive(Debug)]
@@ -132,7 +164,12 @@ impl ModelAdapter for Model {
                         },
                         ModelEvent::ToolCallArgDelta {
                             index,
-                            fragment: arguments.to_string(),
+                            // A string supplies the original wire JSON, before
+                            // Value can round an out-of-range integer.
+                            fragment: match arguments {
+                                Value::String(raw) => raw.clone(),
+                                value => value.to_string(),
+                            },
                         },
                         ModelEvent::ToolCallStop { index },
                     ]);
@@ -174,7 +211,10 @@ async fn options(root: &Path, server: StdioServer, model: Model) -> SessionOptio
 }
 
 async fn start_model(root: &Path, server: StdioServer, model: Model, tools: &[&str]) -> Session {
-    let mut options = options(root, server, model).await;
+    start_options(options(root, server, model).await, tools).await
+}
+
+async fn start_options(mut options: SessionOptions, tools: &[&str]) -> Session {
     options.limits.max_requests_per_open = Some(2);
     let session = Session::open(options).await.unwrap();
     session
@@ -218,6 +258,323 @@ fn result(session: &Session, id: &str, expected: &str) -> (String, Value) {
         .unwrap_or_else(|| panic!("missing result for {id}"));
     assert!(results.next().is_none());
     result
+}
+
+fn retained(session: &Session, reference: &Value) -> String {
+    let reference: kuku::OutputReference = serde_json::from_value(reference.clone()).unwrap();
+    let chunk = session
+        .read_agent_output(
+            "main",
+            &reference.id,
+            &kuku::OutputRead {
+                offset: reference.offset,
+                limit: reference.bytes.try_into().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(chunk.next_offset, reference.offset + reference.bytes);
+    chunk
+        .segments
+        .iter()
+        .map(|part| part.text.as_str())
+        .collect()
+}
+
+#[test]
+fn multi_frame_results_finish_and_close_with_a_single_blocking_thread() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let code = r#"
+            const reply = await tools['mcp__repo__Second.echo']({operation:"multi-frame"});
+            return [reply.capture_complete, "data" in reply, reply.output_ref];
+        "#;
+        let model = Model(vec![
+            (
+                "direct",
+                "call_tool",
+                json!({"name":TOOL,"arguments":{"operation":"multi-frame"}}),
+            ),
+            ("script", "run_js", json!({"code":code})),
+        ]);
+        let mut options = options(root, server(root, "normal"), model).await;
+        options.limits.workspace_script.host_bytes = 8192;
+        let session = start_options(options, &[TOOL, "run_js", "read_output"]).await;
+        let done = timeout(Duration::from_secs(10), session.wait_for_agent("main"))
+            .await
+            .expect("MCP output blocked the only file I/O worker")
+            .unwrap();
+        assert_eq!(done.status, AgentStatus::Idle);
+        let (_, direct) = result(&session, "direct", "ok");
+        let (_, script) = result(&session, "script", "ok");
+        let payload = json!({"payload":"x".repeat(40000)}).to_string();
+        assert_eq!(direct["capture_complete"], true);
+        assert_eq!(retained(&session, &direct["output_ref"]), payload);
+        let receipt = &script["actions"][0]["result"];
+        assert_eq!(receipt["capture_complete"], true);
+        assert_eq!(script["value"], json!([true, false, receipt["output_ref"]]));
+        assert_eq!(retained(&session, &receipt["output_ref"]), payload);
+        timeout(Duration::from_secs(5), session.close())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(session);
+        marker(root, "closed").await;
+    });
+}
+
+#[tokio::test]
+async fn non_text_blocks_do_not_hide_structured_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let model = Model(vec![
+        (
+            "direct",
+            "call_tool",
+            json!({"name":TOOL,"arguments":{"operation":"resource"}}),
+        ),
+        (
+            "script",
+            "run_js",
+            json!({"code":r#"
+            return (await tools["mcp__repo__Second.echo"]({operation:"resource"})).data;
+        "#}),
+        ),
+    ]);
+    let session = start_model(root, server(root, "normal"), model, &[TOOL, "run_js"]).await;
+    session.wait_for_agent("main").await.unwrap();
+    let (content, facts) = result(&session, "direct", "ok");
+    assert_eq!(facts["capture_complete"], true);
+    assert_eq!(facts["data"], json!({"ticket":42}));
+    assert_eq!(result(&session, "script", "ok").1["value"], facts["data"]);
+    let saved = retained(&session, &facts["output_ref"]);
+    assert!(content.starts_with(&saved));
+    assert!(saved.contains("non-text content omitted"));
+    assert!(saved.contains(r#"{"ticket":42}"#), "{saved}");
+    session.close().await.unwrap();
+}
+
+fn raw_echo_arguments(input: &str) -> String {
+    format!(r#"{{"name":"{TOOL}","arguments":{{"operation":"argument-echo","input":{input}}}}}"#)
+}
+
+const LONG_ID: &str = "123456789012345678901234567890";
+const VALID_INPUT: &str = concat!(
+    r#"{"ids":[-9223372036854775808,18446744073709551615],"#,
+    r#""quoted":"123456789012345678901234567890","fraction":0.125,"#,
+    r#""scale":100000000000000000000000000000e-30}"#,
+);
+
+#[tokio::test]
+async fn integer_arguments_preserve_boundaries_and_allow_strings_and_floats() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let model = Model(vec![(
+        "probe",
+        "call_tool",
+        raw_echo_arguments(VALID_INPUT).into(),
+    )]);
+    let session = start_model(root, server(root, "normal"), model, &[TOOL]).await;
+    assert_preserved_integer_arguments(&session).await;
+    session.close().await.unwrap();
+}
+
+async fn assert_preserved_integer_arguments(session: &Session) {
+    let done = session.wait_for_agent("main").await.unwrap();
+    assert_eq!(done.status, AgentStatus::Idle, "{:?}", done.last_error);
+    let (_, facts) = result(session, "probe", "ok");
+    let received = &facts["data"]["input"];
+    assert_eq!(received["ids"], json!([i64::MIN, u64::MAX]));
+    assert_eq!(received["quoted"], LONG_ID);
+    assert_eq!(received["fraction"], 0.125);
+    assert!((received["scale"].as_f64().unwrap() - 0.1).abs() < f64::EPSILON);
+}
+
+#[tokio::test]
+async fn out_of_range_integer_arguments_regenerate_without_dispatching_the_batch() {
+    for digits in [LONG_ID, "18446744073709551616", "-9223372036854775809"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let model = Model(vec![
+            (
+                "sibling",
+                "call_tool",
+                json!({"name":TOOL,"arguments":{"operation":"echo"}}),
+            ),
+            ("probe", "call_tool", raw_echo_arguments(digits).into()),
+        ]);
+        let session = start_model(root, server(root, "normal"), model, &[TOOL]).await;
+        assert_rejected_integer_batch(&session, root, digits).await;
+        session.close().await.unwrap();
+    }
+}
+
+async fn assert_rejected_integer_batch(session: &Session, root: &Path, digits: &str) {
+    let done = session.wait_for_agent("main").await.unwrap();
+    assert_eq!(done.status, AgentStatus::Interrupted);
+    assert_eq!(done.usage.model_requests, 2);
+    let error = done.last_error.unwrap();
+    assert!(
+        error.contains("integer") && error.contains("quote the original digits"),
+        "{error}"
+    );
+    assert!(!error.contains(digits));
+    let mut rejected = 0;
+    let mut retries = 0;
+    for event in session.events(0, 128).unwrap() {
+        match event.payload {
+            EventPayload::Unknown(v) if v["kind"] == "runtime.tool_arguments_rejected" => {
+                rejected += 1;
+                assert_eq!(v["tool_index"], 1);
+                assert_eq!(v["problem"]["reason"], "integer_out_of_range");
+                assert!(!v.to_string().contains(digits));
+            }
+            EventPayload::Unknown(v) if v["recovery"] == "regenerate_tool_arguments" => {
+                retries += 1
+            }
+            EventPayload::ToolCall { .. } => panic!("the rejected batch was admitted"),
+            _ => {}
+        }
+    }
+    assert_eq!((rejected, retries), (2, 1));
+    assert!(!root.join("calls").exists());
+}
+
+#[cfg(feature = "test_support")]
+fn anthropic_tool_batch(raw: &str, inline: bool) -> String {
+    let mut sse =
+        String::from("data: {\"type\":\"message_start\",\"message\":{\"id\":\"batch\"}}\n\n");
+    let sibling = json!({"name":TOOL,"arguments":{"operation":"echo"}}).to_string();
+    for (index, (id, args)) in [("sibling", sibling.as_str()), ("probe", raw)]
+        .into_iter()
+        .enumerate()
+    {
+        // Insert the literal directly so no Value conversion happens in the fixture.
+        let input = if inline { args } else { "{}" };
+        sse += &format!(
+            "event: content_block_start\ndata: {{\"index\":{index},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"call_tool\",\"input\":{input}}}}}\n\n"
+        );
+        if !inline {
+            let delta =
+                json!({"index":index,"delta":{"type":"input_json_delta","partial_json":args}});
+            sse += &format!("event: content_block_delta\ndata: {delta}\n\n");
+        }
+        sse += &format!("event: content_block_stop\ndata: {{\"index\":{index}}}\n\n");
+    }
+    sse + "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"tool_use\"}}\n\nevent: message_stop\ndata: {}\n\n"
+}
+
+#[cfg(feature = "test_support")]
+#[tokio::test]
+async fn anthropic_initial_and_streamed_arguments_share_integer_validation_before_mcp_dispatch() {
+    use httpmock::prelude::{MockServer, POST};
+
+    let provider = MockServer::start_async().await;
+    let mut config = common::test_config();
+    config.providers.get_mut("anthropic").unwrap().base_url = provider.base_url();
+    let _done = provider
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/v1/messages")
+                .body_contains(r#""tool_use_id":"probe""#);
+            then.status(200).body(common::anthropic_sse_response(json!({
+                "content":[{"type":"text","text":"done"}]
+            })));
+        })
+        .await;
+    for inline in [false, true] {
+        for input in [LONG_ID, VALID_INPUT] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let batch = anthropic_tool_batch(&raw_echo_arguments(input), inline);
+            let reply = provider
+                .mock_async(|when, then| {
+                    when.method(POST).path("/v1/messages");
+                    then.status(200).body(batch);
+                })
+                .await;
+            let mut options = SessionOptions::new(root, root.join("data"), config.clone());
+            options
+                .mcp_servers
+                .push(server(root, "normal").connect().await.unwrap());
+            let session = start_options(options, &[TOOL]).await;
+            if input == VALID_INPUT {
+                assert_preserved_integer_arguments(&session).await;
+            } else {
+                assert_rejected_integer_batch(&session, root, input).await;
+            }
+            session.close().await.unwrap();
+            reply.delete_async().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn integer_results_keep_exact_digits_or_fail_explicitly_in_both_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut calls = ["safe", "limits", "overflow", "underflow", "long"]
+        .map(|op| {
+            (
+                op,
+                "call_tool",
+                json!({"name":TOOL,"arguments":{"operation":op}}),
+            )
+        })
+        .to_vec();
+    calls.push(("script", "run_js", json!({"code":r#"
+        const call = tools["mcp__repo__Second.echo"];
+        const safe = await call({operation:"safe"});
+        const max = await call({operation:"limits"});
+        const saved = await (await tools.read_output({id:max.output_ref.id})).text();
+        const errors = [];
+        for (const operation of ["overflow", "underflow", "long"]) {
+            const bad = await call({operation}).catch(error => error);
+            errors.push([bad.status, bad.message?.includes("integer")]);
+        }
+        return [safe.data.id, safe.data.quoted, "data" in max, max.hint.includes("safe integer"), saved, errors];
+    "#})));
+    let session = start_model(
+        root,
+        server(root, "normal"),
+        Model(calls),
+        &[TOOL, "run_js", "read_output"],
+    )
+    .await;
+    session.wait_for_agent("main").await.unwrap();
+    let safe = 9_007_199_254_740_991_u64;
+    let quoted = r#""123456789012345678901234567890""#;
+    let (_, facts) = result(&session, "safe", "ok");
+    assert_eq!(facts["data"]["id"], safe);
+    assert_eq!(facts["data"]["quoted"], quoted);
+    let limits = json!({"ids":[i64::MIN, u64::MAX]});
+    let (content, facts) = result(&session, "limits", "ok");
+    assert_eq!(facts["data"], limits);
+    assert_eq!(facts["capture_complete"], true);
+    assert!(content.starts_with(&limits.to_string()));
+    assert_eq!(retained(&session, &facts["output_ref"]), limits.to_string());
+    for op in ["overflow", "underflow", "long"] {
+        let (content, facts) = result(&session, op, "error");
+        assert!(content.contains("integer"), "{content}");
+        assert!(facts["data"].is_null());
+    }
+    assert_eq!(
+        result(&session, "script", "ok").1["value"],
+        json!([
+            safe,
+            quoted,
+            false,
+            true,
+            limits.to_string(),
+            [["error", true], ["error", true], ["error", true]]
+        ])
+    );
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -782,6 +1139,17 @@ async fn an_oversized_combined_refresh_does_not_interrupt_unrelated_inputs() {
             InputOutcome::Completed { .. }
         ));
     }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_final_reply_is_delivered_even_when_the_server_exits_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let session = start(root, server(root, "normal"), &["final-reply"]).await;
+    session.wait_for_agent("main").await.unwrap();
+    let (content, _) = result(&session, "final-reply", "ok");
+    assert!(content.starts_with("first line\nsecond line"));
     session.close().await.unwrap();
 }
 

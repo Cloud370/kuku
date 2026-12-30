@@ -2,7 +2,7 @@ use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -11,6 +11,7 @@ use tokio::process::Child;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Duration, Instant as TokioInstant, sleep_until, timeout};
 
+use crate::StopSource;
 use crate::execution::{CommandTermination, command_program_label};
 use crate::tool::ToolResultEnvelope;
 
@@ -76,16 +77,21 @@ enum CommandView {
     Script { host_bytes: usize },
 }
 
+struct CommandJob<'a> {
+    start_by: TokioInstant,
+    on_started: &'a (dyn Fn() + Sync),
+    activity: Arc<output::OutputActivity>,
+    first_stop: &'a OnceLock<StopSource>,
+}
+
 pub(crate) struct CommandCapture<'a> {
-    activity: Option<Arc<output::OutputActivity>>,
     dir: &'a Path,
     id: &'a str,
     limits: OutputLimits,
     view: CommandView,
     max_seconds: Option<NonZeroU32>,
     memory_bytes: Option<NonZeroU64>,
-    on_started: Option<&'a (dyn Fn() + Sync)>,
-    start_by: Option<TokioInstant>,
+    job: Option<CommandJob<'a>>,
 }
 
 impl<'a> CommandCapture<'a> {
@@ -95,17 +101,7 @@ impl<'a> CommandCapture<'a> {
         limits: OutputLimits,
         access: ModelOutputAccess,
     ) -> Self {
-        Self {
-            dir,
-            id,
-            limits,
-            view: CommandView::Model(access),
-            max_seconds: None,
-            memory_bytes: None,
-            activity: None,
-            on_started: None,
-            start_by: None,
-        }
+        Self::new(dir, id, limits, CommandView::Model(access))
     }
 
     pub(crate) fn script(
@@ -114,16 +110,18 @@ impl<'a> CommandCapture<'a> {
         limits: OutputLimits,
         host_bytes: usize,
     ) -> Self {
+        Self::new(dir, id, limits, CommandView::Script { host_bytes })
+    }
+
+    fn new(dir: &'a Path, id: &'a str, limits: OutputLimits, view: CommandView) -> Self {
         Self {
             dir,
             id,
             limits,
-            view: CommandView::Script { host_bytes },
+            view,
             max_seconds: None,
             memory_bytes: None,
-            activity: None,
-            on_started: None,
-            start_by: None,
+            job: None,
         }
     }
 
@@ -137,16 +135,40 @@ impl<'a> CommandCapture<'a> {
         self
     }
 
-    pub(crate) fn with_admission(
+    pub(crate) fn with_job(
         mut self,
         start_by: TokioInstant,
         on_started: &'a (dyn Fn() + Sync),
         activity: Arc<output::OutputActivity>,
+        first_stop: &'a OnceLock<StopSource>,
     ) -> Self {
-        self.activity = Some(activity);
-        self.start_by = Some(start_by);
-        self.on_started = Some(on_started);
+        self.job = Some(CommandJob {
+            start_by,
+            on_started,
+            activity,
+            first_stop,
+        });
         self
+    }
+
+    fn request_timeout(&self) -> bool {
+        // The process deadline may be shorter than its Job's lifetime. Claim
+        // the shared cause before killing the tree or draining inherited pipes.
+        self.job.as_ref().is_none_or(|job| {
+            *job.first_stop.get_or_init(|| StopSource::Timeout) == StopSource::Timeout
+        })
+    }
+
+    fn check_admission(&self) -> Result<(), ToolResultEnvelope> {
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| TokioInstant::now() >= job.start_by)
+        {
+            self.request_timeout();
+            return Err(ToolResultEnvelope::admission_timeout());
+        }
+        Ok(())
     }
 }
 
@@ -256,7 +278,7 @@ pub(crate) async fn run_command_to(
             );
         }
     };
-    writer.activity.clone_from(&output.activity);
+    writer.activity = output.job.as_ref().map(|job| job.activity.clone());
     let already_cancelled = tokio::select! {
         biased;
         _ = cancelled.as_mut() => true,
@@ -268,23 +290,7 @@ pub(crate) async fn run_command_to(
             ..CommandOutcome::default()
         }
     } else {
-        if output
-            .start_by
-            .is_some_and(|deadline| TokioInstant::now() >= deadline)
-        {
-            return ToolResultEnvelope::admission_timeout();
-        }
-        match execute_command(
-            &request,
-            &mut writer,
-            event_tx,
-            cancelled.as_mut(),
-            output.memory_bytes,
-            output.on_started,
-            output.start_by,
-        )
-        .await
-        {
+        match execute_command(&request, &mut writer, event_tx, cancelled.as_mut(), &output).await {
             Ok(outcome) => outcome,
             Err(result) => return result,
         }
@@ -319,10 +325,10 @@ async fn execute_command(
     output: &mut OutputWriter,
     event_tx: Option<mpsc::Sender<CommandEvent>>,
     cancelled: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
-    memory_bytes: Option<NonZeroU64>,
-    on_started: Option<&(dyn Fn() + Sync)>,
-    start_by: Option<TokioInstant>,
+    capture: &CommandCapture<'_>,
 ) -> Result<CommandOutcome, ToolResultEnvelope> {
+    capture.check_admission()?;
+    let memory_bytes = capture.memory_bytes;
     let directory = BoundDirectory::open(&request.cwd).map_err(|error| {
         ToolResultEnvelope::blocked(
             format!("failed to bind prepared command directory: {error}"),
@@ -350,9 +356,7 @@ async fn execute_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if start_by.is_some_and(|deadline| TokioInstant::now() >= deadline) {
-        return Err(ToolResultEnvelope::admission_timeout());
-    }
+    capture.check_admission()?;
     let (mut child, mut tree) = match ProcessTree::spawn(&mut prepared.command, memory_bytes) {
         Ok(process) => process,
         Err(error) => {
@@ -370,24 +374,32 @@ async fn execute_command(
             });
         }
     };
-    if let Some(on_started) = on_started {
-        on_started();
+    if let Some(job) = &capture.job {
+        (job.on_started)();
     }
     drop(directory);
     let mut outcome = CommandOutcome {
         started: true,
         ..CommandOutcome::default()
     };
-    let mut capture = capture_command(
-        &mut child,
-        &mut tree,
-        request,
-        output,
-        &event_tx,
-        cancelled,
-        &mut outcome,
-    )
-    .await;
+    let deadline = request
+        .timeout_seconds
+        .map(|seconds| TokioInstant::now() + Duration::from_secs(u64::from(seconds)));
+    let stop = async {
+        tokio::select! {
+            biased;
+            _ = cancelled => CommandTermination::Cancelled,
+            _ = wait_deadline(deadline) => {
+                if capture.request_timeout() {
+                    CommandTermination::TimedOut
+                } else {
+                    CommandTermination::Cancelled
+                }
+            }
+        }
+    };
+    let mut capture =
+        capture_command(&mut child, &mut tree, output, &event_tx, stop, &mut outcome).await;
     if child.id().is_some() {
         let stop = tree.request_stop(&mut child);
         let waited = timeout(CLEANUP_TIMEOUT, tree.wait(&mut child))
@@ -441,6 +453,25 @@ async fn execute_command(
 }
 
 impl CommandOutcome {
+    async fn observe_process(
+        &mut self,
+        tree: &mut ProcessTree,
+        child: &mut Child,
+        stop: impl Future<Output = CommandTermination>,
+        stopping: bool,
+    ) -> Result<(), ToolResultEnvelope> {
+        tokio::select! {
+            biased;
+            status = tree.wait(child) => self.exit_status = Some(status.map_err(cleanup_error)?),
+            reason = stop, if !stopping => {
+                self.cancelled = reason == CommandTermination::Cancelled;
+                self.timed_out = reason == CommandTermination::TimedOut;
+                tree.request_stop(child).map_err(cleanup_error)?;
+            }
+        }
+        Ok(())
+    }
+
     fn termination(&self) -> Option<CommandTermination> {
         if self.cancelled {
             Some(CommandTermination::Cancelled)
@@ -498,66 +529,51 @@ fn annotate_command_failure(
 async fn capture_command(
     child: &mut Child,
     tree: &mut ProcessTree,
-    request: &CommandRequest,
     output: &mut OutputWriter,
     event_tx: &Option<mpsc::Sender<CommandEvent>>,
-    mut cancelled: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    stop: impl Future<Output = CommandTermination>,
     outcome: &mut CommandOutcome,
 ) -> Result<(), ToolResultEnvelope> {
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let mut stdout_buf = [0; READ_BUFFER_BYTES];
     let mut stderr_buf = [0; READ_BUFFER_BYTES];
-    let mut exited = false;
-    let mut stopping = false;
-    let deadline = request
-        .timeout_seconds
-        .map(|seconds| TokioInstant::now() + Duration::from_secs(u64::from(seconds)));
+    tokio::pin!(stop);
     let mut cleanup_deadline = None;
-    while !exited || stdout.is_some() || stderr.is_some() {
-        tokio::select! {
-            _ = cancelled.as_mut(), if !stopping && !exited => {
-                outcome.cancelled = true;
-                stopping = true;
-                tree.request_stop(child).map_err(cleanup_error)?;
+    while outcome.exit_status.is_none() || stdout.is_some() || stderr.is_some() {
+        let running = outcome.exit_status.is_none();
+        let (stream, chunk) = tokio::select! {
+            progress = outcome.observe_process(tree, child, stop.as_mut(), cleanup_deadline.is_some()), if running => {
+                progress?;
                 cleanup_deadline = Some(TokioInstant::now() + CLEANUP_TIMEOUT);
-            }
-            _ = wait_deadline(deadline), if !stopping && !exited => {
-                outcome.timed_out = true;
-                stopping = true;
-                tree.request_stop(child).map_err(cleanup_error)?;
-                cleanup_deadline = Some(TokioInstant::now() + CLEANUP_TIMEOUT);
-            }
-            status = tree.wait(child), if !exited => {
-                outcome.exit_status = Some(status.map_err(cleanup_error)?);
-                exited = true;
-                cleanup_deadline = Some(TokioInstant::now() + CLEANUP_TIMEOUT);
+                continue;
             }
             read = read_stream(&mut stdout, &mut stdout_buf), if stdout.is_some() => {
                 let bytes = read.map_err(capture_error)?;
-                if bytes == 0 { stdout = None; } else {
-                    output.write(OutputStream::Stdout, &stdout_buf[..bytes]).await.map_err(capture_error)?;
-                    outcome.dropped_events += emit_event(event_tx, OutputStream::Stdout, &stdout_buf[..bytes]);
+                if bytes == 0 {
+                    stdout = None;
+                    continue;
                 }
+                (OutputStream::Stdout, &stdout_buf[..bytes])
             }
             read = read_stream(&mut stderr, &mut stderr_buf), if stderr.is_some() => {
                 let bytes = read.map_err(capture_error)?;
-                if bytes == 0 { stderr = None; } else {
-                    output.write(OutputStream::Stderr, &stderr_buf[..bytes]).await.map_err(capture_error)?;
-                    outcome.dropped_events += emit_event(event_tx, OutputStream::Stderr, &stderr_buf[..bytes]);
+                if bytes == 0 {
+                    stderr = None;
+                    continue;
                 }
+                (OutputStream::Stderr, &stderr_buf[..bytes])
             }
             _ = wait_deadline(cleanup_deadline), if cleanup_deadline.is_some() => {
-                if !exited {
+                if running {
                     if let Some(status) = tree.try_wait(child).map_err(cleanup_error)? {
                         outcome.exit_status = Some(status);
-                        exited = true;
                         cleanup_deadline = Some(TokioInstant::now() + CLEANUP_TIMEOUT);
                         continue;
                     }
                 }
                 outcome.pipe_capture_incomplete = stdout.is_some() || stderr.is_some();
-                outcome.cleanup_incomplete = !exited;
+                outcome.cleanup_incomplete = running;
                 #[cfg(unix)]
                 {
                     // A pipe held beyond the process-group sweep is evidence
@@ -566,7 +582,21 @@ async fn capture_command(
                 }
                 break;
             }
+        };
+        // A frame's header and payload must finish together. A slow file worker
+        // must not keep the process alive while that write is outstanding.
+        let write = output.write(stream, chunk);
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            written = &mut write => written.map_err(capture_error)?,
+            progress = outcome.observe_process(tree, child, stop.as_mut(), cleanup_deadline.is_some()), if running => {
+                write.await.map_err(|error| output_error("capture", error, progress.is_err()))?;
+                progress?;
+                cleanup_deadline = Some(TokioInstant::now() + CLEANUP_TIMEOUT);
+            }
         }
+        outcome.dropped_events += emit_event(event_tx, stream, chunk);
     }
     Ok(())
 }

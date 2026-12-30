@@ -26,7 +26,7 @@ pub(crate) use recovery::{
     add_process_observations, append_recovery_evidence, command_failure_evidence,
     project_recovery_evidence,
 };
-pub(crate) use runtime::execute;
+pub(crate) use runtime::{contains_unsafe_integer, execute};
 
 pub(crate) const MAX_SCRIPT_ACTIONS: usize = 2048;
 pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << f64::MANTISSA_DIGITS) - 1;

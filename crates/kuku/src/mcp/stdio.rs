@@ -12,10 +12,12 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use super::{Call, Directory, ToolOutput, ToolStatus, failure, output, write_bounded_json};
 use crate::util::ProcessTree;
+use crate::util::json::has_out_of_range_integer;
 
 const MAX_MESSAGE: usize = 1024 * 1024;
 const MAX_INTERLEAVED: usize = 64;
 const GRACE: Duration = Duration::from_millis(200);
+const INTEGER_OVERFLOW: &str = "MCP result rejected because a JSON integer is outside the i64/u64 range. Use strings for longer integers.";
 
 pub(super) struct Connection {
     tree: ProcessTree,
@@ -31,6 +33,7 @@ pub(super) struct Connection {
 pub(super) enum Reply {
     Success(Value),
     Error(i64),
+    IntegerOverflow,
 }
 
 impl Reply {
@@ -38,6 +41,7 @@ impl Reply {
         match self {
             Self::Success(value) => Ok(value),
             Self::Error(code) => Err(io::Error::other(format!("MCP JSON-RPC error {code}"))),
+            Self::IntegerOverflow => Err(io::Error::other(INTEGER_OVERFLOW)),
         }
     }
 
@@ -48,6 +52,7 @@ impl Reply {
                 ToolStatus::Error,
                 &format!("MCP JSON-RPC error {code}"),
             )),
+            Self::IntegerOverflow => Ok(failure(ToolStatus::Error, INTEGER_OVERFLOW)),
         }
     }
 }
@@ -85,12 +90,16 @@ impl Connection {
 
     // read_until is cancellation-safe. Keep the consumed prefix when a call
     // wins the idle select, and count that prefix against the next read.
-    async fn read(&mut self) -> io::Result<Value> {
+    async fn read(&mut self) -> io::Result<(Value, bool)> {
         let remaining = MAX_MESSAGE + 1 - self.frame.len();
-        let n = (&mut self.stdout)
-            .take(remaining as u64)
-            .read_until(b'\n', &mut self.frame)
-            .await?;
+        let mut stdout = (&mut self.stdout).take(remaining as u64);
+        let n = tokio::select! {
+            // A server may exit immediately after writing its final reply.
+            // Drain it first, but don't wait for descendants to close the pipe.
+            biased;
+            n = stdout.read_until(b'\n', &mut self.frame) => n?,
+            _ = self.tree.wait(&mut self.child) => 0,
+        };
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -100,8 +109,14 @@ impl Connection {
         if self.frame.last() != Some(&b'\n') {
             return Err(io::Error::other("oversized or incomplete MCP message"));
         }
-        let message: Value = serde_json::from_slice(&self.frame)
-            .map_err(|_| io::Error::other("invalid MCP JSON"))?;
+        let integer_overflow = has_out_of_range_integer(&self.frame);
+        let message: Value = serde_json::from_slice(&self.frame).map_err(|_| {
+            io::Error::other(if integer_overflow {
+                INTEGER_OVERFLOW
+            } else {
+                "invalid MCP JSON"
+            })
+        })?;
         self.frame.clear();
         if self.frame.capacity() > 64 * 1024 {
             self.frame = Vec::new();
@@ -109,7 +124,7 @@ impl Connection {
         if message["jsonrpc"] != "2.0" {
             return Err(io::Error::other("invalid MCP JSON-RPC version"));
         }
-        Ok(message)
+        Ok((message, integer_overflow))
     }
 
     async fn handle_method(&mut self, message: Value) -> io::Result<()> {
@@ -158,7 +173,7 @@ impl Connection {
         .await?;
         self.pending = true;
         for _ in 0..MAX_INTERLEAVED {
-            let mut message = self.read().await?;
+            let (mut message, integer_overflow) = self.read().await?;
             if message.get("method").is_some() {
                 self.handle_method(message).await?;
                 if self.changed && method == "initialize" {
@@ -171,6 +186,9 @@ impl Connection {
             }
             self.pending = false;
             return match (message.get("result"), message.get("error")) {
+                (Some(result), None) if result.is_object() && integer_overflow => {
+                    Ok(Reply::IntegerOverflow)
+                }
                 (Some(result), None) if result.is_object() => {
                     Ok(Reply::Success(message["result"].take()))
                 }
@@ -214,7 +232,7 @@ impl Connection {
                 // Honor an already buffered list change before accepting a queued call.
                 biased;
                 _ = ready.closed() => return None,
-                message = self.read() => message.ok()?,
+                message = self.read() => message.ok()?.0,
                 call = &mut call => return call.ok(),
             };
             timeout(GRACE, self.handle_method(message))

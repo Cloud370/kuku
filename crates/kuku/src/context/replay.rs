@@ -144,7 +144,7 @@ pub(crate) fn escape_user_tags(text: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
-fn escaped(text: &str) -> String {
+pub(crate) fn escaped(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 

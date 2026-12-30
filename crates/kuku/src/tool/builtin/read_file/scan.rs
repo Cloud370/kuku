@@ -81,7 +81,7 @@ pub(super) struct ReadView {
     pub(super) content_hash: String,
     pub(super) raw_text: String,
     pub(super) model_content: String,
-    pub(super) end_sample: String,
+    pub(super) end_sample_start: Option<usize>,
     pub(super) prefix_bytes: usize,
     pub(super) start_byte: usize,
     pub(super) size_bytes: usize,
@@ -145,33 +145,41 @@ pub(super) fn scan(
     let mut view = builder.finish(format_content_hash(hash))?;
     if request.preview && view.total_lines > view.line_count.max(1) + 1 {
         let available = (page_bytes - view.model_content.len()).min(END_SAMPLE_BYTES);
-        view.end_sample = end_sample(&suffix, &view, available)?;
+        append_end_sample(&suffix, &mut view, available)?;
     }
     Ok(view)
 }
 
 // A sample is for orientation only. Keep the numbered page contiguous for
 // next_start_line and edit evidence. Skip the potentially partial first line.
-fn end_sample(bytes: &[u8], view: &ReadView, available: usize) -> io::Result<String> {
+fn append_end_sample(bytes: &[u8], view: &mut ReadView, available: usize) -> io::Result<()> {
     const HEADER: &str = "\n[End sample. Use start_line to read these lines before editing.]";
     let Some(first) = memchr::memchr(b'\n', bytes) else {
-        return Ok(String::new());
+        return Ok(());
     };
     let text = std::str::from_utf8(&bytes[first + 1..]).map_err(|_| invalid_utf8())?;
     let max_lines = END_SAMPLE_LINES.min(view.total_lines - view.line_count - 1);
     let mut sample = String::new();
-    for (index, line) in text.lines().rev().take(max_lines).enumerate() {
+    let mut start = view.size_bytes;
+    for (index, raw) in text.split_inclusive('\n').rev().take(max_lines).enumerate() {
+        let line = raw
+            .strip_suffix("\r\n")
+            .or_else(|| raw.strip_suffix('\n'))
+            .unwrap_or(raw);
         let number = view.total_lines - index;
         let row = format!("\n{number}\t{line}");
         if HEADER.len() + row.len() + sample.len() > available {
             break;
         }
         sample.insert_str(0, &row);
+        start -= raw.len();
     }
     if !sample.is_empty() {
-        sample.insert_str(0, HEADER);
+        view.end_sample_start = Some(start);
+        view.model_content.push_str(HEADER);
+        view.model_content.push_str(&sample);
     }
-    Ok(sample)
+    Ok(())
 }
 
 struct ViewBuilder {
@@ -200,7 +208,7 @@ impl ViewBuilder {
                 content_hash: String::new(),
                 raw_text: String::new(),
                 model_content: String::new(),
-                end_sample: String::new(),
+                end_sample_start: None,
                 prefix_bytes: 0,
                 start_byte: 0,
                 size_bytes: 0,
