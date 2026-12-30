@@ -126,7 +126,7 @@ return "data" in reply ? reply.data : reply;
 - `find_files({path: "docs", limit: 10})` 在字符串数组 `paths` 中列出直接子项。用 `find_files({pattern: "docs/**/*.md"})` 这样的 glob 通配模式递归查找。`max_depth: 0` 只看直接子项，`1` 再深入一层。扫描会跳过常见的构建和依赖目录。把 `next_after` 传给 `after` 时，保留目录末尾的 `/`。`page_count` 是本页条目数，`entry_count` 是扫描得到的条目数。
 - `stat_file({path: "README.md", version: true})` 检查路径是否存在、可用的大小和类型（`file`、`directory`、`other` 或 `missing`）。需要普通文件的 SHA-256 `content_hash` 时才加 `version: true`。
 
-**按内容搜索。** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` 用正则表达式搜索。可以用 `path` 指定文件或目录。同一行命中多次也只计一次。
+**按内容搜索。** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` 用正则表达式搜索。可以用 `path` 指定文件或目录。同一行命中多次也只计一次。三种视图都按路径排列文件，文件内按行号排列命中。
 
 `find_files.pattern` 和 `search_text.include` 都以 `path` 为起点。比如设置 `path: "src"`，`"*.rs"` 查找 `src` 下所有层级的 Rust 文件，`"./*.rs"` 只查第一层，`"api/*.rs"` 只查 `src/api` 这一层。返回的路径可以直接使用。
 

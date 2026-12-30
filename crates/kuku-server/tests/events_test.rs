@@ -328,6 +328,45 @@ async fn picker_search_ranks_skill_names_before_truncating_description_hits() {
 }
 
 #[tokio::test]
+async fn workspaces_list_each_existing_directory_with_a_journal_once() {
+    let mock = mock_provider::start_mock_provider().await;
+    let server = TestServer::start(mock_provider::make_test_config(mock.port())).await;
+    let home = server.home.path();
+    let workspace = server.workspace.path();
+    let missing = tempfile::tempdir().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    for (dir, name) in [
+        (workspace, "first"),
+        (workspace, "second"),
+        (missing.path(), "gone"),
+    ] {
+        let path = kuku::session::session_events_path(home, dir, name).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+    }
+    missing.close().unwrap();
+    let path = kuku::session::session_events_path(home, empty.path(), "empty").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    let body: serde_json::Value = server
+        .request(wreq::Method::GET, "/workspaces")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut expected = [
+        kuku::session::current_workspace().unwrap(),
+        workspace.canonicalize().unwrap(),
+    ];
+    expected.sort();
+    assert_eq!(body["workspaces"], serde_json::json!(expected));
+}
+
+#[tokio::test]
 async fn file_completion_exposes_only_visible_workspace_relative_paths() {
     let mock = mock_provider::start_mock_provider().await;
     let server = TestServer::start(mock_provider::make_test_config(mock.port())).await;

@@ -13,7 +13,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine;
-use kuku::event::{EventPayload, EventStore};
+use kuku::event::{EventPayload, EventStore, StoredEvent};
 use kuku::session::{Observation, OutputRead, Session, SessionHistory};
 use kuku_client::{
     HistoryDestination, HistoryDestinations, ImageAttachment, ImageMarker, MessageDraft,
@@ -35,8 +35,8 @@ use crate::wire::{
 };
 
 pub(super) const HISTORY_DEFAULT_LIMIT: usize = 40;
-pub(super) const HISTORY_PAGE_BYTES: usize = 1024 * 1024;
-pub(super) const HISTORY_RESPONSE_OVERHEAD: usize = 512;
+const HISTORY_PAGE_BYTES: usize = 1024 * 1024;
+const HISTORY_RESPONSE_OVERHEAD: usize = 512;
 pub(super) const HISTORY_SCAN_LIMIT: usize = 4096;
 pub(super) const READ_PAGE_SIZE: usize = 64;
 const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -240,7 +240,7 @@ pub(super) async fn history(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Params(query): Params<HistoryQuery>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     let target = SessionTarget::new(&state, &query.workspace, &id)?;
     target.require_exists()?;
     let limit = query.limit.unwrap_or(HISTORY_DEFAULT_LIMIT);
@@ -263,8 +263,7 @@ pub(super) async fn history(
             let (entries, rewind_groups, next_after) =
                 history_after(agent, after, limit, &turns, &history)?;
             let response = json!({"ok":true,"entries":entries,"rewind_groups":rewind_groups,"next_after":next_after});
-            validate_response_bytes(&response)?;
-            return Ok(Json(response));
+            return history_response(&response);
         }
         if query.user_only {
             let (messages, next_before) = history.user_messages_before(agent, before, limit)?;
@@ -290,14 +289,12 @@ pub(super) async fn history(
                 .collect();
             let response =
                 json!({"ok":true,"entries":entries,"rewind_groups":[],"next_before":next_before});
-            validate_response_bytes(&response)?;
-            return Ok(Json(response));
+            return history_response(&response);
         }
         let (entries, rewind_groups, next_before) =
             history_page(agent, before, limit, &turns, &history)?;
         let response = json!({"ok":true,"entries":entries,"rewind_groups":rewind_groups,"next_before":next_before});
-        validate_response_bytes(&response)?;
-        Ok(Json(response))
+        history_response(&response)
     })
     .await
 }
@@ -501,19 +498,113 @@ pub(super) fn validate_limit(limit: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_response_bytes(response: &Value) -> Result<()> {
-    if serde_json::to_vec(response)
-        .map_err(kuku::Error::from)?
-        .len()
-        > HISTORY_PAGE_BYTES
-    {
+pub(super) fn history_response(response: &Value) -> Result<Response> {
+    let bytes = serde_json::to_vec(response).map_err(kuku::Error::from)?;
+    if bytes.len() > HISTORY_PAGE_BYTES {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "history_page_too_large",
             "history page exceeds the response byte limit",
         ));
     }
-    Ok(())
+    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+}
+
+pub(super) struct HistoryPage {
+    entries: Vec<Value>,
+    groups: Vec<RewindGroup>,
+    limit: usize,
+    bytes: usize,
+}
+
+impl HistoryPage {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            groups: Vec::new(),
+            limit,
+            bytes: 0,
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.entries.len() + self.groups.len() >= self.limit
+    }
+
+    // The cursor identifies an event. All group headers sharing its anchor
+    // must travel together or the next exclusive cursor will skip some of them.
+    fn admit<T: serde::Serialize>(&mut self, items: &[T]) -> Result<bool> {
+        let count = self.entries.len() + self.groups.len();
+        if count > 0 && count + items.len() > self.limit {
+            return Ok(false);
+        }
+        let max = HISTORY_PAGE_BYTES - HISTORY_RESPONSE_OVERHEAD;
+        let mut size = 0;
+        for item in items {
+            size += serde_json::to_vec(item).map_err(kuku::Error::from)?.len();
+            if size > max {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "history_entry_too_large",
+                    "history item exceeds the response byte limit",
+                ));
+            }
+        }
+        if self.bytes + size > max {
+            return Ok(false);
+        }
+        self.bytes += size;
+        Ok(true)
+    }
+
+    pub(super) fn push_entry(&mut self, entry: Value) -> Result<bool> {
+        if !self.admit(std::slice::from_ref(&entry))? {
+            return Ok(false);
+        }
+        self.entries.push(entry);
+        Ok(true)
+    }
+
+    fn push_event(
+        &mut self,
+        event: &StoredEvent,
+        agent: &str,
+        turns: &TurnLookup,
+        history: &SessionHistory,
+    ) -> Result<bool> {
+        if history.agent(event) != agent {
+            return Ok(true);
+        }
+        if history.includes_cursor(agent, event.id) {
+            if let Some(entry) = history_entry_for_agent(event, turns, agent) {
+                return self.push_entry(entry);
+            }
+        } else if let EventPayload::MessageUser { turn, .. } = &event.payload {
+            let groups: Vec<_> = history
+                .rewinds()
+                .iter()
+                .filter(|rewind| rewind.target_event_id == event.id && rewind.agent == agent)
+                .map(|rewind| RewindGroup {
+                    rewind_event_id: rewind.event_id,
+                    target_event_id: event.id,
+                    agent: agent.to_owned(),
+                    turn_number: turns.number(agent, *turn),
+                })
+                .collect();
+            if !self.admit(&groups)? {
+                return Ok(false);
+            }
+            self.groups.extend(groups);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn finish_older(mut self) -> (Vec<Value>, Vec<RewindGroup>) {
+        self.entries.reverse();
+        self.groups.sort_by_key(|group| group.target_event_id);
+        add_tool_names(&mut self.entries);
+        (self.entries, self.groups)
+    }
 }
 
 fn history_page(
@@ -523,12 +614,8 @@ fn history_page(
     turns: &TurnLookup,
     history: &SessionHistory,
 ) -> Result<(Vec<Value>, Vec<RewindGroup>, Option<u64>)> {
-    let mut entries = Vec::new();
-    let mut group_entries = Vec::new();
-    let mut bytes = 0;
+    let mut result = HistoryPage::new(limit);
     let mut scanned = 0;
-    let mut items = 0;
-    let max_item_bytes = HISTORY_PAGE_BYTES.saturating_sub(HISTORY_RESPONSE_OVERHEAD);
     'pages: loop {
         before = history.transcript_before(agent, before);
         let page = history.page_before(before, READ_PAGE_SIZE)?;
@@ -536,73 +623,19 @@ fn history_page(
             before = None;
             break;
         }
-        for event in page.into_iter().rev() {
-            if let EventPayload::MessageUser { turn, .. } = &event.payload {
-                for rewind in history.rewinds().iter().filter(|rewind| {
-                    rewind.target_event_id == event.id
-                        && rewind.agent == agent
-                        && !history.includes_cursor(agent, event.id)
-                }) {
-                    let group = RewindGroup {
-                        rewind_event_id: rewind.event_id,
-                        target_event_id: rewind.target_event_id,
-                        agent: rewind.agent.clone(),
-                        turn_number: turns.number(agent, *turn),
-                    };
-                    let size = serde_json::to_vec(&group).map_err(kuku::Error::from)?.len();
-                    if size > max_item_bytes {
-                        return Err(ApiError::new(
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "history_entry_too_large",
-                            "history item exceeds the response byte limit",
-                        ));
-                    }
-                    if items > 0 && bytes + size > max_item_bytes {
-                        break 'pages;
-                    }
-                    bytes += size;
-                    group_entries.push(group);
-                    items += 1;
-                    if items == limit {
-                        before = Some(event.id);
-                        break 'pages;
-                    }
-                }
-            }
-            let entry = (history.agent(&event) == agent && history.includes(&event))
-                .then(|| history_entry_for_agent(&event, turns, agent))
-                .flatten();
-            if let Some(entry) = entry {
-                let size = serde_json::to_vec(&entry).map_err(kuku::Error::from)?.len();
-                if size > max_item_bytes {
-                    return Err(ApiError::new(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "history_entry_too_large",
-                        "history item exceeds the response byte limit",
-                    ));
-                }
-                if items > 0 && bytes + size > max_item_bytes {
-                    break 'pages;
-                }
-                bytes += size;
-                entries.push(entry);
-                items += 1;
-                if items == limit {
-                    before = Some(event.id);
-                    break 'pages;
-                }
+        for event in page.iter().rev() {
+            if !result.push_event(event, agent, turns, history)? {
+                break 'pages;
             }
             before = Some(event.id);
             scanned += 1;
-            if scanned >= HISTORY_SCAN_LIMIT {
+            if result.full() || scanned >= HISTORY_SCAN_LIMIT {
                 break 'pages;
             }
         }
     }
-    entries.reverse();
-    group_entries.reverse();
-    add_tool_names(&mut entries);
-    Ok((entries, group_entries, before.filter(|id| *id > 1)))
+    let (entries, groups) = result.finish_older();
+    Ok((entries, groups, before.filter(|id| *id > 1)))
 }
 
 fn history_after(
@@ -612,83 +645,33 @@ fn history_after(
     turns: &TurnLookup,
     history: &SessionHistory,
 ) -> Result<(Vec<Value>, Vec<RewindGroup>, Option<u64>)> {
-    let mut entries = Vec::new();
-    let mut groups = Vec::new();
-    let mut bytes = 0;
+    let mut result = HistoryPage::new(limit);
     let mut scanned = 0;
-    let max_bytes = HISTORY_PAGE_BYTES.saturating_sub(HISTORY_RESPONSE_OVERHEAD);
-    'scan: while scanned < HISTORY_SCAN_LIMIT && after < history.cursor() {
+    'scan: while after < history.cursor() {
         let page = history.page_after(after, READ_PAGE_SIZE)?;
         if page.is_empty() {
             break;
         }
         for event in page {
-            let rewind = if let EventPayload::MessageUser { turn, .. } = &event.payload {
-                history
-                    .rewinds()
-                    .iter()
-                    .filter(|rewind| {
-                        rewind.target_event_id == event.id
-                            && rewind.agent == agent
-                            && !history.includes_cursor(agent, event.id)
-                    })
-                    .map(|rewind| RewindGroup {
-                        rewind_event_id: rewind.event_id,
-                        target_event_id: event.id,
-                        agent: agent.to_owned(),
-                        turn_number: turns.number(agent, *turn),
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            let entry = (history.agent(&event) == agent && history.includes(&event))
-                .then(|| history_entry_for_agent(&event, turns, agent))
-                .flatten();
-            let entry_bytes = entry
-                .as_ref()
-                .map(serde_json::to_vec)
-                .transpose()
-                .map_err(kuku::Error::from)?
-                .map_or(0, |value| value.len());
-            let group_bytes = rewind
-                .iter()
-                .try_fold(0usize, |sum, group| {
-                    serde_json::to_vec(group).map(|value| sum + value.len())
-                })
-                .map_err(kuku::Error::from)?;
-            let size = entry_bytes + group_bytes;
-            let items = entries.len() + groups.len();
-            if size > max_bytes {
-                return Err(ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "history_entry_too_large",
-                    "history item exceeds the response byte limit",
-                ));
-            }
-            if items > 0
-                && (bytes + size > max_bytes
-                    || items + usize::from(entry.is_some()) + rewind.len() > limit)
-            {
+            if !result.push_event(&event, agent, turns, history)? {
                 break 'scan;
             }
-            if let Some(entry) = entry {
-                entries.push(entry);
-            }
-            groups.extend(rewind);
-            bytes += size;
             after = event.id;
             scanned += 1;
-            if entries.len() + groups.len() >= limit || scanned >= HISTORY_SCAN_LIMIT {
+            if result.full() || scanned >= HISTORY_SCAN_LIMIT {
                 break 'scan;
             }
         }
     }
-    add_tool_names(&mut entries);
-    Ok((entries, groups, (after < history.cursor()).then_some(after)))
+    add_tool_names(&mut result.entries);
+    Ok((
+        result.entries,
+        result.groups,
+        (after < history.cursor()).then_some(after),
+    ))
 }
 
-pub(super) fn add_tool_names(entries: &mut [Value]) {
+fn add_tool_names(entries: &mut [Value]) {
     let mut tools = HashMap::new();
     for entry in entries {
         if let (Some(turn), Some(call)) = (entry["turn"].as_u64(), entry["tool_call_id"].as_str()) {
@@ -894,7 +877,7 @@ mod tests {
     use kuku::event::{EventPayload, StoredEvent};
     use serde_json::json;
 
-    use super::{HISTORY_PAGE_BYTES, validate_response_bytes};
+    use super::{HISTORY_PAGE_BYTES, history_response};
 
     fn read_history(events: &[StoredEvent]) -> (tempfile::TempDir, kuku::session::SessionHistory) {
         let root = tempfile::tempdir().unwrap();
@@ -988,6 +971,40 @@ mod tests {
     }
 
     #[test]
+    fn repeated_rewinds_share_one_exclusive_cursor_in_both_directions() {
+        let rewind = |id| StoredEvent {
+            id,
+            payload: EventPayload::Unknown(json!({
+                "kind":"runtime.operation",
+                "record":{"operation":"message_rewind","address":"main","target_event_id":2}
+            })),
+        };
+        let (_root, history) = read_history(&[
+            user_event(1, "main", "earlier"),
+            user_event(2, "main", "archived"),
+            rewind(3),
+            rewind(4),
+            user_event(5, "main", "later"),
+        ]);
+        let turns = crate::run_manager::TurnLookup::Closed(std::sync::Arc::default());
+        let (entries, groups, before) =
+            super::history_page("main", None, 2, &turns, &history).unwrap();
+        assert_eq!(entries[0]["id"], 5);
+        assert!(groups.is_empty());
+        let (_, older, next) = super::history_page("main", before, 1, &turns, &history).unwrap();
+        let (_, newer, after) = super::history_after("main", 1, 1, &turns, &history).unwrap();
+        assert_eq!(older, newer);
+        assert_eq!(
+            older
+                .iter()
+                .map(|group| group.rewind_event_id)
+                .collect::<Vec<_>>(),
+            [3, 4]
+        );
+        assert_eq!((next, after), (Some(2), Some(2)));
+    }
+
+    #[test]
     fn rewind_archives_compaction_progress_and_its_checkpoint() {
         let events = vec![
             user_event(1, "main", "selected"),
@@ -1038,6 +1055,6 @@ mod tests {
             "payload": "x".repeat(HISTORY_PAGE_BYTES),
         });
 
-        assert!(validate_response_bytes(&response).is_err());
+        assert!(history_response(&response).is_err());
     }
 }

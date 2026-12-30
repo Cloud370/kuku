@@ -126,7 +126,7 @@ Relative paths start in the Agent's workspace. If you know the file, open it dir
 - `find_files({path: "docs", limit: 10})` lists immediate entries as strings in `paths`. A glob such as `find_files({pattern: "docs/**/*.md"})` searches recursively. `max_depth: 0` means direct children, `1` adds one level. Common build and dependency directories are skipped. Keep the trailing `/` on directories when passing `next_after` as `after`. `page_count` counts this page, `entry_count` the scan.
 - `stat_file({path: "README.md", version: true})` checks existence, size when available and type (`file`, `directory`, `other` or `missing`). Only set `version: true` when you need a regular file's SHA-256 `content_hash`.
 
-**Search by content.** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` searches by regex. Set `path` to one file or directory. A line with several hits counts once.
+**Search by content.** `search_text({pattern: "timeout_ms", include: "**/*.rs", context: 2})` searches by regex. Set `path` to one file or directory. A line with several hits counts once. All three views list files in path order. Within each file, hits follow line order.
 
 Both `find_files.pattern` and `search_text.include` start at `path`. With `path: "src"`, `"*.rs"` matches Rust files anywhere under `src`, `"./*.rs"` matches only its direct children, and `"api/*.rs"` matches files directly under `src/api`. Use returned paths as they are.
 
