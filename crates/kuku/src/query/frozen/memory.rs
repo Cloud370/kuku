@@ -4,19 +4,15 @@
 use std::collections::HashSet;
 
 use serde::Deserialize;
-use serde_json::json;
 
 use super::{AdmittedMessage, CanonicalMessage, MessageOrigin, TurnState};
 use crate::Result;
 use crate::context::MessageBlock;
-use crate::context::runtime::ContextCursor;
+use crate::context::runtime::{ContextCursor, ToolCalls};
 use crate::memory::{MemoryScope, MemoryStatus, MemoryUpdate, store::MemoryStore};
 
 fn notice(scope: MemoryScope, before: Option<&str>, after: Option<&str>) -> MessageBlock {
-    let update = json!({"scope": scope, "before": before, "after": after});
-    MessageBlock::Text(format!(
-        "<kuku_memory_update>\n{update}\n</kuku_memory_update>"
-    ))
+    MessageBlock::Text(crate::memory::correction_text(scope, before, after))
 }
 
 pub(super) async fn append_updates(
@@ -27,9 +23,13 @@ pub(super) async fn append_updates(
 ) -> Result<()> {
     let mut changes = Vec::new();
     let mut verified = None;
+    let mut delivered = None;
     for (admitted_at, value) in cursor.memory_updates() {
         let update = MemoryUpdate::deserialize(value)?;
-        let edit = update.change.edit;
+        let Some((before, mut after)) = update.applied_text(false) else {
+            continue;
+        };
+        let edit = &update.change.edit;
         let visible = match edit.scope {
             MemoryScope::Global => pending.conversation.is_main(),
             MemoryScope::Project => update.workspace == pending.workspace,
@@ -37,11 +37,23 @@ pub(super) async fn append_updates(
         if !visible {
             continue;
         }
-        let (before, mut after) = match update.status {
-            MemoryStatus::Saved if edit.before.is_some() => (edit.before, edit.after),
-            MemoryStatus::Undone => (edit.after, edit.before),
-            _ => continue,
-        };
+        // Only a complete, matching result in the unconfirmed suffix can
+        // deliver this correction in place of the durable operation. In
+        // particular a batch preview, missing result or rewind cannot.
+        if update.status == MemoryStatus::Saved
+            && delivered
+                .get_or_insert_with(|| {
+                    let mut tools = MemoryTools::default();
+                    let mut ids = HashSet::new();
+                    for entry in &messages[frozen_head..] {
+                        ids.extend(tools.receipts(entry).map(|receipt| receipt.id));
+                    }
+                    ids
+                })
+                .contains(&update.id)
+        {
+            continue;
+        }
         // A human can edit entries the prelude intentionally withheld. Do
         // not introduce the hidden text merely to describe its removal.
         let before = before.filter(|text| {
@@ -87,7 +99,7 @@ pub(super) async fn append_updates(
             after = after.filter(|text| {
                 verified
                     .as_ref()
-                    .is_some_and(|entries| entries.contains(text))
+                    .is_some_and(|entries| entries.contains(*text))
             });
         }
         if before.is_none() && after.is_none() {
@@ -97,11 +109,7 @@ pub(super) async fn append_updates(
             instructions: None,
             turn: pending.turn,
             origin: MessageOrigin::Memory,
-            message: CanonicalMessage::user(vec![notice(
-                edit.scope,
-                before.as_deref(),
-                after.as_deref(),
-            )]),
+            message: CanonicalMessage::user(vec![notice(edit.scope, before, after)]),
             admitted_at,
         });
     }
@@ -120,46 +128,73 @@ pub(super) async fn append_updates(
     Ok(())
 }
 
-/// A checkpoint may omit the tool result that superseded an
-/// instruction still present in the prelude. Carry only that local change.
-#[derive(Default)]
-pub(super) struct DiscardedTools {
-    memory_calls: HashSet<String>,
-}
-
-impl DiscardedTools {
-    pub(super) fn correction(&mut self, entry: &AdmittedMessage) -> Option<AdmittedMessage> {
-        let mut changes = Vec::new();
-        for block in &entry.message.blocks {
-            match block {
-                MessageBlock::ToolUse(call) if call.name == "update_memory" => {
-                    self.memory_calls.insert(call.id.clone());
-                }
-                MessageBlock::ToolResult(result)
-                    if self.memory_calls.remove(&result.tool_call_id)
-                        && result.status == "ok"
-                        && !result.truncated =>
-                {
-                    #[derive(Deserialize)]
-                    struct Receipt {
-                        status: MemoryStatus,
-                        scope: MemoryScope,
-                        before: String,
-                        text: Option<String>,
-                    }
-                    if let Ok(receipt) = serde_json::from_str::<Receipt>(&result.model_content)
-                        && receipt.status == MemoryStatus::Saved
-                    {
-                        changes.push(notice(
-                            receipt.scope,
-                            Some(&receipt.before),
-                            receipt.text.as_deref(),
-                        ));
-                    }
-                }
-                _ => {}
+/// A fresh prelude already reflects the latest notes, including any undo.
+/// Keep historical tool results, but expire their role as corrections to
+/// the previous prelude before a later checkpoint can revive them.
+pub(super) fn reset_corrections(entry: &mut AdmittedMessage) {
+    if entry.origin == MessageOrigin::ToolResults {
+        for block in &mut entry.message.blocks {
+            if let MessageBlock::ToolResult(result) = block
+                && let Some(fields) = result
+                    .structured
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                fields.remove("correction");
             }
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct Receipt {
+    id: String,
+    status: MemoryStatus,
+    scope: MemoryScope,
+    before: String,
+    text: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct MemoryTools<'a>(ToolCalls<'a>);
+
+impl<'a> MemoryTools<'a> {
+    fn receipts(&mut self, entry: &'a AdmittedMessage) -> impl Iterator<Item = Receipt> + '_ {
+        if entry.origin == MessageOrigin::Response {
+            self.0 = ToolCalls::new(&entry.message.blocks);
+        }
+        entry.message.blocks.iter().filter_map(|block| {
+            let MessageBlock::ToolResult(result) = block else {
+                return None;
+            };
+            if self.0.name(result) != "update_memory"
+                || result.status != "ok"
+                || result.truncated
+                || !result
+                    .structured
+                    .as_ref()
+                    .is_some_and(|fields| fields["correction"] == true)
+            {
+                return None;
+            }
+            let receipt = serde_json::from_str::<Receipt>(&result.model_content).ok()?;
+            (receipt.status == MemoryStatus::Saved).then_some(receipt)
+        })
+    }
+
+    /// A checkpoint can drop a complete receipt that originally delivered
+    /// the correction. Carry just its change into the successor.
+    pub(super) fn correction(&mut self, entry: &'a AdmittedMessage) -> Option<AdmittedMessage> {
+        let changes = self
+            .receipts(entry)
+            .map(|receipt| {
+                notice(
+                    receipt.scope,
+                    Some(&receipt.before),
+                    receipt.text.as_deref(),
+                )
+            })
+            .collect::<Vec<_>>();
         (!changes.is_empty()).then(|| AdmittedMessage {
             instructions: None,
             turn: entry.turn,

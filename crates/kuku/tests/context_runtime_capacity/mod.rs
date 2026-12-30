@@ -194,6 +194,298 @@ async fn resumed_compaction(manual: bool) {
 }
 
 #[tokio::test]
+async fn overflow_keeps_the_exact_body_of_a_reused_skill() {
+    skill_after_compaction(SkillCompaction::Overflow).await;
+}
+
+#[tokio::test]
+async fn manual_compaction_preserves_loaded_skill_results_in_an_interrupted_turn() {
+    skill_after_compaction(SkillCompaction::Manual).await;
+}
+
+#[tokio::test]
+async fn manual_compaction_restores_a_reused_skill_from_a_completed_turn() {
+    skill_after_compaction(SkillCompaction::EarlierLoad).await;
+}
+
+#[tokio::test]
+async fn overflow_does_not_report_a_discarded_skill_as_loaded() {
+    skill_after_compaction(SkillCompaction::Discovery).await;
+}
+
+enum SkillCompaction {
+    Overflow,
+    Discovery,
+    Manual,
+    EarlierLoad,
+}
+
+async fn skill_after_compaction(case: SkillCompaction) {
+    const INPUT: &str = "Load demo and check its status.";
+    const MARKER: &str = "UNIQUE_INSTRUCTION_MARKER";
+    let earlier = matches!(case, SkillCompaction::EarlierLoad);
+    let manual = matches!(case, SkillCompaction::Manual) || earlier;
+    let discovery_only = matches!(case, SkillCompaction::Discovery);
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut config, path) = options(&server, workspace.path(), data.path());
+    config.config.handoff.enabled = true;
+    config.config.discovery.extra_project_paths = vec![workspace.path().join(".fixture")];
+    let skill = workspace.path().join(".fixture/skills/demo");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        format!("---\nname: demo\ndescription: Compaction fixture.\n---\n{MARKER}\n"),
+    )
+    .unwrap();
+    let call = |id: &str, name: &str, args: Value| {
+        json!({
+            "id":id, "type":"function", "function":{"name":name,"arguments":args.to_string()}
+        })
+    };
+    let load = |id: &str| {
+        let mut calls = vec![call(id, "use_skill", json!({"skill_name":"demo"}))];
+        if manual {
+            calls.push(call(
+                &format!("{id}-docs"),
+                "use_skill",
+                json!({"skill_name":"kuku-docs"}),
+            ));
+        }
+        calls
+    };
+    let discovery = |id| {
+        vec![
+            call(id, "list_skills", json!({})),
+            call("search", "search_skills", json!({"query":"demo"})),
+        ]
+    };
+    let proposal = |calls| response(json!({"tool_calls":calls}), "tool_calls");
+    let first = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                let body = request_body(request);
+                last_user(&body).is_some_and(|text| text.starts_with(INPUT))
+                    && !contains_tool_pair(&body, "first")
+                    && !body.to_string().contains("<kuku_checkpoint>")
+            });
+            then.status(200).body(proposal(load("first")));
+        })
+        .await;
+    let repeat = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                let body = request_body(request);
+                last_user(&body) == Some(INPUT)
+                    && contains_tool_pair(&body, "first")
+                    && !contains_tool_pair(&body, "repeat")
+            });
+            let calls = if discovery_only {
+                discovery("repeat")
+            } else {
+                load("repeat")
+            };
+            then.status(200).body(proposal(calls));
+        })
+        .await;
+    let discovery = if manual {
+        Some(
+            server
+                .mock_async(|when, then| {
+                    when.method(POST).path(&path).matches(|request| {
+                        let body = request_body(request);
+                        contains_tool_pair(&body, "repeat")
+                            && !contains_tool_pair(&body, "discover")
+                    });
+                    then.status(200).body(proposal(discovery("discover")));
+                })
+                .await,
+        )
+    } else {
+        None
+    };
+    let failure = server
+        .mock_async(|when, then| {
+            when.method(POST).path(&path).matches(|request| {
+                let body = request_body(request);
+                contains_tool_pair(&body, "repeat")
+                    && !body.to_string().contains("<kuku_checkpoint>")
+                    && common::capture_http_request(request)
+            });
+            if manual {
+                then.status(400).body("interrupted after discovery");
+            } else {
+                then.status(400).json_body(
+                    json!({"error":{"code":"context_length_exceeded","message":"test overflow"}}),
+                );
+            }
+        })
+        .await;
+    let reload = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .body_contains("Skill reuse expired")
+                .matches(|request| {
+                    !contains_tool_pair(&request_body(request), "reload-docs")
+                        && common::capture_http_request(request)
+                });
+            then.status(200).body(proposal(vec![call(
+                "reload-docs",
+                "use_skill",
+                json!({"skill_name":"kuku-docs"}),
+            )]));
+        })
+        .await;
+    let answer = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200)
+                .body(response(json!({"content":"done"}), "stop"));
+        })
+        .await;
+    let session = Session::open(config.clone()).await.unwrap();
+    let mut selection = agent();
+    selection.no_skills = false;
+    selection.tools = Some(vec![
+        "use_skill".into(),
+        "list_skills".into(),
+        "search_skills".into(),
+    ]);
+    session.create_agent("create", "main", selection).unwrap();
+    let prior = format!(
+        "{}{}",
+        if earlier { INPUT } else { "" },
+        "Earlier findings. ".repeat(800)
+    );
+    send_and_settle(&session, "prior", &prior).await;
+    let session = if manual {
+        session.send(Input::new("load", "main", INPUT)).unwrap();
+        assert_eq!(
+            session.wait_for_agent("main").await.unwrap().status,
+            AgentStatus::Interrupted
+        );
+        config.session_id = Some(session.id().into());
+        session.close().await.unwrap();
+        drop(session);
+        // Checkpointing must use the admitted snapshot even when the
+        // original package is unavailable until the task resumes.
+        let path = skill.join("SKILL.md");
+        let contents = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let reopened = Session::open(config).await.unwrap();
+        reopened.compact_command("compact", "main").unwrap();
+        assert_eq!(
+            reopened.wait_for_agent("main").await.unwrap().status,
+            AgentStatus::Interrupted
+        );
+        std::fs::write(path, contents).unwrap();
+        reopened.advance("main").unwrap();
+        idle(&reopened, "main").await;
+        reopened
+    } else {
+        send_and_settle(&session, "load", INPUT).await;
+        session
+    };
+    session.close().await.unwrap();
+    for step in [first, repeat, failure].into_iter().chain(discovery) {
+        step.assert_hits_async(1).await;
+    }
+    reload.assert_hits_async(usize::from(earlier)).await;
+    answer.assert_hits_async(3).await;
+    let requests = common::take_http_requests(&path);
+    let [_, rejected, _, resumed, followup @ ..] = requests.as_slice() else {
+        panic!("expected prior task, failed request, checkpoint and replacement");
+    };
+    fn result<'a>(body: &'a Value, id: &str) -> &'a str {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["tool_call_id"] == id)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    }
+    let original = result(rejected, "first");
+    assert!(original.contains(MARKER));
+    assert!(resumed.to_string().contains("<kuku_checkpoint>"));
+    assert_eq!(contains_tool_pair(resumed, "first"), manual && !earlier);
+    assert!(contains_tool_pair(resumed, "repeat"));
+    if manual || discovery_only {
+        let loaded = |body: &Value, id: &str, name: &str| {
+            let page: Value = serde_json::from_str(result(body, id)).unwrap();
+            page["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == name)
+                .unwrap()["loaded"]
+                .as_bool()
+                .unwrap()
+        };
+        for id in [if manual { "discover" } else { "repeat" }, "search"] {
+            assert!(loaded(rejected, id, "demo"));
+            assert_eq!(loaded(resumed, id, "demo"), manual);
+        }
+        if manual {
+            assert!(loaded(rejected, "discover", "kuku-docs"));
+            assert_eq!(loaded(resumed, "discover", "kuku-docs"), !earlier);
+        }
+    }
+    if discovery_only {
+        assert!(!resumed.to_string().contains(MARKER));
+        return;
+    }
+    assert!(result(rejected, "repeat").contains("is already in your context at this revision."));
+    assert_eq!(result(rejected, "repeat"), result(resumed, "repeat"));
+    assert_eq!(resumed.to_string().matches(MARKER).count(), 1);
+    assert!(
+        resumed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["content"] == original)
+    );
+    if manual {
+        assert!(result(rejected, "repeat-docs").contains("is already in your context"));
+        let docs = if earlier {
+            assert!(
+                !resumed
+                    .to_string()
+                    .contains("<!-- skill-revision: builtin ")
+            );
+            assert!(result(resumed, "repeat-docs").contains("Call use_skill again"));
+            result(&followup[0], "reload-docs")
+        } else {
+            assert_eq!(
+                result(rejected, "repeat-docs"),
+                result(resumed, "repeat-docs")
+            );
+            result(resumed, "first-docs")
+        };
+        assert_eq!(docs, result(rejected, "first-docs"));
+        let dir = docs
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("<!-- loaded: ")
+            .unwrap()
+            .strip_suffix(" -->")
+            .unwrap();
+        assert!(
+            std::path::Path::new(dir)
+                .join("references/docs/en/index.md")
+                .is_file(),
+            "{dir}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_selected_skill_survives_compaction_before_dispatch() {
     selected_skill_survives_compaction(false).await;
 }

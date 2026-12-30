@@ -13,6 +13,18 @@ pub enum MemoryScope {
     Project,
 }
 
+const UPDATE_PREFIX: &str = "<kuku_memory_update>\n";
+const UPDATE_SUFFIX: &str = "\n</kuku_memory_update>";
+
+pub(crate) fn correction_text(
+    scope: MemoryScope,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> String {
+    let update = serde_json::json!({"scope": scope, "before": before, "after": after});
+    format!("{UPDATE_PREFIX}{update}{UPDATE_SUFFIX}")
+}
+
 /// Exact source of a proposed or saved change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryOrigin {
@@ -111,6 +123,22 @@ pub struct MemoryUpdate {
     pub detail: Option<String>,
     pub turn: u64,
     pub model: String,
+}
+
+impl MemoryUpdate {
+    /// Undo reverses the edit. Ordinary additions stay frozen for other Agents.
+    pub(crate) fn applied_text(
+        &self,
+        include_additions: bool,
+    ) -> Option<(Option<&str>, Option<&str>)> {
+        let edit = &self.change.edit;
+        let (before, after) = (edit.before.as_deref(), edit.after.as_deref());
+        match self.status {
+            MemoryStatus::Saved if include_additions || before.is_some() => Some((before, after)),
+            MemoryStatus::Undone => Some((after, before)),
+            _ => None,
+        }
+    }
 }
 
 /// Memory admitted to this Agent's context, separate from subsequent changes.

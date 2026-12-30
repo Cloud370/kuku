@@ -377,7 +377,7 @@ impl ContextCommit {
             instructions: None,
         }];
         let mut current_input = 0;
-        let mut updates = super::memory::DiscardedTools::default();
+        let mut updates = super::memory::MemoryTools::default();
         let mut channels = ChannelSelection::default();
         // The original request stays available if compaction fails. Copy
         // only the entries that survive into the successor.
@@ -442,15 +442,17 @@ impl ContextCommit {
         if restored.is_some_and(|index| index <= self.current_input) {
             self.current_input += 1;
         }
-        if pending.input_skills.is_empty() && restored.is_none() {
+        let (selected, repaired) = super::admission::admit_skills(
+            pending,
+            Arc::make_mut(&mut self.messages),
+            &self.segment.prelude,
+            true,
+            self.confirmed_skills.as_deref(),
+        )?;
+        if restored.is_none() && !repaired {
             return Ok(());
         }
-        self.input_skills
-            .extend(super::admission::append_input_skills(
-                pending,
-                Arc::make_mut(&mut self.messages),
-                &self.segment.prelude,
-            )?);
+        self.input_skills.extend(selected);
         self.input_skills.sort();
         self.input_skills.dedup();
         request.replace_checkpoint_history(

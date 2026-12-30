@@ -191,7 +191,7 @@ impl<'a> ToolCalls<'a> {
         }
     }
 
-    fn name(&mut self, result: &ToolResult) -> &'a str {
+    pub(crate) fn name(&mut self, result: &ToolResult) -> &'a str {
         self.paired = true;
         self.blocks
             .find_map(|block| match block {
@@ -210,7 +210,16 @@ impl<'a> ToolCalls<'a> {
     ) -> bool {
         let first = !self.paired;
         let name = self.name(result);
-        if result.model_content.len() <= limit {
+        // A full correction can be the sole notice superseding a frozen
+        // instruction. Initial batch selection has the committed change for
+        // a separate notice, but a later checkpoint reduction does not.
+        if result.model_content.len() <= limit
+            || (name == "update_memory"
+                && result
+                    .structured
+                    .as_ref()
+                    .is_some_and(|facts| facts["correction"] == true))
+        {
             return false;
         }
         let budget = if first && self.blocks.len() == 0 {
@@ -504,6 +513,18 @@ fn starts_with_json(body: &str) -> bool {
 pub(super) fn project_result(mut result: Value) -> Option<Value> {
     let mut fields = json!({});
     let keys: &[&str] = match result["kind"].as_str() {
+        Some("skill_load") if result["reused"] == true => {
+            // The content hash excludes the source, location and built-in
+            // bundle. A successor must not satisfy reuse with a different one.
+            &[
+                "name",
+                "revision",
+                "reused",
+                "source",
+                "skill_directory",
+                "version",
+            ]
+        }
         Some("skill_load") => &["name", "revision", "reused"],
         Some("image_view") => {
             return crate::execution::ModelImage::from_tool_result(&result)
@@ -559,6 +580,13 @@ pub(super) fn project_result(mut result: Value) -> Option<Value> {
                 }
             }
             &["job_id", "id", "status", "output_id"]
+        }
+        _ if result["tool"] == "update_memory"
+            && result["status"] == "saved"
+            && result["before"].is_string() =>
+        {
+            fields["correction"] = true.into();
+            &["status"]
         }
         _ if result["has_more"].is_boolean() => {
             if let Some(tools) = result["tools"].as_array() {

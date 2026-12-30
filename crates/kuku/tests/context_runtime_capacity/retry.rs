@@ -10,6 +10,8 @@ const GOAL: &str = "Record the transaction once.";
 const STEERING: &str = "Record it in the temporary ledger.";
 const CALL: &str = "ledger-entry";
 const RECEIPT: &str = "Confirmed transaction 376.";
+const ACK: &str = "Transaction 376 has been recorded. Do not record it again.";
+const READ: &str = "ledger-read";
 
 #[derive(Debug, Default)]
 struct Ledger(AtomicUsize);
@@ -41,15 +43,35 @@ impl ToolAdapter for Ledger {
 
 #[tokio::test]
 async fn overflow_keeps_the_unsampled_tool_pair_from_an_intermediate_retry() {
-    retry_after_tool(false).await;
+    retry_after_tool(Retry::Overflow).await;
 }
 
 #[tokio::test]
 async fn overflow_never_restores_a_rewound_retry_result() {
-    retry_after_tool(true).await;
+    retry_after_tool(Retry::Rewind).await;
 }
 
-async fn retry_after_tool(rewind: bool) {
+#[tokio::test]
+async fn switching_routes_keeps_the_tool_pair_after_repeated_empty_retries() {
+    retry_after_tool(Retry::Switch).await;
+}
+
+#[tokio::test]
+async fn switching_routes_keeps_the_checkpoint_from_an_intermediate_retry() {
+    retry_after_tool(Retry::CheckpointSwitch).await;
+}
+
+enum Retry {
+    Overflow,
+    Rewind,
+    Switch,
+    CheckpointSwitch,
+}
+
+async fn retry_after_tool(case: Retry) {
+    let rewind = matches!(case, Retry::Rewind);
+    let compact = matches!(case, Retry::CheckpointSwitch);
+    let switch = matches!(case, Retry::Switch) || compact;
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -57,10 +79,23 @@ async fn retry_after_tool(rewind: bool) {
     let ledger = Arc::new(Ledger::default());
     config.tools.push(ledger.clone());
     config.config.handoff.enabled = true;
+    if switch {
+        super::super::add_alternate_connection(&mut config);
+    }
     let session = Session::open(config.clone()).await.unwrap();
     let mut selection = agent();
     selection.tools = Some(vec!["record_entry".into()]);
-    session.create_agent("create", "main", selection).unwrap();
+    if compact {
+        std::fs::write(
+            workspace.path().join("ledger.txt"),
+            "New entries may take 10 minutes to appear.",
+        )
+        .unwrap();
+        selection.tools.as_mut().unwrap().push("read_file".into());
+    }
+    session
+        .create_agent("create", "main", selection.clone())
+        .unwrap();
     let prior = server
         .mock_async(|when, then| {
             when.method(POST).path(&path);
@@ -96,6 +131,27 @@ async fn retry_after_tool(rewind: bool) {
         }]}), "tool_calls"));
             })
             .await;
+    // Make the receipt eligible for summarization. Only the read pair
+    // remains unsampled when the following retry needs a checkpoint.
+    let read = if compact {
+        Some(
+            server
+                .mock_async(|when, then| {
+                    when.method(POST).path(&path).matches(|req| {
+                        let body = request_body(req);
+                        contains_tool_pair(&body, CALL) && !contains_tool_pair(&body, READ)
+                    });
+                    let call = json!({"id":READ,"type":"function","function":{
+                        "name":"read_file","arguments":json!({"path":"ledger.txt"}).to_string()
+                    }});
+                    then.status(200)
+                        .body(response(json!({"tool_calls":[call]}), "tool_calls"));
+                })
+                .await,
+        )
+    } else {
+        None
+    };
     let followup_failure = server
         .mock_async(|when, then| {
             when.method(POST).path(&path).matches(|req| {
@@ -122,14 +178,43 @@ async fn retry_after_tool(rewind: bool) {
     );
     assert!(first.turn < second.turn);
     proposal.assert_hits_async(1).await;
-    followup_failure.assert_hits_async(1).await;
     proposal.delete_async().await;
+    followup_failure.assert_hits_async(1).await;
     followup_failure.delete_async().await;
     assert_eq!(ledger.0.load(Ordering::SeqCst), 1);
     let sent = common::take_http_requests(&path);
-    let [before] = sent.as_slice() else {
-        panic!("missing tool follow-up")
-    };
+    let before = &sent[0];
+    if let Some(read) = read {
+        read.assert_hits_async(1).await;
+        read.delete_async().await;
+        assert!(contains_tool_pair(before, READ));
+    }
+    if compact {
+        let [_, summary, replacement] = retry_with_checkpoint(&session, &server, &path, true).await;
+        assert!(summary.to_string().contains(RECEIPT));
+        assert!(replacement.to_string().contains(ACK));
+        assert!(!contains_tool_pair(&replacement, CALL));
+    }
+    if switch {
+        // Each empty retry adds a stop notice in a Turn without any input.
+        let failure = server
+            .mock_async(|when, then| {
+                when.method(POST).path(&path);
+                then.status(400).body("retry failed");
+            })
+            .await;
+        for _ in 0..config.config.handoff.keep_turns {
+            session.advance("main").unwrap();
+            assert_eq!(
+                session.wait_for_agent("main").await.unwrap().status,
+                AgentStatus::Interrupted
+            );
+        }
+        failure
+            .assert_hits_async(config.config.handoff.keep_turns)
+            .await;
+        failure.delete_async().await;
+    }
     if rewind {
         // Discard the second Turn's work but leave the original goal retryable.
         let target = session
@@ -150,49 +235,58 @@ async fn retry_after_tool(rewind: bool) {
     session.close().await.unwrap();
     drop(session);
 
-    let overflow = server
-        .mock_async(|when, then| {
-            when.method(POST).path(&path).matches(|req| {
-                let body = request_body(req);
-                !last_user(&body).is_some_and(|text| text.starts_with("Write a checkpoint"))
-                    && !body.to_string().contains("<kuku_checkpoint>")
-                    && common::capture_http_request(req)
-            });
-            then.status(400).json_body(json!({
-                "error":{"code":"context_length_exceeded","message":"test overflow"}
-            }));
-        })
-        .await;
-    let checkpoint = server
-        .mock_async(|when, then| {
-            when.method(POST).path(&path).matches(|req| {
-                last_user(&request_body(req))
-                    .is_some_and(|text| text.starts_with("Write a checkpoint"))
-                    && common::capture_http_request(req)
-            });
-            then.status(200)
-                .body(response(json!({"content":CHECKPOINT}), "stop"));
-        })
-        .await;
-    let replacement = server
-        .mock_async(|when, then| {
-            when.method(POST).path(&path).matches(|req| {
-                request_body(req).to_string().contains("<kuku_checkpoint>")
-                    && common::capture_http_request(req)
-            });
-            then.status(200)
-                .body(response(json!({"content":"Done."}), "stop"));
-        })
-        .await;
+    if switch {
+        let answer = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path(&path)
+                    .matches(common::capture_http_request);
+                then.status(200)
+                    .body(response(json!({"content":"Done."}), "stop"));
+            })
+            .await;
+        let reopened = Session::open(config).await.unwrap();
+        selection.connection = Some("other".into());
+        selection.model = Some("context-fixture".into());
+        reopened
+            .configure_agent("switch", "main", selection)
+            .unwrap();
+        reopened.advance("main").unwrap();
+        idle(&reopened, "main").await;
+        answer.assert_hits_async(1).await;
+        let resumed = &common::take_http_requests(&path)[0];
+        let messages = resumed["messages"].as_array().unwrap();
+        assert!(!resumed["messages"].to_string().contains(EARLIER_REPLY));
+        assert_eq!(messages.iter().filter(|m| m["content"] == GOAL).count(), 1);
+        let (pair, confirmation) = if compact {
+            (READ, ACK)
+        } else {
+            (CALL, RECEIPT)
+        };
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m["tool_calls"][0]["id"] == pair)
+                .count(),
+            1
+        );
+        assert!(contains_tool_pair(resumed, pair));
+        assert_eq!(
+            resumed["messages"]
+                .to_string()
+                .matches(confirmation)
+                .count(),
+            1
+        );
+        assert_eq!(ledger.0.load(Ordering::SeqCst), 1);
+        reopened.close().await.unwrap();
+        return;
+    }
+
     let reopened = Session::open(config).await.unwrap();
-    reopened.advance("main").unwrap();
-    let third = reopened.wait_for_agent("main").await.unwrap();
-    assert_eq!(third.status, AgentStatus::Idle, "{:?}", third.last_error);
-    assert!(second.turn < third.turn);
+    let bodies = retry_with_checkpoint(&reopened, &server, &path, false).await;
+    assert!(second.turn < reopened.agent("main").unwrap().turn);
     assert_eq!(ledger.0.load(Ordering::SeqCst), 1);
-    overflow.assert_hits_async(1).await;
-    checkpoint.assert_hits_async(1).await;
-    replacement.assert_hits_async(1).await;
     let events = EventStore::replay(reopened.events_path()).unwrap();
     assert_eq!(
         facts(&events, "runtime.compaction_started", "main")[0]["trigger"],
@@ -208,10 +302,7 @@ async fn retry_after_tool(rewind: bool) {
             .collect::<Vec<_>>(),
         [first.turn.unwrap()]
     );
-    let bodies = common::take_http_requests(&path);
-    let [rejected, summary, resumed] = bodies.as_slice() else {
-        panic!("expected overflow, automatic checkpoint and replacement")
-    };
+    let [rejected, summary, resumed] = &bodies;
     assert!(resumed.to_string().contains(GOAL));
     if rewind {
         for body in [rejected, summary, resumed] {
@@ -237,4 +328,66 @@ async fn retry_after_tool(rewind: bool) {
         }
     }
     reopened.close().await.unwrap();
+}
+
+async fn retry_with_checkpoint(
+    session: &Session,
+    server: &MockServer,
+    path: &str,
+    interrupt: bool,
+) -> [Value; 3] {
+    let summary = if interrupt { ACK } else { CHECKPOINT };
+    let overflow = server
+        .mock_async(|when, then| {
+            when.method(POST).path(path).matches(|req| {
+                let body = request_body(req);
+                !last_user(&body).is_some_and(|text| text.starts_with("Write a checkpoint"))
+                    && !body.to_string().contains("<kuku_checkpoint>")
+                    && common::capture_http_request(req)
+            });
+            then.status(400).json_body(json!({
+                "error":{"code":"context_length_exceeded","message":"test overflow"}
+            }));
+        })
+        .await;
+    let checkpoint = server
+        .mock_async(|when, then| {
+            when.method(POST).path(path).matches(|req| {
+                last_user(&request_body(req))
+                    .is_some_and(|text| text.starts_with("Write a checkpoint"))
+                    && common::capture_http_request(req)
+            });
+            then.status(200)
+                .body(response(json!({"content":summary}), "stop"));
+        })
+        .await;
+    let replacement = server
+        .mock_async(|when, then| {
+            when.method(POST).path(path).matches(|req| {
+                request_body(req).to_string().contains("<kuku_checkpoint>")
+                    && common::capture_http_request(req)
+            });
+            if interrupt {
+                then.status(400).body("failed after checkpoint");
+            } else {
+                then.status(200)
+                    .body(response(json!({"content":"Done."}), "stop"));
+            }
+        })
+        .await;
+    session.advance("main").unwrap();
+    let state = session.wait_for_agent("main").await.unwrap();
+    let expected = if interrupt {
+        AgentStatus::Interrupted
+    } else {
+        AgentStatus::Idle
+    };
+    assert_eq!(state.status, expected, "{:?}", state.last_error);
+    for step in [overflow, checkpoint, replacement] {
+        step.assert_hits_async(1).await;
+        step.delete_async().await;
+    }
+    common::take_http_requests(path)
+        .try_into()
+        .expect("overflow, checkpoint and replacement")
 }
