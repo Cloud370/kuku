@@ -2,7 +2,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use kuku::event::{EventPayload, StoredEvent};
+use kuku::event::{EventPayload, ModelStopReason, StoredEvent};
 use kuku::{InputSource, Observation, UiEvent};
 use serde_json::{Value, json};
 
@@ -18,9 +18,15 @@ pub(crate) struct Updates {
     audience: Option<(u64, bool)>,
     // A successful settlement usually repeats the last model response.
     candidate: Option<(u64, u64)>,
+    // InputOutcome identifies the Turn but omits its structured stop reason.
+    token_limit_turn: Option<u64>,
 }
 
 impl Updates {
+    pub(crate) fn hit_token_limit(&self, turn: u64) -> bool {
+        self.token_limit_turn == Some(turn)
+    }
+
     pub(crate) fn live(&mut self, observation: &Observation) -> Vec<Value> {
         match observation {
             Observation::Committed(event) => self.event(event, false),
@@ -86,9 +92,13 @@ impl Updates {
             }
             EventPayload::TurnInterrupted {
                 turn,
+                reason,
                 partial_reply,
                 ..
             } if self.visible(*turn) => {
+                if ModelStopReason::from_wire(reason) == Some(ModelStopReason::Length) {
+                    self.token_limit_turn = Some(*turn);
+                }
                 let text = partial_reply
                     .as_ref()
                     .map_or("", |reply| reply.text.as_str());

@@ -169,6 +169,9 @@ impl Prompt {
                             return Ok(json!({"stopReason":"cancelled"}));
                         }
                         InputOutcome::Waiting { .. } => waiting = !self.resolve_waits().await?,
+                        InputOutcome::Interrupted { turn, .. } if updates.hit_token_limit(turn) => {
+                            return Ok(json!({"stopReason":"max_tokens"}));
+                        }
                         _ => return Err(Fault(-32603, "Prompt interrupted. Inspect the kuku Session for details.")),
                     }
                 }

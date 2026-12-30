@@ -15,7 +15,9 @@
 3. Send one `session/prompt` at a time per Session. Watch `session/update` for text and tool activity. Text and resource links are accepted. A link contributes its URI as text. Use `session/cancel` to stop a prompt and wait for the prompt response.
 4. Call `session/close` to release the writer. Find Sessions with `session/list`. Use `session/load` to replay visible history or `session/resume` to continue without replay. Only one process may write a Session at a time.
 
-If an earlier Turn needs approval when you resume, answer that request first. If the earlier Turn fails again before your prompt starts, kuku returns an error and withdraws the queued prompt. Cancelling a queued prompt leaves the earlier approval pending.
+When the model reaches its output limit, keep the text already received through `session/update`. The prompt ends with `stopReason` set to `max_tokens`.
+
+Both `session/load` and `session/resume` require the saved main Agent's workspace to match `cwd`, including the workspace of any unfinished work. If an earlier Turn needs approval when you resume, answer that request first. If the earlier Turn fails again before your prompt starts, kuku returns an error and withdraws the queued prompt. Cancelling a queued prompt leaves the earlier approval pending.
 
 The client name can label a change of input channel. It grants no permissions. A short text `systemPrompt` in `append` mode guides this open only. The 4096-byte allowance includes the text-only question hint. Omit the guidance on a later open to clear it. Changes are appended when the model next needs them, leaving the existing request prefix intact.
 
