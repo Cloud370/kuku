@@ -1336,7 +1336,7 @@ async fn undo_after_reopen_restores_only_the_preceding_checkpoint() {
         matches!(&event.payload, EventPayload::MessageUser { text, .. } if text == &target)
     }).unwrap().id;
     reopened
-        .rewind_message("rewind-both", "main", target_id, &target, false)
+        .rewind_message("rewind-both", "main", target_id, &target)
         .unwrap();
     assert!(
         reopened

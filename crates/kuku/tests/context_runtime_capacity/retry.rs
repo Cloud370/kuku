@@ -228,7 +228,7 @@ async fn retry_after_tool(case: Retry) {
             })
             .unwrap();
         session
-            .rewind_message("undo", "main", target.id, STEERING, false)
+            .rewind_message("undo", "main", target.id, STEERING)
             .unwrap();
     }
     config.session_id = Some(session.id().into());

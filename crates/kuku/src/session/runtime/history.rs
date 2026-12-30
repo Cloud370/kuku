@@ -174,8 +174,8 @@ impl Session {
                 }
                 let workspace = &self.inner.options.workspace;
                 let path = self.events_path();
-                let files = plan_file_rewind(path, workspace, address, target_event_id)?;
-                if files.preview.fingerprint != approved || files.preview.changes.is_empty() {
+                let plan = plan_file_rewind(path, workspace, address, target_event_id)?;
+                if plan.preview.fingerprint != approved || plan.preview.changes.is_empty() {
                     return Err(Error::InvalidArgument(
                         "The file plan changed. Open the history and preview it again.".into(),
                     ));
@@ -185,11 +185,10 @@ impl Session {
                     Error::InvalidArgument("events path has no session directory".into())
                 })?;
                 Ok(apply_verified_file_rewind(
-                    &files.plan,
+                    &plan.files,
                     workspace,
                     directory,
                     store.next_id(),
-                    &files.expected,
                 )?)
             })
             .transpose()?;

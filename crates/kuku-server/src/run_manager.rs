@@ -23,7 +23,7 @@ use tokio::sync::{
 };
 
 use crate::error_mapping::{ApiError, Result};
-use crate::wire::{Command, CommandResult};
+use crate::wire::{CommandRequest, CommandResult};
 
 const RELEASE_INTERVAL: Duration = Duration::from_millis(100);
 const CLOSED_HISTORY_LIMIT: usize = 4;
@@ -309,9 +309,7 @@ impl RunManager {
     pub(crate) async fn command(
         &self,
         mut options: SessionOptions,
-        address: &str,
-        command_id: &str,
-        command: Command,
+        command: CommandRequest,
         replay_only: bool,
     ) -> Result<CommandResult> {
         let session_id = options.session_id.as_deref().expect("explicit Session ID");
@@ -328,7 +326,7 @@ impl RunManager {
         let path =
             kuku::session::session_events_path(&options.data_dir, &options.workspace, session_id)?;
         let (input_images, images) = command.decode_images()?.into_iter().unzip();
-        let mut input = command.input(command_id, address)?;
+        let mut input = command.input()?;
         if let Some(input) = &mut input {
             input.images = input_images;
         }
@@ -340,8 +338,6 @@ impl RunManager {
                 &mut open,
                 options,
                 CommandExecution {
-                    address,
-                    command_id,
                     command,
                     input,
                     images,
@@ -400,7 +396,7 @@ impl RunManager {
         &self,
         open: &mut Option<OpenSession>,
         options: SessionOptions,
-        request: CommandExecution<'_>,
+        request: CommandExecution,
         path: &Path,
         slot: &Arc<Slot>,
     ) -> Result<CommandResult> {
@@ -416,7 +412,7 @@ impl RunManager {
             }
             let exists = path.is_file();
             if request.replay_only
-                && (!exists || Session::read_receipt(path, request.command_id)?.is_none())
+                && (!exists || Session::read_receipt(path, &request.command.command_id)?.is_none())
             {
                 return Err(ApiError::receipt_not_found());
             }
@@ -669,10 +665,8 @@ impl ExecutionCapacity {
     }
 }
 
-struct CommandExecution<'a> {
-    address: &'a str,
-    command_id: &'a str,
-    command: Command,
+struct CommandExecution {
+    command: CommandRequest,
     input: Option<Input>,
     images: Vec<Vec<u8>>,
     replay_only: bool,

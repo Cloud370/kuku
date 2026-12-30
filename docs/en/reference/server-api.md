@@ -87,7 +87,7 @@ Use `create: {}` for the Session default. The service enables [Agent Memory writ
 | `reply_permission` | `request_id`, `allow` | Decide the exact pending authorization. |
 | `withdraw` | `input_command_id` | Withdraw a queued input or return its current status. |
 | `replace_queued` | `input_command_id`, `text`, optional `image_markers` | Replace queued text and attachments while preserving the queue position and timing. |
-| `rewind_message` | `target_event_id`, optional `text` and `restore_files` | Switch to the conversation before the specified user message. Any supplied text must match the stored message. |
+| `rewind_message` | `target_event_id`, optional `text` | Switch to the conversation before the specified user message. Workspace files stay unchanged. Any supplied text must match the stored message. |
 | `history_jump` | `target_event_id`, optional `file_restore` | Continue the selected Agent's conversation from the finished Turn at this settlement cursor. |
 | `compact` | | Compact earlier context for the selected idle or interrupted Agent. Follow `compaction` history entries for progress and outcome. Use a new command ID to retry a failed attempt. |
 | `restore_context` | | Undo the selected Agent's latest active compaction while keeping its visible messages. |

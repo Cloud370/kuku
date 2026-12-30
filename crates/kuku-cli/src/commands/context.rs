@@ -42,6 +42,7 @@ pub(super) async fn run(args: ContextArgs, options: &ConnectionArgs) -> CliResul
                 &Command {
                     target: target.clone(),
                     command_id: id.clone().unwrap_or_else(new_id),
+                    recovery: None,
                     action: Action::SetContextLimit {
                         session: args.agent.is_none(),
                         tokens,

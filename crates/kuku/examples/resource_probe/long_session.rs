@@ -566,15 +566,8 @@ pub(super) async fn measure(args: &BTreeMap<String, String>) -> Result<Value, An
     .await?;
 
     let (start, resources) = begin(phase_file, "rewind")?;
-    let (_, warnings) = session.rewind_message(
-        "rewind-marker",
-        "main",
-        fixture.rewind_event,
-        BASELINE,
-        false,
-    )?;
+    session.rewind_message("rewind-marker", "main", fixture.rewind_event, BASELINE)?;
     timings.insert("rewind", measurement(start, resources));
-    assert!(warnings.is_empty(), "{warnings:?}");
     // Rewind also hides the later undo and any compaction during the marker Turn.
     let after_rewind = sampled_turn(
         &session,

@@ -1232,13 +1232,7 @@ async fn rewind_and_reopen(session: Session, options: SessionOptions) -> Session
         })
         .unwrap();
     session
-        .rewind_message(
-            "rewind",
-            "main",
-            event.id,
-            "Discard this instruction.",
-            false,
-        )
+        .rewind_message("rewind", "main", event.id, "Discard this instruction.")
         .unwrap();
     assert_eq!(
         session.input_status("main", "keep").unwrap(),

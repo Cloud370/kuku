@@ -555,14 +555,14 @@ impl App {
         let target = self.target(&address);
         if self.pending.values().any(|item| {
             item.command.target == target && matches!(&item.command.action,
-                Action::ReplaceQueued { input_command_id: pending, .. } | Action::Withdraw { input_command_id: pending, .. }
+                Action::ReplaceQueued { input_command_id: pending, .. } | Action::Withdraw { input_command_id: pending }
                     if pending == &input_command_id)
                 && !matches!(item.stage, PendingStage::Rejected(_))
         }) {
             self.problem(ui().app_check_queue());
             return false;
         }
-        self.issue(
+        self.issue_with_recovery(
             address,
             Action::ReplaceQueued {
                 input_command_id,
@@ -571,8 +571,9 @@ impl App {
                     .iter()
                     .map(|image| image.marker.clone())
                     .collect(),
-                draft_images,
             },
+            (!draft_images.is_empty())
+                .then_some(kuku_client::DraftRecovery::ReplaceImages(draft_images)),
         );
         let pane = self.pane_mut();
         pane.keyboard_focus = super::KeyboardFocus::Composer;
@@ -584,10 +585,7 @@ impl App {
         let Some(item) = self.pending.get(id) else {
             return;
         };
-        if let Action::Withdraw {
-            input_command_id, ..
-        } = &item.command.action
-        {
+        if let Action::Withdraw { input_command_id } = &item.command.action {
             let address = Address::from_target(&item.command.target);
             if let Some(pane) = self.panes.get_mut(&address) {
                 pane.deliveries.withdrawal(

@@ -278,13 +278,7 @@ async fn message_rewind_targets_one_event_survives_reopen_and_keeps_new_inputs_i
     };
     assert!(
         session
-            .rewind_message(
-                "wrong-agent",
-                "reviewer",
-                target_id,
-                "original message",
-                false
-            )
+            .rewind_message("wrong-agent", "reviewer", target_id, "original message")
             .is_err()
     );
     assert!(
@@ -293,8 +287,7 @@ async fn message_rewind_targets_one_event_survives_reopen_and_keeps_new_inputs_i
                 "missing-target",
                 "main",
                 target_id + 100,
-                "original message",
-                false
+                "original message"
             )
             .is_err()
     );
@@ -304,16 +297,9 @@ async fn message_rewind_targets_one_event_survives_reopen_and_keeps_new_inputs_i
     );
 
     let head_before = before.last().unwrap().id;
-    let (receipt, warnings) = session
-        .rewind_message(
-            "rewind-command",
-            "main",
-            target_id,
-            "original message",
-            false,
-        )
+    let receipt = session
+        .rewind_message("rewind-command", "main", target_id, "original message")
         .unwrap();
-    assert!(warnings.is_empty());
     assert_eq!(None, session.agent("main").unwrap().last_output.as_deref());
     let raw_after = EventStore::replay(session.events_path()).unwrap();
     assert_eq!(head_before + 1, raw_after.last().unwrap().id);
@@ -331,14 +317,8 @@ async fn message_rewind_targets_one_event_survives_reopen_and_keeps_new_inputs_i
         .last()
         .unwrap()
         .id;
-    let (replayed, _) = reopened
-        .rewind_message(
-            "rewind-command",
-            "main",
-            target_id,
-            "original message",
-            false,
-        )
+    let replayed = reopened
+        .rewind_message("rewind-command", "main", target_id, "original message")
         .unwrap();
     assert_eq!(receipt, replayed);
     assert_eq!(

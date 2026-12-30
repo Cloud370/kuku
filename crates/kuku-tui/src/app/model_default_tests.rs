@@ -304,6 +304,7 @@ fn pending_configuration_and_receipt_block_default_route() {
     let command = Command {
         target,
         command_id: "configure-1".into(),
+        recovery: None,
         action: Action::Configure {
             config: Box::new(AgentConfig::default()),
         },

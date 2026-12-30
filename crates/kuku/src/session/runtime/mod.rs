@@ -790,45 +790,33 @@ impl Session {
         )?;
         self.validate_steering_skill(state.agent(&target)?, &input)?;
         let key = input.command_id.clone();
-        let record = if let Some(target_event_id) = original_message {
-            let selection = self.validate_message_rewind(&state, &target, target_event_id, None)?;
-            Record::MessageRewind {
-                command: record::Command {
+        if let Some(target_event_id) = original_message {
+            self.commit_message_rewind(
+                &mut state,
+                record::Command {
                     command_id: key.clone(),
                     fingerprint: digest,
                 },
-                address: target.clone(),
+                &target,
                 target_event_id,
-                target_turn: selection.target_turn,
-                restore_files: false,
-                removed_receipt_ids: selection.removed_receipt_ids,
-                removed_result_request_ids: selection.removed_result_request_ids,
-                abandoned_turn: selection.abandoned_turn,
-                warnings: Vec::new(),
-                replacement: Some(Box::new(record::InputWithValues {
+                None,
+                Some(Box::new(record::InputWithValues {
                     input,
                     values: values.to_vec(),
                 })),
-            }
+            )?;
         } else {
-            Record::InputDelivered {
-                fingerprint: digest,
-                input,
-                config,
-                values: values.to_vec(),
-            }
-        };
-        self.commit(&mut state, record)?;
-        let receipt = state.commands[&key].1.clone();
-        if original_message.is_some() {
-            controls::refresh_cancelled_turn_blocker(
-                self.events_path(),
-                &target,
-                state.agent_mut(&target)?,
-                u64::MAX,
-                None,
+            self.commit(
+                &mut state,
+                Record::InputDelivered {
+                    fingerprint: digest,
+                    input,
+                    config,
+                    values: values.to_vec(),
+                },
             )?;
         }
+        let receipt = state.commands[&key].1.clone();
         self.activate_delivery(&mut state, &receipt, true)?;
         Ok(receipt)
     }

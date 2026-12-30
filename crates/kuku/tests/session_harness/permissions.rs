@@ -56,7 +56,7 @@ fn rewind(session: &Session, command_id: &str) {
         })
         .unwrap();
     session
-        .rewind_message("rewind", "reviewer", id, &text, false)
+        .rewind_message("rewind", "reviewer", id, &text)
         .unwrap();
 }
 

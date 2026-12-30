@@ -10,8 +10,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use kuku::event::EventPayload;
 use kuku_client::{
-    Acknowledgement, Action, AgentProgress, ApiError, Client, Command, EventPage, HistoryKind,
-    HistoryPage, InputDelivery, InputStatus, JobStatus, Observation, PendingStore,
+    Acknowledgement, Action, AgentProgress, ApiError, Client, Command, DraftRecovery, EventPage,
+    HistoryKind, HistoryPage, InputDelivery, InputStatus, JobStatus, Observation, PendingStore,
     RetryFailureKind, RetryPhase, RetryStopReason, SubscriptionUpdate, Target, Timing,
 };
 use serde::Deserialize;
@@ -298,7 +298,6 @@ fn shared_protocol_preserves_the_command_id_for_each_queue_transition() {
         input_command_id: "send-example".into(),
         text: "Inspect the two modified files".into(),
         image_markers: vec![],
-        draft_images: vec![],
     };
     assert_eq!(
         fixture["queued_replacement"],
@@ -434,18 +433,16 @@ fn questions_and_reply_sources_require_an_explicit_boolean() {
 }
 
 #[test]
-fn message_rewind_protocol_preserves_exact_event_text_and_restore_opt_in() {
+fn message_rewind_submits_only_the_event_and_optional_text_check() {
     let action = Action::RewindMessage {
         target_event_id: 41,
-        text: Some("keep this as an unsent draft".into()),
-        draft_images: vec![],
-        restore_files: false,
+        text: Some("exact message text".into()),
     };
     let encoded = serde_json::to_value(&action).unwrap();
-    assert_eq!("rewind_message", encoded["type"]);
-    assert_eq!(41, encoded["target_event_id"]);
-    assert_eq!("keep this as an unsent draft", encoded["text"]);
-    assert_eq!(false, encoded["restore_files"]);
+    assert_eq!(
+        json!({"type":"rewind_message", "target_event_id":41, "text":"exact message text"}),
+        encoded
+    );
     assert_eq!(
         action,
         serde_json::from_value(encoded).expect("rewind action round-trips")
@@ -467,6 +464,10 @@ async fn recovering_on_another_client_preserves_only_the_saved_input_channel() {
                 }
                 "resend" => assert_eq!(body["channel"], "kuku CLI"),
                 "edit" => assert_eq!(body["channel"], "kuku TUI"),
+                "withdraw" => assert_eq!(body, json!({
+                    "type":"withdraw", "input_command_id":"original", "command_id":"withdraw",
+                    "workspace":target().workspace, "agent":"main"
+                })),
                 "unknown" | "advance" => assert!(body.get("channel").is_none()),
                 id => panic!("unexpected command {id}"),
             }
@@ -484,6 +485,7 @@ async fn recovering_on_another_client_preserves_only_the_saved_input_channel() {
     let mut command = Command {
         target: target(),
         command_id: "unknown".into(),
+        recovery: None,
         action: Action::ReplyQuestion {
             request_id: "question".into(),
             text: "answer".into(),
@@ -504,6 +506,26 @@ async fn recovering_on_another_client_preserves_only_the_saved_input_channel() {
         .await
         .unwrap();
     cli.pending.save(&command).unwrap();
+    let withdrawal = Command {
+        target: target(),
+        command_id: "withdraw".into(),
+        action: Action::Withdraw {
+            input_command_id: "original".into(),
+        },
+        recovery: Some(DraftRecovery::Withdraw(kuku_client::MessageDraft {
+            text: "private [Image #1]".into(),
+            images: vec![kuku_client::ImageAttachment {
+                marker: kuku_client::ImageMarker {
+                    offset: 8,
+                    label: "[Image #1]".into(),
+                },
+                data: "saved image bytes".into(),
+                transparent: false,
+                source_dir: None,
+            }],
+        })),
+    };
+    cli.pending.save(&withdrawal).unwrap();
     let tui = options.with_channel("kuku TUI").connect().await.unwrap();
     // The TUI's history path sends directly, then archives the input itself.
     assert!(
@@ -523,7 +545,8 @@ async fn recovering_on_another_client_preserves_only_the_saved_input_channel() {
             .replayed
     );
     let recovered = tui.pending.list().unwrap();
-    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered.len(), 2);
+    assert!(recovered.contains(&withdrawal));
     for saved in recovered {
         tui.pending.submit_saved(&tui.client, &saved).await.unwrap();
     }
@@ -536,7 +559,6 @@ async fn recovering_on_another_client_preserves_only_the_saved_input_channel() {
         input_command_id: "original".into(),
         text: "edit".into(),
         image_markers: Vec::new(),
-        draft_images: Vec::new(),
     };
     tui.pending.submit(&tui.client, &command).await.unwrap();
     command.command_id = "advance".into();
@@ -580,6 +602,7 @@ async fn standalone_pending_store_replays_its_own_channel_including_unknown() {
     let mut command = Command {
         target: target(),
         command_id: "unknown-submit".into(),
+        recovery: None,
         action: Action::ReplyQuestion {
             request_id: "question".into(),
             text: "answer".into(),
@@ -646,6 +669,7 @@ async fn changed_pending_intent_is_rejected_before_any_http_even_after_listing()
     let original = Command {
         target: target(),
         command_id: "same-id".into(),
+        recovery: None,
         action: Action::ReplyQuestion {
             request_id: "question".into(),
             text: "answer".into(),
@@ -691,6 +715,7 @@ async fn missing_acknowledgement_reopens_exact_command_and_checks_receipt_before
     let command = Command {
         target: target(),
         command_id: "send-example".into(),
+        recovery: None,
         action: Action::Send {
             text: "Inspect the workspace".into(),
             timing: Timing::Steer,
@@ -757,7 +782,8 @@ async fn rejected_queued_replacement_remains_recoverable_after_reopening_the_sto
     let router = Router::new().route(
         "/sessions/{id}/commands",
         post(|Json(request): Json<Value>| async move {
-            assert!(request.get("draft_images").is_none());
+            assert!(request.get("recovery").is_none());
+            assert!(!request.to_string().contains("saved image bytes"));
             assert_eq!(request["image_markers"][0]["label"], "[Image #1]");
             (
                 StatusCode::CONFLICT,
@@ -781,13 +807,15 @@ async fn rejected_queued_replacement_remains_recoverable_after_reopening_the_sto
             input_command_id: "original-example".into(),
             text: text.into(),
             image_markers: vec![marker.clone()],
-            draft_images: vec![kuku_client::ImageAttachment {
+        },
+        recovery: Some(DraftRecovery::ReplaceImages(vec![
+            kuku_client::ImageAttachment {
                 marker,
                 data: "saved image bytes".into(),
                 transparent: false,
                 source_dir: Some("screens".into()),
-            }],
-        },
+            },
+        ])),
     };
     let error = store.submit(&client, &command).await.unwrap_err();
     assert_eq!(Some("input_not_queued"), error.code());

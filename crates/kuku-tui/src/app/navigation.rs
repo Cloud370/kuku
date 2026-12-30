@@ -992,7 +992,6 @@ mod tests {
                 },
                 replayed: false,
                 status: None,
-                warnings: Vec::new(),
             }),
         ));
         assert!(

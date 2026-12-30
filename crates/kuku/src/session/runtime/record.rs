@@ -156,15 +156,12 @@ pub(super) enum Record {
         address: String,
         target_event_id: u64,
         target_turn: u64,
-        restore_files: bool,
         #[serde(default)]
         removed_receipt_ids: Vec<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         removed_result_request_ids: Vec<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         abandoned_turn: Option<u64>,
-        #[serde(default)]
-        warnings: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replacement: Option<Box<InputWithValues>>,
     },
@@ -602,7 +599,6 @@ pub(super) struct State {
     pub(super) agents: BTreeMap<String, AgentState>,
     pub(super) turns: TurnIndex,
     pub(super) commands: HashMap<String, (String, Receipt)>,
-    pub(super) message_rewind_warnings: HashMap<String, Vec<String>>,
     pub(super) deliveries: HashMap<String, InputStatus>,
     pub(super) input_turns: HashMap<String, u64>,
     pub(super) withdrawals: HashMap<String, InputStatus>,
@@ -972,7 +968,6 @@ impl State {
                 removed_receipt_ids,
                 removed_result_request_ids,
                 abandoned_turn,
-                warnings,
                 replacement,
                 ..
             } => {
@@ -1049,8 +1044,6 @@ impl State {
                 for id in removed {
                     self.deliveries.insert(id, InputStatus::Withdrawn);
                 }
-                self.message_rewind_warnings
-                    .insert(command.command_id.clone(), warnings);
                 if let Some(replacement) = replacement {
                     self.deliver(
                         event_id,

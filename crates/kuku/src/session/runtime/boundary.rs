@@ -1876,13 +1876,8 @@ mod tests {
         tear_last_message(&path);
         let session = Session::open(options.clone()).await.unwrap();
         enqueue(&session, "queued", InputSource::User);
-        assert!(
-            session
-                .rewind_message("files", "main", target, "same text", true)
-                .is_err()
-        );
         session
-            .rewind_message("rewind", "main", target, "same text", false)
+            .rewind_message("rewind", "main", target, "same text")
             .unwrap();
         drop(session);
 
@@ -1905,7 +1900,7 @@ mod tests {
         );
         assert!(
             session
-                .rewind_message("again", "main", target, "same text", false)
+                .rewind_message("again", "main", target, "same text")
                 .is_err()
         );
 
@@ -2079,8 +2074,8 @@ mod tests {
             messages,
             [("r2".to_owned(), turn), ("r1".to_owned(), retry)]
         );
-        let (rewind, _) = session
-            .rewind_message("rewind", "main", target, "same text", false)
+        let rewind = session
+            .rewind_message("rewind", "main", target, "same text")
             .unwrap();
         assert!(matches!(record_at(&session, rewind.event_id),
             Record::MessageRewind { removed_receipt_ids, removed_result_request_ids, .. }
@@ -2145,8 +2140,8 @@ mod tests {
         let target = message_id(&session, work.turn, &ids[2]);
         drop(session);
         let session = Session::open(options.clone()).await.unwrap();
-        let (rewind, _) = session
-            .rewind_message("rewind", "main", target, "same text", false)
+        let rewind = session
+            .rewind_message("rewind", "main", target, "same text")
             .unwrap();
         assert!(matches!(record_at(&session, rewind.event_id),
             Record::MessageRewind { removed_receipt_ids, .. }

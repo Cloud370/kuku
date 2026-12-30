@@ -658,7 +658,8 @@ pub(super) async fn observe_command(
                         let withdrawal = submit(connection, &Command {
                             target: target.clone(),
                             command_id: new_id(),
-                            action: Action::Withdraw { input_command_id: receipt.command_id.clone(), draft: None },
+                            recovery: None,
+                            action: Action::Withdraw { input_command_id: receipt.command_id.clone() },
                         }).await?;
                         match withdrawal.status {
                             Some(InputStatus::Withdrawn) => return Err(RunOutcome::InputWithdrawn.into()),
@@ -1283,7 +1284,6 @@ mod tests {
             },
             replayed: false,
             status: Some(InputStatus::Accepted),
-            warnings: Vec::new(),
         };
         assert!(
             observed
@@ -1418,7 +1418,6 @@ mod tests {
             },
             replayed: false,
             status: Some(InputStatus::Queued),
-            warnings: Vec::new(),
         };
         snapshot.agent.status = AgentStatus::Running;
         assert!(

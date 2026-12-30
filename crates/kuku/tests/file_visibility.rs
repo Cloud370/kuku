@@ -229,7 +229,7 @@ async fn reopening_and_rewinding_keep_only_the_surviving_reads() {
     session.close().await.unwrap();
     let session = open(&root, model.clone(), 4096).await;
     session
-        .rewind_message("rewind", "main", target, "hide", false)
+        .rewind_message("rewind", "main", target, "hide")
         .unwrap();
     model
         .turn(

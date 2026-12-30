@@ -4,44 +4,33 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
+use crate::event::StoredEvent;
 use crate::event::history::{
     event_conversation as conversation_event_conversation, event_turn as conversation_event_turn,
 };
-use crate::event::{EventPayload, StoredEvent};
 
 #[path = "revert_apply.rs"]
 mod apply;
 #[path = "revert_message_rewind.rs"]
 mod message_rewind;
 
-#[cfg(test)]
-pub(crate) use apply::apply_message_rewind_files;
 pub(crate) use apply::{FileRevertTransaction, apply_verified_file_rewind};
 pub(crate) use message_rewind::event_owner_with;
 pub use message_rewind::event_owners;
 use message_rewind::{event_owner, event_turn_owners};
 #[path = "revert_message_plan.rs"]
 mod message_plan;
-pub use message_plan::compute_message_rewind_plan;
 pub(crate) use message_plan::plan_file_rewind;
 pub use message_plan::{FileRewindChange, FileRewindPreview};
 
 const REVERTABLE_KINDS: &[&str] = &["file_edit", "file_write"];
 
-/// Plan for reverting files to their state before a target turn.
-pub struct RevertPlan {
-    pub restores: Vec<FileRestore>,
-    pub deletes: Vec<PathBuf>,
-    pub unrecoverable: Vec<PathBuf>,
-    pub sensitive_files: Vec<PathBuf>,
-}
-
-/// A single file to be restored to its previous content.
-pub struct FileRestore {
-    pub path: PathBuf,
-    pub old_content: String,
-    pub old_hash: String,
-    pub new_content_on_plan: String,
+/// An approved file operation. A missing before-image is allowed only for
+/// a verified creation, which is undone by removing the file.
+pub(crate) struct PlannedFile {
+    pub(crate) path: PathBuf,
+    pub(crate) expected_hash: String,
+    pub(crate) restore: Option<String>,
 }
 
 /// Filter events excluded by the current Session rewind history.
@@ -82,24 +71,6 @@ impl RewindVisibility {
             .and_then(|owner| self.hidden_start(owner, event.id))
             .is_none()
     }
-}
-
-fn revertable_path(event: &StoredEvent) -> Option<String> {
-    let EventPayload::ToolResult {
-        structured: Some(value),
-        ..
-    } = &event.payload
-    else {
-        return None;
-    };
-    REVERTABLE_KINDS
-        .contains(&value["kind"].as_str()?)
-        .then(|| {
-            value["canonical_path"]
-                .as_str()
-                .or_else(|| value["path"].as_str())
-                .map(str::to_owned)
-        })?
 }
 
 fn message_rewind_path(workspace: &Path, path: &str) -> crate::Result<PathBuf> {

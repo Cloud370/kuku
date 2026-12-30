@@ -87,7 +87,7 @@
 | `reply_permission` | `request_id`、`allow` | 决定精确的待决授权。 |
 | `withdraw` | `input_command_id` | 撤回排队输入或返回其当前状态。 |
 | `replace_queued` | `input_command_id`、`text`、可选 `image_markers` | 替换排队消息的文本和附件，保留队列位置和投递时机。 |
-| `rewind_message` | `target_event_id`，可选 `text` 和 `restore_files` | 回到指定用户消息之前。传入的原文须与记录一致。 |
+| `rewind_message` | `target_event_id`，可选 `text` | 回到指定用户消息之前，工作区文件保持不变。传入的原文须与记录一致。 |
 | `history_jump` | `target_event_id`，可选 `file_restore` | 从该结算游标对应的已结束 Turn 续接所选 Agent 的对话。 |
 | `compact` | | 压缩所选空闲或已中断的 Agent 的较早上下文。通过 `compaction` 历史条目观察进度和结果。重试失败的压缩时使用新的命令 ID。 |
 | `restore_context` | | 撤销所选 Agent 最近一次仍生效的压缩，保留可见消息。 |

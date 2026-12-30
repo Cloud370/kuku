@@ -8,6 +8,8 @@ Before this change, the CLI opened its own Session through the SDK, and the serv
 
 ## Ownership and client contract
 
+The Rust client and server share the definition of each submitted action. Drafts and original attachments kept for recovery belong to the local pending command. The server validates the submitted fields and supplies approval kinds so clients can match opaque request IDs.
+
 | Owner | Responsibility |
 |---|---|
 | Session SDK | Own one journal writer per Session and one execution chain per Agent, including the inbox, Step preparation, tool settlement, waiting, cancellation and recovery. Embedders can call the SDK directly. |

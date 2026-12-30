@@ -366,7 +366,7 @@ async fn a_deep_message_rewind_only_charges_visible_history_after_reopen() {
         matches!(&event.payload, EventPayload::MessageUser { delivery, .. } if delivery.command_id == "cut")
     }).unwrap();
     session
-        .rewind_message("rewind", "main", target.id, &hidden, false)
+        .rewind_message("rewind", "main", target.id, &hidden)
         .unwrap();
     original.session_id = Some(session.id().into());
     session.close().await.unwrap();
@@ -741,7 +741,7 @@ async fn memory_changes_outlive_rewound_messages_and_hidden_tool_results() {
         matches!(&event.payload, EventPayload::MessageUser { text, .. } if text == CHANGE)
     ).unwrap();
     session
-        .rewind_message("rewind", "main", target.id, CHANGE, false)
+        .rewind_message("rewind", "main", target.id, CHANGE)
         .unwrap();
     session
         .jump_history("jump-reader", "reader", reader_point.event_id)
@@ -1925,13 +1925,7 @@ async fn unconfirmed_runtime_suffix_can_be_replaced_before_a_retried_preparation
     );
     std::fs::remove_dir_all(skill).unwrap();
     session
-        .rewind_message(
-            "rewind",
-            "main",
-            unconfirmed_source_head,
-            "retry-input",
-            false,
-        )
+        .rewind_message("rewind", "main", unconfirmed_source_head, "retry-input")
         .unwrap();
     session
         .send(Input::new("after-rewind", "main", "after-rewind"))

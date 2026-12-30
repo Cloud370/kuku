@@ -233,7 +233,7 @@ impl App {
                     && matches!(
                         &item.command.action,
                         Action::ReplaceQueued { input_command_id, .. }
-                            | Action::Withdraw { input_command_id, .. }
+                            | Action::Withdraw { input_command_id }
                             if input_command_id == input_id
                     )
             })
@@ -346,12 +346,12 @@ impl App {
     }
 
     fn issue_withdrawal(&mut self, input_id: String, draft: Option<MessageDraft>) {
-        self.issue(
+        self.issue_with_recovery(
             self.active.clone(),
             Action::Withdraw {
                 input_command_id: input_id,
-                draft,
             },
+            draft.map(kuku_client::DraftRecovery::Withdraw),
         );
         let pane = self.pane_mut();
         pane.keyboard_focus = KeyboardFocus::Composer;

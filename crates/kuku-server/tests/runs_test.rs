@@ -47,6 +47,7 @@ async fn memory_commands_replay_once_and_refresh_the_selected_agent() {
     let mut command = Command {
         target,
         command_id: "suggest-only".into(),
+        recovery: None,
         action: Action::Memory {
             action: MemoryAction::SetMode {
                 workspace: current.workspace.clone(),
@@ -288,6 +289,7 @@ async fn memory_commands_reject_a_workspace_switch_even_for_identical_empty_docu
         let command = Command {
             target: target.clone(),
             command_id: key.into(),
+            recovery: None,
             action: Action::Memory { action },
         };
         let error = client.submit(&command).await.unwrap_err();

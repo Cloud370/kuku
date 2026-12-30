@@ -46,16 +46,6 @@ pub fn event_owners(events: &[StoredEvent]) -> HashMap<u64, String> {
         .collect()
 }
 
-pub(super) fn is_created_file_write(event: &StoredEvent) -> bool {
-    matches!(
-        &event.payload,
-        EventPayload::ToolResult {
-            structured: Some(value),
-            ..
-        } if value["kind"] == "file_write" && value["created"] == true
-    )
-}
-
 pub(super) fn file_snapshot<'a>(
     event: &'a StoredEvent,
     workspace: &Path,

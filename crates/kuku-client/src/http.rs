@@ -921,34 +921,12 @@ impl Client {
         if replay_only {
             request = request.query(&[("replay_only", true)]);
         }
-        let action = match &command.action {
-            crate::Action::Withdraw {
-                input_command_id, ..
-            } => std::borrow::Cow::Owned(crate::Action::Withdraw {
-                input_command_id: input_command_id.clone(),
-                draft: None,
-            }),
-            crate::Action::ReplaceQueued {
-                input_command_id,
-                text,
-                image_markers,
-                draft_images,
-            } if !draft_images.is_empty() => {
-                std::borrow::Cow::Owned(crate::Action::ReplaceQueued {
-                    input_command_id: input_command_id.clone(),
-                    text: text.clone(),
-                    image_markers: image_markers.clone(),
-                    draft_images: Vec::new(),
-                })
-            }
-            action => std::borrow::Cow::Borrowed(action),
-        };
         let acknowledgement: Acknowledgement = self
             .json(request.json(&Envelope {
                 target: TargetQuery::new(&command.target),
                 command_id: &command.command_id,
                 channel: submission.channel.as_deref(),
-                action: &action,
+                action: &command.action,
             }))
             .await?;
         if acknowledgement.receipt.command_id != command.command_id

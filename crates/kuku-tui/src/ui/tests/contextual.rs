@@ -895,7 +895,6 @@ fn interrupt_with_unknown_receipt_checks_once_without_resubmitting_the_command()
             },
             replayed: true,
             status: None,
-            warnings: vec![],
         })),
     ));
     let settled = screen(&mut app, 86, 24);

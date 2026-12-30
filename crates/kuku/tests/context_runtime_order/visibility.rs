@@ -186,7 +186,7 @@ async fn rewinding_steering_preserves_the_rule_for_the_surviving_read() {
         })
         .expect("input was admitted as steering");
     session
-        .rewind_message("undo", "main", steering.id, "RETRACT_ME", false)
+        .rewind_message("undo", "main", steering.id, "RETRACT_ME")
         .unwrap();
     session
         .send(Input::new("next", "main", "CONTINUE"))

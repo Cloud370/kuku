@@ -38,11 +38,11 @@ pub use pending::PendingStore;
 pub use subscription::{InputDelivery, Observation, Subscription, SubscriptionUpdate};
 pub use types::{
     Acknowledgement, Action, AgentProgress, AgentSettlement, AgentSummary, ApiError, Command,
-    EventPage, ForwardHistoryPage, HistoryDestination, HistoryDestinations, HistoryEntry,
-    HistoryKind, HistoryPage, ImageAttachment, MemoryDocuments, MessageDraft, ModelDefaultPlan,
-    ReplyPreview, RetryFailureKind, RetryMetadata, RetryPhase, RetrySource, RetryStopReason,
-    RewindGroup, RewindGroupPage, ServiceStatus, SessionStatus, SessionSummary, Snapshot, Target,
-    Timing,
+    DraftRecovery, EventPage, ForwardHistoryPage, HistoryDestination, HistoryDestinations,
+    HistoryEntry, HistoryKind, HistoryPage, ImageAttachment, MemoryDocuments, MessageDraft,
+    ModelDefaultPlan, ReplyPreview, RetryFailureKind, RetryMetadata, RetryPhase, RetrySource,
+    RetryStopReason, RewindGroup, RewindGroupPage, ServiceStatus, SessionStatus, SessionSummary,
+    Snapshot, Target, Timing,
 };
 pub use workspace::{ConnectionSummary, ModelCatalog, ModelSummary, SkillSummary};
 

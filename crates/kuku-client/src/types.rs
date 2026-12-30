@@ -62,6 +62,19 @@ pub struct Command {
     pub command_id: String,
     /// Exact command intent.
     pub action: Action,
+    /// Private draft data persisted with this command, never submitted to the service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<DraftRecovery>,
+}
+
+/// Local draft data that cannot be recovered from the submitted action alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftRecovery {
+    /// Restore a withdrawn user input after its receipt confirms removal.
+    Withdraw(MessageDraft),
+    /// Pair the replacement text with the retained images if the edit is rejected.
+    ReplaceImages(Vec<ImageAttachment>),
 }
 
 /// When an input becomes eligible for acceptance by an active Agent.
@@ -122,6 +135,7 @@ pub enum Action {
         /// Original user input.
         text: String,
         /// The boundary where the Agent may accept the input.
+        #[serde(default)]
         timing: Timing,
         /// Rewind to before this committed message when accepting the edited input.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +165,7 @@ pub enum Action {
     /// Establish a separate Agent address in an existing Session.
     CreateAgent {
         /// Agent-local initial configuration.
+        #[serde(default)]
         config: Box<AgentConfig>,
         /// Optional conversation title, independent of the Agent's address and configuration.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,9 +206,6 @@ pub enum Action {
     Withdraw {
         /// The input's original command identity.
         input_command_id: String,
-        /// The user's saved draft for local recovery after a successful withdrawal.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        draft: Option<MessageDraft>,
     },
     /// Replace the text of one input before it is admitted, preserving its queue position.
     ReplaceQueued {
@@ -204,9 +216,6 @@ pub enum Action {
         /// Original attachments explicitly retained at their new positions.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         image_markers: Vec<crate::ImageMarker>,
-        /// Attachment bytes saved locally with the edit for recovery after rejection.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        draft_images: Vec<ImageAttachment>,
     },
     /// Rewind one committed user message and later history for the selected Agent.
     RewindMessage {
@@ -215,11 +224,6 @@ pub enum Action {
         /// Original text to verify when the caller has the full durable message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
-        /// Images retained in the durable client command for draft recovery.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        draft_images: Vec<ImageAttachment>,
-        /// Explicit opt-in to restore supported recorded file changes.
-        restore_files: bool,
     },
     /// Continue after a settled Turn on any retained branch of this Agent.
     HistoryJump {
@@ -245,6 +249,7 @@ pub enum Action {
         /// Opaque execution identity from the Agent snapshot or a progress event.
         execution_id: u64,
         /// Origin of this action, independent of authorization.
+        #[serde(default)]
         requester: crate::StopRequester,
     },
     /// Interrupt the observed execution, then continue queued work after cleanup.
@@ -252,6 +257,7 @@ pub enum Action {
         /// Opaque execution identity from the Agent snapshot or a progress event.
         execution_id: u64,
         /// Origin of this action, independent of authorization.
+        #[serde(default)]
         requester: crate::StopRequester,
     },
 }
@@ -277,9 +283,6 @@ pub struct Acknowledgement {
     /// Current input status when applicable.
     #[serde(default)]
     pub status: Option<InputStatus>,
-    /// Non-fatal warnings from an acknowledged operation.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
 }
 
 /// Machine-readable service failure and diagnostic.

@@ -95,6 +95,24 @@ return [edited.replacement_count, created.bytes_written];
         .jump_history("return-to-later", "main", latest.event_id)
         .unwrap();
 
+    let (history, _) = session.history_snapshot().unwrap();
+    let message = history
+        .turn_prompt("main", latest.turn, latest.event_id)
+        .unwrap()
+        .event_id;
+    assert!(
+        Session::preview_file_rewind(session.events_path(), work.path(), "main", message).is_err()
+    );
+    session
+        .rewind_message_command("message", "main", message, None)
+        .await
+        .unwrap();
+    assert_eq!(read("owned.txt"), "new\nextra\n");
+    assert_eq!(read("created.txt"), "a\nb\n");
+    session
+        .jump_history("return-after-message", "main", latest.event_id)
+        .unwrap();
+
     std::fs::write(path("owned.txt"), "edit on disk after preview\n").unwrap();
     let jump = |id| {
         session.jump_history_with_file_restore(id, "main", target.event_id, Some(&plan.fingerprint))

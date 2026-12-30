@@ -183,6 +183,7 @@ pub async fn reply(args: ReplyArgs, options: &ConnectionArgs) -> CliResult {
     let command = Command {
         target,
         command_id: args.command_id.unwrap_or_else(new_id),
+        recovery: None,
         action,
     };
     if has_explicit_id {
@@ -306,6 +307,7 @@ async fn prepare_run(
     let command = Command {
         target,
         command_id: args.command_id.clone().unwrap_or_else(new_id),
+        recovery: None,
         action: Action::Send {
             text: text.clone(),
             timing: Timing::Steer,
@@ -515,6 +517,7 @@ async fn request_cancel(connection: &Connection, target: &Target, execution_id: 
         &Command {
             target: target.clone(),
             command_id: new_id(),
+            recovery: None,
             action: Action::Cancel {
                 execution_id,
                 requester: kuku_client::StopRequester::User,

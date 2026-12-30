@@ -14,13 +14,6 @@ use super::record::{
 };
 use super::{AgentStatus, InputStatus, Receipt, Session, Withdrawal, ensure_open};
 
-pub(super) struct RewindSelection {
-    pub(super) target_turn: u64,
-    pub(super) removed_receipt_ids: Vec<u64>,
-    pub(super) removed_result_request_ids: Vec<u64>,
-    pub(super) abandoned_turn: Option<u64>,
-}
-
 struct CancelledTurn {
     cancellable: Vec<(String, &'static str)>,
     blocked: Option<(String, String)>,
@@ -103,194 +96,102 @@ pub(super) fn refresh_cancelled_turn_blocker(
     Ok(())
 }
 
+fn rewind_command(
+    command_id: &str,
+    address: &str,
+    target_event_id: u64,
+    expected_text: Option<&str>,
+) -> Result<Command> {
+    command(
+        command_id,
+        address,
+        &("rewind_message", address, target_event_id, expected_text),
+    )
+}
+
 impl Session {
     /// Hide a committed user message and the following visible history for one Agent.
-    ///
-    /// Optional file restoration requires verified built-in write_file and edit_file records.
-    /// Use a settled Turn preview for explicit review of the file plan before applying it.
+    /// Workspace files stay unchanged. To restore files, preview a settled Turn
+    /// with [`Session::preview_file_rewind`] and confirm that plan separately.
     pub fn rewind_message(
         &self,
         command_id: &str,
         address: &str,
         target_event_id: u64,
         expected_text: &str,
-        restore_files: bool,
-    ) -> Result<(Receipt, Vec<String>)> {
-        self.rewind_message_inner(
-            command_id,
-            address,
-            target_event_id,
-            Some(expected_text),
-            restore_files,
-        )
+    ) -> Result<Receipt> {
+        let text = Some(expected_text);
+        let command = rewind_command(command_id, address, target_event_id, text)?;
+        self.rewind_message_inner(command, address, target_event_id, text)
     }
 
-    /// Rewind from a durable user message, pausing the selected execution if needed.
-    /// The receipt identifies the branch change. A supplied message must match
-    /// the stored text. File restoration requires a settled workspace.
+    /// Rewind the conversation, pausing the selected execution if needed.
+    /// A supplied message must match the stored text.
     pub async fn rewind_message_command(
         &self,
         command_id: &str,
         address: &str,
         target_event_id: u64,
         expected_text: Option<&str>,
-        restore_files: bool,
-    ) -> Result<(Receipt, Vec<String>)> {
-        if !restore_files {
-            let command = command(
-                command_id,
-                address,
-                &(
-                    "rewind_message",
-                    address,
-                    target_event_id,
-                    expected_text,
-                    restore_files,
-                ),
-            )?;
-            let execution = {
-                let state = self.inner.state.lock().unwrap();
-                ensure_open(&state)?;
-                if let Some(receipt) = state.retry(command_id, &command.fingerprint)? {
-                    return Ok((
-                        receipt,
-                        state
-                            .message_rewind_warnings
-                            .get(command_id)
-                            .cloned()
-                            .unwrap_or_default(),
-                    ));
-                }
+    ) -> Result<Receipt> {
+        let command = rewind_command(command_id, address, target_event_id, expected_text)?;
+        let execution = {
+            let state = self.inner.state.lock().unwrap();
+            ensure_open(&state)?;
+            if let Some(receipt) = state.retry(command_id, &command.fingerprint)? {
+                return Ok(receipt);
+            }
+            let agent = state.agent(address)?;
+            let execution = agent.snapshot.execution_id.filter(|_| {
+                matches!(
+                    agent.snapshot.status,
+                    AgentStatus::Running | AgentStatus::Waiting
+                )
+            });
+            // Never pause for a stale selection. Idle Agents need just the commit-time check.
+            if execution.is_some() {
                 rewind_target(self.events_path(), address, target_event_id, expected_text)?;
-                let agent = state.agent(address)?;
-                agent.snapshot.execution_id.filter(|_| {
-                    matches!(
-                        agent.snapshot.status,
-                        AgentStatus::Running | AgentStatus::Waiting
-                    )
-                })
-            };
-            self.pause_for_history_switch(address, execution).await?;
-        }
-        self.rewind_message_inner(
-            command_id,
-            address,
-            target_event_id,
-            expected_text,
-            restore_files,
-        )
+            }
+            execution
+        };
+        self.pause_for_history_switch(address, execution).await?;
+        self.rewind_message_inner(command, address, target_event_id, expected_text)
     }
 
     fn rewind_message_inner(
         &self,
-        command_id: &str,
+        command: Command,
         address: &str,
         target_event_id: u64,
         expected_text: Option<&str>,
-        restore_files: bool,
-    ) -> Result<(Receipt, Vec<String>)> {
-        let command = command(
-            command_id,
-            address,
-            &(
-                "rewind_message",
-                address,
-                target_event_id,
-                expected_text,
-                restore_files,
-            ),
-        )?;
+    ) -> Result<Receipt> {
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
-        if let Some(receipt) = state.retry(command_id, &command.fingerprint)? {
-            return Ok((
-                receipt,
-                state
-                    .message_rewind_warnings
-                    .get(command_id)
-                    .cloned()
-                    .unwrap_or_default(),
-            ));
+        if let Some(receipt) = state.retry(&command.command_id, &command.fingerprint)? {
+            return Ok(receipt);
         }
-        let selection =
-            self.validate_message_rewind(&state, address, target_event_id, expected_text)?;
-        if restore_files
-            && (state.jobs.has_active()
-                || state.agents.iter().any(|(candidate, agent)| {
-                    if candidate == address {
-                        rewind_blocked_except(agent, selection.removed_receipt_ids.len())
-                    } else {
-                        rewind_blocked(agent)
-                    }
-                }))
-        {
-            return Err(Error::InvalidArgument(
-                "Wait for Session Agents and jobs to settle before restoring files".into(),
-            ));
-        }
-        let mut warnings = Vec::new();
-        let mut file_revert = None;
-        if restore_files {
-            let store = EventStore::open(self.events_path())?;
-            let workspace = &self.inner.options.workspace;
-            let files = crate::context::revert::plan_file_rewind(
-                self.events_path(),
-                workspace,
-                address,
-                target_event_id,
-            )?;
-            let session_dir = self.inner.events_path.parent().ok_or_else(|| {
-                Error::InvalidArgument("events path has no session directory".into())
-            })?;
-            file_revert = Some(crate::context::revert::apply_verified_file_rewind(
-                &files.plan,
-                workspace,
-                session_dir,
-                store.next_id(),
-                &files.expected,
-            )?);
-            warnings.extend(
-                files
-                    .preview
-                    .skipped
-                    .into_iter()
-                    .map(|path| format!("Skipped {path}: file version could not be verified")),
-            );
-        }
-        commit_with_file_revert(file_revert, || {
-            self.commit(
-                &mut state,
-                Record::MessageRewind {
-                    command,
-                    address: address.into(),
-                    target_event_id,
-                    target_turn: selection.target_turn,
-                    restore_files,
-                    removed_receipt_ids: selection.removed_receipt_ids,
-                    removed_result_request_ids: selection.removed_result_request_ids,
-                    abandoned_turn: selection.abandoned_turn,
-                    warnings: warnings.clone(),
-                    replacement: None,
-                },
-            )
-        })?;
-        refresh_cancelled_turn_blocker(
-            self.events_path(),
+        let command_id = command.command_id.clone();
+        self.commit_message_rewind(
+            &mut state,
+            command,
             address,
-            state.agent_mut(address)?,
-            u64::MAX,
+            target_event_id,
+            expected_text,
             None,
         )?;
-        Ok((state.commands[command_id].1.clone(), warnings))
+        Ok(state.commands[&command_id].1.clone())
     }
 
-    pub(super) fn validate_message_rewind(
+    // Editing a message and rewinding to it cut exactly the same history.
+    pub(super) fn commit_message_rewind(
         &self,
-        state: &State,
+        state: &mut State,
+        command: Command,
         address: &str,
         target_event_id: u64,
         expected_text: Option<&str>,
-    ) -> Result<RewindSelection> {
+        replacement: Option<Box<super::record::InputWithValues>>,
+    ) -> Result<()> {
         let (target_turn, hidden) =
             rewind_target(self.events_path(), address, target_event_id, expected_text)?;
         let agent = state.agent(address)?;
@@ -356,12 +257,26 @@ impl Session {
                 && agent.stopped_at.is_none()
                 && !state.cleanup_failures.contains_key(address)
         });
-        Ok(RewindSelection {
-            target_turn,
-            removed_receipt_ids,
-            removed_result_request_ids,
-            abandoned_turn,
-        })
+        self.commit(
+            state,
+            Record::MessageRewind {
+                command,
+                address: address.into(),
+                target_event_id,
+                target_turn,
+                removed_receipt_ids,
+                removed_result_request_ids,
+                abandoned_turn,
+                replacement,
+            },
+        )?;
+        refresh_cancelled_turn_blocker(
+            self.events_path(),
+            address,
+            state.agent_mut(address)?,
+            u64::MAX,
+            None,
+        )
     }
 
     /// Explicitly authorize advancement of pending or interrupted work.
@@ -1057,18 +972,14 @@ fn rewind_target(
 }
 
 pub(super) fn rewind_blocked(agent: &AgentState) -> bool {
-    rewind_blocked_except(agent, 0)
-}
-
-fn rewind_blocked_except(agent: &AgentState, removed: usize) -> bool {
     agent.active_epoch.is_some()
         || matches!(
             agent.snapshot.status,
             AgentStatus::Running | AgentStatus::Waiting
         )
-        || (agent.snapshot.pending_inputs > 0 && agent.inbox.is_empty())
-        // Each removed entry was matched once against this Agent's live queue.
-        || agent.accepted.len() + agent.inbox.len() != removed
+        || agent.snapshot.pending_inputs > 0
+        || !agent.accepted.is_empty()
+        || !agent.inbox.is_empty()
 }
 
 pub(super) fn commit_with_file_revert<T>(
@@ -1211,24 +1122,20 @@ mod rewind_guard_tests {
         let session_dir = tempfile::tempdir().unwrap();
         let path = workspace.path().join("file.txt");
         std::fs::write(&path, "after").unwrap();
-        let plan = crate::context::revert::RevertPlan {
-            restores: vec![crate::context::revert::FileRestore {
-                path: path.clone(),
-                old_content: "before".into(),
-                old_hash: String::new(),
-                new_content_on_plan: "after".into(),
-            }],
-            deletes: Vec::new(),
-            unrecoverable: Vec::new(),
-            sensitive_files: Vec::new(),
+        let files = [crate::context::revert::PlannedFile {
+            path: path.clone(),
+            restore: Some("before".into()),
+            expected_hash: crate::tool::builtin::common::content_hash(b"after"),
+        }];
+        let apply = |id| {
+            crate::context::revert::apply_verified_file_rewind(
+                &files,
+                workspace.path(),
+                session_dir.path(),
+                id,
+            )
         };
-        let (transaction, _) = crate::context::revert::apply_message_rewind_files(
-            &plan,
-            workspace.path(),
-            session_dir.path(),
-            3,
-        )
-        .unwrap();
+        let transaction = apply(3).unwrap();
 
         let error = commit_with_file_revert(Some(transaction), || {
             Err::<(), _>(Error::InvalidArgument("injected commit failure".into()))
@@ -1237,13 +1144,7 @@ mod rewind_guard_tests {
 
         assert!(error.to_string().contains("injected commit failure"));
         assert_eq!("after", std::fs::read_to_string(&path).unwrap());
-        let (transaction, _) = crate::context::revert::apply_message_rewind_files(
-            &plan,
-            workspace.path(),
-            session_dir.path(),
-            4,
-        )
-        .unwrap();
+        let transaction = apply(4).unwrap();
         commit_with_file_revert(Some(transaction), || Ok(())).unwrap();
         assert_eq!("before", std::fs::read_to_string(path).unwrap());
     }

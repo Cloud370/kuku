@@ -576,7 +576,6 @@ fn stopped_execution_notice_is_rendered_above_the_composer() {
             },
             replayed: false,
             status: None,
-            warnings: vec![],
         }),
     ));
 

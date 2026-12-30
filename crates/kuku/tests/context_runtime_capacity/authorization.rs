@@ -100,7 +100,7 @@ async fn check_compaction_source(status: AgentStatus, mixed: bool) {
         let (history, _) = session.history_snapshot().unwrap();
         let (messages, _) = history.user_messages_before("main", None, 1).unwrap();
         session
-            .rewind_message("undo", "main", messages[0].id, "Discard me.", false)
+            .rewind_message("undo", "main", messages[0].id, "Discard me.")
             .unwrap();
         ordinary.delete_async().await;
         vec![delegated]
