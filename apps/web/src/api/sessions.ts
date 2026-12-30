@@ -104,6 +104,7 @@ export interface PermissionRequest {
 }
 
 export interface PendingApproval {
+  kind: "tool" | "script";
   request: PermissionRequest;
   job_id: string | null;
   blocks_turn: boolean;

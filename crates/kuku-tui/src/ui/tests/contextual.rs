@@ -713,8 +713,8 @@ fn approvals_with_peer_first(main_listed: bool) -> crate::app::App {
         },
     ));
     let mut approvals: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":request("alpha"),"job_id":null,"blocks_turn":true},
-        {"request":request("main"),"job_id":null,"blocks_turn":true}
+        {"kind":"tool","request":request("alpha"),"job_id":null,"blocks_turn":true},
+        {"kind":"tool","request":request("main"),"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     if !main_listed {

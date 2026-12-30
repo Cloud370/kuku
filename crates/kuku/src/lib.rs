@@ -28,9 +28,9 @@ pub mod util;
 pub mod wire;
 
 pub use session::runtime::{
-    Action, BatchDecision, CompletedCall, DefaultHarness, Delegation, DelegationReply, Harness,
-    InputWithValues, PendingApproval, ProposedCall, Turn, WorkspaceExecutionHost,
-    WorkspaceExecutionMetrics, WorkspaceIoLimits,
+    Action, ApprovalKind, BatchDecision, CompletedCall, DefaultHarness, Delegation,
+    DelegationReply, Harness, InputWithValues, PendingApproval, ProposedCall, Turn,
+    WorkspaceExecutionHost, WorkspaceExecutionMetrics, WorkspaceIoLimits,
 };
 pub use tool::run_js::{
     WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptFacts,

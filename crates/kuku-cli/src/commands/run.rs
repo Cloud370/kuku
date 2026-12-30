@@ -257,8 +257,10 @@ async fn committed_approval(
         if let Some(entry) = page.entries.into_iter().find(|entry| {
             entry.kind == HistoryKind::Permission && entry.details["request"]["id"] == request_id
         }) {
+            let mut details = serde_json::Value::Object(entry.details);
             return Ok(PendingApproval {
-                request: serde_json::from_value(entry.details["request"].clone())?,
+                kind: serde_json::from_value(details["approval_kind"].take())?,
+                request: serde_json::from_value(details["request"].take())?,
                 job_id: None,
                 blocks_turn: true,
             });

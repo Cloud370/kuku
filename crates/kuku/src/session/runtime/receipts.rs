@@ -5,7 +5,7 @@ use crate::{Error, Result};
 use super::jobs::JOB_DELIVERY_PREFIX;
 use super::record::{InputWait, Record, State, fingerprint};
 use super::{
-    AgentConfig, AgentStatus, Input, InputSource, InputStatus, MAX_AGENT_TITLE_CHARS,
+    AgentConfig, AgentStatus, ApprovalKind, Input, InputSource, InputStatus, MAX_AGENT_TITLE_CHARS,
     MAX_INPUT_VALUES, Receipt, Session,
 };
 
@@ -53,7 +53,7 @@ pub enum InputOutcome {
 #[derive(Debug)]
 pub enum ForegroundWait {
     /// Review the precise tool action, including a foreground script's inner action.
-    Permission(Box<crate::PermissionRequest>),
+    Permission(Box<super::PendingApproval>),
     /// A required question blocking the current execution.
     Question {
         /// Reply to this request even when an earlier Turn asked it.
@@ -85,11 +85,16 @@ impl Session {
             {
                 return Ok(Some(ForegroundWait::Blocked));
             }
-            if let Some(request) = agent
+            let approval = agent
                 .pending_permission()
-                .or_else(|| state.foreground_script_permission(&snapshot.address, snapshot.turn?))
-            {
-                return Ok(Some(ForegroundWait::Permission(Box::new(request.clone()))));
+                .map(|request| state.pending_approval(ApprovalKind::Tool, request))
+                .or_else(|| {
+                    let request =
+                        state.foreground_script_permission(&snapshot.address, snapshot.turn?)?;
+                    Some(state.pending_approval(ApprovalKind::Script, request))
+                });
+            if let Some(approval) = approval {
+                return Ok(Some(ForegroundWait::Permission(Box::new(approval))));
             }
             if snapshot.status != AgentStatus::Waiting {
                 return Ok(None);

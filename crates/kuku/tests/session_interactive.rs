@@ -1833,7 +1833,8 @@ async fn list_agents_and_foreground_wait_only_offer_unanswered_approvals() {
     let (session, mut calls) = reopen_in_flight(&root, session).await;
     assert!(matches!(
         session.foreground_wait("main").unwrap(),
-        Some(kuku::ForegroundWait::Permission(request)) if *request == permission
+        Some(kuku::ForegroundWait::Permission(approval))
+            if approval.kind == kuku::ApprovalKind::Tool && approval.request == permission
     ));
     check_page(&session, &mut calls, "pending").await;
 

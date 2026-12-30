@@ -105,6 +105,7 @@ async fn compacted_tool_history_allows_approval_in_place_and_after_reopen() {
     assert_eq!(
         reopened.pending_approvals(),
         [kuku::PendingApproval {
+            kind: kuku::ApprovalKind::Tool,
             request: approval.clone(),
             job_id: None,
             blocks_turn: true

@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use kuku::session::runtime::ModelRequestRoute;
 use kuku_client::{
-    Acknowledgement, Action, AgentConfig, AgentSnapshot, AgentStatus, Command, Connection,
-    HistoryKind, InputDelivery, InputStatus, JobSnapshot, JobStatus, Observation, PendingApproval,
-    PermissionRequest, QuestionRequest, Receipt, Snapshot, UsageTotals, new_id,
+    Acknowledgement, Action, AgentConfig, AgentSnapshot, AgentStatus, ApprovalKind, Command,
+    Connection, HistoryKind, InputDelivery, InputStatus, JobSnapshot, JobStatus, Observation,
+    PendingApproval, PermissionRequest, QuestionRequest, Receipt, Snapshot, UsageTotals, new_id,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -159,7 +159,7 @@ impl<'a> InputObservation<'a> {
             receipt,
             turn: replied_to.map(|approval| approval.request.turn),
             start: replied_to
-                .filter(|approval| approval.request.id.starts_with("script:"))
+                .filter(|approval| approval.kind == ApprovalKind::Script)
                 .map(|_| receipt.event_id),
             last_admission: None,
             boundary: None,
@@ -383,7 +383,7 @@ fn blocking_script_approval<'a>(
             let request = &approval.request;
             approval.blocks_turn
                 && request.conversation.as_str() == address
-                && request.id.starts_with("script:")
+                && approval.kind == ApprovalKind::Script
                 && Some(request.turn) == turn
         })
         .map(|approval| &approval.request)
@@ -401,7 +401,7 @@ fn approvals_changed(
         // Steering can release a foreground Job without resolving its approval.
         Some("inputs_accepted") => approvals.iter().any(|approval| {
             approval.blocks_turn
-                && approval.request.id.starts_with("script:")
+                && approval.kind == ApprovalKind::Script
                 && agent == Some(approval.request.conversation.as_str())
         }),
         _ => false,
@@ -529,7 +529,7 @@ pub(super) async fn observe_command(
     let mut snapshot = connection.client.snapshot(target).await?;
     let mut approvals = connection.client.pending_approvals(target).await?;
     let mut approvals_through = snapshot.cursor;
-    let script = replied_to.filter(|approval| approval.request.id.starts_with("script:"));
+    let script = replied_to.filter(|approval| approval.kind == ApprovalKind::Script);
     let mut job = match script.and_then(|approval| approval.job_id.as_deref()) {
         Some(id) => Some(connection.client.job(target, id).await?),
         None => None,
@@ -979,7 +979,8 @@ mod tests {
             "tool":"write_file","risk":"write","summary":"write","candidate":"file","source":"ask"})
         };
         let first = PendingApproval {
-            request: serde_json::from_value(permission("first")).unwrap(),
+            kind: ApprovalKind::Tool,
+            request: serde_json::from_value(permission("script:first")).unwrap(),
             job_id: None,
             blocks_turn: true,
         };
@@ -1117,8 +1118,9 @@ mod tests {
 
     fn script_permission(agent: &str, turn: u64, job: &str, blocks_turn: bool) -> PendingApproval {
         serde_json::from_value(json!({
+            "kind":"script",
             "request":{
-                "id":format!("script:{agent}:{turn}:{job}/action_1"),
+                "id":format!("opaque-{agent}-{turn}-{job}"),
                 "conversation":agent,"turn":turn,"tool_call_id":job,
                 "tool":"write_file","risk":"write","summary":"write","candidate":"file","source":"ask"
             },

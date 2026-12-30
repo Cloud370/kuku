@@ -869,6 +869,7 @@ async fn reopening_an_approval_cannot_redirect_it_to_a_different_account() {
         assert_eq!(
             session.pending_approvals(),
             [kuku::PendingApproval {
+                kind: kuku::ApprovalKind::Tool,
                 request: pending.clone(),
                 job_id: None,
                 blocks_turn: true

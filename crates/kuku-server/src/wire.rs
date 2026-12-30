@@ -769,8 +769,13 @@ fn interaction_entry(record: &Value) -> Option<Value> {
             "text":request["text"],
             "request":request,
         })),
-        "permission_waiting" | "script_permission_waiting" => Some(json!({
+        operation @ ("permission_waiting" | "script_permission_waiting") => Some(json!({
             "type":"permission",
+            "approval_kind": if operation == "permission_waiting" {
+                kuku::ApprovalKind::Tool
+            } else {
+                kuku::ApprovalKind::Script
+            },
             "turn":request["turn"],
             "text":request["summary"],
             "request":request,
@@ -934,6 +939,23 @@ mod retry_tests {
         assert!(peer["entry"].is_null());
         assert!(!peer.to_string().contains("private"));
         assert!(super::committed_frame(&event, Some("main"), false, &turns)["operation"].is_null());
+    }
+
+    #[test]
+    fn permission_history_preserves_the_invocation_kind_for_late_replies() {
+        for (operation, id, expected) in [
+            ("permission_waiting", "script:direct", "tool"),
+            ("script_permission_waiting", "opaque", "script"),
+        ] {
+            let entry = super::interaction_entry(&json!({
+                "operation":operation,
+                "request":{"id":id,"turn":3,"source":"permission_mode"}
+            }))
+            .unwrap();
+            assert_eq!(entry["approval_kind"], expected);
+            assert_eq!(entry["request"]["id"], id);
+            assert_eq!(entry["request"]["source"], "permission_mode");
+        }
     }
 
     #[test]

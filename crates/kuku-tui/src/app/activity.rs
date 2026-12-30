@@ -1155,7 +1155,7 @@ impl Pane {
             .any(|(turn, call)| self.foreground_script_call(*turn, call))
             || approvals.iter().any(|approval| {
                 approval.blocks_turn
-                    && approval.request.id.starts_with("script:")
+                    && approval.kind == kuku_client::ApprovalKind::Script
                     && self.snapshot.as_ref().is_some_and(|snapshot| {
                         approval.request.conversation.as_str() == snapshot.agent.address.as_str()
                     })

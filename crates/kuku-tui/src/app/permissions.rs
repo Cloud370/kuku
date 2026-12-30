@@ -2,7 +2,9 @@ use crate::i18n::ui;
 use std::cell::Cell;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use kuku_client::{Action, Error, Observation, PendingApproval, PermissionMode, Target};
+use kuku_client::{
+    Action, ApprovalKind, Error, Observation, PendingApproval, PermissionMode, Target,
+};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
@@ -386,16 +388,19 @@ impl App {
 
     fn approval_available(&self, address: &Address, request_id: &str) -> bool {
         self.approvals().iter().any(|item| {
-            item.request.id == request_id && item.request.conversation.as_str() == address.agent
-        }) && self.approval_waiting(address, request_id)
+            item.request.id == request_id
+                && item.request.conversation.as_str() == address.agent
+                && self.approval_waiting(address, item)
+        })
     }
 
-    fn approval_waiting(&self, address: &Address, request_id: &str) -> bool {
+    fn approval_waiting(&self, address: &Address, approval: &PendingApproval) -> bool {
+        let request_id = approval.request.id.as_str();
         if address.session != self.active.session || self.request_reply_pending(address, request_id)
         {
             return false;
         }
-        if request_id.starts_with("script:") {
+        if approval.kind == ApprovalKind::Script {
             // Detached scripts do not own an Agent's direct permission slot.
             return true;
         }
@@ -450,16 +455,17 @@ impl App {
         // affected Agent's matching class of approvals until the list refreshes.
         // A detached script may outlive Turn settlement, so only direct tool
         // approvals are invalidated by a Turn stop/settlement.
-        let direct_closed = matches!(
-            operation,
-            Some("permission_replied" | "agent_stopped" | "turn_settled")
-        );
-        let script_closed = matches!(
-            operation,
-            Some("script_permission_replied" | "script_permission_ended")
-        );
+        let closed = match operation {
+            Some("permission_replied" | "agent_stopped" | "turn_settled") => {
+                Some(ApprovalKind::Tool)
+            }
+            Some("script_permission_replied" | "script_permission_ended") => {
+                Some(ApprovalKind::Script)
+            }
+            _ => None,
+        };
         let approvals_tracked = !self.approvals().is_empty() || self.approval_refresh.is_some();
-        if (direct_closed || script_closed)
+        if let Some(closed) = closed
             && let Some(agent) = agent
             && self.approvals_session.as_deref() == Some(&self.active.session)
         {
@@ -468,19 +474,26 @@ impl App {
                 .and_then(|entry| entry.details.get("request_id"))
                 .and_then(serde_json::Value::as_str);
             self.approvals.retain(|item| {
-                let script = item.request.id.starts_with("script:");
-                item.request.conversation.as_str() != agent.as_str()
+                item.kind != closed
+                    || item.request.conversation.as_str() != agent.as_str()
                     || request_id.is_some_and(|id| item.request.id != id)
-                    || (script && !script_closed)
-                    || (!script && !direct_closed)
             });
         }
-        if script_closed
+        // Steering can release a Job while its script still awaits approval.
+        let steered = operation == Some("inputs_accepted")
+            && (self.approval_refresh.is_some()
+                || self.approvals().iter().any(|item| {
+                    item.kind == ApprovalKind::Script
+                        && item.blocks_turn
+                        && Some(item.request.conversation.as_str()) == agent.as_deref()
+                }));
+        if steered
+            || closed == Some(ApprovalKind::Script)
             || matches!(
                 operation,
                 Some("permission_replied" | "permission_waiting" | "script_permission_waiting")
             )
-            || (direct_closed || kind == "tool.result") && approvals_tracked
+            || (closed.is_some() || kind == "tool.result") && approvals_tracked
         {
             self.refresh_approvals();
         }
@@ -550,7 +563,7 @@ impl App {
                 return None;
             }
             let address = Address::new(self.active.session.clone(), agent.into());
-            self.approval_waiting(&address, &item.request.id)
+            self.approval_waiting(&address, item)
                 .then(|| (self.target(&address), item.request.id.clone()))
         })
     }
@@ -807,8 +820,9 @@ fn job_promotion_invalidates_the_first_pending_approval_read() {
     .unwrap();
     app.observe_approval_transition(&promoted, 8);
     let mut approval: PendingApproval = serde_json::from_value(json!({
+        "kind":"script",
         "request":{
-            "id":"script:worker:5:call:1", "conversation":"worker", "turn":5, "tool_call_id":"call",
+            "id":"opaque-worker", "conversation":"worker", "turn":5, "tool_call_id":"call",
             "tool":"write_file", "risk":"write", "summary":"Write report", "candidate":"diff", "source":"tool"
         },
         "job_id":null, "blocks_turn":true
@@ -818,6 +832,19 @@ fn job_promotion_invalidates_the_first_pending_approval_read() {
     assert!(app.approvals().is_empty());
     assert!(matches!(app.effects.as_slice(), [Job::PendingApprovals(s)] if *s == selection));
     approval.job_id = Some("job-5".into());
-    app.approvals_loaded(selection, Ok(vec![approval]));
+    app.approvals_loaded(selection.clone(), Ok(vec![approval.clone()]));
     assert_eq!(app.approvals()[0].job_id.as_deref(), Some("job-5"));
+
+    app.effects.clear();
+    let steering: Observation = serde_json::from_value(json!({
+        "type":"committed", "id":10, "agent":"worker", "kind":"runtime.operation",
+        "operation":"inputs_accepted"
+    }))
+    .unwrap();
+    app.observe_approval_transition(&steering, 9);
+    assert!(matches!(app.effects.as_slice(), [Job::PendingApprovals(s)] if *s == selection));
+    approval.blocks_turn = false;
+    app.approvals_loaded(selection, Ok(vec![approval]));
+    assert!(!app.approvals()[0].blocks_turn);
+    assert!(app.first_approval(false).is_some());
 }

@@ -181,9 +181,21 @@ impl InterruptedScripts {
     }
 }
 
+/// Where the action requiring approval was invoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    /// A direct tool call.
+    Tool,
+    /// An operation inside a script, whether foreground or background.
+    Script,
+}
+
 /// A live approval and its effect on the originating Turn.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingApproval {
+    /// Invocation kind, independent of the authorization policy and Job ownership.
+    pub kind: ApprovalKind,
     /// Exact request to review and answer.
     pub request: PermissionRequest,
     /// Owning Job, including a tool automatically promoted while its Turn still waits.
@@ -193,6 +205,20 @@ pub struct PendingApproval {
 }
 
 impl State {
+    pub(super) fn pending_approval(
+        &self,
+        kind: ApprovalKind,
+        request: &PermissionRequest,
+    ) -> PendingApproval {
+        let (job, blocks_turn) = self.approval_context(request);
+        PendingApproval {
+            kind,
+            request: request.clone(),
+            job_id: job.map(str::to_owned),
+            blocks_turn,
+        }
+    }
+
     // Ownership can change while the request remains pending. Read both from one
     // locked snapshot, without paging through completed Jobs or storing a stale flag.
     pub(super) fn approval_context(&self, request: &PermissionRequest) -> (Option<&str>, bool) {
@@ -381,15 +407,13 @@ impl Session {
             .agents
             .values()
             .filter_map(AgentState::pending_permission)
-            .chain(state.script_permissions.values())
-            .map(|request| {
-                let (job, blocks_turn) = state.approval_context(request);
-                PendingApproval {
-                    request: request.clone(),
-                    job_id: job.map(str::to_owned),
-                    blocks_turn,
-                }
-            })
+            .map(|request| state.pending_approval(ApprovalKind::Tool, request))
+            .chain(
+                state
+                    .script_permissions
+                    .values()
+                    .map(|request| state.pending_approval(ApprovalKind::Script, request)),
+            )
             .collect()
     }
 

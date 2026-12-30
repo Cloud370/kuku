@@ -667,7 +667,7 @@ fn first_watch_retry_reconfirms_waiting_requests_without_a_new_commit() {
     load(&mut app, waiting.clone());
     let selection = app.selection();
     let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":permission,"job_id":null,"blocks_turn":true}
+        {"kind":"tool","request":permission,"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     app.update(Update::WatchReconnecting(
@@ -792,7 +792,7 @@ fn drawer_enter_cannot_apply_the_default_approval() {
         });
         let mut app = drawer_request(json!(null), request.clone());
         let list = serde_json::from_value(json!([
-            {"request":request,"job_id":null,"blocks_turn":true}
+            {"kind":"tool","request":request,"job_id":null,"blocks_turn":true}
         ]))
         .unwrap();
         app.update(Update::PendingApprovals(app.selection(), Ok(list)));
@@ -1023,7 +1023,7 @@ fn settled_approval_modal_cannot_change_mode_or_reply_from_a_lagging_list() {
     let waiting = snapshot(&app, "waiting", json!(null), permission.clone());
     load(&mut app, waiting);
     let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":permission,"job_id":null,"blocks_turn":true}
+        {"kind":"tool","request":permission,"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list.clone())));
@@ -1058,14 +1058,14 @@ fn approval_reply_pending_and_acknowledged_are_not_reusable() {
     let mut app = app();
     app.permission_mode = Some(kuku_client::PermissionMode::Ask);
     let permission = json!({
-        "id":"p-ack", "conversation":"main", "turn":1,
+        "id":"script:p-ack", "conversation":"main", "turn":1,
         "tool_call_id":"write", "tool":"write_file", "risk":"high",
         "summary":"Change file", "candidate":"diff", "source":"permission_mode"
     });
     let waiting = snapshot(&app, "waiting", json!(null), permission.clone());
     load(&mut app, waiting);
     let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":permission,"job_id":null,"blocks_turn":true}
+        {"kind":"tool","request":permission,"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list)));
@@ -1075,12 +1075,12 @@ fn approval_reply_pending_and_acknowledged_are_not_reusable() {
     key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     let command = saved_input(&app);
     assert!(
-        matches!(&command.action, Action::ReplyPermission { request_id, allow: true } if request_id == "p-ack")
+        matches!(&command.action, Action::ReplyPermission { request_id, allow: true } if request_id == "script:p-ack")
     );
     app.effects.clear();
     assert!(!app.open_approvals());
-    assert!(!app.open_approval("p-ack"));
-    assert!(!app.activate_request_id(app.selection().target, "p-ack".into()));
+    assert!(!app.open_approval("script:p-ack"));
+    assert!(!app.activate_request_id(app.selection().target, "script:p-ack".into()));
     assert!(app.effects.is_empty());
     app.update(Update::Sent(
         command.command_id.clone(),
@@ -1097,7 +1097,7 @@ fn approval_reply_pending_and_acknowledged_are_not_reusable() {
     ));
     assert!(app.approvals().is_empty());
     assert!(app.pane().permission().is_none());
-    assert!(!app.activate_request_id(app.selection().target, "p-ack".into()));
+    assert!(!app.activate_request_id(app.selection().target, "script:p-ack".into()));
 }
 
 fn with_peer_approval() -> App {
@@ -1116,7 +1116,7 @@ fn with_peer_approval() -> App {
     .unwrap();
     load(&mut app, waiting);
     let list: Vec<kuku_client::PendingApproval> = serde_json::from_value(json!([
-        {"request":permission,"job_id":null,"blocks_turn":true}
+        {"kind":"tool","request":permission,"job_id":null,"blocks_turn":true}
     ]))
     .unwrap();
     app.update(Update::PendingApprovals(app.selection(), Ok(list)));
@@ -1672,11 +1672,11 @@ fn permission_click_keeps_its_decision_before_and_after_approvals_load() {
             load(&mut app, waiting);
             let approvals = |app: &mut App| {
                 let list = serde_json::from_value(json!([
-                    {"request":{"id":"script:other","conversation":"worker","turn":1,
+                    {"kind":"script","request":{"id":"opaque-other","conversation":"worker","turn":1,
                         "tool_call_id":"script","tool":"run_js","risk":"write",
                         "summary":"Other file","candidate":"path","source":"script"},
                         "job_id":"job-23","blocks_turn":false},
-                    {"request":permission,"job_id":null,"blocks_turn":true}
+                    {"kind":"tool","request":permission,"job_id":null,"blocks_turn":true}
                 ]))
                 .unwrap();
                 app.update(Update::PendingApprovals(app.selection(), Ok(list)));
@@ -2202,11 +2202,11 @@ mod mouse {
         load(&mut app, state);
         if loaded {
             let list = serde_json::from_value(json!([
-                {"request":{"id":"script:other","conversation":"worker","turn":1,
+                {"kind":"script","request":{"id":"opaque-other","conversation":"worker","turn":1,
                     "tool_call_id":"script","tool":"run_js","risk":"write",
                     "summary":"Other file","candidate":"path","source":"script"},
                     "job_id":"job-23","blocks_turn":false},
-                {"request":request,"job_id":null,"blocks_turn":true}
+                {"kind":"tool","request":request,"job_id":null,"blocks_turn":true}
             ]))
             .unwrap();
             app.update(Update::PendingApprovals(app.selection(), Ok(list)));
@@ -2346,7 +2346,7 @@ mod mouse {
         let command = saved_input(&app);
         assert_eq!(command.target.agent, "worker");
         assert!(matches!(command.action,
-            Action::ReplyPermission { request_id, allow: false } if request_id == "script:other"));
+            Action::ReplyPermission { request_id, allow: false } if request_id == "opaque-other"));
     }
 
     #[test]

@@ -403,8 +403,15 @@ return (await tools.write_file({{path:"guarded.txt",content:"saved"}})).bytes_wr
         })
         .await;
         let pending = session.pending_approvals().pop().unwrap();
+        assert_eq!(pending.kind, kuku::ApprovalKind::Script);
         assert_eq!(pending.job_id.as_deref(), Some(job));
         assert_eq!(pending.blocks_turn, blocked);
+        if blocked {
+            assert!(matches!(
+                session.foreground_wait(AGENT).unwrap(),
+                Some(kuku::ForegroundWait::Permission(approval)) if *approval == pending
+            ));
+        }
         let approval = pending.request;
         assert_eq!(approval.tool_call_id, CALL);
         assert_eq!(approval.tool, "write_file");

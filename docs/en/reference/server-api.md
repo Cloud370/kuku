@@ -37,7 +37,7 @@ Public `GET /health` returns `ok: true` and the server build in `version`. Clien
 | `PUT` | `/sessions/{id}/values/{name}` | Bind a named value or explicitly replace its source |
 | `GET` | `/models` | Configured model catalog |
 | `GET` | `/models/resolve` | Resolve effective settings for a proposed Agent configuration |
-| `GET` | `/sessions/{id}/permissions` | List pending approvals with `request`, optional `job_id` and `blocks_turn` indicating whether the Agent's Turn is waiting on this decision |
+| `GET` | `/sessions/{id}/permissions` | List pending approvals with `kind`, `request`, optional `job_id` and `blocks_turn` indicating whether the Agent's Turn is waiting on this decision |
 | `GET` / `PUT` | `/workspaces/permissions` | Read or set the workspace permission mode |
 | `GET` | `/workspaces` | List workspaces |
 | `GET` | `/workspaces/resolve`, `/workspaces/files`, `/workspaces/skills` | Resolve a server path or discover workspace files and Skills |
@@ -48,7 +48,7 @@ The status response includes the build `version`, `instance_id`, `pid`, effectiv
 
 Use the Session’s pending list to show approvals across Agents, including scripts and background Jobs. The Web client displays each request with its owner and sends the reply to `request.conversation`. Refresh the list after reconnecting or replying from another client.
 
-Pass `workspace` as a query parameter for both permission endpoints. Workspace mode is a JSON string (`"full"`, `"ask"`, or `"read-only"`), or `null` on GET before a preference is saved. PUT accepts a mode string and applies it to the workspace’s open Sessions. The Session endpoint returns `approvals` containing `request` and optional `job_id`. Reply with a `reply_permission` command for the request’s Agent and ID.
+Pass `workspace` as a query parameter for both permission endpoints. Workspace mode is a JSON string (`"full"`, `"ask"`, or `"read-only"`), or `null` on GET before a preference is saved. PUT accepts a mode string and applies it to the workspace’s open Sessions. Each entry in `approvals` has a `kind` of `tool` for a direct call or `script` for an operation inside a script. Treat the request ID as opaque. Job ownership and whether the Turn is blocked can change while the same request is pending. Reply with a `reply_permission` command for the request’s Agent and ID.
 
 ## Commands and receipts
 
@@ -168,7 +168,7 @@ The selected reply preview and matching `reply_preview` event include `output_by
 
 On an Agent-scoped attachment with `include_agent_activity=true`, the stream can also send a `live` line with `event.type` set to `reply_preview`, the phase in `event.phase`, the prefix in `event.content` and the limit flag in `event.truncated`. Replace the matching in-memory preview with this prefix, then apply later deltas. The stream captures the prefix and begins following new deltas at the same attachment boundary. In this scope, live `thinking` and `tool_arguments` events indicate activity only. Tool execution begins at committed dispatch. Only committed records advance the resume cursor.
 
-History entries carry a durable `id`, Agent address, optional Turn identity, its per-Agent display ordinal (`turn_number`) when known, and a `type` such as `user`, `assistant`, `tool_call`, `tool_result`, `question`, `permission`, `question_reply`, `permission_reply`, `status` or `error`. A tool result can include a summary, structured details and a retained `output_id`. A committed frame can also carry the runtime `operation` or a `settlement` with the Turn result.
+History entries carry a durable `id`, Agent address, optional Turn identity, its per-Agent display ordinal (`turn_number`) when known, and a `type` such as `user`, `assistant`, `tool_call`, `tool_result`, `question`, `permission`, `question_reply`, `permission_reply`, `status` or `error`. A `permission` entry includes `approval_kind` (`tool` or `script`) alongside its original `request`. A tool result can include a summary, structured details and a retained `output_id`. A committed frame can also carry the runtime `operation` or a `settlement` with the Turn result.
 
 In a `user` entry, `agent` identifies the recipient and `source` carries the [input source](events.md#input-sources). Read the same field on `pending[].input` and on committed entries. Only `source.kind: "user"` denotes human input. For a delegated task and its result, match `source.identity.request` across the two conversations.
 

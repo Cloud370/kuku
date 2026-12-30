@@ -7,8 +7,9 @@ const target: Target = { workspace: "/workspace", session: "s1", agent: "main" }
 const reviewer = { ...target, agent: "reviewer" };
 const encoder = new TextEncoder();
 const approval: PendingApproval = {
+  kind: "script",
   request: {
-    id: "script:reviewer:1:call:1",
+    id: "opaque-reviewer",
     conversation: "reviewer",
     tool: "write_file",
     risk: "write",

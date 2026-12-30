@@ -632,8 +632,13 @@ impl App {
                 }
             }
             Action::ReplyPermission { request_id, .. } => {
-                if !request_id.starts_with("script:")
-                    && let Some(pane) = self.panes.get_mut(&address)
+                // Only the exact direct request occupies the pane's permission slot.
+                if let Some(pane) = self.panes.get_mut(&address)
+                    && pane
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.agent.permission.as_ref())
+                        .is_some_and(|request| request.id == request_id)
                 {
                     pane.note_permission_change(ack.receipt.event_id, Some("permission_replied"));
                 }

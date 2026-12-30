@@ -37,7 +37,7 @@
 | `PUT` | `/sessions/{id}/values/{name}` | 绑定命名值或显式替换来源 |
 | `GET` | `/models` | 已配置的模型目录 |
 | `GET` | `/models/resolve` | 解析候选 Agent 配置的生效设置 |
-| `GET` | `/sessions/{id}/permissions` | 列出各 Agent 的待审批请求 `request`、可选的 `job_id` 和表示该轮是否在等待这次决定的 `blocks_turn` |
+| `GET` | `/sessions/{id}/permissions` | 列出各 Agent 的审批类型 `kind`、待审批请求 `request`、可选的 `job_id` 和表示该轮是否在等待这次决定的 `blocks_turn` |
 | `GET` / `PUT` | `/workspaces/permissions` | 读取或设定工作区权限模式 |
 | `GET` | `/workspaces` | 列出工作区 |
 | `GET` | `/workspaces/resolve`、`/workspaces/files`、`/workspaces/skills` | 解析服务端路径，或查找工作区文件与 Skill |
@@ -48,7 +48,7 @@
 
 要集中显示各 Agent 的审批，包括脚本和后台 Job，请使用会话的待审批列表。Web 客户端会显示请求所属的 Agent，并把答复发给 `request.conversation`。重连或在其他客户端完成审批后，应刷新列表。
 
-两个权限接口都通过查询参数接收 `workspace`。工作区权限模式为 JSON 字符串（`"full"`、`"ask"` 或 `"read-only"`）。尚未保存时 GET 返回 `null`。PUT 接收模式字符串并更新该工作区已打开的 Session。Session 接口返回 `approvals`，每项有 `request` 和可选的 `job_id`。发送包含请求 Agent 和 ID 的 `reply_permission` 命令来回复。
+两个权限接口都通过查询参数接收 `workspace`。工作区权限模式为 JSON 字符串（`"full"`、`"ask"` 或 `"read-only"`）。尚未保存时 GET 返回 `null`。PUT 接收模式字符串并更新该工作区已打开的 Session。返回的 `approvals` 中，`kind` 为 `tool` 表示直接工具调用，`script` 表示脚本内的操作。请求 ID 只用于匹配。等待同一请求期间，所属 Job 和是否阻塞 Turn 都可能变化。发送包含请求 Agent 和 ID 的 `reply_permission` 命令来回复。
 
 ## 命令与回执
 
@@ -169,7 +169,7 @@ Rust 客户端使用 `Action::CreateAgent { config, title }` 或 `Action::Rename
 
 指定 Agent 且设置 `include_agent_activity=true` 时，观察流也可以发送 `event.type` 为 `reply_preview` 的 `live` 行。阶段放在 `event.phase`，前缀放在 `event.content`，截断标志放在 `event.truncated`。用该前缀替换对应的内存预览，再应用后续增量。取得前缀与开始接收新增量共用同一接入边界。在此订阅范围内，实时 `thinking` 与 `tool_arguments` 事件仅报告活动。工具从已提交的派发开始执行。续读游标只随已提交记录推进。
 
-历史条目包含持久的 `id`、Agent 地址、可选的 Turn 标识、在该 Agent 内的显示序号（已知时提供 `turn_number`），以及 `user`、`assistant`、`tool_call`、`tool_result`、`question`、`permission`、`question_reply`、`permission_reply`、`status` 或 `error` 等 `type`。工具结果可以包含摘要、结构化详情以及保留的 `output_id`。已提交条目也可以带有运行时 `operation` 或记录该轮结果的 `settlement`。
+历史条目包含持久的 `id`、Agent 地址、可选的 Turn 标识、在该 Agent 内的显示序号（已知时提供 `turn_number`），以及 `user`、`assistant`、`tool_call`、`tool_result`、`question`、`permission`、`question_reply`、`permission_reply`、`status` 或 `error` 等 `type`。`permission` 条目同时提供原始 `request` 和 `approval_kind`（`tool` 或 `script`）。工具结果可以包含摘要、结构化详情以及保留的 `output_id`。已提交条目也可以带有运行时 `operation` 或记录该轮结果的 `settlement`。
 
 在 `user` 条目中，`agent` 标识接收者，`source` 记录[输入来源](events.md#输入来源)。`pending[].input` 与实时提交条目使用同一字段。只有 `source.kind: "user"` 表示用户本人输入。用 `source.identity.request` 关联两边对话中的委派任务和结果。
 

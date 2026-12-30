@@ -232,6 +232,7 @@ pub(super) async fn permissions(
                 .into_iter()
                 .filter_map(|agent| agent.permission)
                 .map(|request| kuku::PendingApproval {
+                    kind: kuku::ApprovalKind::Tool,
                     request,
                     job_id: None,
                     blocks_turn: true,

@@ -175,8 +175,8 @@ export function useConversation(target: Target | undefined) {
                 frame.operation?.startsWith("script_permission_") ||
                 // Steering can release a Job without ending its approval.
                 (frame.operation === "inputs_accepted" &&
-                  (readingApprovals || trackedApprovals.some(({ request, blocks_turn }) =>
-                    blocks_turn && request.id.startsWith("script:") &&
+                  (readingApprovals || trackedApprovals.some(({ kind, request, blocks_turn }) =>
+                    blocks_turn && kind === "script" &&
                     request.conversation === (frame.agent ?? "main"),
                   ))) ||
                 ((trackedApprovals.length > 0 || readingApprovals) &&

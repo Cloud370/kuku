@@ -67,7 +67,7 @@ Keep the Session ID (`session.id().to_owned()`) and the input's `command_id`. To
 
 For a Turn already in `Waiting`, `wait_for_input` returns immediately. Handle the request or await new evidence before calling again. Keep the input receipt. A creation or approval receipt is rejected.
 
-A host that handles one conversation can call `session.foreground_wait("main")?` after a wait or a queued delivery. Handle the returned `ForegroundWait` once, then check again after a reply or new evidence. It follows only the active assignment and its matching delegations. It includes foreground script approvals and excludes independent background Jobs. `Blocked` means work needs attention before it can proceed. For example, after a crash, check whether a delegated Agent needs to resume before waiting for its next event. `None` means there is no decision to present right now.
+A host that handles one conversation can call `session.foreground_wait("main")?` after a wait or a queued delivery. Handle the returned `ForegroundWait` once, then check again after a reply or new evidence. It follows only the active assignment and its matching delegations. `ForegroundWait::Permission` carries a boxed `PendingApproval` for a direct tool or a foreground script. Independent background Jobs stay outside this wait. `Blocked` means work needs attention before it can proceed. For example, after a crash, check whether a delegated Agent needs to resume before waiting for its next event. `None` means there is no decision to present right now.
 
 The receipt follows the first Turn to admit the input. Several deliveries can share its outcome. A later successful Turn cannot replace an earlier interruption. [Receipt tests](../../../crates/kuku/tests/session_receipts.rs)
 
@@ -181,7 +181,7 @@ For a read followed by a write, the example declines **both** before preparation
 
 ## Resume an approval
 
-For a waiting input, inspect `session.pending_approvals()`. Each entry includes the prepared `request`, an optional `job_id` and `blocks_turn`. An automatically promoted Job can still block its Turn. Use `blocks_turn` to distinguish it from independent background work. Match the original Agent (`conversation`), `turn` and the exact `id` chosen by the reviewer. Show `tool`, `arguments`, `workspace` and any `binding` before requesting the decision. Pass a fresh command ID for each decision and reuse it only to retry that same reply.
+For a waiting input, inspect `session.pending_approvals()`. Each entry includes the prepared `request`, its `kind` (`ApprovalKind::Tool` or `ApprovalKind::Script`), an optional `job_id` and `blocks_turn`. An automatically promoted Job can still block its Turn. Use `blocks_turn` to distinguish it from independent background work. Match the original Agent (`conversation`), `turn` and the exact `id` chosen by the reviewer. Show `tool`, `arguments`, `workspace` and any `binding` before requesting the decision. Pass a fresh command ID for each decision and reuse it only to retry that same reply.
 
 ```rust
 async fn respond(
