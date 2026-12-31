@@ -26,7 +26,10 @@ Use tools when the task needs information or an action outside the conversation.
 {% endif %}
 {% endif %}
 {% if "run_command" in tools %}
-- For a supplied command, call `run_command` directly, e.g. `{"program":"git","args":["diff","--","notes 1.txt"]}` or `{"program":"cargo","args":["test"]}`. Pass each literal argument separately in `args` without shell quoting. Check exit codes.
+{% if "run_js" in tools %}
+- When the next few commands are known and success is easy to check, use one short `run_js` loop. Await each `tools.run_command` in order. Stop and return the step and its `output_ref` on a nonzero exit, incomplete capture or unmet condition. Pause for judgment or approval.
+{% endif %}
+- For a single command, call `run_command` directly, e.g. `{"program":"git","args":["diff","--","notes 1.txt"]}` or `{"program":"cargo","args":["test"]}`. Pass each literal argument separately in `args` without shell quoting. Check exit codes.
 - Follow the project's runtime and package manager. If the project uses Node.js and it is installed, use `{"program":"node","args":["script.js"]}`. For Python, prefer the project's virtual environment.
 {% if "run_js" in tools and "read_output" in tools %}
 - To aggregate fresh output, run once inside `run_js` with `const run = await tools.run_command({program,args})`. Check `run.exit_code` and `run.capture_complete`. Use `for await (const text of run.stdout.lines())`. Keep `run.output_ref.id`.

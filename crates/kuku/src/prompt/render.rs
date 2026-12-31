@@ -412,6 +412,8 @@ mod tests {
             }
         }
         let limited = guidance(&["run_command", "run_js"], "unknown");
+        assert!(limited.contains("Await each `tools.run_command` in order"));
+        assert!(limited.contains("nonzero exit, incomplete capture or unmet condition"));
         for absent in ["run.stdout", "read_output", "PowerShell", "RUST_LOG"] {
             assert!(!limited.contains(absent), "{absent}");
         }
@@ -425,6 +427,7 @@ mod tests {
         assert!(!read_only.contains("offset"));
         assert!(script_only.contains("Use `run_js` for computation"));
         assert!(script_only.contains("no Node.js APIs"));
+        assert!(!script_only.contains("run_command"));
         assert!(!script_only.contains("combine scriptable calls"));
         assert!(!script_only.contains("out.chunks()"));
         let saved_only = guidance(&["read_output", "run_js"], "linux");
