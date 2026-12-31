@@ -1,28 +1,26 @@
 # Release
 
-This page keeps the current release rules for the repository.
+This page documents the current release process for the kuku repository.
 
 ## Prerequisites
 
-To publish, use an account with permission to push release tags.
+The releasing account must have permission to push release tags.
 
 ## Versioning
 
-Releases follow SemVer and use a `v` prefix on git tags.
+Releases follow SemVer with a `v` prefix on Git tags:
 
 ```text
 v0.MINOR.PATCH
 ```
 
-- Feature release: bump `MINOR`, reset `PATCH` to `0`
-- Bug fix release: bump `PATCH`
-- While the project is in `0.x`, `MINOR` releases may still contain breaking changes
+- Feature release: increment `MINOR` and reset `PATCH` to `0`
+- Bug-fix release: increment `PATCH`
+- While in `0.x`, `MINOR` releases may still include breaking changes
 
-## Pre-releases
+## Prereleases
 
-Use `-alpha.N` for developer-facing pre-releases when a feature set is not yet stable.
-
-CI treats a tag with a SemVer pre-release suffix as a pre-release.
+When a feature set is not yet stable, use `-alpha.N` as a developer-facing prerelease suffix. CI treats any tag carrying a SemVer prerelease suffix as a prerelease.
 
 Example progression:
 
@@ -32,38 +30,40 @@ Example progression:
 
 ## Release steps
 
-1. Choose the release version and the exact commit to publish. [Release announcement](#release-announcement)
-2. For a rehearsal, dispatch Release on the candidate ref with `tag` empty. Set `preview-version` to the intended version to test its binary version and update manifest. Download the packages and `release-metadata` artifact to review them.
-3. Create an annotated `v<version>` tag at the candidate commit and push that tag. The unified binary reads its release version from the tag.
-4. Check the GitHub Release after the workflow passes. Verify the expected artifacts, checksums, update manifest and pre-release status.
+1. Decide the release version and exact candidate commit, and prepare the [release notes](#release-notes).
+2. For a dry run, manually trigger the Release workflow on the candidate ref with `tag` left empty and `preview-version` set to the target version to check binary version and update manifests; download the release archives and `release-metadata` artifact to inspect each item.
+3. Create an annotated `v<version>` tag on the candidate commit and push it. The unified binary reads its release version directly from the tag.
+4. Once the workflow succeeds, inspect the GitHub Release to verify archives, checksums, update manifests, and prerelease status.
 
-Release runs the workspace contracts on Linux, macOS and Windows in parallel with packaging. It runs installed-client acceptance on the built archives and verifies the Linux ARM64 archive on a native runner. Publication starts after those checks pass for the same commit. A rehearsal keeps the results in workflow artifacts.
+The Release workflow runs full-workspace contract tests and packaging in parallel on Linux, macOS, and Windows, runs installed client acceptance directly against the built artifacts, and verifies the Linux ARM64 archive on a native Linux ARM64 runner. Public release happens only after all checks above pass on the same commit; dry-run outputs remain in workflow artifacts only.
 
-## Release announcement
+## Release notes
 
-Prepare a Chinese user-facing announcement under `## [VERSION]` or `## [VERSION] - YYYY-MM-DD` in `CHANGELOG.md`. Release follows it with the generated PR list and contributor credits. It prefers the previous published ancestor from the same update channel and links to the complete source comparison.
+Prepare user-facing Chinese release notes under a `## [VERSION]` or `## [VERSION] - YYYY-MM-DD` heading in `CHANGELOG.md`. The Release workflow (`.github/workflows/release.yml`) extracts that section body and appends generated contributor acknowledgments, an expandable PR list, and a full source diff link since the previous published ancestor on the same update channel (the workflow itself does not insert install commands).
 
-Place the copyable installation commands in the final section of the published GitHub Release, immediately above the download list.
+If you want copy-pasteable one-line install commands as the final section of the GitHub Release body (right above the download list), add them manually at the end of the generated content in the draft or after publishing, or update the workflow template accordingly.
 
-Ask a contributor or an agent to review the complete range from the previous published version to the candidate using the merged PRs, code and acceptance evidence. Use separate sections for new features, improvements, bug fixes and upgrade notes where relevant. Write about what users can do and include measured results only when the release candidate has evidence for them. The generated PR details appear in an expandable section.
+Contributors or Agents can synthesize notes from merged PRs, source code, and acceptance evidence between the previous published release and the candidate commit, grouping new features, UX improvements, bug fixes, and upgrade notes as applicable. Focus on what users can do and include only measured numbers backed by acceptance evidence from this candidate; the generated PR list is placed in the expandable block automatically.
 
-To preview the announcement on its own, run Release with `tag` empty, set `preview-version`, and enable `notes-only`. Download the `release-notes` artifact.
+> Write user-facing Chinese release notes for `<version>`. Compare all merged PRs, source changes, and acceptance evidence from the previous release to `<candidate SHA>`, explain clearly what users can do, organize actual changes into new features, experience improvements, bug fixes, and upgrade notes, and write the summary under the matching version in `CHANGELOG.md`. Cite only measured numbers backed by acceptance evidence from this candidate; PR details are collected into the expandable list by the release workflow.
+
+To preview notes only, trigger the Release workflow with `tag` empty, `preview-version` set, and `notes-only` enabled, then download the `release-notes` artifact.
 
 ## Build paths
 
-- `make build` builds the normal local Linux release target.
-- `make release-linux` builds the portable x86-64 musl release artifact.
+- `make build`: Builds the standard local Linux release target.
+- `make release-linux`: Builds the portable x86-64 musl release artifact.
 
-Linux releases ship static musl archives for x86-64 and ARM64. CI builds both and verifies the ARM64 archive on a native Linux ARM64 runner. Use the host target for normal development. Cross-compile `aarch64-unknown-linux-musl` locally when you need a device build.
+Linux releases ship static musl archives for both x86-64 and ARM64. CI builds both architectures and verifies the ARM64 archive on a native Linux ARM64 runner. Use the host target for daily development; cross-compile `aarch64-unknown-linux-musl` locally when device builds are needed.
 
-The release profile uses `opt-level = 2` for runtime performance, with stripped symbols, Thin LTO, four codegen units and aborting panics. Compare binary sizes using the same target, features and source revision. Development/test executables retain debug information and are not distribution artifacts.
+The release profile uses `opt-level = 2` (balancing runtime speed), strip, Thin LTO, `codegen-units = 4`, and `panic = "abort"`. Compare binary sizes only with matching target, features, and source revision; dev/test executables keep debug info and are not release artifacts.
 
-Release archives include the terminal client, server API, the built-in `kuku-docs` Skill with documentation from the release commit, and both project license files. Use `interactive --archive` on the corresponding platform to verify an installed binary outside the source tree. [Installed client acceptance](testing.md#installed-client-acceptance)
+Release archives include the terminal client, server API, built-in `kuku-docs` Skill carrying docs from the release commit, and both project license files. Run `interactive --archive` on the matching platform to verify the installed binary outside the source tree (see [Installed client acceptance](testing.md#installed-client-acceptance)).
 
 ## Update channels
 
-The installers read the stable release manifest by default. To install a pre-release, pass the URL of that release’s `latest.json` with `--source` in the shell installer or `-Source` in PowerShell. Saving `update.channel` in the kuku configuration does not change the installer’s source.
+Install scripts default to the stable update manifest. To install a prerelease, pass that version's `latest.json` URL via `--source` (Shell script) or `-Source` (PowerShell script). Saving `update.channel` in kuku config does not change the install script's download source.
 
-## When 1.0 matters
+## When to move to 1.0
 
-Move to `1.0` when the public API is stable, external users depend on it, and breaking changes should become rare.
+Move to `1.0` when the public API is stable, external users depend on it in production, and breaking changes should become rare.

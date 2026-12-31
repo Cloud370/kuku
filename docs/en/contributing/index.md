@@ -1,17 +1,17 @@
 # Contributing
 
-Use this section when working on the repository itself.
+This section covers development, testing, and release maintenance for the kuku repository itself.
 
 ## Pages
 
-- [Development](development.md)
-- [Code Style](code-style.md)
-- [Testing](testing.md)
-- [Advanced acceptance](testing-advanced.md)
-- [Release](release.md)
+- [Development](development.md) — Contributor workflow, common commands, Git and platform rules, and multi-session handoffs
+- [Code style](code-style.md) — Required Rust checks, SDK contracts, everyday idioms, and dependency review
+- [Testing](testing.md) — Choosing verification scope, performance and cache checks, installed acceptance, and evidence layout
+- [Advanced testing](testing-advanced.md) — TUI recording/replay, installed acceptance recipes, benchmarks, stress probes, and live protocol acceptance
+- [Release](release.md) — Versioning, prereleases, release steps, release notes, and build paths
 
-## Start Here
+## Start here
 
-Start with [Development](development.md), then use [Code Style](code-style.md) and [Testing](testing.md) as working rules.
+Read [Development](development.md) first, and keep [Code style](code-style.md) and [Testing](testing.md) handy as your daily checklist.
 
-See the [contribution guide](../../../CONTRIBUTING.md) for the language of issues and pull requests and the commit message convention.
+For Issue/PR language and commit message rules, see [CONTRIBUTING.md](../../../CONTRIBUTING.md).

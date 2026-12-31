@@ -1,10 +1,10 @@
 # Package format
 
-Enable [package discovery](config.md#plugin) to include [Skills](skill-format.md) from user and project packages in the catalog.
+When [package discovery](config.md#plugin) is enabled, kuku adds [Skills](skill-format.md) from user and project packages to the catalog. Packages currently distribute Skills only; manifests do not support other top-level tables such as `[hooks]` or `[tools]`.
 
 ## Locations and layout
 
-kuku scans the immediate subdirectories of `<data-dir>/packages/` (by default `~/.kuku/packages/`) and `<workspace>/.kuku/packages/`. Each package has a `kuku.toml` manifest and a directory per Skill.
+Scans immediate subdirectories of `<data-dir>/packages/` (default `~/.kuku/packages/`) and `<workspace>/.kuku/packages/`. Each package contains a `kuku.toml` manifest, with one subdirectory per Skill:
 
 ```text
 .kuku/packages/reviews/
@@ -22,6 +22,10 @@ name = "reviews"
 version = "1.2.0"
 ```
 
-The only top-level table is `[package]`. You can include descriptive metadata inside it. Both fields shown here are required. `name` starts with a lowercase ASCII letter and contains up to 64 lowercase ASCII letters, digits or hyphens. `version` is a string. Directories without a manifest are skipped. An invalid manifest fails package discovery.
+| Field | Requirement |
+|---|---|
+| `name` | Required. Starts with a lowercase ASCII letter; ≤ 64 lowercase ASCII letters, digits, or hyphens. |
+| `version` | Required. String. |
 
-A project package replaces the entire user package with the same manifest `name`, even if the project package has no Skills. For Skill names shared across packages, project Skills take precedence over user Skills. Run `kuku skills list` to see the resulting catalog.
+- `[package]` is the only allowed top-level table; descriptive metadata may be placed inside it. Directories without a manifest are skipped; an invalid manifest fails package discovery.
+- A project package replaces the entire user package with the same `name` (even if it contains no Skills). For duplicate Skill names across packages, project Skills take precedence. Run `kuku skills list` to inspect the final catalog.

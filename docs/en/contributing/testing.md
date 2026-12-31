@@ -1,71 +1,79 @@
 # Testing
 
-Use the [acceptance selector](../../../scripts/acceptance/run.py) from the checkout under test. It requires Python 3.10+ and records the selected checks and their evidence.
+Run the [acceptance selection script](../../../scripts/acceptance/run.py) from the checkout under test. It requires Python 3.10+ and automatically records selected checks and acceptance evidence.
 
-## Verification selection
+## Choose verification scope
 
-Use controlled provider fixtures for routine development and CI. Use [live provider checks](testing-advanced.md#live-protocol-acceptance) when the behavior under test depends on a real upstream, such as authentication, routing, usage reporting, or model behavior on a task.
+Daily development and CI use controllable Provider fixtures. Run [Live protocol acceptance](testing-advanced.md#live-protocol-acceptance) only when tested behavior depends on a real upstream (such as auth, routing, usage reporting, or actual model task performance).
 
-| Change | Check |
+| Change scope | Check |
 | --- | --- |
-| Documentation only | [Documentation checks](#documentation-checks) |
+| Docs only | [Documentation checks](#documentation-checks) |
 | Rust behavior and public contracts | `python3 scripts/acceptance/run.py contract --since HEAD` |
 | Provider encoding, streaming, replay, or settings | `python3 scripts/acceptance/run.py protocol` |
-| Rust changes ready for integration | `python3 scripts/acceptance/run.py integration --since origin/main` |
-| Interactive components, transcript layout, colors or tool presentation | [TUI recording and replay](testing-advanced.md#tui-recording-and-replay) |
-| TUI input, Session navigation, service discovery, embedded browser, or packaging | [Installed client acceptance](#installed-client-acceptance) |
-| Acceptance runner or fixture tooling | `python3 -m unittest discover -s scripts/acceptance -p 'test_*.py'` |
+| Rust changes ready to integrate | `python3 scripts/acceptance/run.py integration --since origin/main` |
+| Interactive widgets, transcript layout, colors, or tool views | [TUI recording and replay](testing-advanced.md#tui-recording-and-replay) |
+| TUI input, Session nav, service discovery, embedded browser, or packaging | [Installed client acceptance](#installed-client-acceptance) |
+| Acceptance scripts or fixture tools | `python3 -m unittest discover -s scripts/acceptance -p 'test_*.py'` |
 
-Use `--since BASE` to check changes from the merge base with `BASE`, including staged, unstaged and non-ignored untracked files. Use `HEAD` for local edits or your target branch for the whole change. The [CI plan](../../../scripts/acceptance/ci_plan.py) selects the TUI, CLI and app for terminal changes, all host crates for client or server changes, and the workspace for SDK, shared or unclassified inputs. Omit `--since` for a full workspace check.
+`--since BASE` inspects all changes since the merge base with `BASE` (including staged, unstaged, and unignored untracked files): pass `HEAD` for local edits or the target branch for a full change set. The [CI plan](../../../scripts/acceptance/ci_plan.py) selects packages as follows: terminal edits select TUI, CLI, and app; client library or server edits select all Host crates; SDK, shared files, or unclassified inputs check the whole workspace. Omitting `--since` runs the full workspace.
 
-After formatting the edited Rust files, run `integration` once. It checks formatting, runs Clippy on all targets of the selected packages with warnings denied, and runs `contract` for those packages. Both enable `kuku/test_support`. The workspace check includes the gated runtime suites. `protocol` runs controlled provider fixtures without paid calls.
+After formatting changed Rust files, run `integration` once: it runs read-only formatting check, zero-warning Clippy across all targets of selected packages, and `contract` over the same scope—with `kuku/test_support` enabled for the latter two. Full-workspace checks include runtime suites gated on that feature. `protocol` runs against controllable Provider fixtures with zero paid calls.
 
-To focus on the feature-gated provider and Session execution suites, use the dedicated Cargo targets.
+Run feature-gated Provider and Session execution suites directly:
 
 ```bash
 cargo test -p kuku --features test_support --test provider_integration --test session_execution
 ```
 
-Before merging, confirm the selected ready-PR checks pass for the intended revision. Keep a PR check when it tests a distinct failure at a changed boundary. Rust tests cover state and rendering variants. Linux covers shared Unix behavior and representative PTY interactions. Web and shared HTTP changes add browser handoff to that same build. Reuse the contract’s Cargo package selection for the app and PTY helper.
+Before merging, confirm all ready PR checks pass on the candidate commit. Add or remove PR checks only when they catch an independent failure at a changed boundary. Rust tests cover state and render variants, Linux covers shared Unix behavior and representative PTY interactions, and Web/shared HTTP edits add browser handoff checks on the same build. App and PTY helpers reuse contract-test Cargo package selection.
 
-Run Windows checks for native file, process, service and console changes. Add macOS for its process and directory implementations, terminal backend or platform dependencies. Test portable acceptance scripts once on Linux and desktop-specific behavior on the affected platform. Weekly runs cover the full platform matrix. The [release workflow](release.md) runs its own contracts and archive acceptance for the candidate.
+Run Windows for changes touching native files, processes, services, or consoles; add macOS for macOS process/directory implementations, terminal backends, or platform dependencies. Portable acceptance scripts need one Linux run; verify desktop-specific behavior on the matching platform. Weekly scheduled jobs run the full platform matrix, and the [release flow](release.md) separately runs contract tests and archive acceptance on candidates.
 
 ## Performance and cache checks
 
-Select checks for the changed path. Reuse the existing [acceptance fixtures and measurements](testing-advanced.md). Keep routine CI deterministic and offline with respect to model services.
+Pick checks matching the paths you touched, reusing existing [acceptance fixtures and measurement recipes](testing-advanced.md). Regular CI keeps model services deterministic and offline.
 
-- **[What enters context](../architecture/core-direction.md#what-belongs-in-model-context).** For changes to prompts or tool results, compare what the model first sees and how much context grows through completion. Count follow-up reads and model requests. Check both a task that needs an aggregate and one that needs the original evidence. Verify the answer, any reported gaps and the ability to inspect the relevant detail. Include a task that names no tool. Check that shortening file or script content cannot turn it into a runtime receipt. Compare authorization for direct and scripted calls with the same target, arguments, account, source and policy. After restart, recheck pending direct approvals and expire requests owned by a lost script VM.
-- **Context changes.** Capture consecutive provider requests for the same Agent. Compare stable instructions, ordered tool definitions and the previously submitted messages, including tool results. Exercise the next Turn after a background update and after reopening. Fail on an unnecessary rewrite even if the segment ID changed. For a required reset, check its reason and the retained prefix. [Cache continuity](../architecture/core-direction.md#durable-facts-and-cache-continuity)
-- **Model cost.** For changes affecting requests, count foreground and background calls, including child Agents and retries. Separate uncached input, cache reads, cache writes and output. Compare a warm continuation with the cost of a cold miss. Label estimates and missing measurements. Actual provider hit rates belong in live evidence.
-- **Hot paths.** Compare the same workload before and after. Choose the relevant measures, such as first paint, input latency, large Session recovery, slow-disk reads and writes, peak memory or idle CPU. Check how work grows with history size or Agent count. Preserve durability and permission checks. For tool changes, separate catalog setup from repeated Steps and the next Turn. Measure the work behind small previews, full searches and sequential pages as well as bytes shown to the model.
+- **[What enters model context](../architecture/core-direction.md#what-enters-model-context)** (when changing Prompts or tool results):
+  - **Context growth and inspection**: Compare what the model first sees against context growth through task completion, counting follow-up reads and model requests. Verify answer accuracy, disclosed gaps, and drill-down inspection on both "needs summary" and "needs raw text" tasks, including at least one task without specifying a tool.
+  - **Boundaries and permission alignment**: Confirm shortened file or script content cannot impersonate runtime receipts. Compare direct-call and script-call permission decisions across identical target, arguments, account, source, and policy. Re-verify pending direct calls after restart, and expire approval requests held by dead script VMs.
+- **Context changes** ([Cache continuity](../architecture/core-direction.md#durable-facts-and-cache-continuity)):
+  - Capture consecutive requests from the same Agent to the Provider, comparing fixed instructions, ordered tool definitions, and previously committed messages (including tool results), including the next Turn after background updates and continuation after reopen.
+  - Fail unnecessary prefix rewrites even if the context segment ID changes; when a reset is unavoidable, verify its reason and preserved prefix.
+- **Model cost**:
+  - Count total foreground and background calls (including Subagents and retries), breaking down uncached input, cache read, cache write, and output, and comparing warm continuation against cold miss cost.
+  - Mark estimates and missing measurements; record real Provider hit rates inside live evidence.
+- **Hot-path overhead**:
+  - Compare before/after on the same workload, measuring first-frame render, input latency, large-Session recovery, slow-disk I/O, peak memory, or idle CPU as relevant, checking scaling with history length or Agent count without weakening persistence or permission checks.
+  - For tool changes, measure catalog preparation separately from repeated Steps and next Turns; for short previews, full scans, and pagination, measure both bytes shown to the model and underlying work performed.
 
-Report the result and any remaining trade-off in the PR. For dependency changes, include the relevant [graph comparison](code-style.md#dependencies).
+Report measurements and residual trade-offs in the PR; attach [dependency graph comparisons](code-style.md#dependencies) for dependency changes.
 
 ## Installed client acceptance
 
-During development, select a relevant scenario. Omit `--cases` for the complete controlled terminal suite.
+Pick individual cases during development; omit `--cases` to run the full controllable terminal suite. The `aiMock` terminal fixture requires Node.js 20.15+; `--browser` or building `apps/web` requires Node.js 24 (see `apps/web/.nvmrc`).
 
 ```bash
-# Once per checkout or lockfile change, with Node.js 20.15 or newer
+# Run once on fresh checkout or after lockfile changes (Node.js 20.15+)
 npm ci --prefix scripts/acceptance --ignore-scripts --no-audit --no-fund
 python3 scripts/acceptance/run.py interactive --cases statusline
 python3 scripts/acceptance/run.py interactive --binary PATH_TO_BINARY --cases statusline
 ```
 
-These checks run the real client and service over PTY or ConPTY. Use aiMock on loopback for ordinary model responses and tool calls. Keep interaction scenarios and assertions in kuku. Reserve raw protocol fixtures for cases that need specific wire bytes or failures. The gateway is a test dependency only. For native smoke, browser handoff, release archives, package upgrades, desktop input, and replay, see the [installed client recipes](testing-advanced.md#installed-client-recipes).
+These checks drive real clients and services through PTY or ConPTY: ordinary model replies and tool calls hit loopback `aiMock` while interactive scenarios and assertions live in the kuku repo; raw protocol fixtures are used only when cases need exact wire-byte control or fault injection. That gateway is a test dependency only. See [Installed acceptance operations](testing-advanced.md#installed-acceptance-operations) for native smoke, browser handoff, release archives, upgrades, desktop input, and replay.
 
 ## Test ownership and evidence
 
-Keep unit tests close to their source and integration tests under `tests/` by domain. Reuse the existing fixtures. Put each invariant at the layer that owns it. For example, provider tests own retry timing and Session tests own interruption and recovery.
+Keep unit tests next to source and organize integration tests by domain under `tests/`, reusing existing fixtures. Verify each invariant at the layer owning that behavior (e.g., Provider tests cover retry timing; Session tests cover interrupts and recovery).
 
-Look in `benchmarks/acceptance/<run-id>/result.json` for the source revision, features, selected commands, exit statuses, and evidence paths. Read the bounded command log, the failure summary when present, or `installed-interactive.log` for terminal scenarios. Build time reports, when collected, are under `target/cargo-timings/`. Keep a separate Cargo target for each worktree and verify the installed binary's revision before using it as evidence.
+Inspect source revision, features, selected commands, exit status, and evidence paths in `benchmarks/acceptance/<run-id>/result.json`. Check bounded command logs, failure summaries (if any), or `installed-interactive.log` for terminal cases. Build-timing reports (when collected) sit in `target/cargo-timings/`. Keep separate Cargo targets per worktree and verify an installed binary's source revision before citing it as evidence.
 
-Report what actually ran and whether it passed, failed, or was skipped. Separate deterministic coverage, native platform results, and hands-on experience. Verify tool effects and cleanup through durable records and fixture assertions. Share bounded evidence and keep credentials, private requests, and Session contents out of public logs.
+Report honestly what ran, passed, failed, or was skipped, separating deterministic coverage, native-platform results, and manual hands-on checks. Verify tool side effects and cleanup through durable records and fixture assertions. Share only bounded evidence externally—never leak credentials, private requests, or Session contents.
 
-[Advanced acceptance](testing-advanced.md) explains how to select benchmarks and resource measurements and how to run authorized live checks.
+See [Advanced testing](testing-advanced.md) for benchmark selection, resource measurement, and authorized live-call flows.
 
-When a test waits for a fixture provider, process, or journal event, give setup its own bounded wait. Verify product deadlines from the operation or its receipt.
+When tests wait on fixture Providers, processes, or journal events, give setup/readiness separate bounded waits. Assert product timeouts via the operation's returned result or durable receipt, decoupled from test readiness timeouts.
 
 ## Documentation checks
 
-Read the changed pages back, verify local links and anchors, and check that the English and Chinese pages agree. Run `git diff --check`. For an entry or navigation change, also check the [README](../../../README.md), [docs portal](../../index.md), and [English](../index.md) and [Chinese](../../zh/index.md) indexes.
+Re-read all changed pages, verify local links and anchors resolve, confirm English and Chinese meanings match, and run `git diff --check`. When changing entry points or navigation, also check [README](../../../README.md), [docs entry](../../index.md), [English index](../../en/index.md), and [Chinese index](../../zh/index.md).

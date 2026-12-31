@@ -1,20 +1,46 @@
 # Manage Memory
 
-In an open conversation, click **Memory** or enter `/memory`. Use **Tab** to cycle through **Activity**, **Supplied to** and **On disk**. Use **↑/↓** to select a row and **PgUp/PgDn** to read its details. While browsing the panel, press **R** to reload it. If the Agent switches projects while the panel is open, reload and check the displayed workspace before editing notes or changing the mode.
+Memory carries lasting preferences and project findings across Sessions. In an open conversation, click **Memory** or enter `/memory` to open the panel, inspect what the Agent saved and what it actually received on the next request, and correct, forget, or change the write policy.
+
+| Shortcut | Action |
+|---|---|
+| `Tab` | Cycle between **Activity**, **Supplied to `<agent>`**, and **On disk** |
+| `↑` / `↓` | Select a row in the list |
+| `PgUp` / `PgDn` | Scroll the details pane on the right |
+| `R` | Reload panel data |
+
+> **Note:** If the Agent switches workspaces while the panel is open, press `R` to reload and verify the displayed project path before editing notes or changing the write mode.
 
 ## Check what was saved
 
-1. Give a lasting instruction during ordinary work, for example “In this project, always include the median in benchmark reports.” A saved change shows its content and scope in the conversation when it happens.
-2. Open **Activity** to inspect saved changes and suggestions. The details can include the Agent that supplied the evidence, its Session and Turn, the excerpt and the referenced file. A manual note may lack a recorded source.
-3. Press **U** to undo a saved change, **A** to accept a suggestion or **D** to reject it. Review the effect and press **Enter** to confirm or **Esc** to go back. When a suggestion is marked **Suggestion expired**, press **D** to reject it or **R** to reload the current state.
-4. In a new conversation in the same workspace, send a task and open **Supplied to** for the selected Agent. Press **V** to inspect the actual Markdown supplied. A stale entry can show its prior text in the details even when the model received only a reference to the file.
+1. **Give a lasting instruction during ordinary work:** For example, “Always include the median in benchmark reports for this project.” Once written, the transcript immediately shows the saved text and scope.
+2. **Inspect the source in Activity:** Open **Activity** to review saved changes and pending suggestions. Details list the supplying Agent, Session and Turn, source excerpt, and referenced file (manual notes may have no recorded source).
+3. **Review or undo:** In **Activity**, press `U` to undo a saved change, `A` to accept a suggestion, or `D` to reject it; check the impact and press `Enter` to confirm, or `Esc` to go back. If an entry shows **Suggestion expired**, press `D` to reject it or `R` to reload the current state.
+4. **Verify what was supplied:** Open a new conversation in the same workspace, send a task, switch to **Supplied to `<agent>`** for that Agent, and press `V` to view the exact Markdown supplied to the model. A stale entry may still show its old text in the details pane even when the model received only a file path reference.
 
 ## Correct or forget a note
 
-Press **N** to add a project note. In **On disk**, select a list item and press **E** to correct it or **F** to forget it. When adding or correcting, press **Enter** to preview the change. When the preview appears, use **PgUp/PgDn** to scroll if needed. Release **Enter** and press it again to confirm. If your terminal only reports key presses, follow the prompt and press **Tab** then **Enter** instead. If the notes fail to load, your draft stays open. Fix the read error and press **Ctrl+R** in the editor or **R** in the preview to reload the notes. For global notes, use `main`. An active Agent can also handle a clear request to correct or forget a specific note, subject to the project mode and tool permissions.
+### In the panel
 
-You can also edit the [Markdown files](../reference/file-layout.md) directly. Use a unique, single-line bullet for each item you want to manage from the terminal. Headings are optional. Local edits preserve unrelated text, including tables and quotations. See [what reaches an Agent](../how-it-works/memory.md#what-reaches-an-agent) for when changes enter its context.
+- **Add a project note:** Press `N`.
+- **Correct or forget an existing entry:** Switch to **On disk**, select the item, and press `E` to correct or `F` to forget.
+- **Preview and confirm:** When adding or correcting, press `Enter` to preview the change (scroll with `PgUp` / `PgDn`), release `Enter`, and press it again to confirm.
+- **Global notes or Agent edits:** Select `main` to edit global notes. You can also ask an active Agent to correct or forget a specific note directly (subject to project write policy and tool permissions).
+
+> **Note:**
+> - **Terminal key compatibility:** If your terminal reports only key-press events, follow the prompt and press `Tab` then `Enter` to confirm.
+> - **Recovering from load errors:** Your draft stays intact if loading notes fails; once the read error is resolved, press `Ctrl+R` in the editor or `R` in the preview to reload.
+
+### Edit the Markdown files directly
+
+You can also edit the [Markdown files](../reference/file-layout.md) directly on disk. To keep entries individually manageable from the terminal panel, write each item as a unique, single-line unordered bullet (headings are optional). Local edits preserve unrelated text such as tables and blockquotes. See [Memory](../how-it-works/memory.md#scope-source-verification-and-limits) for when changes take effect.
 
 ## Control Agent writes
 
-Press **M**, select **Auto-save**, **Suggest only** or **Agent writes off**, then press **Enter**. This stores the project policy across Agents and models. You can still manage notes yourself in every mode. Return to the composer and press **Tab** to review pending tool approvals. [Memory modes](../how-it-works/memory.md#how-notes-are-saved) · [Permissions](../how-it-works/permissions.md#memory)
+Press `M` in the panel, choose one of the project-level policies below, and press `Enter` to confirm (persisted across Agents and models):
+
+- **Auto-save:** Agents can write directly to long-term memory.
+- **Suggest only:** Agents submit suggestions for you to accept or reject manually.
+- **Agent writes off:** Disables Agent writes and suggestions.
+
+You can add, edit, or delete notes manually in every mode. If a tool approval is pending, return to the composer and press `Tab` to review it. [Memory modes](../how-it-works/memory.md#how-notes-are-saved) · [Permissions](../how-it-works/permissions.md#memory)

@@ -1,23 +1,23 @@
 # Contributing to kuku
 
-[中文版](CONTRIBUTING.zh.md)
+[中文](CONTRIBUTING.zh.md)
 
-Contributions that are likely to be accepted:
+The following contributions are welcome:
 
 - Bug fixes
-- Support for new LLM providers
-- Environment-specific fixes (Windows, macOS, Linux)
+- New LLM Provider support
+- Windows, macOS, or Linux platform-specific fixes
 - Missing standard behavior
 - Documentation improvements
-- Test coverage improvements
+- Test coverage
 
-For new features, significant refactors, or API changes, please open an issue to discuss with maintainers before writing code.
+For new features, larger refactors, or API changes, open an Issue first to align on the approach with maintainers before writing code.
 
-Chinese (中文) is preferred for issues and pull requests. English is also welcome. Use [Conventional Commits](docs/en/contributing/development.md#git-and-platform-rules) for commit messages.
+Chinese is preferred for Issues and PRs; English is equally welcome. Follow [Conventional Commits](docs/en/contributing/development.md#git-and-platform-rules) for commit messages.
 
-## Code Style
+## Code style
 
-Follow the [code style](docs/en/contributing/code-style.md) and format the edited Rust files after editing.
+Follow [Code style](docs/en/contributing/code-style.md) and format changed Rust files once after editing stops.
 
 ## Development
 
@@ -25,18 +25,18 @@ Follow the [code style](docs/en/contributing/code-style.md) and format the edite
 # Build
 cargo build
 
-# Run workspace contracts
+# Run workspace contract tests
 python3 scripts/acceptance/run.py contract
 
-# Run the CLI
+# Run CLI
 cargo run -- run say hello
 ```
 
-## Pull Requests
+## Pull requests
 
-- **Every PR must be linked to an issue.** If no issue exists, open one first. Unlinked PRs will be closed.
-- Keep PRs focused — one logical change per PR
-- Follow [Testing](docs/en/contributing/testing.md) to verify the change before pushing.
-- Follow the PR template
+- **Every PR must link an Issue.** Open one first if none exists; unlinked PRs are closed directly.
+- Keep PRs focused—one logically complete change per PR.
+- Complete required verification per [Testing](docs/en/contributing/testing.md) before pushing.
+- Fill out the PR template completely.
 
-PRs that ignore these guidelines may be closed.
+PRs that ignore these guidelines may be closed directly.

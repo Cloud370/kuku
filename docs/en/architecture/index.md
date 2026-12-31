@@ -1,21 +1,21 @@
-# Architecture
+# Architecture Documentation
 
-Use this section for maintainer-facing design: crate boundaries, host structure, prompt assembly, and internal runtime contracts.
+This section is for maintainers. It defines crate boundaries, Host structure, prompt assembly, and internal runtime contracts.
 
 ## Pages
 
-- [Core Direction — Read First](core-direction.md) — concise target decisions, retained strengths, non-goals, and next usable result
-- [Core Evolution](evolution.md) — delivery stages, implementation rationale, and acceptance conditions; progress belongs to the development workflow
-- [Agent loop architecture](agent-loop-refactor.md) — how a Harness selects actions and a Session runs tools, waits and settles a Turn
-- [Overview](overview.md)
-- [Host Apps](host-apps.md)
-- [Interactive clients — server, Rust TUI and WebUI](interactive-clients.md) — proposed client contract, delivery order and terminal testing
-- [Web client](web-client.md) — target browser workbench design and optional development client
-- [Workspace execution and Session variables](workspace-execution.md) — portable scripts, host facts, named data and adoption criteria
-- [Prompt Assembly](prompt-assembly.md)
-- [Module Contracts](module-contracts.md)
-- [Extension Runtime](extension-runtime.md)
+- [Core direction (read first)](core-direction.md) — Target architecture baseline, preserved strengths, non-goals, and engineering principles
+- [Core evolution and contract boundaries](evolution.md) — Runtime and Harness evolution boundaries, implementation evidence entry points, and external reference boundaries
+- [Architecture overview](overview.md) — Top-level crate layout, SDK directory structure, Host entry points, extension point ownership, and runtime invariants
+- [Agent loop architecture](agent-loop.md) — How the Harness decides next actions, and how Session schedules tools, handles waits, and settles Turns
+- [Module contracts](module-contracts.md) — Single responsibility, allowed dependencies, and prohibitions for each SDK module
+- [Prompt assembly](prompt-assembly.md) — Context segment creation, project instruction loading, Step preparation, and conditional template rendering
+- [Workspace execution and session values](workspace-execution.md) — Cross-platform scripting, Host facts, command output handling, and named data
+- [Interactive clients](interactive-clients.md) — Client contracts and testing for Server, the shared Rust client, Rust TUI, and WebUI
+- [Web client](web-client.md) — Target design and strongly typed projection contract for the browser workbench
 
-## Start Here
+## Reading paths
 
-For core work, read [Core Direction](core-direction.md), then only the relevant code and [Evolution](evolution.md) section. For current implementation structure, use [Overview](overview.md), [Host Apps](host-apps.md), or [Module Contracts](module-contracts.md). Target planning does not imply that the implementation has changed.
+- **Core design and changes**: Read [Core direction](core-direction.md) first, then inspect task-relevant source code and [Core evolution and contract boundaries](evolution.md).
+- **Current implementation structure**: Go straight to [Architecture overview](overview.md) or [Module contracts](module-contracts.md).
+- **Document scope**: Only [Core direction](core-direction.md), [Core evolution and contract boundaries](evolution.md) (the undecided interaction evolution section), and [Web client](web-client.md) describe forward-looking targets; the remaining pages document current implementation contracts.
