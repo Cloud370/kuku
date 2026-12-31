@@ -1,6 +1,6 @@
 # Update manifest
 
-Release manifests are published as `latest.json` and used by install scripts and update-channel configuration.
+Release manifests are published as `latest.json` and read by the official install scripts (pass the manifest URL via `--source` / `-Source`). [`[update]`](config.md#update) in `config.toml` currently stores only release source and channel configuration; there is no built-in CLI self-update command, and it does not directly drive the install scripts.
 
 ## Format
 
@@ -41,13 +41,4 @@ Platform entries:
 | `sha256` | SHA-256 checksum |
 | `size` | Optional archive size in bytes (shown by installers) |
 
-## Config example
-
-```toml
-[update]
-source = "github"
-channel = "stable"
-
-[update.sources]
-mirror = "https://mirror.example.com/kuku/latest.json"
-```
+For related config keys, see [`[update]`](config.md#update).

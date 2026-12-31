@@ -1,14 +1,13 @@
 # How it works
 
-Mental model and runtime behavior behind kuku.
+Understand the mental model and public runtime behavior behind kuku — why Sessions live on disk, how a Turn advances, and the real boundaries for permissions, memory, and performance.
 
-- [Session files and the Rust SDK](why-kuku.md) — journal inspection, resumable Sessions, and SDK embedding
-- [File-native execution](file-native-model.md) — on-disk Session logs, context snapshots, and recovery
-- [Agent loop](agent-loop.md) — how a Harness chooses the next action, reviews tool batches and delivers an answer
-- [Sessions](sessions.md) — delivery, Background Jobs, journal sealing, compaction, rewind, and cleanup
-- [Performance](performance.md) — measured install, idle memory, reopen latency, and ARM64 numbers
-- [Memory](memory.md) — how Agents save project and global notes and when those notes enter context
-- [Agents and Skills](agents-and-skills.md) — when to load a Skill vs. delegate to another Agent
-- [Tool permissions](permissions.md) — `ToolAuthorizer`, deferred approval, `run_command`, and `run_js`
+- [File-native execution](file-native-model.md) — `events.jsonl` journal, append-only context replay, disconnect recovery, and the Rust SDK
+- [Agent loop](agent-loop.md) — how a Harness drives Turns and Steps, reviews tool batches, and delivers an answer
+- [Sessions](sessions.md) — message delivery, delegation, background Jobs, journal sealing, compaction, rewind, and cleanup
+- [Memory](memory.md) — scope, source-hash verification, size limits, and write-review policies for project and global notes
+- [Agents and Skills](agents-and-skills.md) — when to load a Skill versus delegate to another Agent
+- [Tool permissions](permissions.md) — permission modes, `ToolAuthorizer`, MCP bindings, `run_js`, and side-effect recovery
+- [Performance](performance.md) — idle memory, large-Session reopen latency, ARM64, and installer measurements
 
-New to the internals? Start with [Session files and the Rust SDK](why-kuku.md), then [File-native execution](file-native-model.md) and [Agent loop](agent-loop.md).
+If you are new to the internals, read in this order: [File-native execution](file-native-model.md) → [Agent loop](agent-loop.md) → [Sessions](sessions.md).

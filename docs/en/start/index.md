@@ -1,9 +1,9 @@
 # Getting Started
 
-Install kuku, configure a model connection, and run your first task from a project directory.
+This section walks you through installing kuku, configuring a model, and running your first task in a project directory.
 
-- [Install kuku](install.md)
-- [Quickstart](quickstart.md)
-- [Configuration](configuration.md)
+- **[Install kuku](install.md):** Build from source or install a published prebuilt binary.
+- **[Quickstart](quickstart.md):** Launch the TUI, send your first message, and resume a Session.
+- **[Configuration](configuration.md):** Connect a model interactively, set up a custom API manually, sign in to a subscription, and test connections.
 
-Start with [Install](install.md) on a new machine, or jump to [Quickstart](quickstart.md) if `kuku` is already installed.
+On a new machine, start with [Install kuku](install.md). If `kuku` is already installed, jump straight to [Quickstart](quickstart.md).

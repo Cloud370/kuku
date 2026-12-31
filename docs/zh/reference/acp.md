@@ -2,28 +2,26 @@
 
 ## 在编辑器里使用 kuku
 
-先在本机[配置模型](../start/configuration.md)。在支持 [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) 的客户端里，把可执行程序设为 `kuku`，参数设为 `["acp"]`。客户端启动进程，传入工作目录的绝对路径，通过标准输入输出交换 JSON-RPC 消息。TUI 和 Web 客户端继续使用 [HTTP 服务](server-api.md)。
+先在本机[配置模型](../start/configuration.md)。在支持 [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) 的客户端中，将可执行程序设为 `kuku`、参数设为 `["acp"]`。客户端启动进程、传入绝对工作目录，并通过 stdin/stdout 交换 JSON-RPC；TUI 与 Web 客户端继续使用 [HTTP 服务](server-api.md)。
 
-- 用 `--config FILE` 和 `--data-dir DIR` 选择本地配置和会话目录。加上 `--workspace DIR` 后，只接受这个目录。每个会话使用一个工作区。
-- 默认由客户端确认写入和命令执行，每次批准只对当前请求有效。加上 `--read-only` 可以直接禁止这些操作。支持表单的客户端可以就地回答问题。客户端只能显示文本时，kuku 会引导模型在回复中提问。
-- **只为可信客户端启用 `--allow-mcp`。** 这个选项允许客户端在建立会话时启动本地程序，只读模式下也能启动。`mcpServers` 最多接受八个 stdio 服务。每个服务提供可执行文件的绝对路径、参数数组和环境变量列表。暂不支持 HTTP 和 SSE。重开会话时需要再次提供服务列表。
+- `--config FILE`、`--data-dir DIR` 指定本地配置与 Session 存储；`--workspace DIR` 固定仅接受该目录（每 Session 仅一个工作区）。单连接最多同时打开或建立 16 个 Session。
+- 默认由客户端审批写入与命令（单次批准仅对单次请求生效），`--read-only` 禁止此类操作。表单客户端可就地答复问题；纯文本客户端引导模型在回复中提问。
+- **仅对可信客户端启用 `--allow-mcp`**：建连时可启动本地程序，只读模式亦然。`mcpServers` 最多传 8 个 stdio 服务（绝对可执行路径、参数数组 ≤ 256 项、环境变量 ≤ 128 项，列表序列化 ≤ 64 KiB，全部服务共用 30 秒发现总超时），不支持 HTTP/SSE；重开须重传列表。
 
-## 控制会话
+## 控制 Session
 
-1. 先调用 `initialize`，用 `session/options` 预览可选项，再用 `session/new` 创建会话。保存返回的 `sessionId`。
-2. 按当前模型返回的[配置选项](https://agentclientprotocol.com/protocol/v1/session-config-options)展示模型、思考等级和服务等级，对应类别为 `model`、`thought_level` 和 `speed`。两次提问之间可调用 `session/set_config_option`，原样传入选项 ID 和值，并按返回结果刷新可选项。思考等级和服务等级传空字符串表示沿用配置。
-3. 同一会话一次处理一个 `session/prompt`。通过 `session/update` 接收文字和工具进度。输入支持文本和资源链接，链接只把 URI 作为文本传给模型。需要停止时，发送 `session/cancel` 并等原请求返回。
-4. 用 `session/close` 释放会话的写入权。用 `session/list` 查找会话。需要回放可见历史时用 `session/load`，只想继续对话时用 `session/resume`。同一时间只能有一个进程写入该会话。
+1. 调用 `initialize`，以 `session/options` 预览选项，再调 `session/new` 创建 Session 并保存 `sessionId`。
+2. 按当前模型返回的[配置选项](https://agentclientprotocol.com/protocol/v1/session-config-options)展示可选项：UI 归类 `category` 分别为 `model`、`thought_level`、`speed`，对应的配置键 `configId` 为 `model`、`reasoning_effort`、`service_tier`。在提问间隙调 `session/set_config_option`，原样传入 `configId` 与值并按响应刷新可选项；`reasoning_effort` 或 `service_tier` 传空值表示继承配置。
+3. 每 Session 每次仅发一个 `session/prompt`，通过 `session/update` 接收文本与工具活动。支持文本和资源链接（链接仅将其 URI 作为文本传给模型）；停止时发 `session/cancel` 并等待原响应返回。
+4. 用 `session/close` 释放写入权，`session/list` 查找 Session（每页 50 条），`session/load` 回放可见历史，`session/resume` 无回放续接。同一时间仅允许一个进程写入同一 Session。
 
-模型达到输出上限时，提问以 `stopReason` 为 `max_tokens` 结束。请保留已通过 `session/update` 收到的文字。
-
-`session/load` 和 `session/resume` 都要求会话中主 Agent 的工作区与 `cwd` 一致，包括未完成任务正在使用的工作区。如果上一轮还在等审批，请先处理那条请求。如果上一轮再次失败，新提问还没开始执行，kuku 会返回错误并撤回这条排队消息。取消排队中的提问会保留上一轮的待审批请求。
-
-客户端名称用来提示输入渠道变化，不授予任何权限。`systemPrompt` 支持 `append` 模式的短文本指引，仅在本次打开期间生效。4096 字节的总额度包含纯文本客户端的提问提示。下次打开时省略这段指引即可清除。kuku 会在模型需要时追加变化，保留先前请求的前缀。
+- **输出上限**：触及输出限制时保留 `session/update` 已收文本，prompt 以 `stopReason` 为 `max_tokens` 结束。
+- **加载、恢复与未决 Turn**：`session/load` 与 `session/resume` 均要求主 Agent 工作区（含未完成任务）匹配 `cwd`。若前序 Turn 待审批须先答复；若前序 Turn 在新提问启动前再次失败，kuku 返回错误并撤回排队提问；取消排队提问保留原待审批请求。
+- **客户端名与 `systemPrompt`**：客户端名仅标记输入渠道变化，不授权限。`systemPrompt` 支持 `append` 模式短文本指引且仅对本次打开生效（4096 字节额度含纯文本提问提示，下次省略即清除）；变更在模型下次需要时追加，保持已有请求前缀完整。
 
 ## 用 Rust 调用其他 Agent
 
-宿主引入 `kuku-acp`，传入工作区绝对路径和独立的命令行参数。下面的示例通过 [SDK 的会话选项](sdk.md)，让本地模型能请另一个 Agent 做评审。
+在 Host 中引入 `kuku-acp`，传入绝对工作区与字面参数。下例通过 [SDK 选项](sdk.md)将远端评审 Agent 接入本地 Session：
 
 ```rust
 use kuku_acp::client::StdioAgent;
@@ -34,4 +32,6 @@ let reviewer = client.new_session().await?;
 options.tools.push(reviewer.tool("ask_reviewer", "team-review")?);
 ```
 
-用一个可公开的名字标识账号和授权范围。模型只能向选定的会话发送文本，不能自行选择程序。本地批准不会传给对端。宿主也可以直接调用 `reviewer.prompt(text).await?`。如需观察进度或处理权限，在启动前注册 `on_update` 和 `on_permission`。无人处理的权限请求会取消。选项缺少名称、类型或唯一标识时，客户端直接取消请求，不交给审批回调。一个客户端串行处理请求。用完后调用 `client.close().await?`。
+- **权限与输出边界**：选择公开 scope 标识账号与授权范围；`reviewer.tool(...)` 归属 `ToolAccess::Execute`，回复文本受 `min(limits.max_output_bytes, 8 MiB)` 限制。本地模型仅能向该 Session 发文本，不能自选程序或继承对端审批。
+- **客户端配置与生命周期**：`StdioAgent` 支持 `.env(k, v)` 与 `.timeout(duration)`（默认 300 秒，范围 1 秒–1 天）；直接调用使用 `reviewer.prompt(text).await?`；如需观察或审批，在启动前注册 `on_update` 与 `on_permission`。未答复请求会被取消，格式错误或有歧义的选项在进入审批回调前即被拒绝。单客户端串行处理请求，用后调用 `client.close().await?`。
+- **嵌入式 ACP 服务端**：如需在自有 Rust 进程中对外提供 ACP v1 服务，使用 `kuku_acp::Agent` 配置数据目录、模型配置与权限模式，并交给 `kuku_acp::serve(agent, reader, writer).await` 在任意异步读写流上提供服务。

@@ -1,13 +1,16 @@
 # Run a task
 
+This guide covers running `kuku run` headlessly in scripts or pipelines, handling pauses that wait for human input or approval, and controlling runs interactively in the TUI.
+
 ## Set up from a shell
 
-[Install kuku](../start/install.md) and open a shell in your project directory. If a model already works in the TUI, use the same data directory and skip to [Submit a task](#submit-a-task).
+[Install kuku](../start/install.md) and open a shell in your project directory. If a model already works in the TUI, keep using the same data directory and skip to [Submit a task](#submit-a-task).
 
-For a new script setup, set a key in `MY_GATEWAY_KEY` and run the following. Use the base URL and exact model ID for your connection. The quoted heredoc leaves the variable reference intact in the config.
+To initialize a standalone config for scripts, export `MY_GATEWAY_KEY`, then replace the API base URL and exact model ID below (the single-quoted heredoc `<<'TOML'` preserves the literal `$MY_GATEWAY_KEY` reference):
 
 ```bash
 export KUKU_HOME="$HOME/.kuku-script"
+export MY_GATEWAY_KEY="your-api-key"
 
 kuku config set --patch "$(cat <<'TOML'
 default_model = { connection = "work", model = "your-model-id" }
@@ -21,11 +24,11 @@ TOML
 kuku config validate
 ```
 
-Export the key before sending the first task so the managed local service inherits it. A new data directory reports `status: "valid"` and `service.state: "stopped"` until the first run starts the service. For the selected path, a running service, or model discovery, see [CLI config commands](../reference/cli.md#kuku-config).
+When the managed local service starts for the first time, it inherits the exported key variable from your current shell. On a fresh data directory, validation reports `status: "valid"` and `service.state: "stopped"` until the first task starts the service. [CLI config commands](../reference/cli.md#kuku-config)
 
 ## Submit a task
 
-Save a prompt in `task.txt` and run it from the current directory.
+Write your prompt to `task.txt`, run it from the current directory, and extract the result:
 
 ```bash
 cat > task.txt <<'EOF'
@@ -37,30 +40,42 @@ jq -r '.response' result.json
 session_id="$(jq -er '.session_id' result.json)"
 ```
 
-To read from a pipeline and get live JSON Lines, run `cat task.txt | kuku run --stream-json --prompt-file -`. A short task can use a positional prompt such as `kuku run "Check this project"`. Use `--workspace PATH` for a different directory, or `--connection work --model your-model-id` to select an exact pair. [CLI run options and exit codes](../reference/cli.md#kuku-run)
+Other common ways to submit a task:
 
-When `main` saves a lasting instruction or verified project finding during a run, scripts can inspect the committed `memory_updated` operation. [Memory behavior](../how-it-works/memory.md) · [Ledger operations](../reference/events.md)
+- **Pipe with streaming JSON Lines:** `cat task.txt | kuku run --stream-json --prompt-file -`
+- **Short positional prompt:** `kuku run "Inspect this project"`
+- **Override workspace or model:** Pass `--workspace PATH` for another directory, or `--connection work --model your-model-id` for an exact connection and model. [CLI run options and exit codes](../reference/cli.md#kuku-run)
+
+When `main` saves a lasting instruction or verified project finding during a run, scripts can read the committed `memory_updated` operation from the event ledger. [Memory](../how-it-works/memory.md) · [Event log](../reference/events.md)
 
 ## Handle the result
 
-Check the exit status of `kuku run` when scripting. A completed result contains the final `response`. For `waiting` (exit 3), get the exact request ID from `question.id` or `permission.id` and use `kuku reply` in the same workspace and data directory.
+Branch on the exit code of `kuku run` in scripts:
 
-```bash
-request_id="$(jq -er '.question.id' result.json)"
-kuku reply "$session_id" "$request_id" --answer "Use the project test configuration"
-```
+- **Completed (exit `0`):** Read the final `response` from the JSON output.
+- **Waiting for input or approval (`waiting`, exit `3`):** Read the exact request ID from `questions[].id` or `permission.id`, and run `kuku reply` in the same workspace and data directory:
 
-For a permission request, use `.permission.id` and choose `--allow` or `--deny`. Use `--agent` if the result names an Agent other than `main`. For `failed` (exit 1), read the result's `error` and stderr, then inspect the Session with [Debug CLI runs](debug-cli.md). `Ctrl+C` requests cancellation of the active run and waits for owned commands to clean up.
+  ```bash
+  request_id="$(jq -er '.questions[0].id' result.json)"
+  kuku reply "$session_id" "$request_id" --answer "Use the project test configuration"
+  ```
+
+  For an approval request, read `.permission.id` and pass `--allow` or `--deny`. If the request comes from an Agent other than `main`, read its address from `.questions[0].agent` or `.permission.conversation` and pass `--agent`.
+- **Failed (`failed`, exit `1`):** Read the `error` field and stderr, then troubleshoot with [Debug CLI runs](debug-cli.md).
+
+Pressing `Ctrl+C` during a run requests cancellation and waits for any subprocesses started by the task to clean up.
 
 ## Continue existing work
 
+Use the same workspace and data directory to continue the same Session:
+
 ```bash
-kuku run --session "$session_id" --json "Now summarize what you found"
+kuku run --session "$session_id" --json "Summarize what you just found"
 kuku show "$session_id"
 ```
 
-Keep using the same workspace and data directory. Use `kuku list` to find a Session or `kuku events "$session_id"` to read its durable events. In the TUI, open `/resume` to find the same Session. [Manage Sessions](manage-sessions.md)
+Use `kuku list` to find existing Sessions and `kuku events "$session_id"` to inspect durable events. In the TUI, open `/resume` to return to the same Session. [Manage Sessions](manage-sessions.md)
 
-## Run interactively
+## Run in the TUI
 
-Run `kuku` and press Enter to send a task. While the Agent is running, Enter sends a follow-up at the next safe boundary and Alt+Enter queues it for the next Turn. Shift+Enter or Ctrl+J inserts a newline and Esc interrupts while keeping your draft. Use `/new` for a fresh Session and `/agents` to pick the recipient. [Terminal controls](../reference/cli.md#terminal-interface)
+Run `kuku` in your project directory to open the interactive terminal UI: press `Enter` to submit or insert a follow-up while running, `Alt+Enter` to queue for the next Turn, and `Esc` to interrupt while keeping your draft. See [Quickstart](../start/quickstart.md) for onboarding and [Terminal interface](../reference/cli.md#terminal-interface) for all shortcuts and slash commands.

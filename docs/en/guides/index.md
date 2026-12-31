@@ -1,14 +1,14 @@
 # Guides
 
-Task-focused walkthroughs once kuku is installed and configured.
+Once kuku is installed and configured, jump to the task-focused guide you need:
 
-- [Run a task](run-a-task.md) — one-shot runs, TUI controls, and JSON output
-- [Manage Sessions](manage-sessions.md) — resume, branch history, reply to requests, save values
-- [Use Agents](use-agents.md) — multi-Agent delegation and Markdown presets
-- [Use Skills](use-skills.md) — built-in usage help, personal and workspace Skills, discovery, and slash invocation
-- [Manage Memory](manage-memory.md) — inspect saved notes and sources, correct entries and undo changes
-- [Run the server](run-the-server.md) — managed local service and remote servers
-- [Debug CLI runs](debug-cli.md) — inspect snapshots, events, token usage, and provider traces
-- [Upgrade kuku](upgrade-kuku.md) — update binaries and reconnect the managed service
+- **[Run a task](run-a-task.md):** Headless scripting, TUI interaction controls, and JSON output parsing.
+- **[Manage Sessions](manage-sessions.md):** Resume conversations, branch history, reply to pending requests, and save reusable values.
+- **[Use Agents](use-agents.md):** Multi-Agent delegation, addressing specific Agents directly, and Markdown presets.
+- **[Use Skills](use-skills.md):** Built-in usage help, personal and project Skills, directory discovery, and slash invocation.
+- **[Manage Memory](manage-memory.md):** Inspect saved notes and sources, correct or forget entries, and undo changes.
+- **[Run the server](run-the-server.md):** Managed local service, explicit remote servers, and the HTTP API.
+- **[Debug CLI runs](debug-cli.md):** Verify config, snapshots, event logs, token usage, and provider request traces.
+- **[Upgrade kuku](upgrade-kuku.md):** Update the binary, hand off the managed service, and verify versions.
 
-If you are new to the day-to-day workflow, start with [Run a task](run-a-task.md).
+If you are new to day-to-day workflows, start with [Run a task](run-a-task.md).

@@ -1,39 +1,39 @@
-# Rust code style
+# Rust Code Style
 
-Use the checks below for objective rules. Apply the defaults consistently in new code and follow a module's established pattern when it gives the same guarantees.
+Objective rules are enforced by the automated checks below. New code follows the defaults on this page; existing modules offering equivalent guarantees may keep their established conventions.
 
 ## Required checks
 
-- Let rustfmt own layout. Run `cargo fmt --all -- --check` for a read-only check. Format the edited Rust files once after editing.
-- Use the workspace lint settings. Clippy warnings fail CI. Check the affected crate locally with `cargo clippy -p PACKAGE --all-targets -- -D warnings`, adding the features that activate the edited paths. Use the integration selector for the full check. [Testing](testing.md)
-- Put each unsafe operation in an explicit `unsafe` block, including inside an `unsafe fn`. Add a nearby `// SAFETY:` comment for blocks and implementations that states the preconditions and how the code satisfies them. Document the caller's obligations under `# Safety` on public unsafe APIs.
-- Give each lint exception a `reason = "…"` at the narrowest applicable scope. Prefer `#[expect(...)]` when the lint is expected to fire across the checked configurations. Use `#[allow(...)]` for intentional exceptions whose applicability varies by feature, target or test binary.
-- Review the affected platform and feature selections. Cargo's `--all-targets` includes library, binary, example and test targets for the selected platform.
+- **Formatting via `rustfmt`**: Run read-only `cargo fmt --all -- --check`; format changed Rust files once after editing stops.
+- **Zero Clippy warnings**: Follow workspace lint configuration; any warning fails CI. Run `cargo clippy -p PACKAGE --all-targets -- -D warnings` on affected crates, adding features needed to activate changed paths; full checks go through the integration runner (see [Testing](testing.md)).
+- **Explicit `unsafe` and safety notes**: Wrap every unsafe operation in an explicit `unsafe` block even inside an `unsafe fn`. Place `// SAFETY:` comments right next to each `unsafe` block/impl stating preconditions and why they hold; document caller obligations under `# Safety` on public `unsafe` APIs.
+- **Minimal-scope lint exemptions**: Give every exemption `reason = "…"` on the narrowest applicable scope. Prefer `#[expect(...)]` when the lint is guaranteed to trigger under checked configs; use `#[allow(...)]` when firing depends on features, platform, or test binary.
+- **Check platform and feature coverage**: Cargo's `--all-targets` covers lib, bin, example, and test targets for the active platform; confirm affected platforms and features are covered before submitting.
 
 ## SDK and runtime contracts
 
-- Use the narrowest visibility that serves the callers. Treat externally reachable items, including re-exports, as SDK surface. Document behavior that callers rely on, including errors, effects and cancellation where applicable. [Delivery and engineering choices](../architecture/core-direction.md#delivery-and-engineering-choices)
-- Reject malformed or out-of-range external values with an error that identifies the operation and value. Use checked conversions for narrowing. Use `Result` for expected file, network and SDK failures. An internal `expect` should identify the invariant. A `debug_assert!` may check an internal invariant. Input validation, authorization and required effects must execute in release builds.
-- For required filesystem operations, handle errors from the operation itself. An optional file may use a default on `NotFound`. Use atomic exclusive creation for paths that must be new. Keep path identity in `Path` or `PathBuf` and use a lossless representation for persisted identity. Lossy path display is suitable for human-readable labels.
-- Keep credentials out of diagnostics. Reuse redacting representations and check changed diagnostic paths with a fake credential. Use the SDK's explicit workspace and settings. Set each child process's environment and working directory on its command. Inject test settings or use a separate process when a test needs environment changes.
-- Make the owner, bound, cancellation and completion of effectful tasks explicit. End synchronous lock scopes before asynchronous I/O, and arrange cleanup and joining where the resource lives. Propagate errors that affect the result. Acknowledge a durable effect only after its required write succeeds. [Core direction](../architecture/core-direction.md#waiting-and-resource-lifetime)
-- Use enums for closed states and make state transitions, authorization decisions and error mappings exhaustive. Handle unknown values explicitly at open protocol boundaries. Use distinct types for identifiers or units that callers could confuse. Mark custom handles that must be retained to take effect with `#[must_use]`.
+- **Narrowest visibility**: Use the narrowest visibility callers need. Everything externally reachable (including re-exports) belongs to the public SDK surface; document relied-on behavior including errors, side effects, and cancellation semantics where applicable (see [Delivery and engineering choices](../architecture/core-direction.md#delivery-and-engineering-choices)).
+- **Input validation and error handling**: Return errors pinpointing the operation and offending value when external input is malformed or out of bounds; range-check narrowing conversions. Route expected file, network, and SDK failures through `Result`; document invariants on internal `expect` calls and use `debug_assert!` for internal assertions. Input validation, authorization, and required side effects must execute in release builds too.
+- **Filesystem and paths**: Handle errors from required file operations directly; fall back to defaults on `NotFound` only for optional files. Use atomic exclusive creation for paths meant to be new. Keep path identity in `Path` or `PathBuf` with lossless persistence; use lossy strings only for human-facing display labels.
+- **Credential redaction and explicit environments**: Credentials must never enter diagnostic output. Reuse redaction types and test changed diagnostic paths with fake credentials. The SDK always uses explicit workspaces and settings; pass child-process environment and working directory explicitly on each command, isolating test env changes via injected settings or separate subprocesses.
+- **Lifecycle of side-effecting tasks**: Define owner, bounds, cancellation path, and completion condition clearly. Drop sync locks before async I/O and centralize cleanup and joins in the resource owner. Propagate outcome-affecting errors; confirm persistent side effects only after required writes succeed (see [Core direction](../architecture/core-direction.md#waiting-and-resource-lifecycle)).
+- **Closed states and strong types**: Model closed states as enums and handle state transitions, authorization decisions, and error mappings exhaustively; handle unknown values explicitly on open protocol boundaries. Separate easily confused IDs or units into distinct types; mark custom handles that must be held with `#[must_use]`.
 
-## Everyday defaults
+## Everyday style
 
-- Keep business logic together by responsibility. Use named functions for coherent steps and share the existing implementation when behavior matches. Consider splitting a long file at an ownership boundary. Use comments for invariants, platform requirements and decisions the code alone cannot express.
-- Prefer `?` for propagation and `let ... else` for a guard with an early exit. Use `if let` for a local branch, `matches!` for a predicate and `match` when branches describe different outcomes. Use a Rust 2024 let chain when a binding and its condition describe one check. Use the standard library for well-defined operations such as UTF-8 byte truncation with `floor_char_boundary`.
-- Group imports by standard library, external crates and local crate. Prefer explicit imports. A test module may import its parent's items with `use super::*`. Use names that describe the domain and consistent naming within a module.
-- Place a unit test near the implementation and exercise public contracts through their actual entry points. Name assertions by adding context where a failure would be unclear. Reuse the existing fixtures and keep paid calls opt-in. [Testing](testing.md)
+- **Cohesion and comments**: Organize logic by responsibility; extract cohesive steps into named functions, reuse existing helpers for identical behavior, and split long files along ownership boundaries. Comments explain non-obvious invariants, platform constraints, and rationale.
+- **Idiomatic control flow**: Propagate errors with `?`, exit early on guards with `let ... else`, branch locally with `if let`, test booleans with `matches!`, use `match` when arms yield distinct results, and use Rust 2024 let chains when binding and condition form one check. Prefer stdlib primitives with clear semantics, such as `floor_char_boundary` for UTF-8 byte truncation.
+- **Imports and naming**: Group imports as std → external crates → local crates, preferring explicit imports (`use super::*` is fine inside test modules). Name things after the domain and stay consistent within each module.
+- **Testing habits**: Place unit tests next to code and test public contracts through real entry points; add context to assertion messages when failures would be opaque. Reuse existing fixtures and keep paid calls opt-in (see [Testing](testing.md)).
 
 ## Dependencies
 
-Identify the operation the dependency must handle. Check existing modules, the standard library and libraries already used by the owning crate. Prefer a maintained implementation when correctness or platform support would otherwise require substantial custom code. Explain the benefit and the smallest feature set that delivers it.
+State the exact operation a dependency solves, then check existing modules, the standard library, and crates already used by the owning crate. When implementing correct or cross-platform behavior in-house would require substantial custom code, pick a maintained third-party crate, justifying its benefit and the minimal feature set required.
 
-Share versions of direct dependencies in `[workspace.dependencies]` when multiple workspace members use them. Keep each member's feature requirements explicit. Review manifest and lockfile changes together.
+When multiple workspace members share a direct dependency, share its version in `[workspace.dependencies]` and declare needed features explicitly on each member. Review manifest and lockfile diffs together.
 
-Compare the affected dependency graphs before and after the change. A crate already in the lockfile can enter the SDK runtime for the first time through a feature or a move from build or test dependencies.
+Compare the affected dependency graph before and after changes: even a crate already in the lockfile may enter the SDK runtime for the first time when a new feature is enabled or a build/test dependency becomes a normal dependency.
 
-- Inspect the SDK with `cargo tree --locked -p kuku --edges normal` and the app with `cargo tree --locked -p kuku-app --edges normal`. Check build, test and target-specific dependencies separately where relevant.
-- Use `cargo tree --locked --workspace --target all --duplicates` to locate duplicate versions and `cargo tree --locked --target all --invert NAME@VERSION` to trace their owners. Remove avoidable overlap. Keep distinct versions when upstream constraints require them.
-- Report material changes in transitive dependencies, native requirements, build time, binary size or runtime resources. Verify affected platform behavior. Keep development tooling and optional integrations out of unrelated runtime paths.
+- Inspect the SDK with `cargo tree --locked -p kuku --edges normal` and the app with `cargo tree --locked -p kuku-app --edges normal`; inspect build, test, and platform-specific dependencies separately as needed.
+- Find multiple versions with `cargo tree --locked --workspace --target all --duplicates` and trace origins with `cargo tree --locked --target all --invert NAME@VERSION`. Eliminate avoidable overlap, keeping distinct versions only when upstream constraints require them.
+- Report material changes to transitive dependencies, native requirements, build time, binary size, or runtime footprint, and verify affected platform behavior. Keep dev tooling and optional integrations isolated from unrelated runtime paths.

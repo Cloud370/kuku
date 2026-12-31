@@ -1,10 +1,10 @@
 # 更新清单
 
-发布更新清单文件名为 `latest.json`，供安装脚本与更新频道配置读取。
+发布清单以 `latest.json` 发布，供官方安装脚本读取（通过 `--source` / `-Source` 指定清单 URL）。`config.toml` 的 [`[update]`](config.md#update) 当前仅保存发布源与通道配置，尚无内置 CLI 自更新命令，也不直接驱动安装脚本。
 
 ## 格式
 
-`latest.json` 采用 Tauri updater 清单格式：
+`latest.json` 遵循 Tauri updater 清单结构：
 
 ```json
 {
@@ -29,8 +29,8 @@
 |---|---|
 | `version` | 发布版本号 |
 | `notes` | 发布说明 |
-| `pub_date` | 发布时间 |
-| `platforms` | 按平台划分的下载条目映射 |
+| `pub_date` | 发布时间戳 |
+| `platforms` | 各平台下载信息映射 |
 | `desktop` | 预留给桌面更新器的元数据 |
 
 平台条目：
@@ -39,15 +39,6 @@
 |---|---|
 | `url` | 下载地址 |
 | `sha256` | SHA-256 校验和 |
-| `size` | 可选压缩包大小（字节），供安装脚本展示 |
+| `size` | 可选，压缩包字节大小（供安装脚本展示） |
 
-## 配置示例
-
-```toml
-[update]
-source = "github"
-channel = "stable"
-
-[update.sources]
-mirror = "https://mirror.example.com/kuku/latest.json"
-```
+相关配置键见 [`[update]`](config.md#update)。

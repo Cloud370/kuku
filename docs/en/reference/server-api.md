@@ -1,66 +1,61 @@
 # Server API
 
-The terminal and script clients use the same HTTP Session contract. The server owns execution and resolves workspaces, model selection and provider credentials on its machine. Observers can disconnect and return while execution continues. [Run the server](../guides/run-the-server.md)
+The terminal and script clients share the same HTTP Session contract. The server owns execution exclusively and resolves workspaces, model selections, and provider credentials on its host; execution continues when observers disconnect, and reconnecting resumes the stream. See [Run the server](../guides/run-the-server.md).
 
 ## Authentication and versions
 
-Authenticated clients send `Authorization: Bearer TOKEN`, including on loopback. An explicitly started service uses its configured access token. The default server tool policy trusts the authenticated user and permits file and command tools.
-
-Public `GET /health` returns `ok: true` and the server build in `version`. Clients use the current HTTP contract directly. Missing or rejected credentials return `401` with `auth_required`. A managed server also checks its loopback host and any supplied origin.
+- **Bearer auth**: Protected endpoints require `Authorization: Bearer TOKEN` (including on loopback). Explicitly started services use the configured access token; the default server tool policy trusts authenticated users and allows file and command tools.
+- **Public probe and denials**: `GET /health` requires no authentication and returns `ok: true` with the server build `version`. Clients use the current contract directly; missing or invalid credentials return `401` with `auth_required`. Managed services also validate the loopback host and any request-supplied Origin.
 
 ## Endpoints
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/health` | Liveness and build version |
-| `GET` | `/service/status` | Effective service identity and activity |
-| `GET` | `/service/model-default-plan` | Validate a file-only model-default plan against the managed service config |
-| `POST` | `/service/restart` | Ask a managed service to release its Sessions and stop for orderly replacement |
-| `GET` | `/sessions` | List retained Sessions, optionally filtered by `workspace` or `search` |
+| `GET` | `/health` | Liveness probe and build version |
+| `GET` | `/service/status` | Effective service identity and runtime state |
+| `GET` | `/service/model-default-plan` | Validate a local file-only default-model change plan against the managed service config |
+| `POST` | `/service/restart` | Ask a managed service to release Sessions and shut down cleanly for replacement |
+| `POST` | `/service/browser-ticket` | Issue a one-time ticket for the browser Web client (requires Bearer auth) |
+| `POST` | `/service/browser-session` | Exchange a ticket to establish a browser Web client session (public endpoint) |
+| `GET` | `/sessions` | List retained Sessions (supports `workspace` or `search` filters) |
 | `DELETE` | `/sessions/{id}` | Delete a closed Session |
 | `POST` | `/sessions/{id}/commands` | Submit a durable command |
 | `GET` | `/sessions/{id}/receipts/{command_id}` | Look up a committed command receipt |
-| `GET` | `/sessions/{id}/agents` | Summarize Agents in the workspace's Session |
-| `GET` | `/sessions/{id}/snapshot` | Current Agent and queue state at a committed cursor |
-| `GET` | `/sessions/{id}/memory` | Look up the selected Agent’s current editable Memory documents |
+| `GET` | `/sessions/{id}/agents` | Get summaries of all Agents in the workspace's Session |
+| `GET` | `/sessions/{id}/snapshot` | Get Agent and queue snapshot at a committed cursor |
+| `GET` | `/sessions/{id}/memory` | Read editable Memory documents on demand for the selected Agent |
 | `GET` | `/sessions/{id}/history` | Read conversation entries before or after a cursor |
-| `GET` | `/sessions/{id}/history/destinations` | List Turns available for editing a message or continuing the conversation |
-| `GET` | `/sessions/{id}/history/destinations/{event_id}/files` | Preview verified workspace changes after a finished Turn |
-| `GET` | `/sessions/{id}/history/rewinds/{rewind_event_id}` | Read one committed rewind group without changing active history |
-| `GET` | `/sessions/{id}/observe` | Follow committed entries and transient progress after a cursor |
-| `GET` | `/sessions/{id}/events` | Page through raw committed facts |
-| `GET` | `/sessions/{id}/outputs/{output_id}` | Read bounded retained tool output |
-| `GET` | `/sessions/{id}/jobs` | List Session Jobs or filter by owner |
-| `GET` | `/sessions/{id}/jobs/{job_id}` | Inspect a Job and its available result |
-| `DELETE` | `/sessions/{id}/jobs/{job_id}` | Cancel a Job and return its terminal status |
-| `GET` | `/sessions/{id}/values` | List the selected Agent's named values |
+| `GET` | `/sessions/{id}/history/destinations` | List Turns where messages can be edited or conversation continued |
+| `GET` | `/sessions/{id}/history/destinations/{event_id}/files` | Preview verifiable workspace file changes after a finished Turn |
+| `GET` | `/sessions/{id}/history/rewinds/{rewind_event_id}` | Read-only expansion of one committed message rewind group (leaves active history unchanged) |
+| `GET` | `/sessions/{id}/observe` | Subscribe to committed records, workspace permission changes, and live transient progress after a cursor (NDJSON) |
+| `GET` | `/sessions/{id}/events` | Paginate raw committed facts for auditing |
+| `GET` | `/sessions/{id}/events/{event_id}/draft` | Read original text and image attachments of a committed user message |
+| `GET` | `/sessions/{id}/queued/{input_id}/draft` | Read original text and image attachments of a queued user message (`input_id` matches original `command_id`) |
+| `GET` | `/sessions/{id}/outputs/{output_id}` | Bounded read of retained tool output |
+| `GET` | `/sessions/{id}/jobs` | List Session background Jobs (filterable by owning Agent) |
+| `GET` | `/sessions/{id}/jobs/{job_id}` | Query a single Job snapshot and available result |
+| `DELETE` | `/sessions/{id}/jobs/{job_id}` | Cancel a Job and return its terminal snapshot |
+| `GET` | `/sessions/{id}/values` | List named values for the selected Agent |
 | `PUT` | `/sessions/{id}/values/{name}` | Bind a named value or explicitly replace its source |
-| `GET` | `/models` | Configured model catalog |
-| `GET` | `/models/resolve` | Resolve effective settings for a proposed Agent configuration |
-| `GET` | `/sessions/{id}/permissions` | List pending approvals with `kind`, `request`, optional `job_id` and `blocks_turn` indicating whether the Agent's Turn is waiting on this decision |
+| `GET` | `/models` | Fetch the configured model catalog |
+| `GET` | `/models/resolve` | Resolve effective settings for a candidate Agent config |
+| `GET` | `/sessions/{id}/permissions` | List pending approvals (with `kind`, `request`, optional `job_id`, and `blocks_turn` indicating whether that Turn is blocked) |
 | `GET` / `PUT` | `/workspaces/permissions` | Read or set the workspace permission mode |
+| `GET` | `/workspaces/permissions/observe` | Subscribe to workspace permission mode changes (NDJSON pushing `workspace_permission` and `heartbeat`) |
 | `GET` | `/workspaces` | List workspaces |
-| `GET` | `/workspaces/resolve`, `/workspaces/files`, `/workspaces/skills` | Resolve a server path or discover workspace files and Skills |
+| `GET` | `/workspaces/resolve`, `/workspaces/files`, `/workspaces/skills` | Resolve server paths, or search workspace files and Skills |
 
-The status response includes the build `version`, `instance_id`, `pid`, effective `data_dir` and `config_path`, `draining`, and `busy`. For a file-backed service, `config_sha256` identifies the loaded file revision and `config_default_model` gives the default pair the service resolved from those bytes. For a managed restart, `202` acknowledges that writers have been released and the process is stopping. `409` with `service_busy` includes active work such as running Jobs in `busy`. The managed client starts the replacement after the previous process releases its service lease.
-
-`GET /service/model-default-plan` is available on a managed service with an active config file. It requires bearer authentication and accepts the query fields `connection`, `model`, and `config_sha256`. The service checks the requested connection and exact model ID against its active file in its own environment. The response includes `config_sha256` and, when the old default needs an explicit registration, `register_previous_default`. The client can use this response to perform a guarded local file edit. Planning is a file-only check and returns `Cache-Control: no-store`.
-
-Use the Session’s pending list to show approvals across Agents, including scripts and background Jobs. The Web client displays each request with its owner and sends the reply to `request.conversation`. Refresh the list after reconnecting or replying from another client.
-
-Pass `workspace` as a query parameter for both permission endpoints. Workspace mode is a JSON string (`"full"`, `"ask"`, or `"read-only"`), or `null` on GET before a preference is saved. PUT accepts a mode string and applies it to the workspace’s open Sessions. Each entry in `approvals` has a `kind` of `tool` for a direct call or `script` for an operation inside a script. Treat the request ID as opaque. Job ownership and whether the Turn is blocked can change while the same request is pending. Reply with a `reply_permission` command for the request’s Agent and ID.
+- **Service status and orderly restart**: `/service/status` returns `version`, `instance_id`, `pid`, effective `data_dir` and `config_path`, `draining`, and `busy`; file-backed services also return `config_sha256` (loaded file revision) and `config_default_model` (default connection and model resolved from it). `POST /service/restart` returns `202` when writers have been released and shutdown is in progress; `409` with `service_busy` lists unfinished work (including running Jobs) in `busy`. Managed clients wait for the old process to release its service lease before starting the replacement.
+- **Default-model change validation**: `GET /service/model-default-plan` is available only on managed services with a loaded config file (requires Bearer auth), accepting `connection`, `model`, and `config_sha256` query parameters. The service checks the connection and exact model ID in its own environment and returns `config_sha256` plus `register_previous_default` when the old default must be explicitly preserved, enabling concurrency-safe local config edits. The check is file-only and returns `Cache-Control: no-store`.
+- **Permissions and pending approvals**:
+  - `/sessions/{id}/permissions` aggregates pending approvals across Agents in the Session (including scripts and background Jobs). The Web client displays request ownership and submits replies to `request.conversation`; refresh the list after reconnecting or when another client approves.
+  - Both `/sessions/{id}/permissions` and `/workspaces/permissions` take `workspace` as a query parameter. Workspace permission mode is a JSON string (`"full"`, `"ask"`, or `"read-only"`), with `GET` returning `null` when unsaved; `PUT` accepts a mode string and applies it immediately to open Sessions for that workspace.
+  - Each `approvals` item has `kind` set to `tool` (direct tool call) or `script` (in-script operation); treat request IDs as opaque strings. Owning `job_id` and `blocks_turn` may change while waiting. Reply with a `reply_permission` command targeting the corresponding Agent and request ID.
 
 ## Commands and receipts
 
-Choose a unique Session ID and command ID before the initial send. The body includes the absolute path to the workspace on the server, the target Agent address and the command identity. Include `create` with initial Agent configuration when sending to a new Session.
-
-`send`, `replace_queued` and `reply_question` accept an optional `channel` label. Use up to 64 UTF-8 bytes with at least one letter or digit. Internal spaces and `.-_+` are allowed. Omit the label when unknown. The model can see it. Never put credentials in it or use it for authorization.
-
-Each entry in the optional `images` array on `send` contains `label`, `offset`, and `data`. The label must match `text` at the given UTF-8 byte offset. `data` contains base64-encoded PNG or JPEG bytes. Send at most four images of 1 MiB each before base64 encoding. Images are stored under the recipient in the Session and admitted only by an image-capable route. The command identity covers the image contents as well as the text.
-
-An image may include `source_dir`, for example `"source_dir": "docs/screens"`. Supply a workspace-relative directory with forward slashes, at most 4,096 UTF-8 bytes. Omit the field for the root or an unknown source. The directory participates in command identity and selects [project instructions](config.md#prompt-files-and-project-instructions) in the workspace at submission. Image bytes always come from `data`.
-
-`set_context_limit` uses the same command and receipt endpoint. A positive `tokens` value sets the limit. A null value resets it. Set `session: true` to change the shared setting for Agents that inherit it. The `agent` field still addresses an existing Agent for the receipt.
+Choose a unique Session ID and `command_id` before the first send. The body must contain the server's absolute `workspace` path, target `agent` address, and `command_id`; include `create` to configure the initial Agent when sending to a new Session.
 
 ```json
 {
@@ -74,166 +69,160 @@ An image may include `source_dir`, for example `"source_dir": "docs/screens"`. S
 }
 ```
 
-Use `create: {}` for the Session default. The service enables [Agent Memory writes](../how-it-works/memory.md) for `main` by default. For an explicit selection, pass both `connection` and the exact `model` ID in `create`, for example `{"connection":"work","model":"your-model-id"}`. Send a `configure` command to select a different pair on an existing Agent. An Agent keeps its own context and settings across clients. [SDK selection](sdk.md#operations)
+- **Initial config and switching**: `create: {}` uses Session defaults, and the server enables [Agent Memory writes](../how-it-works/memory.md) for `main` by default. Explicit model selection requires both `connection` and exact `model` ID in `create` (e.g., `{"connection":"work","model":"your-model-id"}`); switch existing Agents with `configure`. Agent context and settings persist across clients. See [SDK model selection](sdk.md#operations).
+- **Input attachments and channel label**:
+  - `channel` (optional on `send`, `replace_queued`, `reply_question`): up to 64 UTF-8 bytes with at least one letter or digit, allowing internal spaces and `.-_+`; omit when unknown. Visible to the model—never put credentials in it or use it for authorization.
+  - `images` (optional on `send`): array of `{label, offset, data}`, where `label` matches `text` at UTF-8 byte `offset`, and `data` is base64-encoded PNG/JPEG. Up to 4 images per message, ≤ 1 MiB each before encoding; owned by the recipient Agent and admitted only by image-capable routes. Command identity covers both text and image contents.
+  - `source_dir` (optional per image, e.g. `"docs/screens"`): forward-slash-separated workspace-relative directory, ≤ 4,096 UTF-8 bytes (omit for root or unknown source). Included in command identity and used at submission to match workspace [project instructions](config.md#prompt-files-and-project-instructions); image bytes always come from `data`.
 
-| Command `type` | Additional fields | Effect |
+| Command `type` | Additional fields | Behavior |
 |---|---|---|
-| `send` | `text`, optional `timing`, `create`, `values`, and `original_message` | Durable delivery. The default `steer` lets the input join the current Turn at a safe boundary. `next_turn` waits for the next Turn. `original_message` sends an edit to an existing Agent. The event ID must identify a visible user message. A single receipt confirms the history rewind and replacement delivery. |
-| `create_agent` | `config`, optional `title` | Create the addressed Agent with independent context. |
-| `rename_agent` | `title` | Change the addressed Agent's conversation title without starting work. |
-| `configure` | `config` | Change model or defaults at a safe boundary. |
-| `reply_question` | `request_id`, `text` | Answer the exact pending question. |
-| `memory` | `action` | Review a change, edit a note or set the project Memory mode. |
-| `reply_permission` | `request_id`, `allow` | Decide the exact pending authorization. |
-| `withdraw` | `input_command_id` | Withdraw a queued input or return its current status. |
-| `replace_queued` | `input_command_id`, `text`, optional `image_markers` | Replace queued text and attachments while preserving the queue position and timing. |
-| `rewind_message` | `target_event_id`, optional `text` | Switch to the conversation before the specified user message. Workspace files stay unchanged. Any supplied text must match the stored message. |
-| `history_jump` | `target_event_id`, optional `file_restore` | Continue the selected Agent's conversation from the finished Turn at this settlement cursor. |
-| `compact` | | Compact earlier context for the selected idle or interrupted Agent. Follow `compaction` history entries for progress and outcome. Use a new command ID to retry a failed attempt. |
-| `restore_context` | | Undo the selected Agent's latest active compaction while keeping its visible messages. |
-| `advance` | | Explicitly resume an Agent. |
-| `cancel` | `execution_id`, `requester` | Stop the observed execution, await cleanup and pause queued inputs. |
-| `interrupt` | `execution_id`, `requester` | Interrupt the observed execution and continue eligible queued inputs after successful cleanup; do not retry the interrupted Turn. |
+| `send` | `text`, optional `timing`, `create`, `values`, `original_message` | Durable delivery. Default `steer` allows joining the current Turn at a safe boundary; `next_turn` waits for the next Turn. `original_message` is a visible user message event ID; one receipt confirms both history rewind and replacement delivery. |
+| `create_agent` | optional `config` (default `{}`), `title` | Create an Agent at the addressed path with independent context. |
+| `rename_agent` | `title` | Change the addressed Agent's conversation title without triggering execution. |
+| `configure` | `config` | Change model or default settings at a safe boundary. |
+| `set_context_limit` | `session` (boolean), `tokens` (positive integer or `null`) | Set or reset the context input limit; `session: true` updates the shared limit for inheriting Agents while `agent` still names an existing Agent for the receipt. |
+| `reply_question` | `request_id`, `text` | Reply to the exact matching pending question. |
+| `memory` | `action` | Review memory changes, edit entries, or set project Memory mode. |
+| `reply_permission` | `request_id`, `allow` | Decide the exact matching pending authorization. |
+| `withdraw` | `input_command_id` | Withdraw a queued input, or return its current status. |
+| `replace_queued` | `input_command_id`, `text`, optional `image_markers` | Replace a queued input's text and attachments while keeping queue position and timing. |
+| `rewind_message` | `target_event_id`, optional `text` | Rewind to before the specified user message without changing workspace files; if `text` is supplied, it must match stored text. |
+| `history_jump` | `target_event_id`, optional `file_restore` | Continue the selected Agent's conversation from the finished Turn at that settlement cursor. |
+| `compact` | — | Compact earlier context for the selected idle or interrupted Agent; track progress and outcome via `compaction` history entries; use a new `command_id` to retry after failure. |
+| `restore_context` | — | Undo the selected Agent's latest still-active compaction while preserving visible messages. |
+| `advance` | — | Explicitly resume advancing Agent execution. |
+| `review_job_cleanup` | `job_id` | Confirm review of a pending Job's terminal cleanup state, clearing the `job_cleanup_reviews` block while preserving the original Job and queued receipts. |
+| `cancel` | `execution_id`, optional `requester` (default `host`) | Stop the observed execution, await cleanup, and pause queued inputs. |
+| `interrupt` | `execution_id`, optional `requester` (default `host`) | Interrupt the observed execution and continue eligible queued inputs after successful cleanup without retrying the interrupted Turn. |
 
-A successful command returns JSON with `ok`, `receipt` and `replayed`. `receipt` includes `command_id`, `event_id` and `agent`. Input commands can report `status` as `queued`, `accepted` or `withdrawn`. A durable receipt acknowledges delivery. The runtime records admission to a Turn and that Turn’s settlement separately.
-
-In the Rust client use `Action::CreateAgent { config, title }` or `Action::RenameAgent { title }`. The [title rules](sdk.md#operations) apply to both. Send `title` alongside `config` on creation. Keep using the Agent address in `agent` after a rename.
-
-To pair an existing Agent's new input with selection changes, send `config_patch`. To let a script create an absent Agent in an existing Session, also send `create_agent_if_missing: true`. For a new Session, use `create` for its initial Agent and optional `prompts_dir` for an absolute path to custom Prompt assets on the server.
-
-Use `bootstrap_skill` on `send` to attach a Skill to that input at its admission boundary.
-
-Each replacement marker contains the original attachment's `label` and its new UTF-8 byte `offset`. Attachments omitted from `image_markers` are removed.
-
-`replace_queued` records a new receipt and marks the original input as withdrawn in the same commit. If the original input is already admitted or otherwise absent from the queue, the command returns `409` with `input_not_queued`.
-
-If a response is lost, query the receipt endpoint with `workspace`. A missing receipt returns `404` and `receipt_not_found`. If you resend, keep the original Session, Agent, command ID and payload, including the original `channel` if supplied. Replaying a committed command returns the original receipt. Reusing a command ID for a conflicting intent returns HTTP `409`. `?replay_only=true` validates a candidate replay and returns `receipt_not_found` if the command has yet to commit.
-
-Replaying a saved approval does not start execution. If the server stopped between saving the decision and resuming work, use `advance` once capacity is available. While an Agent is stopped, resending an input queued before the stop leaves it queued.
-
-Client errors use `{"ok":false,"code":"...","message":"..."}`. Invalid requests return `400`, absent resources `404`, conflicting operations `409`, and an exhausted execution limit `429`. A stale execution identity or mismatched reply is a conflict. Retain the original command identity when retrying an uncertain delivery.
+- **Receipt shape**: Success responses contain top-level `ok`, `receipt` (`command_id`, `event_id`, `agent`), and `replayed`; input commands also return top-level `status` (`queued` / `accepted` / `withdrawn`). Durable receipts confirm delivery only; Turn admission and settlement are recorded separately by the runtime.
+- **Rust client and extension fields**: Use `Action::CreateAgent { config, title }` / `Action::RenameAgent { title }` in the Rust client (following [title rules](sdk.md#operations); `title` sits alongside `config` on creation, and `agent` still takes the address after a rename). Use `config_patch` to modify config while sending to an existing Agent; add `create_agent_if_missing: true` when scripts need to create missing Agents in an existing Session; pass `prompts_dir` (absolute server path to custom Prompts) for new Sessions; use `bootstrap_skill` on `send` to attach a Skill at the admission boundary.
+- **Replacing queued attachments**: Each item in `replace_queued`'s `image_markers` gives an original attachment `label` and new UTF-8 byte `offset`; omitted items are removed. The commit records a new receipt and withdraws the original input together. If the original input is already admitted or absent from the queue, returns `409` with `input_not_queued`.
+- **Idempotent replay and lost-response recovery**: If no response arrives, query `/receipts/{command_id}` with `workspace` (missing returns `404` + `receipt_not_found`). Resend with the original Session, Agent, `command_id`, and payload (including original `channel`); replaying a committed command returns the original receipt, while a conflicting intent with the same `command_id` returns `409`. Add `?replay_only=true` to check replay only, returning `receipt_not_found` if uncommitted.
+- **Shutdown recovery and error codes**: Replaying a saved approval does not resume execution (if the server exited after persisting the decision, call `advance` once capacity returns); resending a previously queued input while an Agent is stopped keeps it queued. Error bodies use `{"ok":false,"code":"...","message":"..."}` (some also include `parameters`): `400` invalid argument, `403` permission denied (`permission_denied`), `404` resource not found, `409` conflict (including stale execution ID or mismatched reply), `413` history page or single entry exceeds 1 MiB response budget (`history_page_too_large` / `history_entry_too_large`), `429` execution capacity exhausted, `503` service draining (`service_draining`), `507` output quota exceeded (`output_quota_exceeded`). Keep the original `command_id` when retrying uncertain deliveries.
 
 ### Memory actions
 
-Read `agent.memory` in the selected Agent's snapshot. It includes `supplied` documents, skipped scopes in `unavailable`, recent `updates`, and project `mode`. Each supplied document has `scope`, `version`, filtered `content` and inspectable `entries`. An entry can retain its original text, `origin` and file `reference` even when `stale`. Use `content` to show what entered context. Each update has its `id`, `status` (`saved`, `suggested`, `rejected` or `undone`), `change` and the observed document `version`. Tool errors appear in the tool result.
+- **Snapshot view (`agent.memory`)**: Contains supplied documents (`supplied`), skipped scopes (`unavailable`), recent changes (`updates`), and project mode (`mode`). Each document has `scope`, `version`, filtered `content` that entered context (display this to users), and inspectable `entries` (retaining original text, `origin`, and file `reference` even when `stale`). Each update has `id`, `status` (`saved` / `suggested` / `rejected` / `undone`), `change`, and observed document `version`. Tool errors appear in the tool result.
+- **On-demand reads**: `GET /sessions/{id}/memory?workspace=...&agent=...` (both parameters required) returns `{"ok":true,"workspace":"...","documents":[...]}`. The returned `workspace` is the selected Agent's project path and may differ from the outer Session workspace; `main` returns global and project documents, while other Agents return project documents only. Edits require the matching document `version`.
+- **Submitting changes**: Send `type: "memory"` with `action` in a standard command envelope. `edit` and `set_mode` require copying the returned `workspace` verbatim into `action.workspace`; if the Agent switched projects, the edit is rejected even with matching document versions—reload, reconfirm, and submit a new command. Reuse a `command_id` only for the exact same action and target.
 
-To read the current editable documents on demand, use `GET /sessions/{id}/memory?workspace=...&agent=...`. Both query parameters are required. The response is `{"ok":true,"workspace":"...","documents":[...]}`. The returned `workspace` identifies the selected Agent’s project. It can differ from the Session workspace in the query and command envelope. The documents follow the Agent’s scope, global and project for `main` and project for other Agents. Use each document’s `version` when editing.
-
-Set `type` to `memory` and pass one `action` object in the normal command envelope. For `edit` and `set_mode`, copy the returned `workspace` into `action.workspace`. If the Agent has switched projects, the server rejects the change even when the documents have identical versions. Reload the documents and review the target before submitting a new command. Retry the same command ID only with the same action and target.
-
-| `action.kind` | Fields |
+| `action.kind` | Required fields and rules |
 |---|---|
-| `set_mode` | `workspace` and `mode`, where `mode` is `auto`, `suggest` or `off` |
-| `accept`, `reject`, `undo` | `id` of a matching recent update on this Agent |
-| `edit` | `workspace`, `scope` (`project` or `global`), `version`, and single-line `before` and `after` without list markers. Use `before: null` to add, `after: null` to delete. For a new entry `version` can be `""`. Only `main` manages global entries. |
+| `set_mode` | `workspace` and `mode` (`auto`, `suggest`, or `off`). |
+| `accept`, `reject`, `undo` | `id` of a matching recent update on that Agent. |
+| `edit` | `workspace`, `scope` (`project` / `global`), `version`, and single-line `before` and `after` without list markers (`before: null` to add, `after: null` to delete; `version` may be `""` when adding). Only `main` may manage `global`. |
 
 ## Snapshot, history and observation
 
-1. Request `/snapshot?workspace=...&agent=...`. The JSON response includes `session_id`, `workspace`, the committed `cursor`, a selected `agent` snapshot, an `agents` summary, `pending` inputs and the model `selection`. A selection failure appears as `selection_error`. The Agent snapshot can include `last_model_route` from its recorded request. Its endpoint is represented by a digest. When the request’s service tier is known, `service_tier` contains the tier name or is null for the provider default. Agent state carries the execution identity and open questions and any pending permission. Each Agent snapshot and summary includes its durable `creation_event_id`; clients can use it to present creation order independently of names and activity. Each pending item includes its `receipt` and `input`. A missing Agent returns `404` with `agent_not_found`. `/agents?workspace=...` provides all Agent summaries and a cursor without selecting a recipient. Add `progress=true` to request the observed phase at the snapshot cursor. `progress.phase` can be `waiting_for_model`, `thinking`, `streaming`, `tool_arguments`, `running_tools`, `waiting_for_job`, `retrying_model`, `retry_stopped` or `retry_decision_unknown`. The `waiting_for_job` phase includes the `job_id` of an automatically promoted foreground tool holding the next model step. An optional `preparing_file_contents: true` in the snapshot `reply_preview` and live `tool_arguments` or `reply_preview` events indicates that the provider has identified a file-writing tool, not that a write has started. Retry phases include a `retry` object with the attempt number, failure kind, request ID and available policy metadata. A stopped retry has `will_retry:false`.
-2. Request `/history?workspace=...&agent=...&before=CURSOR_PLUS_ONE&limit=...` for the most recent page through that snapshot, in ascending order. Use the returned `next_before` for an earlier page. `before` is exclusive. `entries` contains only active conversation history; `rewind_groups` is a separate, default-empty list of summaries with `rewind_event_id`, original-position `target_event_id`, `agent`, and optional display `turn_number`. Group headers share the page budget with active entries at the target's original timeline position. Headers at the same position stay together in both scan directions. If they alone exceed `limit`, they occupy a page of their own, subject to the byte cap. Retry decisions appear as `type:"retry"` entries with a structured `retry` object. Check the snapshot for current activity. When available, `ts` is the recorded event timestamp in RFC 3339.
-3. Expand a group on demand with `/history/rewinds/{rewind_event_id}?workspace=...&agent=...&before=...&limit=...`. `agent` is required and must match the group. `before` is an optional exclusive cursor; `limit` is bounded like `/history`. The response has `entries` and `next_before`, and reuses the normal display-entry projection. Overlapping ranges assign each entry to the first applicable rewind for the same Agent. These read-only pages never add hidden entries to active history or model context; later rewinds do not make earlier group pages disappear.
+Clients follow these four steps to build and maintain a consistent view:
 
-To page toward newer history, pass an exclusive `after` cursor and use the returned `next_after` to continue. A bounded scan can return an empty page with a continuation cursor. History entries include `turn_started_at_ms` when the Turn's first admission time is available, so clients can show elapsed time within the Turn on any page.
+### 1. Read snapshot (`/snapshot` and `/agents`)
 
-A `catalog_changed` entry reports changes for the selected Agent. If compaction commits them first, its `compaction` entry carries the update. In either case `catalog_changes` lists only the affected categories, `tools` and/or `skills`.
+Query `GET /sessions/{id}/snapshot?workspace=...&agent=...` (missing Agent returns `404` + `agent_not_found`); use `/agents?workspace=...` when only all summaries and cursor are needed.
 
-Use `/history?user_only=true` for a picker of active user messages. This mode returns message previews of up to 512 characters and an empty `rewind_groups` array. If the journal scan reaches its byte budget, the page may be short and still have a `next_before` cursor. Use `GET /sessions/{id}/events/{event_id}/draft?workspace=...&agent=...` to retrieve the exact recorded user text and its stored attachments. The response contains `text` and `images`. For an input still in the queue, `GET /sessions/{id}/queued/{input_command_id}/draft?workspace=...&agent=...` returns the same shape. History entries with attachments carry `has_images: true` so clients can load images on demand.
-4. Connect to `/observe?workspace=...&agent=...&after=CURSOR` for NDJSON with commits after the snapshot. Add `include_agent_activity=true` with a selected Agent to receive sibling activity in the same subscription. Sibling text deltas and settlement previews are bounded, and sibling tool output is omitted. Agent summaries provide the last output or error preview when reconnecting. Omit `agent` to observe Session-wide. Update your resume cursor from committed records. Reconnect after the last committed cursor on disconnect or lag.
+- **Base fields**: `session_id`, `session_default_model`, `workspace`, committed `cursor`, selected `agent` snapshot, `agents` summaries, `pending` inputs (each with `receipt` and `input`), and effective model `selection` (resolution failure returns `selection_error`). When an execution has a pending config change, `pending_selection` or `pending_selection_error` is also returned; in open Sessions, `cleaning_up: true` appears when a `stopped` Agent's executor is still cleaning up.
+- **Agent identity and routing**: Every snapshot and summary includes durable `creation_event_id` (independent of name and activity ordering) and nullable `title` (`agent_renamed` sets `state_changed: true` without adding a conversation entry; refresh summaries to update). Summary `model` is the effective model ID (`null` if unknown; bound config during execution takes precedence over pending edits). `last_model_route` holds an endpoint digest and `service_tier` (`null` for provider default). Snapshots also carry execution ID, pending `questions`, and pending `permission`.
+- **Live phase (`progress=true`)**:
+  - `progress.phase` values: `waiting_for_model`, `thinking`, `streaming`, `tool_arguments`, `running_tools`, `waiting_for_job` (includes `job_id` for an auto-promoted foreground tool blocking the next model step), `retrying_model`, `retry_stopped`, `retry_decision_unknown`.
+  - **Retry details**: Retry phases include a `retry` object (attempt count, failure kind, request ID, and policy metadata; `will_retry: false` when stopped), sourced from durable [`runtime.model_retry` records](events.md#runtimemodel_retry-payload) (with `phase` and `will_retry`; during `phase: "waiting"`, compute remaining delay from `delay_ms` and `ts`).
+  - **Reply preview (`reply_preview`)**: Contains `execution_id`, `turn`, optional `turn_number`, `phase` (`thinking` / `streaming` / `tool_arguments`), `text` capped at 64 KiB UTF-8, `truncated`, total visible `output_bytes`, and optional cumulative `output_tokens` (live `model_output_usage` updates the same count; resets on new requests or retries). Optional `preparing_file_contents: true` (also in live `tool_arguments` / `reply_preview`) indicates only that the provider identified a file-writing tool—not that writing has started.
+  - **Reasoning preview (`reasoning_preview`)**: Optional bounded prefix of provider-visible reasoning text or summary (Responses provides this via typed stream or final fields; opaque reasoning counts as activity only and stays in provider replay; live `reasoning_preview` appends text, and committed `assistant` entries may also include it).
+  - **Native I/O phase (`tool_io`)**: Keyed by tool-call ID with phases `waiting_for_capacity`, `waiting_for_worker`, `executing`, `confirming_after_timeout` (live `tool_io` events carry phase and `id`; dispatch alone does not prove a worker started).
+  - **Sibling Agents**: Other entries in `agents` at the same cursor may carry `progress.phase`; `streaming` also includes up to 512 UTF-8 bytes in `progress.preview`, while `thinking` and `tool_arguments` indicate activity only.
+- **Usage, cost, and Turn duration**:
+  - `agent.usage`: cumulative tokens and counts of requests reporting input/output; `cache_measured_input_tokens` / `cache_measured_read_tokens` sum requests with valid paired counts; `latest_request` provides single-request input/output, context window, `input_limit_tokens`, duration, and `latest_request.ttft_us` (microseconds) when measured; `latest_context` holds the latest input measurement for the current context and known limit; `measured_output_tokens` / `measured_elapsed_us` sum requests reporting both; `ttft_total_us` / `ttft_requests` track time to first token. Snapshot `context` projects settings and limits for the next new request. See [terminal usage fields](cli.md#terminal-interface).
+  - `session_costs`: sum across all retained Agents at the same cursor, with `reported_nanodollars`, `estimated_nanodollars` (billionths of a dollar), and `unknown_requests`.
+  - **Turn duration**: `agent.turn_started_at_ms` is the Unix millisecond timestamp of the latest Turn's first admission, and `agent.turn_elapsed_ms` is its settled elapsed time (ms); committed `inputs_accepted` frames for new Turns may also carry `turn_started_at_ms`.
+- **Delegation, pending items, and recovery state**:
+  - **Delegation tracking**: `agent.pending_delegations` maps request IDs to recipients until the delegator admits each result; `waiting_for_delegation` (optional on both Agent and summary) identifies the request currently blocking progress (status is `waiting` while waiting; other results may arrive and queue first). Recipient `assignment` identifies the current `sender` and `request`; trace only matching delegations when diagnosing blocking questions or approvals. See [delegated work](../how-it-works/sessions.md#delegated-work) for scheduling and slot rules.
+  - **Task excerpts and pending items**: `assignment_task` (cleared when delegation ends), `admitted_task`, and `queued_task` are bounded nullable excerpts excluding question replies; rely on `pending_inputs`, `questions` (in creation order, with `id`, `agent`, `turn`, `tool_call_id`, `text`, `options`, `required`; required questions block final delivery without blocking independent work; refresh snapshots and adopt their cursor on reconnect), and `permission` for queue and pending state.
+  - **Blocked and cleanup review**: `resume_blocked: true` means an unconfirmed tool result blocks advancement (see `last_error`); committed `interrupt` / `cancel` return receipts even if later cleanup fails, which snapshots report separately. `job_cleanup_reviews` lists Job IDs awaiting review in order; after checking terminal state, submit `review_job_cleanup` (bound to `job_id`) to clear the block. Answer `ask_user` or pending authorizations using snapshot request IDs; concurrent replies are validated individually. Reopening preserves pending requests and queued inputs; unconfirmed dispatches may already have modified the workspace, so inspect before continuing. See [Sessions](../how-it-works/sessions.md).
 
-Committed observations set `live_commit` for events beyond the journal head captured when the stream attached. Use it to distinguish new events from catch-up when triggering notifications.
+### 2. Page through history (`/history`)
 
-The selected Agent’s `agent.usage` contains cumulative token counts and counts of requests that reported input or output. `cache_measured_input_tokens` and `cache_measured_read_tokens` sum input and cache reads over the same requests with valid paired counts. When available, `latest_request` carries input and output usage, the known context window, the effective input limit (`input_limit_tokens`), and elapsed time for one request. `latest_context` carries the most recent input measurement for the current context, including its input limit when known. `measured_output_tokens` and `measured_elapsed_us` sum output and elapsed time for requests reporting both. `ttft_total_us` and `ttft_requests` give the sum and count of observed first-output delays. When measured, `latest_request.ttft_us` gives that request’s delay in microseconds. The snapshot's `context` field projects settings and limits for the next new request. [Terminal usage fields](cli.md#terminal-interface)
+Query `GET /sessions/{id}/history?workspace=...&agent=...&before=CURSOR_PLUS_ONE&limit=...` for the latest page in ascending order up to the snapshot. Valid `limit` range is `1..=256` (default `40`), with a 1 MiB response-body cap per page (overage returns `413`). Page older with `next_before` → `before` (exclusive), and newer with `next_after` → `after` (exclusive; bounded scans hitting their cap may return an empty page with a continuation cursor).
 
-The snapshot’s `session_costs` sums all retained Agents at this cursor. `reported_nanodollars` and `estimated_nanodollars` are billionths of a US dollar. `unknown_requests` counts attempts with no known amount.
+- **Active history and rewind groups**: `entries` contains active conversation only; `rewind_groups` (default empty) summarizes each group with `rewind_event_id`, original-position `target_event_id`, `agent`, and optional `turn_number`. Group headers share the page budget with active entries at the target's original timeline position, keeping co-located headers together in both scan directions; if headers alone exceed `limit`, they occupy a dedicated page (subject to the byte cap).
+- **Common fields and entry types**: Each record carries durable `id`, `agent`, optional `turn` / `turn_number` / `ts` (RFC 3339) / `turn_started_at_ms`, and `type`:
 
-When available, `agent.turn_started_at_ms` is the latest Turn's first admission time in milliseconds since the Unix epoch. After settlement, `agent.turn_elapsed_ms` gives its final elapsed time in milliseconds. The committed `inputs_accepted` frame for a new Turn can also carry `turn_started_at_ms`.
+| `entry.type` | Key fields and projection notes |
+|---|---|
+| `user` | `agent` is the recipient, `source` is the [input source](events.md#input-sources) (same shape as `pending[].input`; only `source.kind: "user"` is human input; match delegated tasks and results on `source.identity.request`); includes `values` when output references are attached and `has_images: true` when images are attached. |
+| `assistant` | Model-visible reply text; may carry `reasoning_preview` when the provider exposes reasoning. |
+| `tool_call` / `tool_result` | Tool call and result; `tool_result` may include summary, structured details, and `output_id`. |
+| `question` / `question_reply` | Question and reply; `question_reply` contains original `turn`, `request_id`, `question_text`, `command_id`, and `text`; subsequent admission adds no extra `user` entry (a separate user message with identical text remains its own event). See [waiting and replies](../how-it-works/sessions.md#waiting-and-replies). |
+| `permission` / `permission_reply` | Authorization request and decision; `permission` includes `approval_kind` (`tool` / `script`) and original `request`. |
+| `status` | Cancellation or interruption status (`status: "interrupted"` / `"cancelled"`). Explicit interruption includes `execution_id`, `stop_source`, `text` (up to 64 KiB or `null`), and `truncated` (raw journal links `turn.cancelled` via `stop_event_id`), freezing `turn_summary` on that entry. Raw `turn.interrupted` (failure after streaming text) also projects as `type: "status"` (`status: "interrupted"`), storing reason in `text` plus `partial_reply` (up to 64 KiB UTF-8) and `truncated` (for rendering interrupted output and replacing previews). |
+| `error` | Raw `model.error` projection with `code` (from raw journal `error_kind`), `text` (provider diagnostic), and `request_id`. |
+| `retry` | Retry decision entry with a structured `retry` object (consult snapshot for current activity). |
+| `catalog_changed` / `compaction` | Catalog change or context compaction record; if compaction commits first, changes merge into `compaction`. Both list only affected categories (`tools` and/or `skills`) in `catalog_changes`. |
+| `turn_summary` | Settled Turn summary: `tool_calls` (including calls awaiting authorization), available `elapsed_ms`, `input_tokens` / `output_tokens` when all model requests reported them, and `cache_hit_percent` from paired counts (late accounting after explicit interruption updates Agent totals without rewriting frozen entries). |
+| `job_finished` | Background Job terminal entry; fields listed under [Background Jobs](#background-jobs). |
 
-`committed` lines contain `id` and `kind`, plus an Agent address, conversation entry or state-change indicator when applicable. `live` lines carry `agent`, `execution_id`, `turn`, `cursor` and a transient `event`. Match those identities to the current view and replace previews when committed results arrive. A `lagged` line carries `skipped` transient observations. The stream can also emit `heartbeat` or `error` lines. Durable state remains readable after lag.
+- **User-message picker and draft reads**: `/history?user_only=true` returns previews up to 512 characters and empty `rewind_groups` (pages hitting the byte budget may be short while still providing `next_before`). Fetch raw full text and images on demand: `GET /sessions/{id}/events/{event_id}/draft?workspace=...&agent=...` for committed messages, and `GET /sessions/{id}/queued/{input_id}/draft?workspace=...&agent=...` for queued messages (`input_id` is the original command ID). Both return `{text, images}`.
 
-`GET /sessions/{id}/history/destinations` accepts `workspace`, `agent`, and optional `before` and `limit`. It returns `points` newest first and an exclusive `next_before`. Each point gives its `event_id`, durable `turn`, display `number`, input `preview` when available, and `current_branch`. If `can_continue` is true, use `event_id` as the `history_jump` target. `prompt_event_id` identifies the original user message when available. Use the message draft endpoint with that event ID to retrieve the full text and images, including for saved Turns. A conversation-only switch pauses active execution if needed and preserves queued inputs.
+### 3. Expand rewind groups and jump history
 
-`GET /sessions/{id}/history/destinations/{event_id}/files` accepts `workspace` and `agent`. It returns `changes`, `skipped` and the plan `fingerprint`. Each change includes `path`, `remove` and `lines` (added and removed, or null). Pass the approved fingerprint as `history_jump.file_restore` to apply the preview. Omitting it keeps the files.
+- **Expand rewind group**: `GET /sessions/{id}/history/rewinds/{rewind_event_id}?workspace=...&agent=...&before=...&limit=...` (`agent` required and must match the group; `before` exclusive; `limit` same as `/history`, `1..=256`, default `40`), returning `entries` and `next_before` with the same projection as normal history. Overlapping ranges assign each record to the first applicable rewind for the same Agent; read-only expansion never changes active history or model context, and subsequent rewinds never remove earlier group pages.
+- **Jump destinations**: `GET /sessions/{id}/history/destinations` (`workspace`, `agent`, optional `before`, `limit` `1..=256`, default `40`) returns newest-first `points` and exclusive `next_before`. Each point includes `event_id`, `turn`, display `number`, optional `preview`, `current_branch`, `can_continue` (when `true`, `event_id` is usable as `history_jump` target), and optional `prompt_event_id` (pass to the draft endpoint for full text and images, including saved Turns). Conversation-only switches pause active execution as needed and preserve queued inputs.
+- **File-restore preview**: `GET /sessions/{id}/history/destinations/{event_id}/files` (`workspace`, `agent`) returns `changes` (`path`, `remove`, added/removed `lines` or `null`), `skipped`, and `fingerprint`. Pass the confirmed `fingerprint` as `history_jump.file_restore` to restore files, or omit to leave files untouched.
 
-A committed frame’s `delivery` reports queue changes. `accepted` carries `receipt_ids` (each input’s `receipt.event_id` in admission order) and the frame’s `turn` identifies the Turn admitting them, including steering admissions. `withdrawn` carries `input_id`, and `replaced` carries `input_id` and `replacement_id`. `message_rewind` and `history_jump` frames carry `rewind_command_id` so the initiating client can restore the unsent draft on commit. If several delegation results share a receipt ID, refresh the queue snapshot to see which requests remain pending.
+### 4. Subscribe to live observation (`/observe`)
 
-A snapshot requested with `progress=true` may include `reply_preview` for the selected Agent. It carries `execution_id`, `turn`, optional `turn_number`, `phase`, `text` and `truncated`. The phase is `thinking`, `streaming` or `tool_arguments`. The text is a UTF-8 prefix of the active request's visible reply capped at 64 KiB. `truncated` means the reply has already exceeded the retained prefix. An optional `reasoning_preview` carries a bounded prefix of provider-visible reasoning text or a published summary for the selected Agent. Responses can supply this through typed reasoning or summary text in the stream or final output. Opaque reasoning state contributes activity and stays in provider replay. Live `reasoning_preview` events append to the text. Committed assistant entries can carry the same field.
+Connect to `GET /sessions/{id}/observe?workspace=...&agent=...&after=CURSOR` for an NDJSON stream after the snapshot (omit `agent` to observe the entire Session). Advance the resume cursor only from committed records; on disconnect or lag, reconnect from the last committed cursor.
 
-Retry progress comes from durable [`runtime.model_retry` records](events.md#runtimemodel_retry-payload). `phase` identifies the retry stage and `will_retry` indicates whether the runtime plans another attempt. For `phase:"waiting"`, use `delay_ms` and the event timestamp `ts` to calculate the remaining delay.
+| Frame `type` | Key fields and handling |
+|---|---|
+| `committed` | `id`, `kind`, and as applicable `agent`, conversation `entry`, `state_changed`, `operation`, `settlement`. `live_commit` marks new commits beyond the attached journal head (distinguishing new events from catch-up replay). `delivery` reports queue changes: `accepted` (`receipt_ids` in admission order of each input's `receipt.event_id`, plus `turn` including steering), `withdrawn` (`input_id`), `replaced` (`input_id`, `replacement_id`); `message_rewind` / `history_jump` carry `rewind_command_id` to restore drafts; refresh queue snapshots when multiple delegation results share a receipt ID. |
+| `live` | `agent`, `execution_id`, `turn`, `cursor`, optional `turn_number`, and transient `event` (match IDs and replace previews when committed results arrive). With `include_agent_activity=true` on a single-Agent subscription, receives sibling Agent activity (text deltas and settlement previews capped at 512 bytes, tool outputs omitted, summaries supply the last preview on reconnect). |
+| `workspace_permission` | `mode` (`"full"` / `"ask"` / `"read-only"` / `null`); pushed on attach and when workspace permission mode changes. |
+| `lagged` | `skipped` count of dropped transient observations; durable state remains intact. |
+| `heartbeat` / `error` | Keepalive heartbeat or stream-level error. |
 
-For live native file and retained-output I/O, the snapshot may include `tool_io`, a map keyed by tool-call ID. Its phases are `waiting_for_capacity`, `waiting_for_worker`, `executing` and `confirming_after_timeout`. Live `tool_io` events carry the same phase and the call’s `id`. A recorded dispatch alone does not establish that a worker started.
+Common `event.type` values inside `live` frames:
 
-At the same snapshot cursor, other Agents can also have `progress.phase` in their entries in `agents`. A `streaming` entry includes `progress.preview`, up to 512 UTF-8 bytes from the start of that Agent's active reply. Phases `thinking` and `tool_arguments` carry activity only.
-
-The selected reply preview and matching `reply_preview` event include `output_bytes`, the visible reply bytes observed even beyond the retained prefix. `output_tokens`, when present, is the latest cumulative output count from the provider for that request. Live `model_output_usage` events update the same count for the selected Agent. A new request or retry starts its own counter.
-
-On an Agent-scoped attachment with `include_agent_activity=true`, the stream can also send a `live` line with `event.type` set to `reply_preview`, the phase in `event.phase`, the prefix in `event.content` and the limit flag in `event.truncated`. Replace the matching in-memory preview with this prefix, then apply later deltas. The stream captures the prefix and begins following new deltas at the same attachment boundary. In this scope, live `thinking` and `tool_arguments` events indicate activity only. Tool execution begins at committed dispatch. Only committed records advance the resume cursor.
-
-History entries carry a durable `id`, Agent address, optional Turn identity, its per-Agent display ordinal (`turn_number`) when known, and a `type` such as `user`, `assistant`, `tool_call`, `tool_result`, `question`, `permission`, `question_reply`, `permission_reply`, `status` or `error`. A `permission` entry includes `approval_kind` (`tool` or `script`) alongside its original `request`. A tool result can include a summary, structured details and a retained `output_id`. A committed frame can also carry the runtime `operation` or a `settlement` with the Turn result.
-
-In a `user` entry, `agent` identifies the recipient and `source` carries the [input source](events.md#input-sources). Read the same field on `pending[].input` and on committed entries. Only `source.kind: "user"` denotes human input. For a delegated task and its result, match `source.identity.request` across the two conversations.
-
-When present, `agent.pending_delegations` maps request IDs to recipient addresses until the delegator admits each result. The optional `waiting_for_delegation` field on the Agent and its summary identifies the specific request currently blocking progress. Other results can arrive first and stay queued. History and observation entries for accepted inputs include `values` when the delivery grants output references. The recipient’s `assignment` identifies the `sender` and `request` it is currently handling. Follow only matching assignments to find a question or approval blocking this Turn. The recipient may already have started another task by the time its previous result is admitted. When a delegator pauses for a specific result its status becomes `waiting`.
-
-An active worker and its delegator share one server execution slot. If the sender fails while the worker is running, the worker keeps the slot. Other work can use it once everyone in the group has paused or finished. The server reserves capacity again before a reply or delegated result starts a worker.
-
-An explicit interruption can produce a `status` entry with `status: "interrupted"`, the `execution_id`, `stop_source`, and the Turn identity and number when available. Its `text` holds up to 64 KiB of the interrupted reply, or is `null` if no visible text was retained. `truncated` indicates a longer partial reply. The raw journal can link its `turn.cancelled` event to the stop record with `stop_event_id`.
-
-If the provider stream fails after emitting text, its `turn.interrupted` history entry includes `partial_reply` with up to 64 KiB of UTF-8 text and a `truncated` flag. Render it as interrupted output and replace the live preview. The separate `model.error` entry carries the provider diagnostic.
-
-A settled Turn can have a `turn_summary` entry. An explicit interruption freezes the summary on the `status` entry with counters received up to the stop. Later accounting updates the Agent totals without rewriting that entry. The `turn_summary` object has `tool_calls`, the count of committed tool calls including calls awaiting authorization. Available measurements include `elapsed_ms` from admission to settlement, `input_tokens` and `output_tokens` when all model requests reported the corresponding count, and `cache_hit_percent` over requests with paired cache-read and input counts.
-
-Agent snapshots and summaries include a nullable `title`. A committed `agent_renamed` operation sets `state_changed: true` without adding a conversation entry. Refresh the Agent summary to display its new title. The summary's `model` is the effective model ID, or `null` if unknown. While an execution has a bound configuration, it takes precedence over pending changes.
-
-`assignment_task` previews the current `assignment` and clears when it ends. `admitted_task` and `queued_task` preview the latest admitted and still-queued task inputs independently. These excerpts are bounded, nullable and exclude question replies. Use `pending_inputs`, `questions` and `permission` for queue and decision state.
-
-`questions` lists unresolved requests in creation order. Each carries `id`, `agent`, the original `turn`, `tool_call_id`, `text`, `options` and the boolean `required`. A required answer blocks final delivery. The Agent can keep working on independent steps. On reconnect, refresh the snapshot and use its cursor.
-
-A `question_reply` history entry carries the original `turn`, `request_id`, `question_text`, `command_id` and `text`. The subsequent admission does not add another `user` entry. A separate message with identical text is still a separate event. [Waiting and replies](../how-it-works/sessions.md#waiting-and-replies)
-
-A selected Agent with `resume_blocked:true` has an unconfirmed tool result that prevents normal advancement. Inspect `last_error` for the reason. A committed `interrupt` or `cancel` returns its command receipt even if later cleanup fails; the snapshot reports that failure separately.
-
-A selected Agent can expose `job_cleanup_reviews`, the outstanding Job IDs in review order. Fetch the relevant Job to inspect its terminal result. An explicit `review_job_cleanup` command binds approval to its `job_id`. It releases that review while preserving the original Job and the queued input receipts.
-
-To answer `ask_user` or a deferred tool authorization, use the request ID from the snapshot. Competing replies are checked against the exact pending request. Reopening a Session preserves pending requests and queued inputs. A dispatch without a confirmed result may have changed files or triggered a side effect. Inspect the workspace before continuing interrupted work. [Sessions](../how-it-works/sessions.md)
+| `event.type` | Key fields and semantics |
+|---|---|
+| `text` | `content`: visible reply text delta (truncated to 512 bytes for sibling Agents). |
+| `reasoning_preview` | `content`: appended reasoning text or summary delta in single-Agent subscriptions. |
+| `reply_preview` | `event.phase`, `event.content`, `event.truncated`, `output_bytes`, `output_tokens`, and optional `preparing_file_contents`; replace the in-memory preview in place before appending subsequent deltas (prefix capture and new-delta subscription share the same attach boundary). |
+| `model_output_usage` | `output_tokens`: updates cumulative output token count for the selected Agent's current request. |
+| `tool_io` | `id`, `phase`: live phase of native file or retained-output I/O. |
+| `thinking` / `tool_arguments` | Activity phase only (`tool_arguments` may carry `preparing_file_contents: true`); tool execution is still anchored on committed dispatch. |
 
 ## Raw events and retained tool output
 
-`/events?workspace=...&after=0&limit=100` returns `events` and `next_after`. The raw event page is for auditing. Each record has an `id` and `payload`. An optional `agent` filter applies within the scanned page, and `next_after` advances even if that page has no matches. See [Session events](events.md) for the journal schema.
-
-To read older pages, pass `reverse=true` for the latest page or `before=<id>` for records strictly below that ID. Both return the page in ascending event order and report the oldest scanned ID in `next_before`. Use that ID to continue toward earlier history. Keep paging while the cursor advances, even on an empty filtered page. The Rust client accepts an optional Agent in both `events` and `events_before`. Approval records follow the Agent that owns the Turn.
-
-Read a known tool output by its ID in `/outputs/{output_id}`, passing `workspace` and optionally `agent` (default `main`), `offset` and `max_bytes`. The Agent must own or have received the output. The response wraps the chunk in `output`. Pass `output.next_offset` to continue when `output.has_more` is true. [Retained output](tools.md)
+- **Raw journal audit**: `GET /sessions/{id}/events?workspace=...&after=0&limit=100` returns `events` (each with `id` and `payload`) and `next_after`; valid `limit` range is `1..=256` (default `100`). Optional `agent` filters within each scanned page; `next_after` advances even when there are no matches. See [Session events](events.md) for journal structure.
+- **Reverse pagination**: Pass `reverse=true` for the latest page, or `before=<id>` for records strictly below that ID; records within a page stay in ascending ID order, with the oldest scanned ID in `next_before`. Continue paging while the cursor advances (even if a filtered page is empty). Rust client `events` and `events_before` both accept an optional Agent; approval records are filed under the Agent owning the Turn.
+- **Retained output reads**: `GET /sessions/{id}/outputs/{output_id}` takes `workspace` and optional `agent` (default `main`), `offset`, and `max_bytes` (the Agent must own or have been shared the output). Data chunk sits under `output`; when `output.has_more` is `true`, pass `output.next_offset` to continue. See [retained output](tools.md).
 
 ## Background Jobs
 
-Every Job route requires `workspace`. Authenticated hosts can use `GET /sessions/{id}/jobs` to browse the Session or add `agent` to restrict the list to one owner. The first page includes all running Jobs followed by up to 64 recent settled Jobs. Use a non-null `next_before` as `before` to retrieve earlier settled Jobs. Pages contain `jobs` ordered newest first in each group. Refresh the first page to see changes. Individual reads and cancellations require the owning `agent`. Model tools remain scoped to the caller. A Job lookup returns the snapshot directly, including the terminal `result` when available. Use `output_id`, when present, to read the retained command output through the output endpoint. An unknown Job ID or a Job belonging to another Agent returns `404` with `job_not_found`.
+Every Job route requires `workspace`.
 
-The Job cancellation query and execution stop commands accept `requester`. Send `user` for a direct user action or `host` (default) for automation. This attribution grants no permission. Stop records, tool facts and Job `result.stop_source` distinguish `user`, `host`, `agent`, `new_input`, `timeout`, `session_closed` and `unknown`. `new_input` means a script stopped before its next action to let the Agent handle a new message. It does not imply a user requested cancellation. Ordinary completion needs no source. Check terminal status, exit code or signal and `cleanup_incomplete` separately.
-
-Observation frames report the operations `job_started`, `job_output_published`, and `job_finished`. A host watching Agent activity can refresh its visible list without receiving peer tool results. Errors `job_not_found` and `job_not_active` carry the requested `agent` and `job_id` in the optional string map `parameters`. Use the code to select an explanation and keep `message` for diagnostics.
-
-The snapshot keeps the original display `title` across status changes. The `summary` describes the current execution state or terminal result.
-
-Host Job snapshots may include `command`, a bounded `CommandInvocation` with the original `program` and literal `args`. Treat it like the owner’s tool input. Omit it for scripts and oversized invocations. Display it as data, never as an executable string. Model receipts and the Agent-scoped list do not include this extra field.
-
-`elapsed_ms` measures from dispatch. A live lookup shows the elapsed time at observation. A terminal lookup returns the measured duration through settlement when available. `started_at` and `finished_at` are event cursors. `timeout_ms` gives the original total lifetime when recorded. A Job that reached its deadline and confirmed cleanup has status `timed_out`.
-
-`DELETE /sessions/{id}/jobs/{job_id}` waits for the targeted execution to settle and returns the resulting snapshot. Repeating the request for a terminal Job returns its existing result. Both GET routes can read a closed Session without opening it. A DELETE for an unsettled Job in a Session that this server has not opened returns `409` with `job_not_active`.
-
-The owning Agent's history and observation stream include a `job_finished` entry with `job_id`, `status`, `summary`, `stop_source`, `cleanup_incomplete`, the original `turn`, available `elapsed_ms`, any `output_id`, and, for command results, structured `command` duration and termination facts. This entry can arrive after its Turn settles.
+- **List and query**:
+  - `GET /sessions/{id}/jobs`: Authenticated hosts may query Session-wide or pass `agent` to restrict by owner. The first page lists all running Jobs first, followed by up to 64 recent settled Jobs; pass non-null `next_before` → `before` for earlier settled Jobs. Groups sort newest first; refresh the first page for updates.
+  - `GET /sessions/{id}/jobs/{job_id}` and `DELETE /sessions/{id}/jobs/{job_id}` both require the owning `agent` (model tools are limited to the caller). Individual queries return the snapshot directly (including available terminal `result`; when `output_id` is present, read retained command output through the output endpoint). Unknown IDs or cross-Agent access return `404` + `job_not_found`. Both `GET` endpoints can read closed Sessions without opening them.
+- **Cancellation and terminal states**: `DELETE` waits for settlement and returns the result snapshot; repeating on a terminal Job returns the existing result; calling `DELETE` on an unsettled Job in a Session not opened by this server returns `409` + `job_not_active`.
+- **Requester and stop attribution**:
+  - Cancellation query parameters and execution-stop commands accept `requester`: `user` (direct user action) or `host` (default, automation)—attribution only, grants no permission.
+  - Stop records, tool facts, and Job `result.stop_source` distinguish `user`, `host`, `agent`, `new_input` (script paused before its next action to handle a new message, not a user cancel), `timeout`, `session_closed`, and `unknown` (omitted on normal completion). Check terminal state, exit code or signal, and `cleanup_incomplete` separately.
+- **Snapshot fields and observation events**:
+  - Observation frames report `job_started`, `job_output_published`, and `job_finished` so hosts can refresh lists without receiving sibling tool bodies. Errors `job_not_found` and `job_not_active` return requested `agent` and `job_id` in the optional string map `parameters` (pick copy by `code`, keeping `message` for diagnostics).
+  - Snapshots keep the original `title` (unchanged across states) and current/terminal `summary`. Host snapshots may include bounded `command` (`CommandInvocation` with `program` and literal `args`, same visibility as the owning Agent's tool input; omitted for scripts and oversized commands; display as data only, never execute). `elapsed_ms` measures from dispatch (elapsed at observation while running, total through settlement when terminal); `started_at` / `finished_at` are event cursors; `timeout_ms` is the original total deadline; timed-out Jobs with confirmed cleanup have status `timed_out`.
+  - The owning Agent's history and observation stream include a `job_finished` entry (`job_id`, `status`, `summary`, `stop_source`, `cleanup_incomplete`, original `turn`, available `elapsed_ms`, optional `output_id`, plus structured `command` duration and termination facts for commands), which may arrive after the Turn settles.
 
 ## Named values
 
-`GET /sessions/{id}/values?workspace=...&agent=...` returns `{ "values": [...] }`. Each item contains `name`, `kind`, and `reference` (`id`, `offset`, `bytes`). Read its payload through the output endpoint with the same Agent.
-
-`PUT /sessions/{id}/values/{name}` takes a JSON body with `workspace`, `agent`, `source`, and optional `replace` (default `false`). The source object carries `kind` and `value`. Supported kinds are `text` for a UTF-8 string, `json` for a JSON value, `bytes` for an array of byte values, and `output` for an existing output ID. For a new Session, pass `create` with the initial `main` Agent configuration to save before the first input. The response contains the saved value metadata.
-
-On `send` to an existing Agent, `values` can carry the selected `reference` objects. The command binds those exact references to the submitted input. [Named Session values](tools.md#named-session-values)
+- **List**: `GET /sessions/{id}/values?workspace=...&agent=...` returns `{ "values": [...] }`, each item containing `name`, `kind`, and `reference` (`id`, `offset`, `bytes`); read bytes via the output endpoint using the same Agent.
+- **Save and replace**: `PUT /sessions/{id}/values/{name}` accepts `{workspace, agent, source, replace?}` (`replace` defaults to `false`). `source` has `kind` and `value`, supporting four kinds: `text` (UTF-8 string), `json` (JSON value), `bytes` (array of byte values), and `output` (existing output ID). New Sessions may include `create` to configure the initial `main` Agent before the first input; the response returns saved metadata.
+- **Bind to input**: When sending `send` to an existing Agent, pass selected `reference` objects in `values` to bind them to that input. See [named Session values](tools.md#named-session-values).
 
 ## Discover models and workspaces
 
-`/models` returns `default_model` as a connection and model pair, plus `connections` and `models`. A subscription connection includes a `subscription_label` with an account alias and masked email when available. A model reports its `connection`, `model`, `purpose`, and resolved request URL, settings, capabilities and output, or a resolution error. `/models/resolve` accepts `connection` and `model` together for an explicit selection, and supports `reasoning_effort`, `service_tier`, `output`, and `max_output_tokens` overrides. The returned `selection` separates model declarations from the adapter's media support.
-
-`/workspaces` returns `workspaces`. Pass an existing absolute directory as `workspace` to `/workspaces/resolve` to obtain the canonical path. `/workspaces/files` and `/workspaces/skills` also accept a `query` filter and return `paths` and `skills`, respectively. File matches are workspace-relative paths and Skill matches include names and descriptions.
-
-Session `search` and the two workspace `query` filters match letters in order, ignoring case. Exact matches and prefixes come first. Searches with more than 16 distinct words match the full phrase literally. An empty filter preserves the usual order. `/workspaces/skills` ranks name matches ahead of description matches and returns the top 40 results.
+- **`/models`**: Returns `default_model` (connection and model pair), `connections` (including `subscription_label` with account alias and masked email when available for subscription connections), and `models` (`connection`, `model`, `purpose`, plus resolved request URL, settings, capabilities, output, or resolution error).
+- **`/models/resolve`**: Pass `connection` and `model` together for explicit selection, supporting overrides for `reasoning_effort`, `service_tier`, `output`, and `max_output_tokens`. Returned `selection` separates model declarations from adapter media support.
+- **Workspace discovery**: `/workspaces` returns `workspaces`; `/workspaces/resolve` resolves an existing absolute directory passed as `workspace` to its canonical path; `/workspaces/files` and `/workspaces/skills` support `query` filtering, returning workspace-relative `paths` and name+description `skills` respectively.
+- **Matching and ranking**: Session `search` and both workspace `query` filters match characters in order case-insensitively, prioritizing exact and prefix matches; queries with more than 16 distinct words match literally as a phrase; empty filters preserve original order. `/workspaces/skills` ranks name matches ahead of description matches and returns up to 40 entries.
