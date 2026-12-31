@@ -52,7 +52,9 @@ assert params["clientInfo"]["name"] == "kuku"
 send(id=init, method="ping")
 assert read() == {"jsonrpc": "2.0", "id": init, "result": {}}
 send(id=init, result={
-    "protocolVersion": "unknown" if mode == "version" else params["protocolVersion"],
+    "protocolVersion": {"version": "unknown", "negotiate": "2025-06-18"}.get(
+        mode, params["protocolVersion"]
+    ),
     "serverInfo": {"name": "fixture", "version": "1"},
     "capabilities": {"tools": {"listChanged": True}},
 })

@@ -328,7 +328,9 @@ __proto__ then constructor prototype
 
 ### Connect an MCP stdio server
 
-Use a [trusted local server](../how-it-works/permissions.md#mcp-servers) supporting MCP tools over stdio (protocol version `2025-11-25`). To try the repository's [offline test server](../../../crates/kuku/tests/mcp_stdio/server.py), install Python 3, replace the checkout path below, and insert the snippet before `Session::open` (with `options` declared mutable):
+Use a [trusted local server](../how-it-works/permissions.md#mcp-servers) supporting MCP tools over stdio. During initialization kuku requests `2025-11-25` and also accepts `2025-06-18` if the server selects it. Other protocol versions fail discovery.
+
+To try the repository's [offline test server](../../../crates/kuku/tests/mcp_stdio/server.py), install Python 3, replace the checkout path below, and insert the snippet before `Session::open` (with `options` declared mutable):
 
 ```rust
 let script = "/path/to/kuku/crates/kuku/tests/mcp_stdio/server.py";

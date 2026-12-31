@@ -462,8 +462,9 @@ async fn stdio_mcp_requires_opt_in_and_approval_for_the_bound_tool() {
         env!("CARGO_MANIFEST_DIR"),
         "/../kuku/tests/mcp_stdio/server.py"
     );
+    // A client-supplied bridge can select 2025-06-18 during MCP initialization.
     let setup = json!({"cwd":cwd,"mcpServers":[{
-        "name":"repo","command":python,"args":["-I","-u",script,"normal","private argv"],
+        "name":"repo","command":python,"args":["-I","-u",script,"negotiate","private argv"],
         "env":[{"name":"MCP_FIXTURE","value":"test-env-secret"}]
     }]});
     let mut client = Peer::start(root, &[]).await;

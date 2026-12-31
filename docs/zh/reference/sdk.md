@@ -328,7 +328,9 @@ __proto__ then constructor prototype
 
 ### 接入 MCP stdio 服务
 
-使用支持 MCP 工具且经由 stdio 通信的[可信本地服务](../how-it-works/permissions.md#mcp-服务)（协议版本 `2025-11-25`）。试用仓库内置的[离线测试服务](../../../crates/kuku/tests/mcp_stdio/server.py)时，安装 Python 3、替换下方检出路径，并将代码插入 `Session::open` 之前（`options` 声明为可变）：
+使用支持 MCP 工具且经由 stdio 通信的[可信本地服务](../how-it-works/permissions.md#mcp-服务)。初始化时，kuku 请求 `2025-11-25`，也接受服务端选择的 `2025-06-18`。服务端返回其他协议版本时，工具发现失败。
+
+试用仓库内置的[离线测试服务](../../../crates/kuku/tests/mcp_stdio/server.py)时，安装 Python 3、替换下方检出路径，并将代码插入 `Session::open` 之前（`options` 声明为可变）：
 
 ```rust
 let script = "/path/to/kuku/crates/kuku/tests/mcp_stdio/server.py";
