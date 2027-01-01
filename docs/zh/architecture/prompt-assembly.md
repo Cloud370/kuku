@@ -62,7 +62,7 @@ flowchart TD
 
 kuku 统一采用 [MiniJinja](https://docs.rs/minijinja/latest/minijinja/syntax/) 作为 `PromptCatalog`（`system.md`、`agents/`、`blocks/`、`runtime/`、`tools/`、`memory/`）的运行时渲染器，内置模板与 Host 覆盖共用同一语法。
 
-- **职责与复用**：Rust 提供结构化事实并决定落位，模板掌握面向模型的措辞、条件与排版。`run_js` 在渲染后的 `tools/run-js.md` 引言后追加可用方法签名（自定义引言不改变脚本可调动作）；命令 schema 与 QuickJS 方法列表共用 `tools/config-cli.md`（Host 提供托管 CLI 时 `invocation` 为 JSON 命令前缀，否则为 `none`）；恢复待审批调用时用已记录目录重建审批时的工具说明。
+- **职责与复用**：Rust 提供结构化事实并决定落位，模板掌握面向模型的措辞、条件与排版。`run_js` 在渲染后的 `tools/run-js.md` 引言后追加可用方法签名（自定义引言不改变脚本可调动作）；Agent 可用 `run_command` 时，最新的 `<kuku_runtime>` 通过 `config_cli` 为直接调用和脚本提供配置操作指引。冻结的 `tools/config-cli.md` 模板通过 `invocation` 接收 Host 当前托管 CLI 的 JSON 命令前缀，不可用时为 `none`。切换启动方式只追加通知，写摘要时也保持工具定义。待审批的命令和脚本仍绑定实际 CLI 调用信息。
 - **渲染时机与压缩模板**：模型能力、项目策略、工具指引、委派与工作区权限在输入解析完成后再渲染。[上下文压缩](../how-it-works/sessions.md#模型上下文与压缩)将[摘要生成指令](../../../crates/kuku/prompts/runtime/compaction-instruction.md)与[呈现给 Agent 的检查点](../../../crates/kuku/prompts/runtime/compaction-context.md)分离：先在候选上下文恢复所选 Skill 再生成模型历史做首次容量校验，摘要完成后再校验一次方替换活跃请求；已提交段直接复用记录中的 Prompt。
 - **选型理由**：MiniJinja 支持字符串加载与渲染工作量限制；Tera 虽支持运行时模板但无需并行维护第二套引擎；Askama 属编译期代码生成，难以兼顾运行时覆盖，故全仓保持单一渲染器（[MiniJinja 环境](https://docs.rs/minijinja/latest/minijinja/struct.Environment.html) · [Tera](https://docs.rs/tera/latest/tera/) · [Askama](https://askama.rs/en/stable/)）。
 

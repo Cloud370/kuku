@@ -315,14 +315,12 @@ def native_permission_continuations(client):
     print("A delayed native permission reply observed its own wait and left the next approval's execution running.")
 
 
-def managed_cli_invocation(call, tool_name, client):
-    tool = next(tool for tool in call.request["tools"] if tool["name"] == tool_name)
-    marker = "Kuku config invocation prefix: "
-    if marker in tool["description"]:
-        description = tool["description"]
-    else:
-        description = tool["input_schema"]["properties"]["program"]["description"]
-    invocation, _ = json.JSONDecoder().raw_decode(description.split(marker, 1)[1])
+def managed_cli_invocation(call, client):
+    marker = "config invocation prefix: "
+    assert marker not in json.dumps(call.request["tools"])
+    notice = next(text for text in reversed(call.user_texts()) if text.startswith("<kuku_runtime>"))
+    settings = json.loads(notice.removeprefix("<kuku_runtime>").rstrip().removesuffix("</kuku_runtime>"))
+    invocation, _ = json.JSONDecoder().raw_decode(settings["config_cli"].split(marker, 1)[1])
     assert Path(invocation["program"]).samefile(client.binary)
     args = invocation["args"]
     assert args[0] == "--require-build" and args[1]
@@ -375,7 +373,7 @@ purpose = "Fixture configured role"
         assert call.request["model"] == "claude-sonnet-4-6"
         assert "<kuku_models>" not in str(call.request["messages"])
         assert "Fixture configured role" not in str(call.request["messages"])
-        invocation = managed_cli_invocation(call, "run_command", client)
+        invocation = managed_cli_invocation(call, client)
         call.tool("list_models", "models-before-patch")
         initial = client.provider.next("models-before-patch")
         initial_models = initial.tool_result("models-before-patch")["content"]
@@ -480,11 +478,11 @@ max_output_tokens = 1024
         prompt = "Test the draft through the installed CLI from a script"
         with client.command(workspace, "run", "--json", "--session", session, prompt) as process:
             call = client.provider.next(prompt)
-            invocation = managed_cli_invocation(call, "run_js", client)
+            invocation = managed_cli_invocation(call, client)
             args = [*invocation["args"], *flags, "test", "--connection", "candidate", "--model", "candidate-model"]
             command = json.dumps({"program": invocation["program"], "args": args})
             code = f"""const program = tools.methods.find((method) => method.name === "run_command").input_schema.properties.program;
-if (!program.description.includes("Kuku config invocation prefix: ")) throw new Error("missing managed CLI guidance");
+if (program.description.includes("config invocation prefix: ")) throw new Error("launcher leaked into tool definition");
 const command = await tools.run_command({command});
 return JSON.parse(await command.stdout.text());"""
             call.tool("run_js", "trial-draft", code=code)

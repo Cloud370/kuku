@@ -170,11 +170,6 @@ pub(super) async fn prepare(
         None => Cow::Owned(load_catalog(pending)?),
     };
     let current_date = current_date_string();
-    pending
-        .session
-        .inner
-        .options
-        .bind_config_cli(&mut pending.resolved.registry, &catalog)?;
     let mut tools = super::discovery::declarations(&pending.session, &pending.resolved.registry);
     super::provider::render_tool_descriptions(&mut tools, &catalog)?;
     let behavior = super::provider::render_agent_behavior(pending, &tools, &catalog, resolved)?;
@@ -317,7 +312,7 @@ pub(super) async fn prepare(
         frozen_head,
     )?;
     // Resolve settings for this request, independent of the frozen system and tool prefix.
-    let settings = json!({
+    let mut settings = json!({
         "agent": pending.conversation.as_str(),
         "title": title,
         "model": resolved.model,
@@ -325,6 +320,14 @@ pub(super) async fn prepare(
         "service_tier": resolved.settings.service_tier,
         "host_guidance": pending.session.inner.options.host_guidance.as_deref(),
     });
+    if let Some(guidance) = pending
+        .session
+        .inner
+        .options
+        .config_cli_guidance(&pending.resolved.registry, &segment.catalog)?
+    {
+        settings["config_cli"] = guidance.into();
+    }
     let text = segment.catalog.render(
         "runtime/settings.md",
         minijinja::context! { settings => super::helpers::model_json(&settings) },

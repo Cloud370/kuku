@@ -385,3 +385,75 @@ async fn compaction_restores_the_missing_channel_once_on_the_next_user_input() {
     assert_channels(added, &[]);
     assert!(settings(added).is_empty());
 }
+
+#[tokio::test]
+async fn changing_launchers_appends_runtime_facts_before_tasks_and_checkpoints() {
+    let server = MockServer::start_async().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut config, path) = options(&server, workspace.path(), data.path());
+    config.config.handoff.enabled = true;
+    config
+        .config
+        .models
+        .get_mut(&config.config.default_model)
+        .unwrap()
+        .context_window = Some(131_072);
+    let model = capture(&server, &path).await;
+    let cli = data.path().join("kuku <host>");
+    config.managed_cli = Some(cli.clone());
+    let original = Session::open(config.clone()).await.unwrap();
+    original.create_agent("create", "main", agent()).unwrap();
+    send(
+        &original,
+        Input::new("first", "main", "early evidence ".repeat(700)),
+    )
+    .await;
+    config.session_id = Some(original.id().into());
+    original.close().await.unwrap();
+
+    config.managed_cli = None;
+    let standalone = Session::open(config.clone()).await.unwrap();
+    send(&standalone, input("second", None)).await;
+    send(&standalone, input("third", None)).await;
+    standalone.close().await.unwrap();
+
+    config.managed_cli = Some(cli.clone());
+    let managed = Session::open(config.clone()).await.unwrap();
+    managed.compact_command("compact", "main").unwrap();
+    idle(&managed, "main").await;
+    send(&managed, input("after", None)).await;
+    let events = managed.events(0, 512).unwrap();
+    managed.close().await.unwrap();
+
+    model.assert_hits_async(5).await;
+    let bodies = common::take_http_requests(&path);
+    let [first, second, third, summary, after] = bodies.as_slice() else {
+        panic!("expected five requests")
+    };
+    let initial = settings(messages(first));
+    assert_eq!(initial.len(), 1);
+    let guidance = initial[0]["config_cli"].as_str().unwrap();
+    assert!(guidance.contains(&json!(cli).to_string()));
+    assert!(!first["tools"].to_string().contains("kuku <host>"));
+    let removed = settings(assert_wire_prefix(first, second));
+    assert_eq!(removed.len(), 1);
+    let guidance = removed[0]["config_cli"].as_str().unwrap();
+    assert!(guidance.contains("No managed kuku CLI"));
+    assert!(!guidance.contains("kuku <host>"));
+    assert!(settings(assert_wire_prefix(second, third)).is_empty());
+    let restored = settings(assert_wire_prefix(third, summary));
+    assert_eq!(restored, initial);
+    assert!(summary.to_string().contains("Write a checkpoint"));
+    assert_eq!(first["tools"], after["tools"]);
+    assert_eq!(settings(messages(after)), initial);
+    assert!(after.to_string().contains("<kuku_checkpoint>"));
+    assert!(!after.to_string().contains("early evidence"));
+    let prepared = facts(&events, "runtime.step_prepared", "main");
+    assert_eq!(prepared.len(), 4);
+    for step in &prepared[..3] {
+        assert_eq!(step["segment"], prepared[0]["segment"]);
+        assert_eq!(step["prefix_hash"], prepared[0]["prefix_hash"]);
+    }
+    assert_eq!(prepared[3]["prefix_hash"], prepared[0]["prefix_hash"]);
+}

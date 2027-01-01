@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::adapter::{AgentSelection, RegisteredTool};
@@ -114,41 +113,30 @@ pub(super) fn validate_initial_model(
 }
 
 impl SessionOptions {
-    /// Bind the selected catalog before declaring or dispatching a command.
-    /// A running script Job can still own the same registry on later Steps.
-    pub(crate) fn bind_config_cli(
-        &self,
-        registry: &mut Arc<[ToolDefinition]>,
-        catalog: &PromptCatalog,
-    ) -> Result<()> {
-        use crate::tool::registry::COMMAND_PROGRAM_DESCRIPTION;
-
-        let Some(index) = registry.iter().position(|tool| tool.name == "run_command") else {
-            return Ok(());
-        };
-        let program = &registry[index].input_schema["properties"]["program"];
-        if program["description"] != COMMAND_PROGRAM_DESCRIPTION {
-            return Ok(());
+    /// Command approvals bind to this same Host fact even though it is
+    /// intentionally excluded from the model's frozen tool definitions.
+    pub(crate) fn config_cli_invocation(&self) -> Option<String> {
+        let program = self.managed_cli.as_deref()?;
+        if !program.is_absolute() || !self.data_dir.is_absolute() {
+            return None;
         }
-        let invocation = self
-            .managed_cli
-            .as_deref()
-            .filter(|path| path.is_absolute() && self.data_dir.is_absolute())
-            .and_then(Path::to_str)
-            .zip(self.data_dir.to_str())
-            .map(|(program, data_dir)| {
-                serde_json::json!({
-                    "program": program,
-                    "args": ["--require-build", crate::BUILD_VERSION, "--data-dir", data_dir]
-                })
-                .to_string()
-            });
+        Some(serde_json::json!({
+            "program": program.to_str()?,
+            "args": ["--require-build", crate::BUILD_VERSION, "--data-dir", self.data_dir.to_str()?]
+        }).to_string())
+    }
+
+    pub(crate) fn config_cli_guidance(
+        &self,
+        registry: &[ToolDefinition],
+        catalog: &PromptCatalog,
+    ) -> Result<Option<String>> {
+        if !registry.iter().any(|tool| tool.name == "run_command") {
+            return Ok(None);
+        }
+        let invocation = self.config_cli_invocation();
         let guidance = catalog.render("tools/config-cli.md", minijinja::context! { invocation })?;
-        let tools = Arc::make_mut(registry);
-        tools[index].input_schema["properties"]["program"]["description"] =
-            format!("{COMMAND_PROGRAM_DESCRIPTION}\n{}", guidance.trim()).into();
-        crate::tool::run_js::describe_selected_tools(tools);
-        Ok(())
+        Ok(Some(guidance.trim().to_owned()))
     }
 }
 
@@ -505,6 +493,64 @@ fn bind_session_model(config: &mut AgentConfig, default: &crate::config::ModelRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn config_cli_guidance_tracks_the_current_host_and_selected_commands() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("service data");
+        let cli = root.path().join("CLI {{ literal }} 空格").join("kuku");
+        let mut options = SessionOptions::new(root.path(), &data, crate::config::test_config());
+        let mut catalog = crate::builtin_prompt_catalog();
+        let tools = [
+            crate::tool::registry::run_command_definition(),
+            crate::tool::run_js::definition(),
+        ];
+        options.managed_cli = Some(cli.clone());
+        let text = options
+            .config_cli_guidance(&tools, &catalog)
+            .unwrap()
+            .unwrap();
+        let prefix = text.split_once("invocation prefix: ").unwrap().1;
+        let invocation = serde_json::Deserializer::from_str(prefix)
+            .into_iter::<Value>()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            invocation,
+            json!({"program":cli,"args":["--require-build",crate::BUILD_VERSION,"--data-dir",data]})
+        );
+        for term in [
+            "config validate",
+            "config models --discover",
+            "config test",
+            "--config PATH",
+        ] {
+            assert!(text.contains(term), "{term}");
+        }
+        for unavailable in [None, Some("kuku".into())] {
+            options.managed_cli = unavailable;
+            let text = options
+                .config_cli_guidance(&tools, &catalog)
+                .unwrap()
+                .unwrap();
+            assert!(text.contains("No managed kuku CLI"));
+            assert!(text.contains("do not guess a binary from PATH"));
+        }
+        options.managed_cli = Some(cli);
+        options.data_dir = "relative".into();
+        assert!(options.config_cli_invocation().is_none());
+        catalog.tools.get_mut("config-cli").unwrap().text = "{{ unknown }}".into();
+        assert!(
+            options
+                .config_cli_guidance(&tools[1..], &catalog)
+                .unwrap()
+                .is_none()
+        );
+        let error = options.config_cli_guidance(&tools, &catalog).unwrap_err();
+        assert!(error.to_string().contains("tools/config-cli.md"));
+    }
 
     #[test]
     fn only_a_selected_preset_supplies_a_default_tool_list() {
