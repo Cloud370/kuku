@@ -15,10 +15,12 @@ use kuku::{Input, InputStatus, Session};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-use crate::{options, wire};
+use self::prompt::content;
+pub(crate) use self::prompt::content::replay_image;
+use crate::{options, updates::Updates, wire};
 
 const MAIN: &str = "main";
 const MISSING: Fault = Fault(-32002, "Session not found");
@@ -96,15 +98,73 @@ impl Peer {
         .await
     }
     async fn update(&self, session: &str, update: Value) -> Result<(), Fault> {
-        self.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":update}})).await
+        self.send(Self::notification(session, update)).await
+    }
+    fn notification(session: &str, update: Value) -> Value {
+        let mut frame =
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session}});
+        frame["params"]["update"] = update;
+        frame
     }
 }
 
 struct Open {
     session: Session,
     cwd: PathBuf,
+    // The in-flight prompt owns the cursor and open tool calls until it returns.
+    updates: Option<Projection>,
     active: Option<Active>,
 }
+// A background job can outlive the ACP request. Hand the same cursor back
+// to the next prompt only after the idle observer has finished its last batch.
+enum Projection {
+    Ready(Box<Updates>),
+    Watching {
+        stop: oneshot::Sender<()>,
+        task: JoinHandle<Box<Updates>>,
+    },
+}
+
+impl Projection {
+    fn idle(session: &Session, peer: &Peer, mut updates: Box<Updates>) -> Self {
+        if !updates.has_jobs() {
+            return Self::Ready(updates);
+        }
+        let (stop, mut stopped) = oneshot::channel();
+        let session = session.clone();
+        let peer = peer.clone();
+        let task = tokio::spawn(async move {
+            let mut observer = session.observe_agent(updates.cursor, MAIN);
+            while updates.has_jobs() {
+                let event = tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    event = observer.next() => event,
+                };
+                let Ok(Some(event)) = event else { break };
+                updates.cursor = observer.cursor();
+                for update in updates.live(&event) {
+                    if peer.update(session.id(), update).await.is_err() {
+                        return updates;
+                    }
+                }
+            }
+            updates
+        });
+        Self::Watching { stop, task }
+    }
+
+    async fn resume(self) -> io::Result<Box<Updates>> {
+        match self {
+            Self::Ready(updates) => Ok(updates),
+            Self::Watching { stop, task } => {
+                let _ = stop.send(());
+                task.await.map_err(io::Error::other)
+            }
+        }
+    }
+}
+
 // One decision can be pending for a prompt. Match the full callback ID,
 // so stale decisions cannot fill a mailbox or complete a subsequent request.
 type PendingReply = (String, oneshot::Sender<Value>);
@@ -156,13 +216,15 @@ struct Setup {
     result: Result<(Value, Option<Open>), Fault>,
 }
 
+type PromptResult = io::Result<(String, Response, Box<Updates>)>;
+
 struct Connection {
     host: Host,
     channel: Option<String>,
     setup: JoinSet<Setup>,
     reserved: HashSet<String>,
     sessions: HashMap<String, Open>,
-    prompts: JoinSet<(String, Response)>,
+    prompts: JoinSet<PromptResult>,
 }
 
 /// Serve one newline-delimited JSON-RPC connection until EOF. Stdout is reserved
@@ -240,11 +302,14 @@ impl Connection {
                 tokio::select! {
                     biased;
                     Some(joined) = self.prompts.join_next() => {
-                        let (sid, result) = joined.map_err(io::Error::other)?;
-                        if let Some(active) = self.sessions.get_mut(&sid).and_then(|open| open.active.take()) {
+                        let (sid, result, updates) = joined.map_err(io::Error::other)??;
+                        if let Some(open) = self.sessions.get_mut(&sid)
+                            && let Some(active) = open.active.take() {
                             self.host.peer.respond(&active.request, result).await.map_err(disconnected)?;
                             if let Some(id) = active.closing {
                                 self.close(&sid, &id);
+                            } else {
+                                open.updates = Some(Projection::idle(&open.session, &self.host.peer, updates));
                             }
                         }
                     }
@@ -262,7 +327,7 @@ impl Connection {
                         self.host.peer.respond(&request, result).await.map_err(disconnected)?;
                     }
                     frame = &mut read => match frame {
-                        Err(e) if e.get_ref().is_some_and(|source| source.is::<serde_json::Error>()) => {
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                             self.host.peer.respond(&Value::Null, Err(Fault(-32700, "Parse error")))
                                 .await.map_err(disconnected)?;
                             continue 'frames;
@@ -367,6 +432,7 @@ impl Connection {
                 "protocolVersion":1,"agentInfo":{"name":"kuku","title":"kuku","version":kuku::BUILD_VERSION},
                 "agentCapabilities":{
                     "loadSession":true,
+                    "promptCapabilities":content::capabilities(&self.host.agent.config),
                     "sessionCapabilities":{"options":{},"list":{},"resume":{},"close":{},"systemPrompt":{}}
                 },
                 "authMethods":[]
@@ -415,7 +481,8 @@ impl Connection {
                 if open.active.is_some() {
                     return Err(BUSY);
                 }
-                let text = prompt::text(params)?;
+                let content = content::parse(params)?;
+                let projection = open.updates.take().ok_or(BUSY)?;
                 let (stop, cancel) = oneshot::channel();
                 let reply = Callback::default();
                 let key = command_id();
@@ -434,8 +501,11 @@ impl Connection {
                     closing: None,
                     reply,
                 });
-                self.prompts
-                    .spawn(async move { (sid, prompt.run(text, cancel).await) });
+                self.prompts.spawn(async move {
+                    let mut updates = projection.resume().await?;
+                    let response = prompt.run(content, &mut updates, cancel).await;
+                    Ok((sid, response, updates))
+                });
                 return Ok(None);
             }
             _ => return Err(Fault(-32601, "Method not found")),
@@ -449,6 +519,9 @@ impl Connection {
         self.reserved.insert(sid.to_owned());
         let request = id.clone();
         self.setup.spawn(async move {
+            if let Some(projection) = open.updates {
+                let _ = projection.resume().await;
+            }
             let result = open
                 .session
                 .close()

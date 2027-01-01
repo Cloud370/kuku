@@ -275,6 +275,7 @@ impl Host {
             .map_err(|_| Fault(-32602, "Unable to start the requested MCP stdio servers"))?;
         let session = Session::open(options).await?;
         let sid = session.id().to_owned();
+        let mut updates = Box::new(Updates::new(cwd.clone()));
         let result = async {
             let config = self.config(session.default_model());
             if let Some(selected) = new_agent {
@@ -295,16 +296,23 @@ impl Host {
             }
             if method=="session/load" {
                 let (history,_)=session.history_snapshot()?;
-                let mut updates=Updates::default();
+                updates.cursor = history.cursor();
                 let mut cursor=0;
                 while cursor<history.cursor() {
                     let batch=history.page_after(cursor,64)?;
                     let Some(last)=batch.last() else{break};
                     cursor=last.id;
                     for event in batch.iter().filter(|e|history.includes(e)){
-                        for update in updates.event(event,true){
+                        for update in updates.replay(event,&session).await{
                             self.peer.update(&sid,update).await?;
                         }
+                    }
+                }
+            } else {
+                updates.cursor = session.agent_with_cursor(MAIN)?.1;
+                if existing.is_some() {
+                    for approval in session.pending_approvals() {
+                        updates.resume_approval(&approval);
                     }
                 }
             }
@@ -318,6 +326,7 @@ impl Host {
                 Some(Open {
                     session,
                     cwd,
+                    updates: Some(super::Projection::Ready(updates)),
                     active: None,
                 }),
             )),

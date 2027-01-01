@@ -11,7 +11,7 @@ format = "openai-chat"
 base_url = "https://private.invalid/v1"
 api_key = "private-credential"
 reasoning_efforts = ["low", "high", "low"]
-service_tiers = ["default", "priority"]
+service_tiers = ["ultrafast", "priority", "default", "flex"]
 [model.one."a.b"]
 reasoning_effort = "low"
 service_tier = "priority"
@@ -74,9 +74,14 @@ fn standard_selectors_distinguish_routes_and_inherit_native_defaults() {
     assert_ne!(routes[0], routes[1]);
     assert_ne!(routes[0], routes[2]);
     assert_eq!(values(&options[1]), ["", "low", "high"]);
-    assert_eq!(values(&options[2]), ["", "default", "priority"]);
+    assert_eq!(
+        values(&options[2]),
+        ["", "flex", "default", "priority", "ultrafast"]
+    );
+    assert_eq!(options[2]["options"][3]["name"], "Fast");
+    assert_eq!(options[2]["options"][4]["name"], "Ultra Fast");
     assert_eq!(options[1]["options"][0]["name"], "Model default (low)");
-    assert_eq!(options[2]["options"][0]["name"], "Model default (priority)");
+    assert_eq!(options[2]["options"][0]["name"], "Model default (Fast)");
     assert!(!json!(options).to_string().contains("private"));
 }
 

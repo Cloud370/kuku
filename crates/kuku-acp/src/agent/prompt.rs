@@ -1,37 +1,14 @@
+pub(super) mod content;
+
 use kuku::{
-    AgentStatus, ApprovalKind, ForegroundWait, Input, InputOutcome, InputStatus, Observation,
+    AgentStatus, ApprovalKind, ForegroundWait, InputOutcome, InputStatus, Observation,
     PermissionRequest, QuestionRequest, Receipt, Session,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use super::{Callback, Fault, INVALID, MAIN, Peer, Response, command_id, field};
-use crate::updates::{Updates, tool_call_id};
-
-pub(super) fn text(params: &Value) -> Result<String, Fault> {
-    let mut result = String::new();
-    for block in params["prompt"].as_array().ok_or(INVALID)? {
-        let next = match field(block, "type")? {
-            "text" => block["text"].as_str().ok_or(INVALID)?,
-            // References are user-provided text. Never fetch or open a URI on receipt.
-            "resource_link" => field(block, "uri")?,
-            _ => {
-                return Err(Fault(
-                    -32602,
-                    "Expected text or resource_link prompt blocks",
-                ));
-            }
-        };
-        if !result.is_empty() {
-            result.push('\n');
-        }
-        result.push_str(next);
-    }
-    if result.trim().is_empty() || result.len() > kuku::RuntimeLimits::default().max_input_bytes {
-        return Err(Fault(-32602, "Prompt is empty or exceeds the input limit"));
-    }
-    Ok(result)
-}
+use super::{Callback, Fault, MAIN, Peer, Response, command_id};
+use crate::updates::{Updates, permission_call};
 
 pub(super) struct Prompt {
     session: Session,
@@ -61,29 +38,43 @@ impl Prompt {
         }
     }
 
-    pub(super) async fn run(self, text: String, mut cancel: oneshot::Receiver<()>) -> Response {
-        let (_, cursor) = self.session.agent_with_cursor(MAIN)?;
-        let mut observer = self.session.observe_agent(cursor, MAIN);
-        let mut updates = Updates::default();
-        let mut input = Input::new(&self.key, MAIN, text);
+    pub(super) async fn run(
+        self,
+        content: content::Content,
+        updates: &mut Updates,
+        mut cancel: oneshot::Receiver<()>,
+    ) -> Response {
+        let mut input = tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(json!({"stopReason":"cancelled"})),
+            input = content.into_input(&self.session, &self.key) => input?,
+        };
         input.channel = Some(self.channel.clone());
+        updates.begin_prompt(&self.key);
+        let mut observer = self.session.observe_agent(updates.cursor, MAIN);
         if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
             return Ok(json!({"stopReason":"cancelled"}));
         }
-        let receipt = self.session.send(input)?;
-        let result = tokio::select! {
+        let receipt = self.session.send(input).map_err(content::input_error)?;
+        let mut result = tokio::select! {
             biased;
             _ = &mut cancel => {
                 self.stop(&receipt).await?;
-                self.flush(&mut observer, &mut updates).await?;
+                self.flush(&mut observer, updates).await?;
                 Ok(json!({"stopReason":"cancelled"}))
             }
-            result = self.follow(&receipt, &mut observer, &mut updates) => result,
+            result = self.follow(&receipt, &mut observer, updates) => result,
         };
+        updates.cursor = observer.cursor();
         // A failed request must never leave a hidden command to run later.
         if result.is_err() && self.queued(&receipt)? {
             self.session
                 .withdraw_input(&command_id(), MAIN, &receipt.command_id)?;
+        }
+        if let Ok(response) = &mut result
+            && let Some(usage) = updates.usage.response()
+        {
+            response["usage"] = usage;
         }
         result
     }
@@ -135,6 +126,7 @@ impl Prompt {
         observer: &mut kuku::SessionObserver,
         updates: &mut Updates,
     ) -> Result<(), Fault> {
+        self.drain(updates).await?;
         let (_, through) = self.session.agent_with_cursor(MAIN)?;
         while observer.cursor() < through {
             let event = observer
@@ -213,9 +205,24 @@ impl Prompt {
     }
 
     async fn emit(&self, updates: &mut Updates, event: &Observation) -> Result<(), Fault> {
-        for update in updates.live(event) {
-            self.peer.update(self.session.id(), update).await?;
+        updates.unsent = updates.live(event).into_iter();
+        self.drain(updates).await
+    }
+
+    // Cancellation can interrupt a large batch of script receipts. Reserve
+    // queue space before advancing so flush can resume at the first unsent item.
+    async fn drain(&self, updates: &mut Updates) -> Result<(), Fault> {
+        while updates.unsent.len() != 0 {
+            let slot = self
+                .peer
+                .0
+                .reserve()
+                .await
+                .map_err(|_| Fault(-32603, "Connection closed"))?;
+            let update = updates.unsent.next().expect("nonempty batch");
+            slot.send(Peer::notification(self.session.id(), update));
         }
+        updates.unsent = Default::default();
         Ok(())
     }
 
@@ -295,7 +302,6 @@ impl Prompt {
     async fn permission(&self, approval: kuku::PendingApproval) -> Result<(), Fault> {
         let request = approval.request;
         let agent = request.conversation.as_str();
-        let id = tool_call_id(request.turn, &request.tool_call_id);
         let mut title = format!("[{agent}] {}: {}", request.tool, request.summary);
         if let Some(binding) = &request.binding {
             title.push_str(&format!(
@@ -307,13 +313,14 @@ impl Prompt {
             title.push_str(&format!(" in {}", cwd.display()));
         }
         let script = approval.kind == ApprovalKind::Script;
+        let mut call = permission_call(&request, script);
+        call["title"] = title.into();
         let (callback, reply) = self
             .request(
                 "session/request_permission",
                 json!({
                     "sessionId":self.session.id(),
-                    "toolCall":{"toolCallId":id,"title":title,"status":"pending",
-                        "rawInput":request.arguments},
+                    "toolCall":call,
                     "options":[
                         {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
                         {"optionId":"reject_once","name":"Reject once","kind":"reject_once"}

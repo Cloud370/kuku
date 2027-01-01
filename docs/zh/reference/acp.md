@@ -12,12 +12,24 @@
 
 1. 调用 `initialize`，以 `session/options` 预览选项，再调 `session/new` 创建 Session 并保存 `sessionId`。
 2. 按当前模型返回的[配置选项](https://agentclientprotocol.com/protocol/v1/session-config-options)展示可选项：UI 归类 `category` 分别为 `model`、`thought_level`、`speed`，对应的配置键 `configId` 为 `model`、`reasoning_effort`、`service_tier`。在提问间隙调 `session/set_config_option`，原样传入 `configId` 与值并按响应刷新可选项；`reasoning_effort` 或 `service_tier` 传空值表示继承配置。
-3. 每 Session 每次仅发一个 `session/prompt`，通过 `session/update` 接收文本与工具活动。支持文本和资源链接（链接仅将其 URI 作为文本传给模型）；停止时发 `session/cancel` 并等待原响应返回。
+3. 每 Session 每次仅发一个 `session/prompt`，通过 `session/update` 接收文本与工具活动。支持文本、内嵌文本资源和资源链接（链接只传 URI）。支持图片的模型每次可接收最多 4 张 PNG 或 JPEG，每张不超过 1 MiB。整条 JSON 消息上限为 8 MiB；停止时发 `session/cancel` 并等待原响应返回。
 4. 用 `session/close` 释放写入权，`session/list` 查找 Session（每页 50 条），`session/load` 回放可见历史，`session/resume` 无回放续接。同一时间仅允许一个进程写入同一 Session。
 
 - **输出上限**：触及输出限制时保留 `session/update` 已收文本，prompt 以 `stopReason` 为 `max_tokens` 结束。
 - **加载、恢复与未决 Turn**：`session/load` 与 `session/resume` 均要求主 Agent 工作区（含未完成任务）匹配 `cwd`。若前序 Turn 待审批须先答复；若前序 Turn 在新提问启动前再次失败，kuku 返回错误并撤回排队提问；取消排队提问保留原待审批请求。
 - **客户端名与 `systemPrompt`**：客户端名仅标记输入渠道变化，不授权限。`systemPrompt` 支持 `append` 模式短文本指引且仅对本次打开生效（4096 字节额度含纯文本提问提示，下次省略即清除）；变更在模型下次需要时追加，保持已有请求前缀完整。
+
+## 选择速度
+
+先选择模型，再按当前模型返回的 `speed` 选项设置速度。Fast 对应模型声明的 `priority` 或 `fast`，Ultra Fast 仅在模型支持 `ultrafast` 时提供。速度和思考强度可独立设置。切换模型时会清除不支持的覆盖值，选择 Model default 可恢复配置中的默认档位。
+
+## 查看工具活动
+
+请连接可信客户端。实时更新与 `session/load` 会传递可见对话中的工具输入和结果，包括命令行、文件内容与 MCP 参数。kuku 在 ACP 层不做额外脱敏，客户端可能将这些内容保存在自己的历史记录中。实际执行仍受审批和只读设置约束。
+
+每次工具调用都有稳定的 ID、说明性标题、类别与状态。客户端可通过结构化字段读取命令行、路径、变更与结果。`run_js` 展示脚本目的，并分别报告内部工具操作。只读子操作可能在脚本结束时才出现。转入后台的任务沿用原调用 ID 直到结束。每个脚本的附加回执共享最多 640 KiB，单个参数对象和结构化 MCP 结果各最多 8 KiB，输出预览最多 2 KiB。过大的工具更新会标明截断。旧 Session 只能回放当时已记录的详情。
+
+模型公开的思考内容由 `agent_thought_chunk` 传递。服务商返回用量时，提问响应包含 token 计数，已知上下文窗口时通过 `usage_update` 报告占用。stdio MCP 握手首选 `2025-11-25`，也接受服务端选择 `2025-06-18`。
 
 ## 用 Rust 调用其他 Agent
 

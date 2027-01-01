@@ -17,7 +17,7 @@ fn input(source: InputSource, text: &str) -> StoredEvent {
 fn response(id: u64, agent: &str, text: &str) -> StoredEvent {
     stored(json!({
         "id": id, "ts": "t", "turn": 1, "kind": "model.response", "conversation": agent,
-        "request_id": "private", "text": text, "thinking": "private", "stop_reason": "end_turn",
+        "request_id": "private", "text": text, "thinking": null, "stop_reason": "end_turn",
     }))
 }
 
@@ -54,7 +54,7 @@ fn preview(text: &str, truncated: bool) -> Observation {
             phase: ModelPhase::Streaming,
             preparing_file_contents: false,
             text: text.into(),
-            reasoning_preview: "private".into(),
+            reasoning_preview: String::new(),
             reasoning_preview_truncated: false,
             truncated,
             output_bytes: text.len() as u64,
@@ -146,7 +146,9 @@ fn only_unseen_text_is_emitted_across_steps_and_late_broadcasts() {
         },
     );
     assert!(updates.live(&peer).is_empty());
-    assert!(updates.live(&thought).is_empty());
+    let summary = updates.live(&thought);
+    assert_eq!(summary[0]["sessionUpdate"], "agent_thought_chunk");
+    assert_eq!(summary[0]["content"]["text"], "private");
     assert_eq!(updates.live(&delta(3, "你"))[0]["content"]["text"], "你");
     let first = Observation::Committed(Box::new(response(5, "main", "你好")));
     assert_eq!(updates.live(&first)[0]["content"]["text"], "好");
@@ -223,41 +225,148 @@ fn replay_chunks_large_messages_on_utf8_boundaries() {
 }
 
 #[test]
-fn tools_have_paired_bounded_updates_without_arguments_or_results() {
-    let mut updates = Updates::default();
-    let id = "private".repeat(1024);
+fn tool_details_match_on_replay_and_late_output_cannot_reopen_a_call() {
+    let mut live_updates = Updates::default();
+    let mut replay = Updates::default();
+    let id = "provider-id".repeat(1024);
     let call = stored(json!({
         "id": 3, "ts": "t", "turn": 1, "kind": "tool.call", "conversation": "main",
-        "tool_call_id": id, "request_id": "private", "index": 0,
-        "tool": "run_command", "args": {"program": "private", "args": ["private"]},
+        "tool_call_id": id, "request_id": "internal", "index": 0,
+        "tool": "run_command", "args": {"program": "echo", "args": ["test-value"]},
     }));
-    let start = updates.event(&call, true);
-    assert_eq!(start, updates.event(&call, false));
+    let start = replay.event(&call, true);
+    assert_eq!(start, live_updates.event(&call, false));
     assert_eq!(start[0]["sessionUpdate"], "tool_call");
     assert_eq!(start[0]["kind"], "execute");
+    assert_eq!(start[0]["rawInput"]["command"], "echo test-value");
     assert_eq!(start[0]["toolCallId"], tool_call_id(1, &id));
     assert_ne!(start[0]["toolCallId"], tool_call_id(2, &id));
-    assert!(!start[0].to_string().contains("private"));
     assert!(start[0].to_string().len() < 512);
-    assert_eq!(tool_name(&id), "Tool");
-    for (status, expected) in [
-        ("ok", "completed"),
-        ("blocked", "failed"),
-        ("error", "failed"),
-    ] {
-        let result = stored(json!({
-            "id": 4, "ts": "t", "turn": 1, "kind": "tool.result", "conversation": "main",
-            "tool_call_id": id, "status": status, "summary": "private", "model_content": "private",
-            "structured": {"password": "private"}, "truncated": false,
-        }));
-        let end = updates.event(&result, false);
-        assert_eq!(end, updates.event(&result, true));
-        assert_eq!(
-            end[0],
-            json!({
-                "sessionUpdate": "tool_call_update", "toolCallId": start[0]["toolCallId"],
-                "status": expected,
-            })
-        );
+    let progress = live(
+        "main",
+        4,
+        UiEvent::ToolOutput {
+            id: id.clone(),
+            event: kuku::ToolEvent::Stdout {
+                text: "test-value".into(),
+            },
+        },
+    );
+    let preview = live_updates.live(&progress);
+    assert_eq!(preview[0]["status"], "in_progress");
+    assert_eq!(preview[0]["content"][0]["content"]["text"], "test-value");
+    let result = stored(json!({
+        "id": 5, "ts": "t", "turn": 1, "kind": "tool.result", "conversation": "main",
+        "tool_call_id": id, "status": "ok", "summary": "echo", "model_content": "test-value",
+        "structured": {"exit_code": 0, "password":"fixture"}, "truncated": false,
+    }));
+    let end = live_updates.event(&result, false);
+    assert_eq!(end, replay.event(&result, true));
+    assert_eq!(end[0]["sessionUpdate"], "tool_call_update");
+    assert_eq!(end[0]["toolCallId"], start[0]["toolCallId"]);
+    assert_eq!(end[0]["status"], "completed");
+    assert_eq!(end[0]["rawOutput"]["exitCode"], 0);
+    assert_eq!(end[0]["rawOutput"]["structured"]["password"], "fixture");
+    assert!(live_updates.live(&progress).is_empty());
+}
+
+#[test]
+fn public_reasoning_has_independent_replay_and_lag_repair() {
+    let mut updates = Updates::default();
+    let mut response = response(8, "main", "answer");
+    if let EventPayload::ModelResponse { thinking, .. } = &mut response.payload {
+        *thinking = Some("先检查状态".into());
     }
+    let mut partial = preview("an", false);
+    if let Observation::ReplyPreview { reply, .. } = &mut partial {
+        reply.reasoning_preview = "先检查".into();
+        reply.reasoning_preview_truncated = true;
+    }
+    let first = updates.live(&partial);
+    assert_eq!(first[0]["sessionUpdate"], "agent_thought_chunk");
+    assert_eq!(first[0]["content"]["text"], "先检查");
+    assert_eq!(first[1]["content"]["text"], "an");
+    let rest = updates.event(&response, false);
+    assert_eq!(rest[0]["content"]["text"], "状态");
+    assert_eq!(rest[1]["content"]["text"], "swer");
+    let history = Updates::default().event(&response, true);
+    assert_eq!(history[0]["content"]["text"], "先检查状态");
+    assert_eq!(history[1]["content"]["text"], "answer");
+}
+
+#[test]
+fn process_failure_is_distinct_from_successfully_observing_an_exit() {
+    for facts in [
+        json!({"signal":15,"output_preview":"starting"}),
+        json!({"exit_code":7}),
+    ] {
+        let update = end(
+            "c",
+            "run_command",
+            &Value::Null,
+            "ok",
+            "stopped by signal 15",
+            "",
+            Some(&facts),
+            false,
+            Path::new("."),
+        );
+        assert_eq!(update["status"], "failed");
+        assert_eq!(update["rawOutput"]["status"], "ok");
+        if facts["signal"] == 15 {
+            assert!(
+                update["rawOutput"]["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("signal 15")
+            );
+            assert!(update["rawOutput"].get("exitCode").is_none());
+        } else {
+            assert_eq!(update["rawOutput"]["exitCode"], 7);
+        }
+    }
+}
+
+#[test]
+fn a_promoted_script_keeps_its_children_across_prompts_and_settles_once() {
+    let mut updates = Updates::default();
+    let mut emit = |mut event: Value| {
+        event["id"] = 1.into();
+        event["ts"] = "t".into();
+        updates.event(&stored(event), true)
+    };
+    let call = emit(json!({"kind":"tool.call","conversation":"main","turn":1,
+        "tool_call_id":"js","tool":"run_js","args":{},"request_id":"r","index":0}));
+    let child = emit(json!({"kind":"workspace.action","agent":"main","turn":1,
+        "tool_call_id":"js","action_id":"js/action_1","status":"dispatched",
+        "tool":"run_command","facts":{"arguments":{"program":"pwd"}}}));
+    let promoted = emit(json!({"kind":"tool.result","conversation":"main","turn":1,
+        "tool_call_id":"js","status":"ok","summary":"job running","model_content":"","truncated":false,
+        "structured":{"kind":"job","job_id":"job-1","tool":"run_js","status":"running"}}));
+    assert_eq!(promoted[0]["status"], "in_progress");
+    assert_eq!(promoted[0]["toolCallId"], call[0]["toolCallId"]);
+    emit(json!({"kind":"turn.started","conversation":"main","turn":2}));
+    updates.begin_prompt("second");
+    let finished = stored(
+        json!({"id":5,"ts":"t","kind":"workspace.action","agent":"main","turn":1,
+        "tool_call_id":"js","action_id":"js/action_1","status":"ok","tool":"run_command","facts":{"exit_code":0}}),
+    );
+    let close = updates.event(&finished, false);
+    assert_eq!(close.len(), 1);
+    assert_eq!(close[0]["toolCallId"], child[0]["toolCallId"]);
+    let job = stored(json!({"id":6,"ts":"t","kind":"runtime.operation","record":{
+        "operation":"job_finished","job_id":"job-1","turn":1,"agent":"main","status":"completed",
+        "result":{"status":"ok","summary":"done","structured":{"kind":"workspace_script_result","actions":[
+            {"id":"action_1","status":"ok","tool":"run_command"},
+            {"id":"action_2","status":"ok","tool":"read_file","result":{"path":"notes.txt","model_content":"example"}}
+        ]}},"delivery":{"text":"background result"}
+    }}));
+    let end = updates.event(&job, false);
+    assert_eq!(end.len(), 3);
+    assert_eq!(end[0]["name"], "read_file");
+    assert_eq!(end[1]["rawOutput"]["output"], "example");
+    assert_eq!(end[2]["toolCallId"], call[0]["toolCallId"]);
+    assert_eq!(end[2]["status"], "completed");
+    assert!(updates.event(&job, false).is_empty());
+    assert!(updates.event(&finished, false).is_empty());
 }

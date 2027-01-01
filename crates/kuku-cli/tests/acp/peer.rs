@@ -21,6 +21,7 @@ pub(super) fn configure(root: &Path, url: &str) {
 default_model = {{ connection = "local", model = "first" }}
 [model.local.first]
 think = "off"
+context_window = 65536
 [model.local.second]
 think = "off"
 [provider.local]
@@ -29,7 +30,7 @@ base_url = "{url}"
 api_key = "acp-fixture-key"
 profile = "compatible"
 reasoning_efforts = ["none", "low", "high"]
-service_tiers = ["default", "priority"]
+service_tiers = ["default", "ultrafast", "priority"]
 [discovery]
 auto_discover = false
 [handoff]
@@ -82,6 +83,15 @@ pub(super) fn results(request: &HttpMockRequest) -> Vec<Value> {
         .filter(|m| m["role"] == "tool")
         .cloned()
         .collect()
+}
+
+pub(super) fn assert_output(result: &Value, text: &str) {
+    let block = &result["content"][0];
+    assert_eq!(block["type"], "content");
+    assert_eq!(block["content"]["type"], "text");
+    for value in [&result["rawOutput"]["output"], &block["content"]["text"]] {
+        assert!(value.as_str().is_some_and(|s| s.contains(text)), "{result}");
+    }
 }
 
 pub(super) struct Peer {
@@ -171,6 +181,28 @@ impl Peer {
             .await;
     }
 
+    pub async fn wait_for_job(&mut self) {
+        timeout(SESSION_EVENT_TIMEOUT, async {
+            while !self
+                .updates
+                .iter()
+                .any(|params| params["update"]["rawOutput"]["jobId"].is_string())
+            {
+                let line = self
+                    .output
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("unexpected EOF waiting for background job");
+                let mut frame: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(frame["method"], "session/update");
+                self.updates.push(frame["params"].take());
+            }
+        })
+        .await
+        .expect("no job completion after prompt");
+    }
+
     pub async fn receive(&mut self) -> Value {
         timeout(SESSION_EVENT_TIMEOUT, async {
             loop {
@@ -182,6 +214,7 @@ impl Peer {
                     .expect("unexpected ACP EOF");
                 let frame: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(frame["jsonrpc"], "2.0");
+                // These launch settings never occur in the conversation or tool arguments.
                 for secret in ["acp-fixture-key", "test-env-secret", "private argv"] {
                     assert!(!line.contains(secret));
                 }
@@ -194,6 +227,44 @@ impl Peer {
         })
         .await
         .expect("timed out waiting for ACP frame")
+    }
+
+    // These fixtures issue one call per kind. Progress, thought and usage
+    // updates can be interleaved with both ends of each call.
+    pub fn tool_pair(&self, session: &Value, kind: &str, status: &str) -> (&Value, &Value) {
+        let mut updates = self
+            .updates
+            .iter()
+            .filter(|params| &params["sessionId"] == session)
+            .map(|params| &params["update"]);
+        let call = updates
+            .find(|u| u["sessionUpdate"] == "tool_call" && u["kind"] == kind)
+            .unwrap_or_else(|| panic!("missing {kind} call: {:?}", self.updates));
+        let id = &call["toolCallId"];
+        assert!(id.as_str().is_some_and(|id| !id.is_empty()), "{call}");
+        assert!(
+            call["title"].as_str().is_some_and(|s| !s.is_empty()),
+            "{call}"
+        );
+        let mut terminal = updates.filter(|u| {
+            u["sessionUpdate"] == "tool_call_update"
+                && &u["toolCallId"] == id
+                && matches!(u["status"].as_str(), Some("completed" | "failed"))
+        });
+        let result = terminal
+            .next()
+            .unwrap_or_else(|| panic!("missing result for {id}: {:?}", self.updates));
+        assert!(terminal.next().is_none(), "duplicate result for {id}");
+        assert_eq!(result["status"], status, "{result}");
+        assert_eq!(
+            result["rawOutput"]["status"].as_str().unwrap() == "ok",
+            status == "completed"
+        );
+        assert!(
+            result["content"].as_array().is_some_and(|c| !c.is_empty()),
+            "{result}"
+        );
+        (call, result)
     }
 
     pub async fn permission(&mut self, session: &Value, target: &str) -> Value {
