@@ -28,9 +28,28 @@ pub(crate) fn describe(tool: &str, args: &Value) -> Value {
     }
     // These searches have no file location. T3 uses query as the result
     // label and otherwise drops the preview when it cannot find a path.
+    let session_query = if tool == "query_session" {
+        if let Some(phrases) = args["search"].as_array() {
+            Value::String(
+                phrases
+                    .iter()
+                    .take(8)
+                    .filter_map(Value::as_str)
+                    .map(|p| &p[..p.floor_char_boundary(160)])
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            )
+        } else if let Some(id) = args["event_id"].as_u64() {
+            Value::String(format!("#{id}"))
+        } else {
+            args["search"].clone()
+        }
+    } else {
+        Value::Null
+    };
     let query = match tool {
         "search_output" => &args["text"],
-        "query_session" => &args["search"],
+        "query_session" => &session_query,
         "tool_search" if args["names"].is_array() => &args["names"][0],
         "tool_search" => &args["source"],
         _ => &Value::Null,
@@ -60,7 +79,12 @@ pub(crate) fn describe(tool: &str, args: &Value) -> Value {
         ),
         "tool_search" => ("search", "Find tools", get("query"), ""),
         "call_tool" => ("other", "Call", get("name"), ""),
-        "query_session" => ("search", "Search session", get("search"), get("kind")),
+        "query_session" => (
+            "search",
+            "Search session",
+            get("query"),
+            args["view"].as_str().unwrap_or(get("kind")),
+        ),
         "search_skills" => ("search", "Search skills", get("query"), ""),
         "use_skill" => ("other", "Use skill", get("skill_name"), ""),
         "ask_user" => ("other", "Ask", get("question"), ""),
@@ -235,6 +259,19 @@ pub(super) fn result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_lookup_labels_keep_terms_and_exact_reads() {
+        let args = json!({"search":["a","b"],"view":"user"});
+        let info = describe("query_session", &args);
+        assert_eq!(info["rawInput"]["search"], args["search"]);
+        assert_eq!(info["rawInput"]["query"], "a · b");
+        assert_eq!(info["title"], "Search session a · b · user");
+        assert_eq!(
+            describe("query_session", &json!({"event_id":19}))["title"],
+            "Search session #19"
+        );
+    }
 
     #[test]
     fn native_arguments_are_literal_on_both_platforms() {

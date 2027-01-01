@@ -427,6 +427,19 @@ async fn dispatch(
             &queued,
             tx.clone(),
             super::slots::WorkspaceSlot {
+                current_input: if call.name == "query_session" {
+                    pending.context_cursor.as_ref().and_then(|cursor| {
+                        cursor
+                            .admitted
+                            .iter()
+                            .rev()
+                            .take_while(|m| m.turn == pending.turn)
+                            .find(|m| m.origin == crate::context::runtime::MessageOrigin::Input)
+                            .map(|m| m.admitted_at)
+                    })
+                } else {
+                    None
+                },
                 conversation: pending.conversation.clone(),
                 workspace: pending.workspace.clone(),
                 events_path: pending.events_path.clone(),
@@ -856,12 +869,15 @@ fn record_preparation(
     {
         record["binding"] = serde_json::to_value(binding)?;
     }
-    pending.session.commit_tool_facts(
-        agent,
-        pending.execution,
-        pending.turn,
-        [EventPayload::Unknown(record)],
-    )
+    pending
+        .session
+        .commit_tool_facts(
+            agent,
+            pending.execution,
+            pending.turn,
+            [EventPayload::Unknown(record)],
+        )
+        .map(drop)
 }
 
 fn start_inline(pending: &mut TurnState, queued: &mut QueuedToolCall) {

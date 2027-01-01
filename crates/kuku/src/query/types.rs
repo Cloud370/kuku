@@ -428,6 +428,7 @@ pub(super) struct ToolCall {
 
 #[derive(Debug, Clone)]
 pub(super) struct QueuedToolCall {
+    pub(super) history_before: Option<u64>,
     pub(super) wrapped: bool,
     pub(super) origin: super::batch::Origin,
     pub(super) tool_call: ToolCall,
@@ -440,6 +441,7 @@ pub(super) struct QueuedToolCall {
 impl QueuedToolCall {
     pub(super) fn new(tool_call: ToolCall, display_summary: String) -> Self {
         Self {
+            history_before: None,
             wrapped: false,
             origin: super::batch::Origin::Model,
             tool_call,

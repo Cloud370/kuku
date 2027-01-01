@@ -27,6 +27,7 @@ pub(super) fn workspace_access(tool_name: &str) -> WorkspaceAccess {
 }
 
 pub(super) struct WorkspaceSlot {
+    pub(super) current_input: Option<u64>,
     pub(super) conversation: ConversationAddress,
     pub(super) workspace: PathBuf,
     pub(super) events_path: PathBuf,
@@ -44,6 +45,7 @@ pub(super) fn spawn_workspace_slot(
     let cancel = Arc::new(Notify::new());
     let stop = cancel.clone();
     let call = queued.tool_call.clone();
+    let history_before = queued.history_before;
     let conversation = slot.conversation.clone();
     tokio::spawn(async move {
         let id = call.id.clone();
@@ -57,6 +59,9 @@ pub(super) fn spawn_workspace_slot(
                     return crate::tool::builtin::query_session(
                         &call.args,
                         &slot.events_path,
+                        slot.conversation.as_str(),
+                        history_before,
+                        slot.current_input,
                         slot.limits.workspace_io,
                         cancelled,
                     );
@@ -658,6 +663,7 @@ mod tests {
             &call,
             event_tx,
             WorkspaceSlot {
+                current_input: None,
                 conversation: ConversationAddress::MAIN,
                 workspace: dir.path().to_owned(),
                 events_path: dir.path().join("events.jsonl"),
@@ -706,6 +712,7 @@ mod tests {
                 ),
                 event_tx.clone(),
                 WorkspaceSlot {
+                    current_input: None,
                     conversation: review.clone(),
                     workspace: workspace.clone(),
                     events_path: dir.path().join("events.jsonl"),

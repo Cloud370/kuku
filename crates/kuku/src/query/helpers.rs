@@ -115,22 +115,25 @@ pub(super) fn append_permission_request(
     pending: &TurnState,
     request: &PermissionRequest,
 ) -> Result<()> {
-    pending.session.commit_tool_facts(
-        pending.conversation.as_str(),
-        pending.execution,
-        pending.turn,
-        [EventPayload::PermissionRequested {
-            turn: request.turn,
-            ts: now_timestamp()?,
-            tool_call_id: request.tool_call_id.clone(),
-            tool: request.tool.clone(),
-            risk: request.risk.clone(),
-            summary: request.summary.clone(),
-            candidate: request.candidate.clone(),
-            source: request.source.clone(),
-            workspace: request.workspace.clone(),
-        }],
-    )
+    pending
+        .session
+        .commit_tool_facts(
+            pending.conversation.as_str(),
+            pending.execution,
+            pending.turn,
+            [EventPayload::PermissionRequested {
+                turn: request.turn,
+                ts: now_timestamp()?,
+                tool_call_id: request.tool_call_id.clone(),
+                tool: request.tool.clone(),
+                risk: request.risk.clone(),
+                summary: request.summary.clone(),
+                candidate: request.candidate.clone(),
+                source: request.source.clone(),
+                workspace: request.workspace.clone(),
+            }],
+        )
+        .map(drop)
 }
 
 pub(super) fn append_permission_decision(
@@ -156,12 +159,15 @@ pub(super) fn append_permission_decision(
             source: source.to_string(),
         },
     };
-    pending.session.commit_tool_facts(
-        pending.conversation.as_str(),
-        pending.execution,
-        pending.turn,
-        [payload],
-    )
+    pending
+        .session
+        .commit_tool_facts(
+            pending.conversation.as_str(),
+            pending.execution,
+            pending.turn,
+            [payload],
+        )
+        .map(drop)
 }
 
 pub(super) fn platform_label() -> &'static str {

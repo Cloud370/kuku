@@ -1,123 +1,152 @@
 use std::borrow::Cow;
+use std::ops::Range;
 
 use serde_json::{Value, json};
 
-use super::{
-    EventPayload, MAX_EVENT_BYTES, MAX_RESULT_BYTES, QueryFilters, RESULT_METADATA_BYTES,
-    StoredEvent,
-};
+use super::{EventPayload, MAX_EVENT_BYTES, MAX_RESULT_BYTES, QueryFilters, StoredEvent, View};
+use crate::InputSource;
 
-const EXCERPT_BYTES: usize = 400;
-const TEXT_FIELDS: [&str; 4] = ["text", "model_content", "summary", "content"];
+pub(super) struct Hit {
+    pub term: usize,
+    pub item: Value,
+}
 
-pub(super) fn format_event(
-    event: &StoredEvent,
-    filters: &QueryFilters<'_>,
-) -> Option<(Value, usize)> {
-    let kind = event.payload.kind_name();
-    // Runtime records may contain a large nested replay. Borrow it until it matches.
+pub(super) fn project(event: &StoredEvent, f: &QueryFilters<'_>) -> Vec<Hit> {
+    let id = event.id;
+    let payload = &event.payload;
+    if let Some(kind) = f.kind {
+        if kind != payload.kind_name() {
+            return Vec::new();
+        }
+        return diagnostic(event, kind, f);
+    }
+    match payload {
+        EventPayload::MessageUser { text, source, .. } => {
+            let mut item = match source {
+                InputSource::User | InputSource::QuestionReply { .. } if f.accepts(View::User) => {
+                    json!({"event_id":id,"role":"user"})
+                }
+                InputSource::Agent(_)
+                | InputSource::Result { .. }
+                | InputSource::Delegation { .. }
+                    if f.accepts(View::Agent) =>
+                {
+                    json!({"event_id":id,"role":"agent","source":source})
+                }
+                _ => return Vec::new(),
+            };
+            if let InputSource::QuestionReply { question, .. } = source {
+                // A question provides context for a short reply, never a user-authored match.
+                let end = take_bytes(question.chars(), 150);
+                if end < question.len() {
+                    item["question_excerpt"] = json!(&question[..end]);
+                } else {
+                    item["question"] = json!(question);
+                }
+            }
+            fragments(item, text, None, f)
+        }
+        EventPayload::ModelResponse { text, .. }
+            if f.accepts(View::Assistant) && !text.trim().is_empty() =>
+        {
+            fragments(json!({"event_id":id,"role":"assistant"}), text, None, f)
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn fragments(
+    base: Value,
+    text: &str,
+    also: Option<&str>,
+    f: &QueryFilters<'_>,
+) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let mut last: Option<(Range<usize>, Value)> = None;
+    let mut ranges = Vec::new();
+    if f.terms.is_empty() {
+        ranges.push((0, 0..0));
+    }
+    for (term, query) in f.terms.iter().enumerate() {
+        if let Some(m) = query.pattern.find(text) {
+            ranges.push((term, m.range()));
+        } else if also.is_some_and(|v| query.pattern.is_match(v)) {
+            ranges.push((term, 0..0));
+        }
+    }
+    ranges.sort_by_key(|(_, r)| r.start);
+    for (term, range) in ranges {
+        if let Some((span, item)) = &last
+            && span.start <= range.start
+            && range.end <= span.end
+        {
+            hits.push(Hit {
+                term,
+                item: item.clone(),
+            });
+            continue;
+        }
+        let (span, item) = excerpt(base.clone(), text, range, f);
+        hits.push(Hit {
+            term,
+            item: item.clone(),
+        });
+        last = Some((span, item));
+    }
+    hits
+}
+
+fn diagnostic(event: &StoredEvent, kind: &str, f: &QueryFilters<'_>) -> Vec<Hit> {
     let body = match &event.payload {
         EventPayload::Unknown(value @ Value::Object(_)) => Cow::Borrowed(value),
-        EventPayload::Unknown(_) => return None,
-        payload => Cow::Owned(serde_json::to_value(payload).ok()?),
+        EventPayload::Unknown(_) => return Vec::new(),
+        payload => Cow::Owned(serde_json::to_value(payload).expect("serializable event")),
     };
-    let mut field = TEXT_FIELDS.into_iter().find(|key| body[*key].is_string());
-    let mut hit = 0..0;
-    if let Some(search) = &filters.search {
-        // Search decoded text first so quotes, backslashes and line breaks are literal.
-        if let Some((key, found)) = TEXT_FIELDS
-            .into_iter()
-            .find_map(|key| search.find(body[key].as_str()?).map(|m| (key, m.range())))
+    let mut meta = json!({"event_id":event.id,"kind":kind});
+    for field in ["turn", "tool_call_id"] {
+        if let Some(value) = body.get(field).or_else(|| body["record"].get(field))
+            && (value.is_u64() || value.as_str().is_some_and(|s| s.len() <= 128))
         {
-            field = Some(key);
-            hit = found;
-        } else if !search.is_match(&body.to_string()) {
-            return None;
+            meta[field] = value.clone();
         }
     }
-    let limit = if filters.event_id.is_some() {
-        MAX_RESULT_BYTES - RESULT_METADATA_BYTES - 1
+    if let Some((address, turn)) = event.payload.completed_turn() {
+        let record = &body["record"];
+        meta["record"] = json!({"operation":record["operation"],"address":address,"turn":turn,"status":record["status"]});
+    }
+    // An explicit diagnostic kind opts into searching its serialized fields.
+    let raw = body.to_string();
+    if f.offset.is_none() && raw.len() + 48 <= item_limit(f) {
+        let mut item = body.into_owned();
+        item["event_id"] = json!(event.id);
+        item["kind"] = json!(kind);
+        if f.terms.is_empty() {
+            return vec![Hit { term: 0, item }];
+        }
+        return f
+            .terms
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.pattern.is_match(&raw))
+            .map(|(term, _)| Hit {
+                term,
+                item: item.clone(),
+            })
+            .collect();
+    }
+    meta["abbreviated"] = json!(true);
+    fragments(meta, &raw, None, f)
+}
+
+fn item_limit(f: &QueryFilters<'_>) -> usize {
+    if f.event_id.is_some() {
+        MAX_RESULT_BYTES - 512
     } else {
         MAX_EVENT_BYTES
-    };
-    let mut body = body.into_owned();
-    body["id"] = json!(event.id);
-    body["kind"] = json!(kind);
-    if filters.offset.unwrap_or_default() == 0
-        && field
-            .and_then(|key| body[key].as_str())
-            .is_none_or(|s| s.len() <= limit)
-    {
-        let bytes = body.to_string().len();
-        if bytes <= limit {
-            return Some((body, bytes));
-        }
     }
-
-    let mut preview = metadata(event, &mut body);
-    if let Some(key) = field
-        && let Some(content) = body[key].as_str()
-        && (!matches!(event.payload, EventPayload::MessageUser { .. })
-            || preview.get("source").is_some())
-    {
-        add_excerpt(&mut preview, key, content, hit, filters.offset, limit);
-    }
-    let bytes = preview.to_string().len();
-    Some((preview, bytes))
 }
 
-fn metadata(event: &StoredEvent, body: &mut Value) -> Value {
-    let kind = event.payload.kind_name();
-    let kind = if serde_json::to_string(kind).expect("kind is a string").len() <= 256 {
-        kind
-    } else {
-        &kind[..kind.floor_char_boundary(80)]
-    };
-    let mut preview = json!({"id": event.id, "kind": kind, "abbreviated": true});
-    if let Some((address, turn)) = event.payload.completed_turn()
-        && address.len() <= 256
-    {
-        let record = &body["record"];
-        let mut settlement = preview.clone();
-        settlement["record"] = json!({
-            "operation": record["operation"], "address": address, "turn": turn,
-            "status": record["status"]
-        });
-        let bytes = settlement.to_string().len();
-        if bytes <= MAX_EVENT_BYTES {
-            return settlement;
-        }
-    }
-    for field in ["turn", "tool_call_id"] {
-        if let Some(value) = body
-            .get(field)
-            .or_else(|| body["record"].get(field))
-            .filter(|value| value.is_u64() || value.as_str().is_some_and(|text| text.len() <= 256))
-        {
-            preview[field] = value.clone();
-            if preview.to_string().len() > MAX_EVENT_BYTES {
-                preview
-                    .as_object_mut()
-                    .expect("event preview is an object")
-                    .remove(field);
-            }
-        }
-    }
-    if matches!(event.payload, EventPayload::MessageUser { .. }) {
-        // Never show an abbreviated input body without its author and recipient.
-        let mut message = preview.clone();
-        message["conversation"] = body["conversation"].take();
-        message["source"] = body["source"].take();
-        let bytes = message.to_string().len();
-        if bytes > MAX_EVENT_BYTES {
-            return preview;
-        }
-        preview = message;
-    }
-    preview
-}
-
-// Count bytes as serialized by serde_json, including escapes but excluding quotes.
+// JSON-encoded bytes, excluding the surrounding quotes.
 fn encoded_len(c: char) -> usize {
     match c {
         '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
@@ -135,54 +164,58 @@ fn take_bytes(chars: impl Iterator<Item = char>, mut budget: usize) -> usize {
         .sum()
 }
 
-fn add_excerpt(
-    preview: &mut Value,
-    field: &str,
+fn excerpt(
+    mut item: Value,
     text: &str,
-    hit: std::ops::Range<usize>,
-    offset: Option<usize>,
-    limit: usize,
-) {
-    // Reserve the widest possible cursors before allocating space to the text itself.
-    let mut result = preview.clone();
-    result[field] = json!("");
-    result["total_bytes"] = json!(text.len());
-    result["offset"] = json!(text.len());
-    result["next_offset"] = json!(text.len());
-    let mut room = limit.saturating_sub(result.to_string().len());
-    if limit == MAX_EVENT_BYTES {
-        room = room.min(EXCERPT_BYTES);
+    hit: Range<usize>,
+    f: &QueryFilters<'_>,
+) -> (Range<usize>, Value) {
+    let limit = item_limit(f);
+    let meta = item.to_string().len();
+    let room = limit.saturating_sub(meta + 10);
+    if f.offset.unwrap_or(0) == 0
+        && text.len() <= room
+        && take_bytes(text.chars(), room) == text.len()
+    {
+        item["text"] = json!(text);
+        return (0..text.len(), item);
     }
-    let mut start = offset.map_or_else(
+    let room = limit.saturating_sub(
+        meta + format!(
+            r#","excerpt":"","offset":{0},"next_offset":{0}"#,
+            text.len()
+        )
+        .len(),
+    );
+    let mut start = f.offset.map_or_else(
         || {
-            // Preserve the match before spending up to a quarter of the preview on its left context.
-            let cost = text[hit.clone()].chars().take(room).map(encoded_len).sum();
+            let cost = text[hit.clone()].chars().map(encoded_len).sum::<usize>();
             let left = take_bytes(
                 text[..hit.start].chars().rev(),
-                (room / 4).min(room.saturating_sub(cost)),
+                (room / 3).min(room.saturating_sub(cost)),
             );
             hit.start - left
         },
-        |n| text.floor_char_boundary(n),
+        |offset| text.floor_char_boundary(offset),
     );
-    let end = start + take_bytes(text[start..].chars(), room);
-    // Near the end, use any spare space for context before the hit. Explicit
-    // cursors must stay fixed so successive reads never overlap.
-    if offset.is_none() && start > 0 && end == text.len() {
-        start = end - take_bytes(text.chars().rev(), room);
+    let mut end = start + take_bytes(text[start..].chars(), room);
+    if f.offset.is_none() && f.event_id.is_none() {
+        // Preserve complete lines when possible. Never trim through the match.
+        if let Some(n) = text[start..hit.start].rfind('\n') {
+            start += n + 1;
+            end = start + take_bytes(text[start..].chars(), room);
+        }
+        if end < text.len()
+            && end >= hit.end
+            && let Some(n) = text[hit.end..end].find('\n')
+        {
+            end = hit.end + n + 1;
+        }
     }
-    if room == 0 || (start == end && start < text.len()) {
-        return;
-    }
-    result[field] = json!(&text[start..end]);
-    result["offset"] = json!(start);
+    item["excerpt"] = json!(&text[start..end]);
+    item["offset"] = json!(start);
     if end < text.len() {
-        result["next_offset"] = json!(end);
-    } else {
-        result
-            .as_object_mut()
-            .expect("preview is an object")
-            .remove("next_offset");
+        item["next_offset"] = json!(end);
     }
-    *preview = result;
+    (start..end, item)
 }

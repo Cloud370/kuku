@@ -10,7 +10,7 @@ use crate::tool::{ToolDefinition, ToolResultEnvelope};
 use crate::{Error, Result, Session};
 
 fn job_schema() -> Value {
-    json!({"type":"object","properties":{"job_id":{"type":"string","minLength":1}},
+    json!({"type":"object","properties":{"job_id":{"type":"string","minLength":1,"description":"Copy id from list_jobs."}},
            "required":["job_id"],"additionalProperties":false})
 }
 

@@ -49,7 +49,7 @@
 | `list_skills` | — | `offset`、`limit` | `read` |
 | `search_skills` | `query` | `offset`、`limit` | `read` |
 | `use_skill` | `skill_name` | — | `read` |
-| `query_session` | — | `search`、`kind`、`conversation`、`event_id`、`offset`、`before`、`after`、`from_turn`、`to_turn`、`limit`、`skip_rolled_back` | `read` |
+| `query_session` | — | `search`、`view`、`kind`、`conversation`、`event_id`、`offset`、`before`、`after`、`limit`、`skip_rolled_back` | `read` |
 | `update_memory` | `text`，以及 `quote` 或 `source` | `before`、`scope`、`heading`、`suggest` | `session` |
 
 ### 查找和调用工具
@@ -97,7 +97,7 @@ return "data" in reply ? reply.data : reply;
 首次调用省略游标，翻页时保持筛选条件与视图不变。单页条目数可少于 `limit`，最后一页也可能恰好填满。
 
 - **文本分页结果**（`read_file`、`find_files`、`search_text`、`list_models`）：查看末尾单独一行的 `<kuku_page>` 获取下一页参数或结束标记。带行号正文内出现的同名标签属于文件原文；带引号的路径为 JSON 字符串。直接复制结构化路径或游标。若扫描未完成，先缩小范围再下结论。
-- **JSON 与 QuickJS 结果**：检查 `has_more`，将返回游标原样传入下一次调用。
+- **JSON 与 QuickJS 结果**：检查 `has_more`（`query_session` 使用 `page`），将返回游标原样传入下一次调用。
 
 | 工具 | 续页传参 | 计数单位 |
 |---|---|---|
@@ -338,12 +338,12 @@ delegate({to: "reviewer", task: "复核修复结果"})
 
 ## 查询会话历史
 
-`query_session` 检索更早的 [Session 事件](events.md)（含压缩已汇总的工作），例如 `query_session({conversation: "reviewer", kind: "tool.result", limit: 5})` 查找该 Agent 最近 5 条工具结果。
+需要核实历史信息时，用 `query_session` 查当前 Agent 的可见记录，包括压缩前的消息。指定 `conversation` 可查其他 Agent 的历史。当前批次不参与检索。默认排除已回退的事件，显式设置 `skip_rolled_back: false` 可包含这些事件。
 
-- **筛选**：`search` 不区分大小写匹配文本；`kind` 按事件类型过滤，指定 `"context.skills"` 可包含默认隐藏的 Skill 目录记录。
-- 搜索命中可预览的文本字段时，摘录优先展示首次命中及其上下文。保留搜索条件，传入结果的 `id` 作为 `event_id` 可以展开该条记录。加 `offset: 0` 可从头读取。要续读同一条记录，将它的 `next_offset` 作为 `offset`，其余条件不变。偏移按原字段的 UTF-8 字节计算，仍遵守事件可见性与回退规则。
-- **范围**：`next_before` → `before`（排他）向更早翻页，`after` 为排他下界；`from_turn` / `to_turn` 从最近一轮 `0` 倒数（双闭区间）；`skip_rolled_back` 默认 `true`。
-- **排序与完整性**：`limit` 默认 20，优先保留近期匹配并按事件 ID 升序返回 `events`。即便 `has_more` 为 `false`，仍需检查 `scan_complete` 与 `scan_limit` 判断有无缺口。`abbreviated` 事件保留 ID、类型及可用的 Turn 与工具调用标识。
+- **搜索**单个字面短语或最多八个短语，例如 `{"search":["重试","超时"],"view":"user"}`。忽略大小写，每个短语最多 160 个 JSON 编码字节（不含两端引号）。当前用户输入中的命中单列为 `current_input_match`，不占历史名额。为各词分配展示机会，相邻命中可合并。默认 `dialogue` 查用户和助手的正文。可选 `user`、`assistant`、`agent`（其他 Agent 发来的消息）或 `tools`（调用及回执）。精确查询事件类型时以 `kind` 代替 `view`。
+- **浏览**时省略搜索词，优先取最近的记录，页内按时间正序展示。核实后续更正时可用 `{"view":"user","after":29}`，去掉旧关键词。两个 ID 边界均排他，默认最多 20 项。
+- **精读**时传入返回的 `event_id`，省略搜索词。`text` 表示全文，`excerpt` 表示摘录。从头读或用摘录的 `offset` 定位，下一页用 `next_offset` 续读同一条原文。偏移按 UTF-8 字节计算。保留原对话和显式指定的事件类型。
+- **完整性**仅针对所选范围。`page: "end"` 表示匹配记录已返回完，摘录仍可展开。`more` 时把 `next_before` 作为 `before`。多个词进度不同时分别使用 `resume` 中的条件，其他筛选不变。`incomplete` 表示扫描存在缺口，有续查位置时先继续查，不能据此断言没有记录。
 
 ## `update_memory`
 

@@ -24,6 +24,7 @@ enum Stage<'a> {
 // Borrow the bounded startup projection. Only unresolved calls copy arguments
 // or definitions, and no individual approval requires another journal scan.
 struct Call<'a> {
+    history_before: u64,
     wrapped: bool,
     origin: super::batch::Origin,
     id: &'a str,
@@ -189,7 +190,13 @@ impl<'a> RecordedBatch<'a> {
                     return Ok(());
                 }
                 self.by_id.insert(tool_call_id, self.calls.len());
+                let history_before = self
+                    .calls
+                    .last()
+                    .filter(|c| c.request_id == request_id)
+                    .map_or(event_id, |c| c.history_before);
                 self.calls.push(Call {
+                    history_before,
                     origin: Default::default(),
                     id: tool_call_id,
                     request_id,
@@ -396,6 +403,7 @@ impl Call<'_> {
             .as_ref()
             .map_or(self.args, |prepared| &prepared.args);
         Ok(QueuedToolCall {
+            history_before: Some(self.history_before),
             wrapped: self.wrapped,
             origin: self.origin,
             reviewed_definition: self.reviewed_definition.map(str::to_owned),

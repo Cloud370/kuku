@@ -162,6 +162,23 @@ impl Check {
         if let Some(options) = schema["enum"].as_array() {
             self.spend(options.len())?;
             if !options.iter().any(|option| could_equal(option, value)) {
+                if self.native
+                    && options.len() <= 12
+                    && options.iter().all(|x| {
+                        x.as_str().is_some_and(|s| {
+                            s.len() <= 32
+                                && s.chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+                        })
+                    })
+                {
+                    let names = options
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(self.invalid(format_args!("must be one of {names}")));
+                }
                 return Err(self.invalid("must be one of the declared enum values"));
             }
         }

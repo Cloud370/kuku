@@ -63,6 +63,7 @@ mod tests {
         let turn = fixture.run.work.turn;
         let queue = &mut fixture.run.batch.queue;
         queue.push_back(QueuedToolCall {
+            history_before: None,
             wrapped: false,
             origin: Default::default(),
             tool_call: ToolCall {
@@ -77,6 +78,7 @@ mod tests {
             approval: None,
         });
         queue.push_back(QueuedToolCall {
+            history_before: None,
             wrapped: false,
             origin: Default::default(),
             tool_call: ToolCall {
