@@ -259,6 +259,7 @@ impl Host {
         options.workspace_host = self.capacity.clone();
         options.session_id = existing.map(str::to_owned);
         options.permission_mode = self.agent.permission_mode;
+        options.client_handles_approvals = true;
         options.background_activation = kuku::Activation::Enqueue;
         // Opening a new Session writes its first event. Validate the route
         // selected by the client before starting MCP or creating that journal.

@@ -198,6 +198,7 @@ mod tests {
                     "runtime/permission-mode.md",
                     minijinja::context! {
                         step => minijinja::context! { permission_mode => mode },
+                        host => minijinja::context! { client_handles_approvals => false },
                         mode => if mode == "ask" { "Ask" } else { "Full" },
                         tools => vec!["run_js"],
                     },
@@ -206,6 +207,7 @@ mod tests {
         };
         let ask = permission("ask");
         let full = permission("full");
+        assert!(ask.contains("Current workspace permission mode: Ask."));
         assert!(ask.contains("may wait for approval at its"));
         assert!(full.contains("Current workspace permission mode: Full."));
         assert!(!full.contains("may wait for approval at its"));

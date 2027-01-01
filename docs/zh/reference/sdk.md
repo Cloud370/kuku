@@ -54,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 通过回执与结果查询跟踪单次输入从排队、等待到结算的完整状态，跨重连与中断恢复有效。
 
 - **来源标注与 Host 指引**：`Input.channel` 标注用户发送渠道（如 `kuku TUI`），未知时留空，不授予任何权限。`SessionOptions.host_guidance` 描述本次打开期间 Host 处理回复的方式（最多 4096 字节），重开时可替换或以 `None` 清除。两项均可能进入模型上下文与 Session 日志，严禁写入密钥。
+- **客户端审批**。如果 Host 将待审批请求转交客户端，设置 `SessionOptions.client_handles_approvals = true` 可让模型在 Ask 模式下了解这一流程。该提示默认关闭，Host 仍需逐项处理待审批请求。
 - **重连与回执核对**：保存 `session.id().to_owned()` 与输入的 `command_id`。重连时设置 `options.session_id = Some(session_id)` 并使用同一数据目录打开，通过 `session.receipt(command_id)?` 取回原回执；需同时核对输入正文时调用 `input_receipt(&input)`。回执包含 `command_id`、`agent` 与提交游标 `event_id`。
 - **查询与等待**：`input_outcome(&receipt)?` 读取当前投递状态；`wait_for_input(&receipt).await?` 会跳过 `Queued` 与 `Accepted { turn }`，等待至下表任一状态或 Session 关闭（关闭时返回最后已知状态）。两者均不激活排队工作，丢弃 future 仅终止等待。
 

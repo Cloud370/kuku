@@ -96,7 +96,7 @@ Never guess what the image contains. Attribute any prior observation that you re
 | `tools` | 经选择与策略过滤后最终暴露给模型的工具名集合。 |
 | `models` | 自定义上下文组装时传入的模型元数据；普通会话按需通过 `list_models` 查询。 |
 | `step.permission_mode` | 当前 Step 的有效权限模式。 |
-| `host` | 预留给 SDK Host 注入只读扩展值。 |
+| `host.client_handles_approvals` | 权限提示中，Host 是否将审批交给客户端。仅影响 Ask 模式的描述。 |
 
 - **按落位选数据**：系统 Prompt 与前置消息接收段级静态事实（模型、工具、工作区）；Step 级模板可使用权限模式等动态事实，高频变动指引置于 Step 后缀。已注册模型经 `list_models` 查询并在使用时校验，重载配置不改写既有前缀；目录内 Agent Preset 在实例化角色指令时接收名称、配置的连接与模型、工具名及工作区，后续 Step 直接复用，直接传入的 Agent 指令按纯文本插入。
 

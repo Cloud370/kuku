@@ -45,6 +45,18 @@ fn messages(peer: &Peer, session: &Value, kind: &str) -> String {
         .collect()
 }
 
+fn permission_notice(body: &Value) -> &str {
+    let mut notices = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .filter(|text| text.contains("<kuku_permission_mode>"));
+    let notice = notices.next().expect("missing permission guidance");
+    assert!(notices.next().is_none(), "duplicate permission guidance");
+    notice
+}
+
 #[tokio::test]
 async fn options_and_configuration_survive_load_and_resume_with_the_request_prefix() {
     let server = MockServer::start_async().await;
@@ -182,6 +194,9 @@ async fn options_and_configuration_survive_load_and_resume_with_the_request_pref
     for body in &requests {
         assert_eq!(body["model"], "second");
         assert_eq!(body["reasoning_effort"], "high");
+        let notice = permission_notice(body);
+        assert!(notice.contains("The client handles tool approvals"));
+        assert!(!notice.contains("mode: Ask") && !notice.contains("mode: Full"));
     }
     assert_eq!(first["service_tier"], "priority");
     assert_eq!(next["service_tier"], "ultrafast");
@@ -323,7 +338,7 @@ async fn read_only_client_can_continue_after_a_bad_frame_without_granting_a_writ
     mock(
         &server,
         path,
-        |r| results(r).is_empty(),
+        |r| results(r).is_empty() && common::capture_http_request(r),
         tool(
             "new",
             "write_file",
@@ -361,6 +376,10 @@ async fn read_only_client_can_continue_after_a_bad_frame_without_granting_a_writ
     assert_eq!(write["rawInput"]["content"], "blocked");
     client.close().await;
     assert!(!cwd.join("blocked.txt").exists());
+    let requests = common::take_http_requests(path);
+    let notice = permission_notice(&requests[0]);
+    assert!(notice.contains("mode: Read-only"));
+    assert!(!notice.contains("The client handles tool approvals"));
 }
 
 #[tokio::test]

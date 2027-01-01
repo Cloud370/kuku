@@ -254,6 +254,9 @@ pub struct SessionOptions {
     pub authorizer: Arc<dyn ToolAuthorizer>,
     /// Initial mode applied to the tools of every Agent in this Session.
     pub permission_mode: PermissionMode,
+    /// In Ask mode, describe approvals as handled by the client for this open.
+    /// This only informs the model. The host must still resolve pending approvals.
+    pub client_handles_approvals: bool,
     /// Optional host model transport; preparation and dispatch limits remain owned by the SDK.
     pub model_adapter: Option<Arc<dyn crate::ModelAdapter>>,
     /// Provider diagnostics policy. Auto follows the build and process environment.
@@ -319,6 +322,7 @@ impl SessionOptions {
             allow_memory_writes: false,
             authorizer: Arc::new(TrustedLocal),
             permission_mode: PermissionMode::Full,
+            client_handles_approvals: false,
             model_adapter: None,
             provider_trace: crate::ProviderTraceMode::Auto,
             tools: Vec::new(),

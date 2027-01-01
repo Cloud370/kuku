@@ -96,7 +96,7 @@ Facts come from their owning authoritative modules (for example, the model resol
 | `tools` | Tool name set ultimately exposed to the model after selection and policy filtering. |
 | `models` | Model metadata passed during custom context assembly; normal Sessions query `list_models` on demand. |
 | `step.permission_mode` | Effective permission mode for the current Step. |
-| `host` | Reserved for read-only extension values injected by SDK Hosts. |
+| `host.client_handles_approvals` | In the permission notice, whether the host delegates approval decisions to a client. Only affects the description of Ask. |
 
 - **Match data to placement**: System Prompt and prelude receive segment-level static facts (model, tools, workspace). Step-level templates may use dynamic facts such as permission mode, and high-churn guidance goes into the Step suffix. Registered models are queried via `list_models` and validated on use; reloading config never rewrites an existing prefix. Directory Agent Presets receive name, configured connection and model, tool names, and workspace when instantiating role instructions (reused on later Steps); directly passed Agent instructions insert as plain text.
 

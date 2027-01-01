@@ -783,14 +783,18 @@ fn append_permission_mode(
     use crate::permission::PermissionMode;
 
     let permission_mode = pending.session.permission_mode();
+    let client_handles_approvals = permission_mode == PermissionMode::Ask
+        && pending.session.inner.options.client_handles_approvals;
     let mode = match permission_mode {
         PermissionMode::Full => "Full",
+        PermissionMode::Ask if client_handles_approvals => "Client-managed",
         PermissionMode::Ask => "Ask",
         PermissionMode::ReadOnly => "Read-only",
     };
     let tools: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
     let text = catalog.renderer().render("runtime/permission-mode.md", minijinja::context! {
         step => minijinja::context! { permission_mode => minijinja::value::Serde(permission_mode) },
+        host => minijinja::context! { client_handles_approvals },
         tools => minijinja::value::Serde(&tools),
         mode,
     })?;
