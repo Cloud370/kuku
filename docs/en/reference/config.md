@@ -262,7 +262,7 @@ kuku prompts export ./my-prompts
 kuku run --prompts-dir ./my-prompts "Summarize the project instructions"
 ```
 
-- **Template layout and persistence**: `system.md` defines shared behavior; `agents/`, `blocks/`, `tools/`, and `memory/` supply reusable fragments; templates such as `runtime/permission-mode.md` append guidance when permission modes change. Reopened Agents keep their recorded templates. [Prompt assembly and MiniJinja examples](../architecture/prompt-assembly.md)
+- **Template layout and persistence**: `system.md` defines shared behavior. `agents/`, `blocks/`, `tools/`, and `memory/` supply reusable fragments. `runtime/` holds templates for notices and compaction. Reopened Agents keep their recorded templates. [Prompt assembly and MiniJinja examples](../architecture/prompt-assembly.md)
 - **Cache-friendly updates**: Agents can call `list_models` to inspect configured models without contacting providers; updating that list preserves the existing Prompt. Fresh Turns append Skill catalog changes. Ordinary Memory writes keep the prefix intact; urgent corrections append as updates. [Memory](../how-it-works/memory.md)
 
 ## `discovery`

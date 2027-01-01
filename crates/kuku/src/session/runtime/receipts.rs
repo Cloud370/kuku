@@ -373,9 +373,9 @@ impl Session {
         command_id: &str,
         address: &str,
         request_id: &str,
-        allow: bool,
+        reply: impl Into<crate::permission::PermissionReply>,
     ) -> Result<Option<Receipt>> {
-        let digest = permission_fingerprint(command_id, address, request_id, allow)?;
+        let digest = permission_fingerprint(command_id, address, request_id, reply.into())?;
         self.inner.state.lock().unwrap().retry(command_id, &digest)
     }
 
@@ -564,10 +564,13 @@ pub(super) fn permission_fingerprint(
     command_id: &str,
     address: &str,
     request_id: &str,
-    allow: bool,
+    reply: crate::permission::PermissionReply,
 ) -> Result<String> {
     validate_reply(command_id, address, request_id)?;
-    fingerprint(&("reply_permission", address, request_id, allow))
+    match reply.approval_issue {
+        None => fingerprint(&("reply_permission", address, request_id, reply.allow)),
+        Some(issue) => fingerprint(&("reply_permission", address, request_id, issue)),
+    }
 }
 
 pub(super) fn question_fingerprint(

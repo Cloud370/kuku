@@ -535,6 +535,39 @@ async fn foreground_script_continues_after_its_write_is_approved() {
 }
 
 #[tokio::test]
+async fn dismissing_a_script_approval_reports_the_reason_without_running_the_write() {
+    let (root, server) = fixture().await;
+    let code = r#"await tools.write_file({path:"skipped.txt",content:"never"});"#;
+    mock(
+        &server,
+        PATH,
+        |r| results(r).is_empty(),
+        tool("script", "run_js", json!({"code":code})),
+    )
+    .await;
+    let finish = mock(
+        &server,
+        PATH,
+        |r| result_contains(r, "approval request was cancelled"),
+        json!({"content":"Skipped"}),
+    )
+    .await;
+    let mut client = Peer::start(root.path(), &[]).await;
+    let session = new_session(&mut client, root.path()).await;
+    client
+        .prompt(&session, "Write a file from JavaScript")
+        .await;
+    let request = client.permission(&session, "skipped.txt").await;
+    client
+        .reply(&request, json!({"outcome":{"outcome":"cancelled"}}))
+        .await;
+    assert_eq!(client.response().await["stopReason"], "end_turn");
+    client.close().await;
+    finish.assert_hits_async(1).await;
+    assert!(!root.path().join("work/skipped.txt").exists());
+}
+
+#[tokio::test]
 async fn expired_script_approval_cannot_block_or_answer_the_next_request() {
     let (root, server) = fixture().await;
     let code = r#"await tools.write_file({path:"expired.txt",content:"never"});"#;

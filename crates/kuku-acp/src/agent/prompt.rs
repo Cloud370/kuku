@@ -1,5 +1,6 @@
 pub(super) mod content;
 
+use kuku::permission::PermissionReply;
 use kuku::{
     AgentStatus, ApprovalKind, ForegroundWait, InputOutcome, InputStatus, Observation,
     PermissionRequest, QuestionRequest, Receipt, Session,
@@ -343,10 +344,15 @@ impl Prompt {
             response = Self::response(reply) => response?,
         };
         let decision = &response["outcome"];
-        let allow = decision["outcome"] == "selected" && decision["optionId"] == "allow_once";
+        let reply = match (decision["outcome"].as_str(), decision["optionId"].as_str()) {
+            (Some("selected"), Some("allow_once")) => true.into(),
+            (Some("selected"), Some("reject_once")) => false.into(),
+            (Some("cancelled"), _) => PermissionReply::CANCELLED,
+            _ => PermissionReply::UNAVAILABLE,
+        };
         match self
             .session
-            .reply_permission(&command_id(), agent, &request.id, allow)
+            .reply_permission(&command_id(), agent, &request.id, reply)
         {
             Ok(_) => Ok(()),
             // The deadline can also win between taking the reply and committing it.

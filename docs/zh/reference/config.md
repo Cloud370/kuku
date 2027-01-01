@@ -262,7 +262,7 @@ kuku prompts export ./my-prompts
 kuku run --prompts-dir ./my-prompts "Summarize the project instructions"
 ```
 
-- **模板组成与持久化**：`system.md` 定义通用行为，`agents/`、`blocks/`、`tools/`、`memory/` 提供可复用片段，`runtime/permission-mode.md` 等模板在权限模式变更时追加指引；Agent 重开时沿用已记录模板。[Prompt 装配与 MiniJinja 示例](../architecture/prompt-assembly.md)
+- **模板组成与持久化**：`system.md` 定义通用行为，`agents/`、`blocks/`、`tools/`、`memory/` 提供可复用片段，`runtime/` 提供运行时通知和压缩模板。Agent 重开时沿用已记录模板。[Prompt 装配与 MiniJinja 示例](../architecture/prompt-assembly.md)
 - **缓存友好更新**：Agent 可调用 `list_models` 查看已配置模型而无需联系 Provider，更新列表不破坏既有 Prompt；新 Turn 追加 Skill 目录变更；常规 Memory 写入保留前缀，需立即生效的纠正以更新追加。[Memory](../how-it-works/memory.md)
 
 ## `discovery`

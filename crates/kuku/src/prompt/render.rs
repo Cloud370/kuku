@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn conditional_guidance_follows_the_selected_tools_and_permission_mode() {
+    fn conditional_guidance_follows_the_selected_tools() {
         let renderer = crate::prompt::builtin_prompt_catalog().renderer();
         let messaging = renderer
             .render(
@@ -191,26 +191,6 @@ mod tests {
         assert!(delegation.contains("automatically"));
         assert!(!delegation.contains("send_message"));
         assert!(!delegation.contains("list_agents"));
-
-        let permission = |mode| {
-            renderer
-                .render(
-                    "runtime/permission-mode.md",
-                    minijinja::context! {
-                        step => minijinja::context! { permission_mode => mode },
-                        host => minijinja::context! { client_handles_approvals => false },
-                        mode => if mode == "ask" { "Ask" } else { "Full" },
-                        tools => vec!["run_js"],
-                    },
-                )
-                .unwrap()
-        };
-        let ask = permission("ask");
-        let full = permission("full");
-        assert!(ask.contains("Current workspace permission mode: Ask."));
-        assert!(ask.contains("may wait for approval at its"));
-        assert!(full.contains("Current workspace permission mode: Full."));
-        assert!(!full.contains("may wait for approval at its"));
     }
 
     #[test]
@@ -356,6 +336,7 @@ mod tests {
             "write_file",
         ];
         let direct = guidance(&files, "linux");
+        assert!(direct.contains("The runtime checks each call and handles approvals."));
         for name in files {
             assert!(direct.contains(&format!("Use `{name}` directly")));
         }

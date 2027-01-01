@@ -18,7 +18,7 @@ pub struct PromptCatalog {
     pub agents: BTreeMap<String, PromptAsset>,
     /// Memory data wrappers for global and project notes.
     pub memory: BTreeMap<String, PromptAsset>,
-    /// Runtime templates for notices, permissions, and Session compaction.
+    /// Runtime templates for notices and Session compaction.
     pub runtime: BTreeMap<String, PromptAsset>,
     /// Tool descriptions, including "ask-user" and "run-js".
     pub tools: BTreeMap<String, PromptAsset>,
@@ -118,7 +118,6 @@ pub fn builtin_prompt_catalog() -> PromptCatalog {
             );
             m.insert("current-date".into(), p!("runtime", "current-date"));
             m.insert("question-pending".into(), p!("runtime", "question-pending"));
-            m.insert("permission-mode".into(), p!("runtime", "permission-mode"));
             m.insert("agent-behavior".into(), p!("runtime", "agent-behavior"));
             m.insert("settings".into(), p!("runtime", "settings"));
             m.insert("model-modalities".into(), p!("runtime", "model-modalities"));

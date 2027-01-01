@@ -358,7 +358,11 @@ async fn dispatch(
         Ok(true) => {}
         Ok(false) => {
             pending.record_tool_denied();
-            return finish_inline(pending, queued, denied_result(DispatchAccess::REVOKED));
+            return finish_inline(
+                pending,
+                queued,
+                ToolResultEnvelope::permission_blocked(DispatchAccess::REVOKED),
+            );
         }
         Err(Error::JobCleanupReviewRequired(job_id)) => {
             return finish_inline(pending, queued, job_review_blocked(&job_id));
@@ -494,11 +498,11 @@ pub(super) fn deny(
 ) -> Result<()> {
     append_permission_decision(pending, &queued.tool_call, source, Some(reason))?;
     pending.record_tool_denied();
-    finish_inline(pending, queued, denied_result(reason))
-}
-
-fn denied_result(reason: &str) -> ToolResultEnvelope {
-    ToolResultEnvelope::blocked(reason, format!("The action was not dispatched. {reason}."))
+    finish_inline(
+        pending,
+        queued,
+        ToolResultEnvelope::permission_blocked(reason),
+    )
 }
 
 fn action_workspace<'a>(workspace: &'a Path, call: &'a ToolCall) -> &'a Path {

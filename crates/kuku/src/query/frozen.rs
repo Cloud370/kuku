@@ -351,13 +351,6 @@ pub(super) async fn prepare(
         MessageOrigin::RuntimeSettings,
         frozen_head,
     );
-    append_permission_mode(
-        pending,
-        &mut messages,
-        &segment.tools,
-        &segment.catalog,
-        frozen_head,
-    )?;
     let mut catalog_changes = Vec::new();
     // A manual checkpoint retains the last admitted directory. Let the next
     // task request announce fresh tools and Skills together.
@@ -770,41 +763,6 @@ fn append_dynamic(
             },
         );
     }
-    Ok(())
-}
-
-fn append_permission_mode(
-    pending: &TurnState,
-    messages: &mut Vec<AdmittedMessage>,
-    tools: &[crate::context::ToolSchema],
-    catalog: &PromptCatalog,
-    frozen_head: usize,
-) -> Result<()> {
-    use crate::permission::PermissionMode;
-
-    let permission_mode = pending.session.permission_mode();
-    let client_handles_approvals = permission_mode == PermissionMode::Ask
-        && pending.session.inner.options.client_handles_approvals;
-    let mode = match permission_mode {
-        PermissionMode::Full => "Full",
-        PermissionMode::Ask if client_handles_approvals => "Client-managed",
-        PermissionMode::Ask => "Ask",
-        PermissionMode::ReadOnly => "Read-only",
-    };
-    let tools: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
-    let text = catalog.renderer().render("runtime/permission-mode.md", minijinja::context! {
-        step => minijinja::context! { permission_mode => minijinja::value::Serde(permission_mode) },
-        host => minijinja::context! { client_handles_approvals },
-        tools => minijinja::value::Serde(&tools),
-        mode,
-    })?;
-    append_changed_notice(
-        messages,
-        pending.turn,
-        &CanonicalMessage::user_text(text),
-        MessageOrigin::PermissionMode,
-        frozen_head,
-    );
     Ok(())
 }
 

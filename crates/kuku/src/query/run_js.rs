@@ -8,7 +8,7 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::adapter::RegisteredTool;
 use crate::event::EventPayload;
-use crate::permission::{ActionAuthorization, ToolAuthorization};
+use crate::permission::{ActionAuthorization, PermissionReply, ToolAuthorization};
 use crate::session::runtime::{ScriptOutputPins, ScriptOwner};
 use crate::tool::builtin::common::{ExecutorObservation, changed_workspace_target};
 use crate::tool::builtin::run_command::ModelOutputAccess;
@@ -336,13 +336,10 @@ impl WorkspaceHost {
                     &action.args,
                     json!({"source":source, "reason":reason}),
                 )?;
-                return Ok(ToolResultEnvelope::blocked(
-                    reason,
-                    format!("{name} was not dispatched because {reason}."),
-                ));
+                return Ok(ToolResultEnvelope::permission_blocked(reason));
             }
             ActionAuthorization::Defer { source } => {
-                let allowed = self
+                let reply = self
                     .approve(&action, source, &definition.risk, &execution)
                     .await?;
                 if !self.can_dispatch(&execution)? {
@@ -350,16 +347,13 @@ impl WorkspaceHost {
                         "run_js stopped before dispatch",
                     ));
                 }
-                if !allowed {
+                if let Some(reason) = reply.denial_reason() {
                     self.blocked(
                         &receipt,
                         &action.args,
-                        json!({"source":source, "reason":"approval denied"}),
+                        json!({"source":source, "reason":reason}),
                     )?;
-                    return Ok(ToolResultEnvelope::blocked(
-                        "workspace action denied",
-                        "the prepared operation was not dispatched",
-                    ));
+                    return Ok(ToolResultEnvelope::permission_blocked(reason));
                 }
                 Some(source)
             }
@@ -411,10 +405,7 @@ impl WorkspaceHost {
                     &action.args,
                     json!({"source":"active_policy", "reason":reason}),
                 )?;
-                return Ok(ToolResultEnvelope::blocked(
-                    reason,
-                    "the approved operation no longer satisfies the active policy",
-                ));
+                return Ok(ToolResultEnvelope::permission_blocked(reason));
             }
         }
         let supplied_full_write = call.op == ScriptOperation::WriteFile
@@ -467,7 +458,7 @@ impl WorkspaceHost {
         source: &str,
         risk: &str,
         execution: &ScriptExecution,
-    ) -> Result<bool> {
+    ) -> Result<PermissionReply> {
         let request = PermissionRequest {
             id: format!(
                 "script:{}:{}:{}",
@@ -491,7 +482,7 @@ impl WorkspaceHost {
             biased;
             _ = execution.cancelled() => {
                 session.end_script_permission(&id, "the script stopped before the operation was approved")?;
-                Ok(false)
+                Ok(PermissionReply::CANCELLED)
             }
             reply = session.request_script_permission(request, &self.owner) => reply,
         }
@@ -587,10 +578,7 @@ impl WorkspaceHost {
                     &action.args,
                     json!({"source":"active_policy", "reason":reason}),
                 )?;
-                return Ok(ToolResultEnvelope::blocked(
-                    reason,
-                    "the prepared operation was not dispatched",
-                ));
+                return Ok(ToolResultEnvelope::permission_blocked(&reason));
             }
             Err(error) => return Err(error),
         }

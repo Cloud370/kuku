@@ -54,7 +54,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 通过回执与结果查询跟踪单次输入从排队、等待到结算的完整状态，跨重连与中断恢复有效。
 
 - **来源标注与 Host 指引**：`Input.channel` 标注用户发送渠道（如 `kuku TUI`），未知时留空，不授予任何权限。`SessionOptions.host_guidance` 描述本次打开期间 Host 处理回复的方式（最多 4096 字节），重开时可替换或以 `None` 清除。两项均可能进入模型上下文与 Session 日志，严禁写入密钥。
-- **客户端审批**。如果 Host 将待审批请求转交客户端，设置 `SessionOptions.client_handles_approvals = true` 可让模型在 Ask 模式下了解这一流程。该提示默认关闭，Host 仍需逐项处理待审批请求。
 - **重连与回执核对**：保存 `session.id().to_owned()` 与输入的 `command_id`。重连时设置 `options.session_id = Some(session_id)` 并使用同一数据目录打开，通过 `session.receipt(command_id)?` 取回原回执；需同时核对输入正文时调用 `input_receipt(&input)`。回执包含 `command_id`、`agent` 与提交游标 `event_id`。
 - **查询与等待**：`input_outcome(&receipt)?` 读取当前投递状态；`wait_for_input(&receipt).await?` 会跳过 `Queued` 与 `Accepted { turn }`，等待至下表任一状态或 Session 关闭（关闭时返回最后已知状态）。两者均不激活排队工作，丢弃 future 仅终止等待。
 
@@ -193,6 +192,7 @@ async fn respond(
 }
 ```
 
+- 布尔值表示批准或拒绝。审批已取消时传入 `kuku::permission::PermissionReply::CANCELLED`，无法取得有效答复时传入 `UNAVAILABLE`。这两种情况均不会执行操作。
 - **适用范围**：上述流程同样适用于重开后恢复的顶层待审批请求；[脚本内操作](../how-it-works/permissions.md#run_js-与后台-job)须在脚本或 Job 运行期间检查待决请求，同一 Turn 可多次请求审批。
 - **丢包恢复**：未收到响应时先查 `reply_permission_receipt`（重放已保存决定仅返回原回执，不启动 worker）；若执行未自动恢复，核对[恢复与副作用](../how-it-works/permissions.md#恢复与副作用)后在可安全继续时调用 `advance`。
 

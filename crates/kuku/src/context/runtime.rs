@@ -99,6 +99,7 @@ pub(crate) enum MessageOrigin {
     ProjectInstructions,
     Runtime,
     ToolDirectory,
+    /// Origin of a permission notice already admitted to a frozen journal prefix.
     PermissionMode,
     Checkpoint,
 }

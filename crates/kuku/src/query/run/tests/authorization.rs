@@ -35,7 +35,7 @@ async fn stale_execution_or_turn_cannot_decide_dispatch_or_record_cleanup() {
         fixture.run.work.turn = turn;
         waiting.turn = turn;
         assert!(matches!(
-            fixture.run.reply_permission(&request.id, false).await,
+            fixture.run.reply_permission(&request.id, false.into()).await,
             Err(Error::ExecutionNotActive(id)) if id == execution
         ));
         assert!(matches!(
@@ -184,7 +184,7 @@ async fn queued_deny_persists_blocked_tool_result() {
         &event.payload,
         EventPayload::ToolResult { tool_call_id, status, summary, structured: Some(result), .. }
             if tool_call_id == "tool_queued" && status == "blocked"
-                && summary == "read-only mode permits reads only" && result == &ToolResultEnvelope::blocked_marker()
+                && summary == "the workspace is read-only. You can inspect files, but writes and commands are blocked" && result == &ToolResultEnvelope::blocked_marker()
     )));
 }
 
@@ -198,7 +198,10 @@ async fn permission_reply_is_bound_to_the_request_and_current_policy() {
             panic!("expected a pending permission");
         };
         assert!(matches!(
-            fixture.run.reply_permission("another request", allow).await,
+            fixture
+                .run
+                .reply_permission("another request", allow.into())
+                .await,
             Err(Error::PermissionRequestNotPending(_))
         ));
         fixture
@@ -207,12 +210,15 @@ async fn permission_reply_is_bound_to_the_request_and_current_policy() {
         let mut observer = fixture.session().observe_agent_with_activity(0, "main");
         fixture
             .run
-            .reply_permission(&request.id, allow)
+            .reply_permission(&request.id, allow.into())
             .await
             .unwrap();
         let expected = match allow {
-            false => ("host", "host denied tool action"),
-            true => ("active_policy", "read-only mode permits reads only"),
+            false => ("host", "approval was denied"),
+            true => (
+                "active_policy",
+                "the workspace is read-only. You can inspect files, but writes and commands are blocked",
+            ),
         };
         assert!(fixture.run.batch.slots.is_empty());
         assert!(matches!(fixture.run.phase, WorkerPhase::Ready));
@@ -344,7 +350,7 @@ async fn failed_authorization_pairs_a_bounded_error_even_after_a_grant() {
             };
             fixture
                 .run
-                .reply_permission(&request.id, true)
+                .reply_permission(&request.id, true.into())
                 .await
                 .unwrap();
         } else {

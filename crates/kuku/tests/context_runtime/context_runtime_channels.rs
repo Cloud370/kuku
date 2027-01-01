@@ -265,7 +265,7 @@ async fn host_guidance_expires_on_a_different_open_without_a_channel_switch() {
 }
 
 #[tokio::test]
-async fn approval_owner_follows_the_host_without_changing_ask_or_the_frozen_prefix() {
+async fn switching_permission_modes_does_not_change_model_guidance_or_the_frozen_prefix() {
     use kuku::permission::PermissionMode;
 
     let server = MockServer::start_async().await;
@@ -273,27 +273,35 @@ async fn approval_owner_follows_the_host_without_changing_ask_or_the_frozen_pref
     let data = tempfile::tempdir().unwrap();
     let (mut options, path) = options(&server, workspace.path(), data.path());
     let model = capture(&server, &path).await;
-    options.permission_mode = PermissionMode::Ask;
-    for (id, client) in [("local", false), ("remote", true), ("back", false)] {
-        options.client_handles_approvals = client;
-        let session = Session::open(options.clone()).await.unwrap();
-        if options.session_id.is_none() {
-            session.create_agent("create", "main", agent()).unwrap();
-            options.session_id = Some(session.id().to_owned());
-        }
-        assert_eq!(session.permission_mode(), PermissionMode::Ask);
-        send(&session, input(id, None)).await;
-        session.close().await.unwrap();
-    }
-    model.assert_hits_async(3).await;
+    let session = Session::open(options.clone()).await.unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    options.session_id = Some(session.id().to_owned());
+    send(&session, input("first", None)).await;
+    session.set_permission_mode(PermissionMode::Ask);
+    send(&session, input("second", None)).await;
+    session.close().await.unwrap();
+    options.permission_mode = PermissionMode::ReadOnly;
+    let session = Session::open(options).await.unwrap();
+    send(&session, input("third", None)).await;
+    session.set_permission_mode(PermissionMode::Full);
+    send(&session, input("fourth", None)).await;
+    session.close().await.unwrap();
+
+    model.assert_hits_async(4).await;
     let bodies = common::take_http_requests(&path);
-    let local = "Current workspace permission mode: Ask.";
-    let client = "The client handles tool approvals";
-    assert!(json!(messages(&bodies[0])).to_string().contains(local));
-    let remote = json!(assert_wire_prefix(&bodies[0], &bodies[1])).to_string();
-    assert!(remote.contains(client) && !remote.contains(local));
-    let back = json!(assert_wire_prefix(&bodies[1], &bodies[2])).to_string();
-    assert!(back.contains(local) && !back.contains(client));
+    for body in &bodies {
+        let wire = body["messages"].to_string();
+        assert_eq!(
+            wire.matches("The runtime checks each call and handles approvals.")
+                .count(),
+            1
+        );
+        assert!(!wire.contains("<kuku_permission_mode>"));
+    }
+    for pair in bodies.windows(2) {
+        let added = assert_wire_prefix(&pair[0], &pair[1]);
+        assert!(settings(added).is_empty());
+    }
 }
 
 #[tokio::test]

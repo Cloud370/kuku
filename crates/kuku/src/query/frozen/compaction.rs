@@ -217,37 +217,25 @@ impl ContextCommit {
         if !self.can_checkpoint(end) {
             return Ok(None);
         }
-        let mut permission_mode = None;
         let mut directory = None;
         let mut settings = None;
         let mut behavior = None;
         for (index, entry) in self.messages.iter().enumerate().rev() {
             let latest = match entry.origin {
-                MessageOrigin::PermissionMode => &mut permission_mode,
                 MessageOrigin::ToolDirectory => &mut directory,
                 MessageOrigin::RuntimeSettings => &mut settings,
                 MessageOrigin::AgentBehavior => &mut behavior,
                 _ => continue,
             };
             latest.get_or_insert(index);
-            if permission_mode.is_some()
-                && directory.is_some()
-                && settings.is_some()
-                && behavior.is_some()
-            {
+            if directory.is_some() && settings.is_some() && behavior.is_some() {
                 break;
             }
         }
-        let mut retained: HashSet<usize> = [
-            self.runtime_date_index,
-            permission_mode,
-            directory,
-            settings,
-            behavior,
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let mut retained: HashSet<usize> = [self.runtime_date_index, directory, settings, behavior]
+            .into_iter()
+            .flatten()
+            .collect();
         // Keep an interrupted Turn out of both summaries. Recompute rules
         // and catalog deltas against what survives the checkpoint.
         retained.extend((end..self.messages.len()).filter(|&index| {

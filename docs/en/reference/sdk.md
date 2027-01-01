@@ -54,7 +54,6 @@ Run `cargo run`. This Agent uses the Session default model with no tools and req
 Track a single input from queueing through waiting to settlement via receipts and outcome queries, valid across reconnections and interruption recovery.
 
 - **Source label and host guidance**: `Input.channel` labels the user channel (such as `kuku TUI`); leave it unset when unknown. It grants no permissions. `SessionOptions.host_guidance` describes how the host handles replies during this open (up to 4096 bytes); later opens can replace it or clear it with `None`. Both fields can reach model context and the Session journal—never put secrets in them.
-- **Client approvals**. If your host forwards pending approvals to a client, set `SessionOptions.client_handles_approvals = true` to describe that flow to the model in Ask mode. This hint defaults to `false`. The host still has to resolve each pending approval.
 - **Reconnection and receipt verification**: Save `session.id().to_owned()` and the input's `command_id`. To reconnect, set `options.session_id = Some(session_id)` and open with the same data directory, then retrieve the original receipt via `session.receipt(command_id)?`. Call `input_receipt(&input)` to verify the input payload as well. A receipt contains `command_id`, `agent`, and the commit cursor `event_id`.
 - **Query and wait**: `input_outcome(&receipt)?` reads the current delivery state. `wait_for_input(&receipt).await?` skips `Queued` and `Accepted { turn }`, waiting until one of the outcomes below or Session close (closing returns the last known state). Neither call activates queued work, and dropping the future cancels only the wait.
 
@@ -193,6 +192,7 @@ async fn respond(
 }
 ```
 
+- A boolean reply grants or denies the request. Use `kuku::permission::PermissionReply::CANCELLED` when a prompt was dismissed or `UNAVAILABLE` when the host could not get a decision. Neither permits execution.
 - **Scope**: The same flow applies to top-level pending approvals recovered after reopen. For [in-script operations](../how-it-works/permissions.md#run_js-and-background-jobs), inspect pending requests while the script or Job is running; a single Turn may ask for approval multiple times.
 - **Lost-response recovery**: If no response arrives, check `reply_permission_receipt` first (replaying a saved decision returns only the original receipt without starting a worker). If execution did not resume automatically, verify [recovery and side effects](../how-it-works/permissions.md#recovery-and-side-effects) and call `advance` when safe to continue.
 

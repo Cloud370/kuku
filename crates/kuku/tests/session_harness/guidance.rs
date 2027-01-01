@@ -148,10 +148,6 @@ channel = "visual"
             "{% if 'read_file' in tools %}READ_GUIDE{% endif %}",
         ),
         (
-            "runtime/permission-mode.md",
-            "MODE={{ step.permission_mode }}",
-        ),
-        (
             "runtime/model-modalities.md",
             "IMAGES={{ agent.image_input.supported | lower }}",
         ),
@@ -249,15 +245,7 @@ async fn file_guidance_follows_steps_reopen_and_model_changes_on_the_wire() {
             _ => None,
         })
         .collect();
-    let changes = [
-        Some("read-only"),
-        None,
-        None,
-        Some("ask"),
-        None,
-        Some("read-only"),
-    ];
-    assert_eq!(bodies.len(), changes.len());
+    assert_eq!(bodies.len(), 6);
     assert_eq!(steps.len(), bodies.len());
     let mut previous: &[Value] = &[];
     for (i, (body, step)) in bodies.iter().zip(steps).enumerate() {
@@ -287,7 +275,7 @@ async fn file_guidance_follows_steps_reopen_and_model_changes_on_the_wire() {
         );
 
         // Only the capability notice changes in the old prefix on this route switch.
-        let (retained, suffix) = messages.split_at(previous.len());
+        let retained = &messages[..previous.len()];
         let expected =
             serde_json::to_string(previous)
                 .unwrap()
@@ -297,11 +285,6 @@ async fn file_guidance_follows_steps_reopen_and_model_changes_on_the_wire() {
             expected,
             "request {i}"
         );
-        let notices: Vec<_> = suffix
-            .iter()
-            .filter_map(|m| m["content"].as_str()?.strip_prefix("MODE="))
-            .collect();
-        assert_eq!(notices, changes[i].as_slice(), "request {i}");
         previous = messages;
     }
 }

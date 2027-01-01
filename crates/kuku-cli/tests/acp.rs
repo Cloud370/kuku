@@ -45,16 +45,15 @@ fn messages(peer: &Peer, session: &Value, kind: &str) -> String {
         .collect()
 }
 
-fn permission_notice(body: &Value) -> &str {
-    let mut notices = body["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|message| message["content"].as_str())
-        .filter(|text| text.contains("<kuku_permission_mode>"));
-    let notice = notices.next().expect("missing permission guidance");
-    assert!(notices.next().is_none(), "duplicate permission guidance");
-    notice
+fn assert_shared_tool_guidance(body: &Value) {
+    let messages = body["messages"].to_string();
+    assert_eq!(
+        messages
+            .matches("The runtime checks each call and handles approvals.")
+            .count(),
+        1
+    );
+    assert!(!messages.contains("<kuku_permission_mode>"));
 }
 
 #[tokio::test]
@@ -194,9 +193,7 @@ async fn options_and_configuration_survive_load_and_resume_with_the_request_pref
     for body in &requests {
         assert_eq!(body["model"], "second");
         assert_eq!(body["reasoning_effort"], "high");
-        let notice = permission_notice(body);
-        assert!(notice.contains("The client handles tool approvals"));
-        assert!(!notice.contains("mode: Ask") && !notice.contains("mode: Full"));
+        assert_shared_tool_guidance(body);
     }
     assert_eq!(first["service_tier"], "priority");
     assert_eq!(next["service_tier"], "ultrafast");
@@ -252,13 +249,13 @@ async fn ask_checks_real_writes_and_cancellation_invalidates_a_pending_approval(
     mock(
         &server,
         path,
-        |r| results(r).len() == 2,
+        |r| results(r).len() == 2 && common::capture_http_request(r),
         json!({"content":"Done"}),
     )
     .await;
 
     let mut client = Peer::start(root, &[]).await;
-    for choice in ["reject_once", "cancel", "allow_once"] {
+    for choice in ["reject_once", "dismiss", "invalid", "cancel", "allow_once"] {
         let new = client
             .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
             .await;
@@ -282,8 +279,41 @@ async fn ask_checks_real_writes_and_cancellation_invalidates_a_pending_approval(
         } else {
             // A cancellation notification for another Session must not stop this one.
             client.cancel(&json!("other-session")).await;
-            client.select(&permission, choice).await;
+            let expected = match choice {
+                "dismiss" => {
+                    client
+                        .reply(&permission, json!({"outcome":{"outcome":"cancelled"}}))
+                        .await;
+                    "approval request was cancelled"
+                }
+                "invalid" => {
+                    client
+                        .reply(
+                            &permission,
+                            json!({"outcome":{"outcome":"selected","optionId":"unknown"}}),
+                        )
+                        .await;
+                    "no valid approval response was available"
+                }
+                _ => {
+                    client.select(&permission, choice).await;
+                    if choice == "reject_once" {
+                        "approval was denied"
+                    } else {
+                        "answer.txt"
+                    }
+                }
+            };
             assert_eq!(client.response().await["stopReason"], "end_turn");
+            let requests = common::take_http_requests(path);
+            let last = requests[0]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .unwrap();
+            assert!(last["content"].to_string().contains(expected), "{last}");
         }
         let (read, result) = client.tool_pair(session, "read", "completed");
         assert_eq!(read["rawInput"]["path"], "answer.txt");
@@ -349,7 +379,7 @@ async fn read_only_client_can_continue_after_a_bad_frame_without_granting_a_writ
     mock(
         &server,
         path,
-        |r| results(r).len() == 1,
+        |r| results(r).len() == 1 && common::capture_http_request(r),
         json!({"content":"write was blocked"}),
     )
     .await;
@@ -377,9 +407,17 @@ async fn read_only_client_can_continue_after_a_bad_frame_without_granting_a_writ
     client.close().await;
     assert!(!cwd.join("blocked.txt").exists());
     let requests = common::take_http_requests(path);
-    let notice = permission_notice(&requests[0]);
-    assert!(notice.contains("mode: Read-only"));
-    assert!(!notice.contains("The client handles tool approvals"));
+    assert_shared_tool_guidance(&requests[0]);
+    assert!(
+        !requests[0]["messages"]
+            .to_string()
+            .contains("the workspace is read-only")
+    );
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("the workspace is read-only")
+    );
 }
 
 #[tokio::test]

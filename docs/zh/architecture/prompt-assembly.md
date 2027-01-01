@@ -63,7 +63,7 @@ flowchart TD
 kuku 统一采用 [MiniJinja](https://docs.rs/minijinja/latest/minijinja/syntax/) 作为 `PromptCatalog`（`system.md`、`agents/`、`blocks/`、`runtime/`、`tools/`、`memory/`）的运行时渲染器，内置模板与 Host 覆盖共用同一语法。
 
 - **职责与复用**：Rust 提供结构化事实并决定落位，模板掌握面向模型的措辞、条件与排版。`run_js` 在渲染后的 `tools/run-js.md` 引言后追加可用方法签名（自定义引言不改变脚本可调动作）；Agent 可用 `run_command` 时，最新的 `<kuku_runtime>` 通过 `config_cli` 为直接调用和脚本提供配置操作指引。冻结的 `tools/config-cli.md` 模板通过 `invocation` 接收 Host 当前托管 CLI 的 JSON 命令前缀，不可用时为 `none`。切换启动方式只追加通知，写摘要时也保持工具定义。待审批的命令和脚本仍绑定实际 CLI 调用信息。
-- **渲染时机与压缩模板**：模型能力、项目策略、工具指引、委派与工作区权限在输入解析完成后再渲染。[上下文压缩](../how-it-works/sessions.md#模型上下文与压缩)将[摘要生成指令](../../../crates/kuku/prompts/runtime/compaction-instruction.md)与[呈现给 Agent 的检查点](../../../crates/kuku/prompts/runtime/compaction-context.md)分离：先在候选上下文恢复所选 Skill 再生成模型历史做首次容量校验，摘要完成后再校验一次方替换活跃请求；已提交段直接复用记录中的 Prompt。
+- **渲染时机与压缩模板**：模型能力、项目策略、工具指引与委派在输入解析完成后再渲染。[上下文压缩](../how-it-works/sessions.md#模型上下文与压缩)将[摘要生成指令](../../../crates/kuku/prompts/runtime/compaction-instruction.md)与[呈现给 Agent 的检查点](../../../crates/kuku/prompts/runtime/compaction-context.md)分离：先在候选上下文恢复所选 Skill 再生成模型历史做首次容量校验，摘要完成后再校验一次方替换活跃请求；已提交段直接复用记录中的 Prompt。
 - **选型理由**：MiniJinja 支持字符串加载与渲染工作量限制；Tera 虽支持运行时模板但无需并行维护第二套引擎；Askama 属编译期代码生成，难以兼顾运行时覆盖，故全仓保持单一渲染器（[MiniJinja 环境](https://docs.rs/minijinja/latest/minijinja/struct.Environment.html) · [Tera](https://docs.rs/tera/latest/tera/) · [Askama](https://askama.rs/en/stable/)）。
 
 ### 编写规范
@@ -95,10 +95,8 @@ Never guess what the image contains. Attribute any prior observation that you re
 | `agent.image_input.status` | 机器可读状态原因，如 `supported`、`unconfirmed`、`unsupported_by_model`、`unsupported_on_route`。 |
 | `tools` | 经选择与策略过滤后最终暴露给模型的工具名集合。 |
 | `models` | 自定义上下文组装时传入的模型元数据；普通会话按需通过 `list_models` 查询。 |
-| `step.permission_mode` | 当前 Step 的有效权限模式。 |
-| `host.client_handles_approvals` | 权限提示中，Host 是否将审批交给客户端。仅影响 Ask 模式的描述。 |
 
-- **按落位选数据**：系统 Prompt 与前置消息接收段级静态事实（模型、工具、工作区）；Step 级模板可使用权限模式等动态事实，高频变动指引置于 Step 后缀。已注册模型经 `list_models` 查询并在使用时校验，重载配置不改写既有前缀；目录内 Agent Preset 在实例化角色指令时接收名称、配置的连接与模型、工具名及工作区，后续 Step 直接复用，直接传入的 Agent 指令按纯文本插入。
+- **按落位选数据**：系统 Prompt 与前置消息接收段级静态事实（模型、工具、工作区）；Step 级模板按需追加模型设置等变化。工具指引统一说明审批流程，切换权限模式会改变工具执行策略，不会追加模型消息。已注册模型经 `list_models` 查询并在使用时校验，重载配置不改写既有前缀；目录内 Agent Preset 在实例化角色指令时接收名称、配置的连接与模型、工具名及工作区，后续 Step 直接复用，直接传入的 Agent 指令按纯文本插入。
 
 ### 渲染与验收
 

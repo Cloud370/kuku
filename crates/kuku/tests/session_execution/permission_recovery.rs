@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use httpmock::prelude::{MockServer, POST};
 use kuku::event::{EventPayload, StoredEvent};
-use kuku::permission::PermissionMode;
+use kuku::permission::{PermissionMode, PermissionReply};
 use kuku::{Activation, AgentStatus, Input, InputOutcome, InputTiming, Session, SessionOptions};
 use serde_json::{Value, json};
 
@@ -49,13 +49,15 @@ async fn a_committed_decision_survives_missing_connection_until_advance_or_cance
             })));
         })
         .await;
-    for (allow, reopen, cancel) in [
-        (true, false, false),
-        (true, true, false),
-        (false, true, false),
-        (true, false, true),
-        (false, true, true),
+    for (reply, reopen, cancel) in [
+        (true.into(), false, false),
+        (true.into(), true, false),
+        (false.into(), true, false),
+        (true.into(), false, true),
+        (false.into(), true, true),
+        (PermissionReply::UNAVAILABLE, true, false),
     ] {
+        let allow = reply == PermissionReply::from(true);
         let workspace = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let path = workspace.path().join("approved.txt");
@@ -73,7 +75,7 @@ async fn a_committed_decision_survives_missing_connection_until_advance_or_cance
         unavailable.providers.remove("anthropic");
         routes.store(Arc::new(unavailable));
         let decision = session
-            .reply_permission("decision", "main", &request.id, allow)
+            .reply_permission("decision", "main", &request.id, reply)
             .unwrap();
         let interrupted = session.wait_for_agent("main").await.unwrap();
         assert_eq!(interrupted.status, AgentStatus::Interrupted);
@@ -127,7 +129,7 @@ async fn a_committed_decision_survives_missing_connection_until_advance_or_cance
         routes.store(Arc::new(settings.config));
         assert_eq!(
             session
-                .reply_permission("decision", "main", &request.id, allow)
+                .reply_permission("decision", "main", &request.id, reply)
                 .unwrap(),
             decision
         );
@@ -149,13 +151,23 @@ async fn a_committed_decision_survives_missing_connection_until_advance_or_cance
                 .filter(|e| e.payload.kind_name() == kind)
                 .count()
         };
+        if reply == PermissionReply::UNAVAILABLE {
+            assert!(
+                session
+                    .reply_permission_receipt("decision", "main", &request.id, false)
+                    .is_err()
+            );
+            assert!(events.iter().any(|e| matches!(&e.payload,
+                EventPayload::PermissionDeny { reason, .. } if reason.contains("no valid approval response")
+            )));
+        }
         assert_eq!(count("permission.requested"), 1);
         assert_eq!(count("runtime.tool_dispatched"), usize::from(allow));
         assert_eq!(count("tool.result"), 1);
         session.close().await.unwrap();
     }
-    first.assert_hits_async(5).await;
-    last.assert_hits_async(3).await;
+    first.assert_hits_async(6).await;
+    last.assert_hits_async(4).await;
 }
 
 #[tokio::test]
@@ -263,7 +275,7 @@ async fn successive_approvals_reopen_with_the_original_actions_and_continue_one_
             when.method(POST)
                 .path("/v1/messages")
                 .body_contains(r#""tool_use_id":"command""#)
-                .body_contains("host denied tool action")
+                .body_contains("approval was denied")
                 .body_contains(r#""tool_use_id":"write""#);
             then.status(200).body(common::anthropic_sse_response(json!({
                 "content": [{"type":"text","text":"both actions settled"}]
