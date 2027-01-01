@@ -14,10 +14,10 @@ pub(crate) struct ToolDefinition {
     pub risk: String,
 }
 
-/// Keep the provider's call intact in the journal. Review, authorization and
-/// recovery all resolve the same single level of indirection. A projected
-/// completed call retains its name and a null argument marker.
-pub(crate) fn action<'a>(tool: &'a str, args: &'a Value) -> (&'a str, &'a Value) {
+/// Resolve the target and arguments of a single `call_tool` wrapper using
+/// the same rules as authorization and dispatch. Other calls and incomplete
+/// arguments are returned unchanged. This does not grant permission to run.
+pub fn action<'a>(tool: &'a str, args: &'a Value) -> (&'a str, &'a Value) {
     if tool == "call_tool"
         && let Some(fields) = args.as_object().filter(|fields| fields.len() == 2)
         && let Some(name) = fields.get("name").and_then(Value::as_str)

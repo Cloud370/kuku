@@ -121,9 +121,7 @@ pub(super) fn render_command_result(
         CommandView::Model(access) => {
             render_model(status, summary, facts, &metadata, output, access, rule)
         }
-        CommandView::Script { host_bytes } => {
-            render_script(status, summary, facts, output, host_bytes)
-        }
+        CommandView::Script { .. } => render_script(status, summary, facts, outcome.script_pipes),
     }
 }
 
@@ -624,35 +622,47 @@ fn json_object_shape(kind: &str, fields: &serde_json::Map<String, Value>) -> Str
     )
 }
 
+// Keep only the script's existing inline allowance while draining the pipes.
+// The same bytes serve a short VM reply and the host receipt. Even a very long
+// capture never needs a second pass through the output file for its preview.
+pub(super) struct ScriptPipes {
+    remaining: usize,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl ScriptPipes {
+    pub(super) fn new(preview_bytes: usize, host_bytes: usize) -> Self {
+        // One inline byte uses up to four JSON bytes. Reserve half for metadata.
+        Self {
+            remaining: preview_bytes
+                .min(MAX_OUTPUT_PREVIEW_BYTES)
+                .min(host_bytes / 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
+
+    pub(super) fn observe(&mut self, stream: OutputStream, bytes: &[u8]) {
+        if self.remaining == 0 {
+            return;
+        }
+        let count = self.remaining.min(bytes.len());
+        let pipe = match stream {
+            OutputStream::Stdout => &mut self.stdout,
+            OutputStream::Stderr => &mut self.stderr,
+        };
+        pipe.extend_from_slice(&bytes[..count]);
+        self.remaining -= count;
+    }
+}
+
 fn render_script(
     status: &str,
     summary: String,
     facts: CommandExecutionFacts,
-    output: CommandCapture<'_>,
-    host_bytes: usize,
+    pipes: Option<ScriptPipes>,
 ) -> ToolResultEnvelope {
-    // NOTE: An inline byte uses at most four JSON bytes. Reserve half the reply for metadata.
-    let bound = output
-        .limits
-        .max_preview_bytes
-        .min(MAX_OUTPUT_PREVIEW_BYTES)
-        .min(host_bytes / 8);
-    let size = facts.output_ref.bytes;
-    let inline = if status == "ok" && facts.capture_complete && size > 0 && size <= bound as u64 {
-        match read_output(
-            output.dir,
-            output.id,
-            OutputRead {
-                offset: 0,
-                limit: size as usize,
-            },
-        ) {
-            Ok(chunk) => Some(chunk.segments),
-            Err(error) => return output_read_error(error, &facts),
-        }
-    } else {
-        None
-    };
     let mut result = ToolResultEnvelope::command(
         status,
         summary,
@@ -660,21 +670,29 @@ fn render_script(
         !facts.capture_complete,
         facts,
     );
-    if let Some(segments) = inline {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        for segment in segments {
-            let stream = match segment.stream {
-                OutputStream::Stdout => &mut stdout,
-                OutputStream::Stderr => &mut stderr,
-            };
-            stream.extend_from_slice(segment.as_bytes());
+    let Some(ScriptPipes { stdout, stderr, .. }) = pipes else {
+        return result;
+    };
+    let detail = result.structured.as_mut().expect("command facts");
+    let complete = detail["capture_complete"] == true
+        && detail["output_ref"]["bytes"] == (stdout.len() + stderr.len()) as u64;
+    if !stdout.is_empty() || !stderr.is_empty() {
+        // This field is excluded from both the script reply and parent action
+        // facts. Leave the VM's error text and raw byte readers unchanged.
+        let mut preview = display_text(&stdout, true, complete).0.into_owned();
+        if !stderr.is_empty() {
+            if !preview.is_empty() {
+                preview.push_str("\n\nstderr:\n");
+            }
+            preview.push_str(&display_text(&stderr, true, complete).0);
         }
-        result
-            .structured
-            .as_mut()
-            .expect("command has structured facts")["inline_pipes"] =
-            json!({"stdout":stdout, "stderr":stderr});
+        detail["model_content"] = preview.into();
+        if !complete {
+            detail["model_content_truncated"] = true.into();
+        }
+        if status == "ok" && complete {
+            detail["inline_pipes"] = json!({"stdout":stdout, "stderr":stderr});
+        }
     }
     result
 }

@@ -63,6 +63,7 @@ struct CommandOutcome {
     cleanup_incomplete: bool,
     pipe_capture_incomplete: bool,
     dropped_events: u64,
+    script_pipes: Option<render::ScriptPipes>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -380,6 +381,13 @@ async fn execute_command(
     drop(directory);
     let mut outcome = CommandOutcome {
         started: true,
+        script_pipes: match capture.view {
+            CommandView::Script { host_bytes } => Some(render::ScriptPipes::new(
+                capture.limits.max_preview_bytes,
+                host_bytes,
+            )),
+            CommandView::Model(_) => None,
+        },
         ..CommandOutcome::default()
     };
     let deadline = request
@@ -595,6 +603,9 @@ async fn capture_command(
                 progress?;
                 cleanup_deadline = Some(TokioInstant::now() + CLEANUP_TIMEOUT);
             }
+        }
+        if let Some(pipes) = &mut outcome.script_pipes {
+            pipes.observe(stream, chunk);
         }
         outcome.dropped_events += emit_event(event_tx, stream, chunk);
     }

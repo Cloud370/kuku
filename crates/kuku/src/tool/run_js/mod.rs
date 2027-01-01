@@ -4,6 +4,7 @@ mod facts;
 pub(crate) mod file_stream;
 mod host;
 mod outputs;
+mod receipts;
 mod recovery;
 mod runtime;
 #[cfg(test)]
@@ -22,6 +23,7 @@ pub use facts::{
     WorkspaceScriptOperation, WorkspaceScriptResultKind,
 };
 pub(crate) use host::{ScriptCall, ScriptExecution, ScriptFuture, ScriptHost};
+pub(crate) use receipts::ReceiptBudget;
 pub(crate) use recovery::{
     add_process_observations, append_recovery_evidence, command_failure_evidence,
     project_recovery_evidence,
@@ -29,6 +31,8 @@ pub(crate) use recovery::{
 pub(crate) use runtime::{contains_unsafe_integer, execute};
 
 pub(crate) const MAX_SCRIPT_ACTIONS: usize = 2048;
+pub(crate) const MAX_ACTION_FACT_BYTES: usize = 8192;
+pub(crate) const MAX_RECEIPT_PREVIEW_BYTES: usize = 2048;
 pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << f64::MANTISSA_DIGITS) - 1;
 const MAX_SCRIPT_RESULT_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_OUTPUT_TEXT_BYTES: usize = 1024 * 1024;

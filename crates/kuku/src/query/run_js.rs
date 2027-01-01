@@ -63,6 +63,10 @@ pub(super) fn spawn(
             execution_id,
         }),
         host_result_limit: limits.host_bytes / 2,
+        receipts: run_js::ReceiptBudget::new(
+            limits.host_bytes,
+            session.inner.options.limits.max_preview_bytes,
+        ),
         output_pins: ScriptOutputPins::default(),
         actions: WorkspaceActions {
             session,
@@ -149,6 +153,7 @@ struct WorkspaceHost {
     owner: Arc<ScriptOwner>,
     actions: WorkspaceActions,
     host_result_limit: usize,
+    receipts: run_js::ReceiptBudget,
     output_pins: ScriptOutputPins,
     methods: Vec<ToolDefinition>,
     registry: Arc<[ToolDefinition]>,
@@ -314,7 +319,7 @@ impl WorkspaceHost {
             target,
             owner: &self.owner,
         };
-        if let Some(blocked) = self.changed_binding(&receipt)? {
+        if let Some(blocked) = self.changed_binding(&receipt, &action.args)? {
             return Ok(blocked);
         }
         let decision = authorize_prepared(session, definition, &action)?;
@@ -326,9 +331,9 @@ impl WorkspaceHost {
         let approval = match decision {
             ActionAuthorization::Allow => None,
             ActionAuthorization::Deny { source, reason } => {
-                self.record(
+                self.blocked(
                     &receipt,
-                    "blocked",
+                    &action.args,
                     json!({"source":source, "reason":reason}),
                 )?;
                 return Ok(ToolResultEnvelope::blocked(
@@ -346,9 +351,9 @@ impl WorkspaceHost {
                     ));
                 }
                 if !allowed {
-                    self.record(
+                    self.blocked(
                         &receipt,
-                        "blocked",
+                        &action.args,
                         json!({"source":source, "reason":"approval denied"}),
                     )?;
                     return Ok(ToolResultEnvelope::blocked(
@@ -391,7 +396,7 @@ impl WorkspaceHost {
             ));
         }
         if let Some(source) = approval {
-            if let Some(blocked) = self.changed_binding(&receipt)? {
+            if let Some(blocked) = self.changed_binding(&receipt, &action.args)? {
                 return Ok(blocked);
             }
             let current = authorize_prepared(session, definition, &action)?;
@@ -401,9 +406,9 @@ impl WorkspaceHost {
                 ));
             }
             if let Some(reason) = current.rejection_after_approval(source) {
-                self.record(
+                self.blocked(
                     &receipt,
-                    "blocked",
+                    &action.args,
                     json!({"source":"active_policy", "reason":reason}),
                 )?;
                 return Ok(ToolResultEnvelope::blocked(
@@ -544,7 +549,7 @@ impl WorkspaceHost {
             ));
         }
         // Authorization and output admission both run outside the dispatch lock.
-        if let Some(blocked) = self.changed_binding(receipt)? {
+        if let Some(blocked) = self.changed_binding(receipt, &action.args)? {
             return Ok(blocked);
         }
         if receipt.adapter.is_none()
@@ -555,8 +560,7 @@ impl WorkspaceHost {
         }
         let access = runtime_tools::dispatch_access(receipt.definition, approved);
         let dispatch = if receipt.needs_record() {
-            let hash = crate::util::json::fingerprint(&action.args)?;
-            Some(receipt.event("dispatched", json!({"args_sha256":hash}))?)
+            Some(receipt.event("dispatched", self.receipts.dispatch(&action.args)?)?)
         } else {
             None
         };
@@ -578,9 +582,9 @@ impl WorkspaceHost {
                 return Ok(runtime_tools::job_review_blocked(&job_id));
             }
             Err(Error::InvalidArgument(reason)) => {
-                self.record(
+                self.blocked(
                     receipt,
-                    "blocked",
+                    &action.args,
                     json!({"source":"active_policy", "reason":reason}),
                 )?;
                 return Ok(ToolResultEnvelope::blocked(
@@ -590,6 +594,8 @@ impl WorkspaceHost {
             }
             Err(error) => return Err(error),
         }
+        let read_details =
+            (!receipt.needs_record()).then(|| self.receipts.read_arguments(&action.args));
         let result = match operation {
             ScriptOperation::External(_) => Ok(prepared
                 .expect("prepared script adapter")
@@ -613,7 +619,7 @@ impl WorkspaceHost {
                     &self.actions.agent,
                     name,
                     action.args,
-                    output::Reader::Script(execution),
+                    output::Reader::Script(execution.clone()),
                 )
                 .await
             }
@@ -678,10 +684,13 @@ impl WorkspaceHost {
                 .await)
             }
         };
-        let result = result.unwrap_or_else(|e| {
+        let mut result = result.unwrap_or_else(|e| {
             ToolResultEnvelope::error("workspace action failed", e.to_string())
         });
-        if receipt.needs_record() {
+        if let Some(mut details) = read_details {
+            self.receipts.read_preview(operation, &result, &mut details);
+            execution.observe_read(call, details);
+        } else {
             let mut facts = json!({"truncated":result.truncated,"cleanup_incomplete":result.faults.cleanup_incomplete});
             if let Some(detail) = &result.structured {
                 if *operation == ScriptOperation::RunCommand {
@@ -701,6 +710,7 @@ impl WorkspaceHost {
                     "content_hash_after",
                     "bytes_written",
                     "bytes_removed",
+                    "created",
                     "exit_code",
                     "termination",
                     "output_ref",
@@ -714,6 +724,10 @@ impl WorkspaceHost {
                     }
                 }
             }
+            self.receipts.outcome(&result, &mut facts);
+            if *operation == ScriptOperation::EditFile {
+                self.receipts.take_edit(&mut result, &mut facts);
+            }
             if let Err(err) = self.record(receipt, &result.status, facts) {
                 return Ok(ToolResultEnvelope::output_failure(
                     "action receipt could not be saved",
@@ -726,22 +740,27 @@ impl WorkspaceHost {
         Ok(result)
     }
 
-    fn changed_binding(&self, receipt: &ScriptReceipt<'_>) -> Result<Option<ToolResultEnvelope>> {
+    fn changed_binding(
+        &self,
+        receipt: &ScriptReceipt<'_>,
+        args: &Value,
+    ) -> Result<Option<ToolResultEnvelope>> {
         if receipt
             .adapter
             .is_some_and(|registered| !adapters::binding_matches(registered))
         {
-            self.record(
-                receipt,
-                "blocked",
-                json!({"reason":"host tool binding changed"}),
-            )?;
+            self.blocked(receipt, args, json!({"reason":"host tool binding changed"}))?;
             return Ok(Some(ToolResultEnvelope::blocked(
                 "host tool binding changed",
                 "The selected tool or its account changed before dispatch.",
             )));
         }
         Ok(None)
+    }
+
+    fn blocked(&self, receipt: &ScriptReceipt<'_>, args: &Value, mut facts: Value) -> Result<()> {
+        self.receipts.blocked(args, &mut facts);
+        self.record(receipt, "blocked", facts)
     }
 
     fn record(&self, receipt: &ScriptReceipt<'_>, status: &str, facts: Value) -> Result<()> {
@@ -768,11 +787,13 @@ impl ScriptReceipt<'_> {
         if let Some(binding) = self.adapter.and_then(|tool| tool.spec.binding.as_ref()) {
             facts["binding"] = json!(binding);
         }
-        Ok(EventPayload::Unknown(json!({
+        let mut event = json!({
             "kind":"workspace.action","ts":now_timestamp()?,"agent":self.owner.agent.as_str(),
             "turn":self.owner.turn,"tool_call_id":self.owner.tool_call_id,"action_id":self.id,
-            "tool":self.definition.name,"target":self.target,"status":status,"facts":facts
-        })))
+            "tool":self.definition.name,"target":self.target,"status":status
+        });
+        event["facts"] = facts;
+        Ok(EventPayload::Unknown(event))
     }
 }
 

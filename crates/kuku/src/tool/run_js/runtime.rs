@@ -15,7 +15,7 @@ use crate::tool::builtin::common::ExecutorObservation;
 use crate::tool::{ToolDefinition, ToolFaults, ToolResultEnvelope};
 use crate::{OutputReference, WorkspaceExecutionHost};
 
-use super::host::{ActionCounts, bound_action_facts, bounded_json, cap_str};
+use super::host::{ActionCounts, bounded_json, cap_str};
 use super::recovery::command_program;
 use super::vm::{self, BufferedResponse, Reply, Request};
 use super::{
@@ -429,7 +429,7 @@ impl ScriptExecution {
 
     fn structured(&self, mut facts: WorkspaceScriptFacts) -> Value {
         let directories = self.instruction_dirs();
-        bound_action_facts(&mut facts.actions);
+        self.bound_facts(&mut facts.actions);
         facts
             .into_structured(directories)
             .expect("script facts serialize to JSON")

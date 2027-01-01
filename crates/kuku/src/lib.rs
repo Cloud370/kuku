@@ -32,6 +32,7 @@ pub use session::runtime::{
     DelegationReply, Harness, InputWithValues, PendingApproval, ProposedCall, Turn,
     WorkspaceExecutionHost, WorkspaceExecutionMetrics, WorkspaceIoLimits,
 };
+pub use tool::registry::action as tool_action;
 pub use tool::run_js::{
     WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptFacts,
     WorkspaceScriptLimits, WorkspaceScriptOperation, WorkspaceScriptResultKind,

@@ -33,7 +33,7 @@ const MAX_METHOD_HINT_NAME_BYTES: usize = 80;
 const MAX_OUTPUT_LINE_BYTES: usize = 128 * 1024;
 // serde_json rejects the 128th container. Leave room for the event, Job record,
 // tool result, script facts and a response wrapper even before Job promotion.
-const MAX_INLINE_RETURN_DEPTH: usize = 122;
+pub(super) const MAX_INLINE_RETURN_DEPTH: usize = 122;
 // NOTE: QuickJS's AsyncFunction constructor adds two lines before the strict-mode directive.
 const SCRIPT_WRAPPER_LINES: usize = 3;
 const SCRIPT_LINE_ENDS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
@@ -865,7 +865,7 @@ fn json_bytes<'js>(ctx: &Ctx<'js>, value: JsValue<'js>) -> rquickjs::Result<JsCS
         .to_cstring()
 }
 
-fn fits_inline_depth(value: &Value, remaining: usize) -> bool {
+pub(super) fn fits_inline_depth(value: &Value, remaining: usize) -> bool {
     match value {
         Value::Array(values) => {
             remaining > 0
