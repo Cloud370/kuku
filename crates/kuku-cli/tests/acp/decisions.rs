@@ -915,6 +915,129 @@ async fn text_only_client_receives_a_direct_question_instead_of_a_form_wait() {
 }
 
 #[tokio::test]
+async fn script_approval_survives_promotion_and_a_second_prompt_with_its_own_approval() {
+    let (root, server) = fixture().await;
+    mock(
+        &server,
+        PATH,
+        |r| results(r).is_empty(),
+        tool(
+            "script",
+            "run_js",
+            json!({
+                "background":true,
+                "code":r#"
+                await tools.write_file({path:"background.txt",content:"approved"});
+                await tools.write_file({path:"later.txt",content:"confirmed"});
+            "#
+            }),
+        ),
+    )
+    .await;
+    mock(
+        &server,
+        PATH,
+        |r| results(r).len() == 1 && !contains(r, "second task"),
+        json!({"content":"Started"}),
+    )
+    .await;
+    mock(
+        &server,
+        PATH,
+        |r| results(r).len() == 1 && contains(r, "second task"),
+        tool(
+            "direct",
+            "write_file",
+            json!({"path":"foreground.txt","content":"never","brief":"write another file"}),
+        ),
+    )
+    .await;
+    mock(
+        &server,
+        PATH,
+        |r| results(r).len() == 2 && contains(r, "denied"),
+        json!({"content":"Declined"}),
+    )
+    .await;
+
+    let mut client = Peer::start(root.path(), &[]).await;
+    let session = new_session(&mut client, root.path()).await;
+    client.prompt(&session, "Start a script").await;
+    let background = client.permission(&session, "background.txt").await;
+    // Wait for actual promotion, not a guessed sleep interval.
+    assert_eq!(client.response().await["stopReason"], "end_turn");
+    client.prompt(&session, "A second task").await;
+    let foreground = client.permission(&session, "foreground.txt").await;
+    assert_ne!(foreground["id"], background["id"]);
+    client.select(&background, "allow_once").await;
+    client.select(&background, "allow_once").await;
+    let later = client.permission(&session, "later.txt").await;
+    client.select(&later, "allow_once").await;
+    client.select(&foreground, "reject_once").await;
+    assert_eq!(client.response().await["stopReason"], "end_turn");
+    client.wait_for_job().await;
+    client.close().await;
+    assert_eq!(
+        fs::read_to_string(root.path().join("work/background.txt")).unwrap(),
+        "approved"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("work/later.txt")).unwrap(),
+        "confirmed"
+    );
+    assert!(!root.path().join("work/foreground.txt").exists());
+}
+
+#[tokio::test]
+async fn idle_script_can_ask_again_and_close_with_an_unanswered_request() {
+    let (root, server) = fixture().await;
+    let code = r#"
+        await tools.write_file({path:"first.txt",content:"approved"});
+        try { await tools.write_file({path:"second.txt",content:"never"}); } catch {}
+        await tools.write_file({path:"third.txt",content:"never"});
+    "#;
+    mock(
+        &server,
+        PATH,
+        |r| results(r).is_empty(),
+        tool("script", "run_js", json!({"background":true,"code":code})),
+    )
+    .await;
+    mock(
+        &server,
+        PATH,
+        |r| !results(r).is_empty(),
+        json!({"content":"Started"}),
+    )
+    .await;
+    let mut client = Peer::start(root.path(), &[]).await;
+    let session = new_session(&mut client, root.path()).await;
+    client.prompt(&session, "Start a script").await;
+    let first = client.permission(&session, "first.txt").await;
+    assert_eq!(client.response().await["stopReason"], "end_turn");
+    client.select(&first, "allow_once").await;
+    let second = client.permission(&session, "second.txt").await;
+    client.select(&second, "reject_once").await;
+    let third = client.permission(&session, "third.txt").await;
+    client
+        .request("session/close", json!({"sessionId":session}))
+        .await;
+    let cancel = client.receive().await;
+    assert_eq!(cancel["method"], "$/cancel_request");
+    assert_eq!(cancel["params"]["requestId"], third["id"]);
+    client.select(&third, "allow_once").await;
+    client.response().await;
+    client.close().await;
+    let cwd = root.path().join("work");
+    assert_eq!(
+        fs::read_to_string(cwd.join("first.txt")).unwrap(),
+        "approved"
+    );
+    assert!(!cwd.join("second.txt").exists());
+    assert!(!cwd.join("third.txt").exists());
+}
+
+#[tokio::test]
 async fn background_script_publishes_the_final_read_after_the_prompt_and_on_load() {
     let (root, server) = fixture().await;
     let cwd = root.path().join("work");

@@ -1,4 +1,5 @@
 //! Connection-scoped ACP v1 routing. Only the SDK advances or commits a Turn.
+mod approval;
 mod prompt;
 mod setup;
 
@@ -113,6 +114,7 @@ struct Open {
     cwd: PathBuf,
     // The in-flight prompt owns the cursor and open tool calls until it returns.
     updates: Option<Projection>,
+    scripts: approval::Scripts,
     active: Option<Active>,
 }
 // A background job can outlive the ACP request. Hand the same cursor back
@@ -126,7 +128,12 @@ enum Projection {
 }
 
 impl Projection {
-    fn idle(session: &Session, peer: &Peer, mut updates: Box<Updates>) -> Self {
+    fn idle(
+        session: &Session,
+        peer: &Peer,
+        scripts: approval::Scripts,
+        mut updates: Box<Updates>,
+    ) -> Self {
         if !updates.has_jobs() {
             return Self::Ready(updates);
         }
@@ -143,8 +150,8 @@ impl Projection {
                 };
                 let Ok(Some(event)) = event else { break };
                 updates.cursor = observer.cursor();
-                for update in updates.live(&event) {
-                    if peer.update(session.id(), update).await.is_err() {
+                for frame in scripts.frames(&session, &mut updates, &event) {
+                    if peer.send(frame).await.is_err() {
                         return updates;
                     }
                 }
@@ -309,7 +316,7 @@ impl Connection {
                             if let Some(id) = active.closing {
                                 self.close(&sid, &id);
                             } else {
-                                open.updates = Some(Projection::idle(&open.session, &self.host.peer, updates));
+                                open.updates = Some(Projection::idle(&open.session, &self.host.peer, open.scripts.clone(), updates));
                             }
                         }
                     }
@@ -367,6 +374,20 @@ impl Connection {
                     .find_map(|a| a.reply.take(id))
                 {
                     let _ = reply.send(frame);
+                } else if let Some(id) = id.as_str() {
+                    for open in self.sessions.values() {
+                        if open.active.as_ref().is_some_and(|a| a.closing.is_some()) {
+                            continue;
+                        }
+                        let cancelling = open.active.as_ref().is_some_and(|a| a.cancel.is_none());
+                        if open
+                            .scripts
+                            .reply(&open.session, id, &frame, cancelling)
+                            .map_err(io::Error::other)?
+                        {
+                            break;
+                        }
+                    }
                 }
                 continue;
             };
@@ -493,6 +514,7 @@ impl Connection {
                     channel,
                     self.host.forms,
                     reply.clone(),
+                    open.scripts.clone(),
                 );
                 open.active = Some(Active {
                     request: id.clone(),
@@ -518,10 +540,12 @@ impl Connection {
         };
         self.reserved.insert(sid.to_owned());
         let request = id.clone();
+        let peer = self.host.peer.clone();
         self.setup.spawn(async move {
             if let Some(projection) = open.updates {
                 let _ = projection.resume().await;
             }
+            open.scripts.close(&peer).await;
             let result = open
                 .session
                 .close()

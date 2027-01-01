@@ -327,6 +327,7 @@ impl Host {
                     session,
                     cwd,
                     updates: Some(super::Projection::Ready(updates)),
+                    scripts: Default::default(),
                     active: None,
                 }),
             )),

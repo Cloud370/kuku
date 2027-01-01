@@ -29,6 +29,8 @@ Connect a trusted client. Live updates and `session/load` expose tool inputs and
 
 Each tool call has a stable ID, a descriptive title, a kind and a status. Use the structured fields for command lines, paths, changes and results. A `run_js` call describes the script's purpose and reports its individual tool actions separately. Read-only script actions may first appear when the script finishes. Background jobs keep the same call ID through completion. The SDK records bounded previews. Script receipts share up to 640 KiB per script. Individual arguments and structured MCP results can use up to 8 KiB each, and output previews up to 2 KiB. Older Sessions can only show details already recorded. Large updates may carry a truncation flag instead of the full result.
 
+Keep handling `session/request_permission` while a script Job runs, even after `session/prompt` returns. A pending request keeps its JSON-RPC ID when the script moves to the background. Answer each request by ID. On `$/cancel_request`, dismiss the matching prompt. Late or duplicate decisions cannot authorize another operation.
+
 Public model reasoning arrives in `agent_thought_chunk` updates. When the provider reports usage, the prompt response includes token counts and `usage_update` reports context use for known windows. Stdio MCP clients propose `2025-11-25` and also accept a server-selected `2025-06-18`.
 
 ## Call another Agent from Rust
