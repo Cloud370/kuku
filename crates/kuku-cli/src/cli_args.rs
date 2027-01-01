@@ -112,7 +112,7 @@ pub enum Command {
         #[arg(long, value_name = "FILE", required_unless_present = "record")]
         replay: Option<PathBuf>,
     },
-    /// Serve a local Agent Client Protocol (ACP v1) connection on stdio
+    /// Serve a local Agent Client Protocol (ACP v1 or v2) connection on stdio
     Acp {
         /// Trust the connected client to launch local MCP stdio programs
         #[arg(long)]

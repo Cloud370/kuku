@@ -19,7 +19,7 @@ const MAX_SESSIONS: usize = 16;
 const LIST_PAGE: usize = 50;
 
 // ACP setup ignores unavailable choices but must reject malformed or duplicate entries.
-fn initial_options(params: &Value) -> Result<Vec<(&str, &str)>, Fault> {
+fn initial_options(params: &Value, v2: bool) -> Result<Vec<(&str, &str)>, Fault> {
     let Some(entries) = params.get("configOptions") else {
         return Ok(Vec::new());
     };
@@ -31,6 +31,7 @@ fn initial_options(params: &Value) -> Result<Vec<(&str, &str)>, Fault> {
             return Err(INVALID);
         }
         match entry.get("type").map(Value::as_str) {
+            Some(Some("id")) if v2 => selected.push((id, entry["value"].as_str().ok_or(INVALID)?)),
             None | Some(Some("select")) => {
                 selected.push((id, entry["value"].as_str().ok_or(INVALID)?))
             }
@@ -59,8 +60,12 @@ pub(super) fn apply(
     config: &Config,
     current: &AgentConfig,
     entry: &Value,
+    v2: bool,
 ) -> Result<AgentConfig, Fault> {
-    if entry.get("type").is_some_and(|v| v != "select") {
+    if entry
+        .get("type")
+        .is_some_and(|v| v != "select" && !(v2 && v == "id"))
+    {
         return Err(INVALID);
     }
     let id = field(entry, "configId")?;
@@ -155,7 +160,8 @@ impl Connection {
                 }
                 let config = self.host.config(open.session.default_model());
                 return Ok(Some(
-                    json!({"configOptions":options::config_options(&config,&open.session.agent(MAIN)?.config)}),
+                    self.host
+                        .options(&config, &open.session.agent(MAIN)?.config),
                 ));
             }
             if opens {
@@ -184,12 +190,58 @@ impl Connection {
 }
 
 impl Host {
+    pub(super) fn options(&self, config: &Config, agent: &AgentConfig) -> Value {
+        let mut options = options::config_options(config, agent);
+        if self.v2 {
+            for entry in &mut options {
+                if let Some(id) = entry.as_object_mut().and_then(|o| o.remove("id")) {
+                    entry["configId"] = id;
+                }
+            }
+        }
+        json!({"configOptions":options})
+    }
+
     pub(super) fn config(&self, default: &ModelRef) -> Cow<'_, Config> {
         let mut config = Cow::Borrowed(&self.agent.config);
         if default != config.default_model() {
             config.to_mut().default_model = default.clone();
         }
         config
+    }
+
+    pub(super) async fn synchronize(
+        &self,
+        open: &Open,
+        params: &Value,
+        id: &Value,
+    ) -> Result<(), Fault> {
+        if self.workspace(params)? != open.cwd {
+            return Err(MISSING);
+        }
+        let driver = open.driver.as_ref().ok_or(MISSING)?;
+        let servers = array(params, "mcpServers")?;
+        let guidance = host_guidance(params, self.forms)?;
+        if driver.binding != kuku::util::fingerprint(&(servers, guidance))? {
+            return Err(Fault(
+                -32602,
+                "Close the session before changing MCP servers or system instructions",
+            ));
+        }
+        let config = self.config(open.session.default_model());
+        let current = open.session.agent(MAIN)?.config;
+        let selected = initial_config(&config, &current, &initial_options(params, true)?);
+        if current != selected {
+            open.session
+                .configure_agent(&command_id(), MAIN, selected.clone())?;
+        }
+        driver
+            .synchronize(
+                id,
+                self.options(&config, &selected),
+                params["replayFrom"]["type"] == "start",
+            )
+            .await
     }
 
     fn workspace(&self, params: &Value) -> Result<PathBuf, Fault> {
@@ -237,12 +289,9 @@ impl Host {
                     .as_ref()
                     .unwrap_or_else(|| self.agent.config.default_model()),
             );
-            return Ok((
-                json!({"configOptions":options::config_options(&config,&current)}),
-                None,
-            ));
+            return Ok((self.options(&config, &current), None));
         }
-        let overrides = initial_options(params)?;
+        let overrides = initial_options(params, self.v2)?;
         let servers = array(params, "mcpServers")?;
         if !servers.is_empty() && !self.agent.allow_mcp {
             return Err(Fault(
@@ -253,13 +302,18 @@ impl Host {
         let mut options =
             SessionOptions::new(&cwd, &self.agent.data_dir, self.agent.config.clone());
         options.host_guidance = host_guidance(params, self.forms)?;
+        let binding = kuku::util::fingerprint(&(servers, &options.host_guidance))?;
         if !self.forms {
             options.authorizer = Arc::new(TextQuestions);
         }
         options.workspace_host = self.capacity.clone();
         options.session_id = existing.map(str::to_owned);
         options.permission_mode = self.agent.permission_mode;
-        options.background_activation = kuku::Activation::Enqueue;
+        options.background_activation = if self.v2 {
+            kuku::Activation::Wake
+        } else {
+            kuku::Activation::Enqueue
+        };
         // Opening a new Session writes its first event. Validate the route
         // selected by the client before starting MCP or creating that journal.
         let new_agent = if existing.is_none() {
@@ -270,11 +324,31 @@ impl Host {
         } else {
             None
         };
+        let mut normalized;
+        let servers = if self.v2 && !servers.is_empty() {
+            normalized = servers.to_vec();
+            for server in &mut normalized {
+                if server["type"] != "stdio" {
+                    return Err(INVALID);
+                }
+                for key in ["args", "env"] {
+                    if server.get(key).is_none() {
+                        server[key] = json!([]);
+                    }
+                }
+            }
+            normalized.as_slice()
+        } else {
+            servers
+        };
         mcp::install(&mut options, servers)
             .await
             .map_err(|_| Fault(-32602, "Unable to start the requested MCP stdio servers"))?;
         let session = Session::open(options).await?;
         let sid = session.id().to_owned();
+        let mut updates = Box::new(Updates::new(cwd.clone()));
+        let mut timeline = self.v2.then(|| super::v2::Timeline::new(&cwd));
+        updates.v2 = self.v2;
         let result = async {
             let config = self.config(session.default_model());
             if let Some(selected) = new_agent {
@@ -284,43 +358,100 @@ impl Host {
                 // any unfinished execution. The SDK stores canonical paths.
                 let main = session.agent(MAIN)?;
                 for settings in std::iter::once(&main.config).chain(&main.active_config) {
-                    if settings.workspace.as_deref().is_some_and(|path| path != cwd) {
-                        return Err(Fault(-32602, "cwd differs from the saved main Agent workspace"));
+                    if settings
+                        .workspace
+                        .as_deref()
+                        .is_some_and(|path| path != cwd)
+                    {
+                        return Err(Fault(
+                            -32602,
+                            "cwd differs from the saved main Agent workspace",
+                        ));
                     }
+                }
+                if self.v2
+                    && !self.forms
+                    && matches!(
+                        session.foreground_wait(MAIN)?,
+                        Some(kuku::ForegroundWait::Question { .. })
+                    )
+                {
+                    return Err(Fault(
+                        -32603,
+                        "The session needs a client with form support",
+                    ));
                 }
                 let selected = initial_config(&config, &main.config, &overrides);
                 if selected != main.config {
                     session.configure_agent(&command_id(), MAIN, selected)?;
                 }
             }
-            if method=="session/load" {
-                let (history,_)=session.history_snapshot()?;
-                let mut updates=Updates::default();
-                let mut cursor=0;
-                while cursor<history.cursor() {
-                    let batch=history.page_after(cursor,64)?;
-                    let Some(last)=batch.last() else{break};
-                    cursor=last.id;
-                    for event in batch.iter().filter(|e|history.includes(e)){
-                        for update in updates.event(event,true){
-                            self.peer.update(&sid,update).await?;
-                        }
+            let replay = method == "session/load"
+                || self.v2 && existing.is_some() && params["replayFrom"]["type"] == "start";
+            if replay {
+                let (history, _) = session.history_snapshot()?;
+                replay_history(
+                    &history,
+                    &session,
+                    &self.peer,
+                    &mut updates,
+                    timeline.as_mut(),
+                )
+                .await?;
+            } else {
+                updates.cursor = session.agent_with_cursor(MAIN)?.1;
+                if existing.is_some() {
+                    for approval in session.pending_approvals() {
+                        updates.resume_approval(&approval);
                     }
                 }
             }
-            let mut response=json!({"configOptions":options::config_options(&config,&session.agent(MAIN)?.config)});
-            if existing.is_none(){response["sessionId"]=json!(sid);}
+            if let Some(timeline) = &mut timeline
+                && existing.is_some()
+            {
+                if replay {
+                    self.peer
+                        .update(&sid, json!({"sessionUpdate":"replay_complete"}))
+                        .await?;
+                }
+                timeline.snapshot(&session, &self.peer).await?;
+            }
+            let mut response = self.options(&config, &session.agent(MAIN)?.config);
+            if existing.is_none() {
+                response["sessionId"] = json!(sid);
+            }
             Ok(response)
-        }.await;
+        }
+        .await;
         match result {
-            Ok(value) => Ok((
-                value,
-                Some(Open {
-                    session,
-                    cwd,
-                    active: None,
-                }),
-            )),
+            Ok(value) => {
+                let scripts = super::approval::Scripts::default();
+                let (updates, driver) = match timeline {
+                    Some(timeline) => (
+                        None,
+                        Some(super::v2::Handle::start(
+                            self,
+                            session.clone(),
+                            scripts.clone(),
+                            updates,
+                            timeline,
+                            binding,
+                        )),
+                    ),
+                    None => (Some(super::Projection::Ready(updates)), None),
+                };
+                Ok((
+                    value,
+                    Some(Open {
+                        session,
+                        cwd,
+                        updates,
+                        scripts,
+                        driver,
+                        active: None,
+                    }),
+                ))
+            }
             Err(err) => {
                 let _ = session.close().await;
                 Err(err)
@@ -357,4 +488,32 @@ impl Host {
             Ok(result)
         }).await.map_err(|_|Fault(-32603,"Could not list sessions"))?
     }
+}
+
+pub(super) async fn replay_history(
+    history: &kuku::session::SessionHistory,
+    session: &Session,
+    peer: &super::Peer,
+    updates: &mut Updates,
+    mut timeline: Option<&mut super::v2::Timeline>,
+) -> Result<(), Fault> {
+    updates.cursor = history.cursor();
+    let mut cursor = 0;
+    while cursor < history.cursor() {
+        let batch = history.page_after(cursor, 64)?;
+        let Some(last) = batch.last() else {
+            return Err(Fault(-32603, "Incomplete session history"));
+        };
+        cursor = last.id;
+        for event in batch.iter().filter(|e| history.includes(e)) {
+            let mut batch = updates.replay(event, session).await;
+            if let Some(timeline) = &mut timeline {
+                batch = timeline.project(session.id(), Some(event), batch, true);
+            }
+            for update in batch {
+                peer.update(session.id(), update).await?;
+            }
+        }
+    }
+    Ok(())
 }

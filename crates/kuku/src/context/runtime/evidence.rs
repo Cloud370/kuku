@@ -377,7 +377,7 @@ impl<'a> Evidence<'a> {
                         );
                     } else if name == "read_output" {
                         notice["notice"] = json!(
-                            "Use read_output with output_id as id, offset and a smaller limit for omitted bytes. Locate the receipt via query_session by tool_call_id."
+                            "Use read_output with output_id as id, offset and a smaller limit for omitted bytes. Locate the receipt via query_session with view=tools and the tool_call_id as search."
                         );
                     }
                     (0, receipt_text(notice, share), true)

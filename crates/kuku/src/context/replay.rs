@@ -118,6 +118,7 @@ pub(crate) fn escape_user_tags(text: &str) -> Cow<'_, str> {
             name,
             Some(
                 "kuku_runtime"
+                    | "kuku_agent_behavior"
                     | "kuku_runtime_date"
                     | "kuku_runtime_context"
                     | "kuku_channel"
@@ -218,7 +219,7 @@ pub(crate) fn render_input(
 }
 
 /// Only a successful settlement establishes what the Harness actually delivered.
-pub(super) fn delivered_answer<'a>(
+pub(crate) fn delivered_answer<'a>(
     payload: &'a EventPayload,
     agent: &str,
 ) -> Option<(u64, &'a str)> {

@@ -25,10 +25,14 @@ pub(super) enum Observation {
 
 impl Observation {
     pub(super) fn from_result(structured: &Value, truncated: bool) -> Option<Self> {
-        if let Some(events) = structured.get("events").and_then(Value::as_array) {
+        if let Some(events) = structured.get("items").and_then(Value::as_array) {
             let mut counts = [0; EventKind::ALL.len()];
             for event in events.iter().take(MAX_EVENT_ROWS) {
-                if let Some(kind) = event.get("kind").and_then(Value::as_str) {
+                if let Some(kind) = event
+                    .get("kind")
+                    .or_else(|| event.get("role"))
+                    .and_then(Value::as_str)
+                {
                     counts[EventKind::parse(kind) as usize] += 1;
                 }
             }
@@ -258,6 +262,9 @@ impl EventKind {
         match kind {
             "model.recovery" | "runtime.model_retry" => EventKind::Retry,
             "model.error" => EventKind::Error,
+            "user" | "agent" => EventKind::Message,
+            "assistant" => EventKind::Model,
+            "tool_call" | "tool_result" => EventKind::Tool,
             value if value.starts_with("message.") => EventKind::Message,
             value if value.starts_with("model.") => EventKind::Model,
             value if value.starts_with("tool.") => EventKind::Tool,
@@ -321,10 +328,20 @@ pub(super) fn query_target(args: &Value) -> String {
     {
         terms.push(format!("Agent {}", clip(address, 22)));
     }
+    if let Some(id) = args["event_id"].as_u64() {
+        terms.push(format!("#{id}"));
+    }
+    if let Some(view) = args["view"].as_str() {
+        terms.push(match view {
+            "user" => ui().tool_user().to_owned(),
+            "assistant" => ui().tool_assistant().to_owned(),
+            "tools" => ui().tool_tool_events().to_owned(),
+            other => clip(other, 22),
+        });
+    }
     if let Some(kind) = args["kind"].as_str().filter(|value| !value.is_empty()) {
         let label = match kind {
-            "message.user" => ui().tool_user().to_owned(),
-            "message.assistant" => ui().tool_assistant().to_owned(),
+            "message.user" => ui().tool_messages().to_owned(),
             "tool.call" => ui().tool_calls().to_owned(),
             "tool.result" => ui().tool_results().to_owned(),
             "model.response" => ui().tool_replies().to_owned(),
@@ -335,6 +352,16 @@ pub(super) fn query_target(args: &Value) -> String {
     }
     if let Some(term) = args["search"].as_str().filter(|value| !value.is_empty()) {
         terms.push(ui().tool_search_term(clip(term, 26)));
+    }
+    if let Some(search) = args["search"].as_array() {
+        let phrase = search
+            .iter()
+            .take(8)
+            .filter_map(Value::as_str)
+            .map(|term| clip(term, 26))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        terms.push(ui().tool_search_term(clip(&phrase, 64)));
     }
     if let Some(after) = args["after"].as_u64().filter(|&after| after > 0) {
         terms.push(ui().tool_after(after.to_string()));

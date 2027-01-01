@@ -49,7 +49,7 @@
 | `list_skills` | — | `offset`、`limit` | `read` |
 | `search_skills` | `query` | `offset`、`limit` | `read` |
 | `use_skill` | `skill_name` | — | `read` |
-| `query_session` | — | `search`、`kind`、`conversation`、`before`、`after`、`from_turn`、`to_turn`、`limit`、`skip_rolled_back` | `read` |
+| `query_session` | — | `search`、`view`、`kind`、`conversation`、`event_id`、`offset`、`before`、`after`、`limit`、`skip_rolled_back` | `read` |
 | `update_memory` | `text`，以及 `quote` 或 `source` | `before`、`scope`、`heading`、`suggest` | `session` |
 
 ### 查找和调用工具
@@ -97,7 +97,7 @@ return "data" in reply ? reply.data : reply;
 首次调用省略游标，翻页时保持筛选条件与视图不变。单页条目数可少于 `limit`，最后一页也可能恰好填满。
 
 - **文本分页结果**（`read_file`、`find_files`、`search_text`、`list_models`）：查看末尾单独一行的 `<kuku_page>` 获取下一页参数或结束标记。带行号正文内出现的同名标签属于文件原文；带引号的路径为 JSON 字符串。直接复制结构化路径或游标。若扫描未完成，先缩小范围再下结论。
-- **JSON 与 QuickJS 结果**：检查 `has_more`，将返回游标原样传入下一次调用。
+- **JSON 与 QuickJS 结果**：检查 `has_more`（`query_session` 使用 `page`），将返回游标原样传入下一次调用。
 
 | 工具 | 续页传参 | 计数单位 |
 |---|---|---|
@@ -168,7 +168,7 @@ return "data" in reply ? reply.data : reply;
 
 - **`view_image`**：按普通文件读取权限打开工作区内的 PNG 或 JPEG。
   - **尺寸与预览**：原图上限 32 MiB 且不超过 33,554,432 像素；1 MiB 以内保留原字节，更大图片生成不超过 1 MiB 的透明背景预览并同时报告原图与预览尺寸（原文件不变，Session 保留视图字节）。`structured.preview` 标识是否经转换，`structured.source` 与 `structured.view` 报告宽高、字节数与 MIME 类型。
-  - **路由与配额**：需模型支持图像且路由接受工具图片（Chat Completions、Messages，以及 OpenAI 和 DeepSeek 官方 Responses 端点，含 ChatGPT 订阅；部分路由仅接受用户附件）。每次请求先计入用户附件，再按从新到旧附带最多 4 张不同工具图片（受字节预算约束）；若仅收到元数据，Agent 无法判断画面内容。
+  - **路由与配额**：需模型支持图像且路由接受工具图片（Chat Completions、Messages，以及 OpenAI 和 DeepSeek 官方 Responses 端点，含 ChatGPT 订阅；部分路由仅接受用户附件）。每次请求先计入用户附件，再按从新到旧附带最多 4 张不同工具图片（受字节预算约束）；若仅收到元数据，Agent 无法判断画面内容。单纯增加文字回合不会移除工具图片。只要保留的图片字节仍可读取且请求预算允许，就继续回放。
 - **`fetch_url`**：接受不含用户名和密码、最长 8,192 字节的 HTTP(S) URL。通过 `structured.status` 检查 HTTP 状态码（含错误码），用 `structured.output_ref.id` 配合 [`read_output`](#保留的工具输出) 读取正文。正文同时受 50 MiB 下载上限与可用[输出配额](sdk.md#限额与用量)约束（默认每份输出 8 MiB，含存储开销）；取消操作会丢弃未完成的下载。
 - **Skill 工具**：
   - `list_skills` 浏览当前 Turn 目录（启用包发现时含[包内 Skill](package-format.md)），`limit` 默认 20、上限 50；`search_skills` 检索名称、描述、标题与正文，`limit` 默认 10、上限 25；两者 `offset` 均从 0 起计。
@@ -338,11 +338,12 @@ delegate({to: "reviewer", task: "复核修复结果"})
 
 ## 查询会话历史
 
-`query_session` 检索更早的 [Session 事件](events.md)（含压缩已汇总的工作），例如 `query_session({conversation: "reviewer", kind: "tool.result", limit: 5})` 查找该 Agent 最近 5 条工具结果。
+需要核实历史信息时，用 `query_session` 查当前 Agent 的可见记录，包括压缩前的消息。指定 `conversation` 可查其他 Agent 的历史。当前批次不参与检索。默认排除已回退的事件，显式设置 `skip_rolled_back: false` 可包含这些事件。
 
-- **筛选**：`search` 不区分大小写匹配文本；`kind` 按事件类型过滤，指定 `"context.skills"` 可包含默认隐藏的 Skill 目录记录。
-- **范围**：`next_before` → `before`（排他）向更早翻页，`after` 为排他下界；`from_turn` / `to_turn` 从最近一轮 `0` 倒数（双闭区间）；`skip_rolled_back` 默认 `true`。
-- **排序与完整性**：`limit` 默认 20，优先保留近期匹配并按事件 ID 升序返回 `events`。即便 `has_more` 为 `false`，仍需检查 `scan_complete` 与 `scan_limit` 判断有无缺口。`abbreviated` 事件保留 ID、类型及可用的 Turn 与工具调用标识。
+- **搜索**单个字面短语或最多八个短语，例如 `{"search":["重试","超时"],"view":"user"}`。忽略大小写，每个短语最多 160 个 JSON 编码字节（不含两端引号）。当前用户输入中的命中单列为 `current_input_match`，不占历史名额。为各词分配展示机会，相邻命中可合并。默认 `dialogue` 查用户和助手的正文。可选 `user`、`assistant`、`agent`（其他 Agent 发来的消息）或 `tools`（调用及回执）。助手历史包括调用工具时附带的正文和 Harness 最终交付的答案。诊断时可用 `kind` 代替 `view` 精确查询事件类型，例如 `model.response` 可能包含未交付的草稿。
+- **浏览**时省略搜索词，优先取最近的记录，页内按时间正序展示。核实后续更正时可用 `{"view":"user","after":29}`，去掉旧关键词。两个 ID 边界均排他，默认最多 20 项。
+- **精读**时传入返回的 `event_id`，省略搜索词。`text` 表示全文，`excerpt` 表示摘录。从头读或用摘录的 `offset` 定位，下一页用 `next_offset` 续读同一条原文。偏移按 UTF-8 字节计算。保留原对话和显式指定的事件类型。`metadata_truncated` 为真时，预览省略了部分元数据以留出正文空间。仍可按工具调用 ID 检索并用 `event_id` 展开。
+- **完整性**仅针对所选范围。`page: "end"` 表示匹配记录已返回完，摘录仍可展开。`more` 时把 `next_before` 作为 `before`。多个词进度不同时分别使用 `resume` 中的条件，其他筛选不变。`incomplete` 表示扫描存在缺口，有续查位置时先继续查，不能据此断言没有记录。
 
 ## `update_memory`
 

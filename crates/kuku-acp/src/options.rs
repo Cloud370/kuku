@@ -22,7 +22,29 @@ fn choices<'a>(caps: &'a ProviderCapabilities, id: &str) -> Vec<&'a str> {
     };
     let mut seen = std::collections::HashSet::new();
     values.retain(|&value| !value.is_empty() && value.trim() == value && seen.insert(value));
+    if id == SERVICE {
+        values.sort_by_key(|value| match *value {
+            "flex" | "batch" => 0,
+            "priority" | "fast" => 2,
+            "ultrafast" => 3,
+            _ => 1,
+        });
+    }
     values
+}
+
+fn speed_label(value: &str, values: &[&str]) -> String {
+    match value {
+        "priority" | "fast" if values.contains(&"fast") && values.contains(&"priority") => {
+            format!("Fast ({value})")
+        }
+        "priority" | "fast" => "Fast".into(),
+        "ultrafast" => "Ultra Fast".into(),
+        "default" => "Default".into(),
+        "auto" => "Auto".into(),
+        "flex" => "Flex".into(),
+        _ => value.into(),
+    }
 }
 
 fn matching_choice<'a>(
@@ -76,7 +98,7 @@ pub(crate) fn config_options(config: &Config, agent: &AgentConfig) -> Vec<Value>
         ),
         (
             SERVICE,
-            "Service tier",
+            "Speed",
             "speed",
             agent.service_tier.as_deref(),
             settings.service_tier.as_deref(),
@@ -87,15 +109,22 @@ pub(crate) fn config_options(config: &Config, agent: &AgentConfig) -> Vec<Value>
             continue;
         }
         let current = requested.and_then(|value| matching_choice(caps, id, &values, value));
+        let label = |value: &str| {
+            if id == SERVICE {
+                speed_label(value, &values)
+            } else {
+                value.to_owned()
+            }
+        };
         let default = match (current, effective) {
-            (None, Some(value)) => format!("Model default ({value})"),
+            (None, Some(value)) => format!("Model default ({})", label(value)),
             _ => "Model default".to_owned(),
         };
         let mut entries = vec![json!({"value": INHERIT, "name": default})];
         entries.extend(
             values
-                .into_iter()
-                .map(|value| json!({"value": value, "name": value})),
+                .iter()
+                .map(|value| json!({"value": value, "name": label(value)})),
         );
         options.push(json!({
             "id": id, "name": name, "category": category, "type": "select",

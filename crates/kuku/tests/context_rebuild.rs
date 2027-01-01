@@ -136,9 +136,7 @@ fn rebuilds_and_assembles_context_from_events_and_explicit_sources() {
     match &assembly.prelude_messages[0].blocks[..] {
         [MessageBlock::Text(text)] => {
             assert!(text.contains("<kuku_tool_guidance>"));
-            assert!(text.contains(
-                "Use tools when the task needs information or an action outside the conversation."
-            ));
+            assert!(text.contains("The runtime checks each call and handles approvals."));
         }
         other => panic!("expected tool-guidance text block, got {other:?}"),
     }

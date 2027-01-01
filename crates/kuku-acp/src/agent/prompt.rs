@@ -1,37 +1,14 @@
+pub(super) mod content;
+
 use kuku::{
-    AgentStatus, ApprovalKind, ForegroundWait, Input, InputOutcome, InputStatus, Observation,
-    PermissionRequest, QuestionRequest, Receipt, Session,
+    AgentStatus, ApprovalKind, ForegroundWait, InputOutcome, InputStatus, Observation,
+    QuestionRequest, Receipt, Session,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use super::{Callback, Fault, INVALID, MAIN, Peer, Response, command_id, field};
-use crate::updates::{Updates, tool_call_id};
-
-pub(super) fn text(params: &Value) -> Result<String, Fault> {
-    let mut result = String::new();
-    for block in params["prompt"].as_array().ok_or(INVALID)? {
-        let next = match field(block, "type")? {
-            "text" => block["text"].as_str().ok_or(INVALID)?,
-            // References are user-provided text. Never fetch or open a URI on receipt.
-            "resource_link" => field(block, "uri")?,
-            _ => {
-                return Err(Fault(
-                    -32602,
-                    "Expected text or resource_link prompt blocks",
-                ));
-            }
-        };
-        if !result.is_empty() {
-            result.push('\n');
-        }
-        result.push_str(next);
-    }
-    if result.trim().is_empty() || result.len() > kuku::RuntimeLimits::default().max_input_bytes {
-        return Err(Fault(-32602, "Prompt is empty or exceeds the input limit"));
-    }
-    Ok(result)
-}
+use super::{Callback, Fault, MAIN, Peer, Response, approval, command_id};
+use crate::updates::Updates;
 
 pub(super) struct Prompt {
     session: Session,
@@ -40,6 +17,7 @@ pub(super) struct Prompt {
     channel: String,
     forms: bool,
     reply: Callback,
+    scripts: approval::Scripts,
 }
 
 impl Prompt {
@@ -50,6 +28,7 @@ impl Prompt {
         channel: String,
         forms: bool,
         reply: Callback,
+        scripts: approval::Scripts,
     ) -> Self {
         Self {
             session,
@@ -58,32 +37,47 @@ impl Prompt {
             channel,
             forms,
             reply,
+            scripts,
         }
     }
 
-    pub(super) async fn run(self, text: String, mut cancel: oneshot::Receiver<()>) -> Response {
-        let (_, cursor) = self.session.agent_with_cursor(MAIN)?;
-        let mut observer = self.session.observe_agent(cursor, MAIN);
-        let mut updates = Updates::default();
-        let mut input = Input::new(&self.key, MAIN, text);
+    pub(super) async fn run(
+        self,
+        content: content::Content,
+        updates: &mut Updates,
+        mut cancel: oneshot::Receiver<()>,
+    ) -> Response {
+        let mut input = tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(json!({"stopReason":"cancelled"})),
+            input = content.into_input(&self.session, &self.key) => input?,
+        };
         input.channel = Some(self.channel.clone());
+        updates.begin_prompt(&self.key);
+        let mut observer = self.session.observe_agent(updates.cursor, MAIN);
         if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
             return Ok(json!({"stopReason":"cancelled"}));
         }
-        let receipt = self.session.send(input)?;
-        let result = tokio::select! {
+        let receipt = self.session.send(input).map_err(content::input_error)?;
+        let mut result = tokio::select! {
             biased;
             _ = &mut cancel => {
                 self.stop(&receipt).await?;
-                self.flush(&mut observer, &mut updates).await?;
+                self.flush(&mut observer, updates).await?;
                 Ok(json!({"stopReason":"cancelled"}))
             }
-            result = self.follow(&receipt, &mut observer, &mut updates) => result,
+            result = self.follow(&receipt, &mut observer, updates) => result,
         };
+        updates.cursor = observer.cursor();
         // A failed request must never leave a hidden command to run later.
         if result.is_err() && self.queued(&receipt)? {
             self.session
                 .withdraw_input(&command_id(), MAIN, &receipt.command_id)?;
+        }
+        if let Ok(response) = &mut result
+            && let Some(usage) = updates.usage.response()
+        {
+            response["usage"] = usage;
         }
         result
     }
@@ -113,7 +107,11 @@ impl Prompt {
         Ok(())
     }
 
-    async fn cancel_execution(&self, agent: &str, execution_id: u64) -> Result<(), Fault> {
+    pub(super) async fn cancel_execution(
+        &self,
+        agent: &str,
+        execution_id: u64,
+    ) -> Result<(), Fault> {
         match self
             .session
             .cancel_execution(
@@ -135,6 +133,7 @@ impl Prompt {
         observer: &mut kuku::SessionObserver,
         updates: &mut Updates,
     ) -> Result<(), Fault> {
+        self.drain(updates).await?;
         let (_, through) = self.session.agent_with_cursor(MAIN)?;
         while observer.cursor() < through {
             let event = observer
@@ -155,7 +154,7 @@ impl Prompt {
         // A reopened approval can block admission of this prompt. Handle it
         // even while this input is still queued behind the previous request.
         let mut waiting = false;
-        let mut queued = self.follow_queue(receipt).await?;
+        let mut queued = self.follow_queue(receipt, observer, updates).await?;
         loop {
             tokio::select! {
                 biased;
@@ -168,7 +167,7 @@ impl Prompt {
                         InputOutcome::Stopped { .. } | InputOutcome::Withdrawn => {
                             return Ok(json!({"stopReason":"cancelled"}));
                         }
-                        InputOutcome::Waiting { .. } => waiting = !self.resolve_waits().await?,
+                        InputOutcome::Waiting { .. } => waiting = !self.resolve_waits(observer, updates).await?,
                         InputOutcome::Interrupted { turn, .. } if updates.hit_token_limit(turn) => {
                             return Ok(json!({"stopReason":"max_tokens"}));
                         }
@@ -181,7 +180,7 @@ impl Prompt {
                     if matches!(event, Observation::Committed(_)) {
                         waiting = false;
                         if queued {
-                            queued = self.follow_queue(receipt).await?;
+                            queued = self.follow_queue(receipt, observer, updates).await?;
                         }
                     }
                 }
@@ -189,14 +188,19 @@ impl Prompt {
         }
     }
 
-    async fn follow_queue(&self, receipt: &Receipt) -> Result<bool, Fault> {
+    async fn follow_queue(
+        &self,
+        receipt: &Receipt,
+        observer: &mut kuku::SessionObserver,
+        updates: &mut Updates,
+    ) -> Result<bool, Fault> {
         if !self.queued(receipt)? {
             return Ok(false);
         }
         // Delivery can restart an older Turn. If it fails again before admission,
         // this receipt has no worker to wake it. Recheck after reading the state
         // so a racing admission still follows its own outcome.
-        if !self.resolve_waits().await? {
+        if !self.resolve_waits(observer, updates).await? {
             let agent = self.session.agent(MAIN)?;
             let blocked = matches!(
                 agent.status,
@@ -213,17 +217,72 @@ impl Prompt {
     }
 
     async fn emit(&self, updates: &mut Updates, event: &Observation) -> Result<(), Fault> {
-        for update in updates.live(event) {
-            self.peer.update(self.session.id(), update).await?;
+        updates.unsent = self
+            .scripts
+            .frames(&self.session, updates, event)
+            .into_iter();
+        self.drain(updates).await
+    }
+
+    // Cancellation can interrupt a large batch of script receipts. Reserve
+    // queue space before advancing so flush can resume at the first unsent item.
+    async fn drain(&self, updates: &mut Updates) -> Result<(), Fault> {
+        while updates.unsent.len() != 0 {
+            let slot = self
+                .peer
+                .0
+                .reserve()
+                .await
+                .map_err(|_| Fault(-32603, "Connection closed"))?;
+            slot.send(updates.unsent.next().expect("nonempty batch"));
         }
+        updates.unsent = Default::default();
         Ok(())
     }
 
-    async fn resolve_waits(&self) -> Result<bool, Fault> {
+    // Keep serving background approvals and expirations while the user
+    // considers a foreground permission request or form.
+    async fn resolve_waits(
+        &self,
+        observer: &mut kuku::SessionObserver,
+        updates: &mut Updates,
+    ) -> Result<bool, Fault> {
+        let answer = self.answer_wait(false);
+        tokio::pin!(answer);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut answer => return result,
+                event = observer.next() => {
+                    let event = event?.ok_or(Fault(-32603, "Session closed"))?;
+                    self.emit(updates, &event).await?;
+                }
+            }
+        }
+    }
+
+    pub(super) async fn answer_wait(&self, v2: bool) -> Result<bool, Fault> {
         match self.session.foreground_wait(MAIN)? {
             Some(ForegroundWait::Wake(wake)) => Ok(self.session.wake_input(&wake)?),
             Some(ForegroundWait::Permission(approval)) => {
-                self.permission(*approval).await?;
+                // Script approvals are driven by the live journal across prompt
+                // boundaries. Wait for a committed reply, promotion or expiry.
+                if approval.kind == ApprovalKind::Script {
+                    return Ok(false);
+                }
+                let response = self
+                    .request(
+                        "session/request_permission",
+                        approval::params(&self.session, &approval, v2),
+                    )
+                    .await?;
+                let request = approval.request;
+                self.session.reply_permission(
+                    &command_id(),
+                    request.conversation.as_str(),
+                    &request.id,
+                    approval::decision(&response),
+                )?;
                 Ok(true)
             }
             Some(ForegroundWait::Question {
@@ -241,20 +300,12 @@ impl Prompt {
         }
     }
 
-    async fn request(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<(Value, oneshot::Receiver<Value>), Fault> {
+    async fn request(&self, method: &str, params: Value) -> Response {
         let id = command_id();
         let response = self.reply.register(&id);
         self.peer
             .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
-        Ok((Value::String(id), response))
-    }
-
-    async fn response(response: oneshot::Receiver<Value>) -> Response {
         let mut reply = response
             .await
             .map_err(|_| Fault(-32603, "Connection closed"))?;
@@ -265,91 +316,6 @@ impl Prompt {
         })
     }
 
-    // The script can time out while the peer is deciding. Observe from a
-    // fresh cursor before checking the exact approval, leaving the prompt's
-    // own observer to forward the outcome and any subsequent requests.
-    async fn script_released(&self, request: &PermissionRequest) -> Result<(), Fault> {
-        let agent = request.conversation.as_str();
-        let (_, cursor) = self.session.agent_with_cursor(agent)?;
-        let mut observer = self.session.observe(cursor);
-        while self.session.pending_approvals().iter().any(|approval| {
-            approval.blocks_turn
-                && approval.request.conversation == request.conversation
-                && approval.request.id == request.id
-        }) {
-            loop {
-                let event = observer
-                    .next()
-                    .await?
-                    .ok_or(Fault(-32603, "Session closed"))?;
-                if let Observation::Committed(event) = event
-                    && event.payload.agent_address() == Some(agent)
-                {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn permission(&self, approval: kuku::PendingApproval) -> Result<(), Fault> {
-        let request = approval.request;
-        let agent = request.conversation.as_str();
-        let id = tool_call_id(request.turn, &request.tool_call_id);
-        let mut title = format!("[{agent}] {}: {}", request.tool, request.summary);
-        if let Some(binding) = &request.binding {
-            title.push_str(&format!(
-                " ({}.{}, {})",
-                binding.server, binding.tool, binding.scope
-            ));
-        }
-        if let Some(cwd) = &request.workspace {
-            title.push_str(&format!(" in {}", cwd.display()));
-        }
-        let script = approval.kind == ApprovalKind::Script;
-        let (callback, reply) = self
-            .request(
-                "session/request_permission",
-                json!({
-                    "sessionId":self.session.id(),
-                    "toolCall":{"toolCallId":id,"title":title,"status":"pending",
-                        "rawInput":request.arguments},
-                    "options":[
-                        {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
-                        {"optionId":"reject_once","name":"Reject once","kind":"reject_once"}
-                    ]
-                }),
-            )
-            .await?;
-        let response = tokio::select! {
-            biased;
-            result = self.script_released(&request), if script => {
-                result?;
-                // Free the peer's decision slot before asking about another action.
-                if self.reply.take(&callback).is_some() {
-                    self.peer.send(json!({
-                        "jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":callback}
-                    })).await?;
-                }
-                return Ok(());
-            }
-            response = Self::response(reply) => response?,
-        };
-        let decision = &response["outcome"];
-        let allow = decision["outcome"] == "selected" && decision["optionId"] == "allow_once";
-        match self
-            .session
-            .reply_permission(&command_id(), agent, &request.id, allow)
-        {
-            Ok(_) => Ok(()),
-            // The deadline can also win between taking the reply and committing it.
-            Err(kuku::Error::PermissionRequestNotPending(id)) if script && id == request.id => {
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
     async fn question(&self, q: QuestionRequest, execution_id: u64) -> Result<(), Fault> {
         if !self.forms {
             return Err(Fault(
@@ -357,17 +323,32 @@ impl Prompt {
                 "The Session needs an answer from a client with form support",
             ));
         }
+        // A form can offer both a choice and free text. Neither field alone
+        // is required. Keep the first occurrence of each suggested answer.
+        let mut choices = Vec::new();
+        for option in q.options.iter().map(String::as_str) {
+            if !choices.contains(&option) {
+                choices.push(option);
+            }
+        }
         let params = json!({
-            "sessionId":self.session.id(),"mode":"form","message":q.text,
-            "requestedSchema":{"type":"object","required":["answer"],
-                "properties":{"answer":{"type":"string","title":"Answer","description":q.options.join(" / ")}}}
+            "sessionId": self.session.id(), "mode": "form", "message": q.text,
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "answer": {"type":"string", "title":"Answer", "enum":choices},
+                    "answer_other": {"type":"string", "title":"Other answer"}
+                }
+            }
         });
-        let (_, response) = self.request("elicitation/create", params).await?;
-        let reply = Self::response(response).await?;
-        let Some(answer) = reply["content"]["answer"]
+        let reply = self.request("elicitation/create", params).await?;
+        let content = &reply["content"];
+        // Some clients preselect the first option when rendering a dropdown.
+        let answer = content["answer_other"]
             .as_str()
-            .filter(|s| reply["action"] == "accept" && !s.trim().is_empty())
-        else {
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| content["answer"].as_str().filter(|s| choices.contains(s)));
+        let Some(answer) = answer.filter(|_| reply["action"] == "accept") else {
             // A late decline must never cancel an execution that replaced the one shown.
             if matches!(self.session.foreground_wait(MAIN)?,
                 Some(ForegroundWait::Question { request, .. })

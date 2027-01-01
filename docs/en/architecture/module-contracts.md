@@ -13,7 +13,7 @@ This page defines each SDK module's single responsibility, allowed dependencies,
 | `agent/` | Agent preset definitions, loading, and registry | `config/`, `prompt/`, discovery | Scheduling delegated work |
 | `context/` | Message replay, provenance, and rewind planning | `event/`, `conversation/`, `prompt/`, `config/` | Provider calls, permission decisions |
 | `provider/` | Model API wire protocol translation | Canonical messages, tool schemas, `config/` | Session state, event storage, permission checks |
-| `kuku-acp` (Host) | ACP v1 sessions, stdio framing bounds, client callbacks, and remote process lifecycle | Public SDK, Host config | Taking over Turn scheduling, inferring permissions from client names, forwarding local authorization |
+| `kuku-acp` (Host) | ACP sessions, stdio framing bounds, client callbacks, and remote process lifecycle | Public SDK, Host config | Taking over Turn scheduling, inferring permissions from client names, forwarding local authorization |
 | `mcp` | On-demand stdio connections, tool discovery, and calls | SDK tool adapter and process cleanup | Selecting tools for Agents, approving, or replaying actions |
 | `tool/` | Tool definitions, registry, dispatch, built-in implementations, and QuickJS runtime | `event/`, `conversation/`, shared context types | Provider protocols, slot scheduling policy |
 | `execution/` | Structured workspace action facts, output references, image media checks, and receipt types | `event/`, `tool::run_js` types | Executing processes directly, reading/writing workspaces, or deciding permissions |

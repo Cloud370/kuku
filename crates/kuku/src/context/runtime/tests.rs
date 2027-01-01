@@ -1182,7 +1182,7 @@ fn segment(agent: &str, system: &str) -> EventPayload {
     EventPayload::Unknown(
         json!({"kind":"runtime.context_segment","agent":agent,"signature":"fixture","configuration":0,
         "system_prompt":system,"prelude":[],"tools":[],"catalog":crate::prompt::builtin_prompt_catalog(),
-        "connection":"fixture", "protocol":"openai-chat", "model":"fixture", "endpoint":"https://example.test", "behavior":"", "identity_slot":0, "workspace":"",
+        "connection":"fixture", "protocol":"openai-chat", "model":"fixture", "endpoint":"https://example.test", "behavior":"",  "workspace":"",
         "endpoint_hash":crate::config::request_url_hash("https://example.test/chat/completions"),
         "capabilities":ProviderCapabilities::default(), "route_selectors":{},
             "memory":[], "memory_unavailable":[], "checkpoint_files":CheckpointFileChanges::default(), "checkpoint_files_omitted":false}),

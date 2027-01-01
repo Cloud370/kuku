@@ -9,33 +9,10 @@ use crate::{Error, Result};
 
 use super::TurnState;
 
-pub(super) fn model_history(messages: &[AdmittedMessage], turn: u64) -> Vec<CanonicalMessage> {
-    let media_turn = messages
-        .iter()
-        .map(|admitted| admitted.turn)
-        .filter(|candidate| *candidate < turn)
-        .max()
-        .unwrap_or(turn);
-    messages
-        .iter()
-        .map(|admitted| {
-            let mut message = admitted.message.clone();
-            if admitted.turn < media_turn {
-                for block in &mut message.blocks {
-                    if let MessageBlock::ToolResult(result) = block {
-                        if result
-                            .structured
-                            .as_ref()
-                            .is_some_and(|facts| facts["kind"] == "image_view")
-                        {
-                            result.structured = None;
-                        }
-                    }
-                }
-            }
-            message
-        })
-        .collect()
+pub(super) fn model_history(messages: &[AdmittedMessage]) -> Vec<CanonicalMessage> {
+    // Provider projection enforces image availability and budgets. A Turn
+    // change alone must not rewrite the payload of an earlier tool result.
+    messages.iter().map(|entry| entry.message.clone()).collect()
 }
 
 pub(super) fn select_turns(

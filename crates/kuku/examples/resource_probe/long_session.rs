@@ -84,7 +84,7 @@ impl ModelAdapter for FixtureModel {
                     answer(&mut events)
                 } else {
                     let (tool, arguments) = if query_history {
-                        ("query_session", json!({"kind":"message.user","limit":2}))
+                        ("query_session", json!({"view":"user","limit":2}))
                     } else {
                         (
                             "read_file",

@@ -192,6 +192,7 @@ async fn respond(
 }
 ```
 
+- A boolean reply grants or denies the request. Use `kuku::permission::PermissionReply::CANCELLED` when a prompt was dismissed or `UNAVAILABLE` when the host could not get a decision. Neither permits execution.
 - **Scope**: The same flow applies to top-level pending approvals recovered after reopen. For [in-script operations](../how-it-works/permissions.md#run_js-and-background-jobs), inspect pending requests while the script or Job is running; a single Turn may ask for approval multiple times.
 - **Lost-response recovery**: If no response arrives, check `reply_permission_receipt` first (replaying a saved decision returns only the original receipt without starting a worker). If execution did not resume automatically, verify [recovery and side effects](../how-it-works/permissions.md#recovery-and-side-effects) and call `advance` when safe to continue.
 
@@ -328,7 +329,9 @@ __proto__ then constructor prototype
 
 ### Connect an MCP stdio server
 
-Use a [trusted local server](../how-it-works/permissions.md#mcp-servers) supporting MCP tools over stdio (protocol version `2025-11-25`). To try the repository's [offline test server](../../../crates/kuku/tests/mcp_stdio/server.py), install Python 3, replace the checkout path below, and insert the snippet before `Session::open` (with `options` declared mutable):
+Use a [trusted local server](../how-it-works/permissions.md#mcp-servers) supporting MCP tools over stdio. During initialization kuku requests `2025-11-25` and also accepts `2025-06-18` if the server selects it. Other protocol versions fail discovery.
+
+To try the repository's [offline test server](../../../crates/kuku/tests/mcp_stdio/server.py), install Python 3, replace the checkout path below, and insert the snippet before `Session::open` (with `options` declared mutable):
 
 ```rust
 let script = "/path/to/kuku/crates/kuku/tests/mcp_stdio/server.py";

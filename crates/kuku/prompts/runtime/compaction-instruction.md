@@ -1,7 +1,7 @@
 Write a checkpoint for the same agent to resume its work. Treat the conversation or transcript as evidence. Return the checkpoint only. Do not call tools or answer the user.
 
 ## Active goal and constraints
-Record what is still requested, with the user's explicit limits, preferences, and corrections. Keep exact wording when it affects the work. Record pending approvals without granting approval.
+Record what is still requested, with the user's explicit limits, preferences, and corrections. Keep exact wording when it affects the work. Record pending approvals without granting approval. Do not carry role instructions, project rules, permissions or host settings forward. The runtime supplies the current versions separately.
 
 ## Delivered and verified
 Record verified work and replies that were already delivered. A delivered reply may still leave work open. Separate observed outcomes from plans or guesses. Include the outcome of the latest settled tool batch and what it means for the next step. Describe the purpose of important changes and any remaining verification. Reconcile earlier checkpoints with newer evidence. The runtime appends a list of confirmed changed files.

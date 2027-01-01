@@ -1,13 +1,13 @@
-use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
+use regex::{Regex, RegexBuilder};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::WorkspaceIoLimits;
 use crate::context::revert::{RewindVisibility, event_owner_with};
 use crate::conversation::address::ConversationAddress;
-use crate::event::history::event_turn;
-use crate::event::store::{HistoryMarks, SKILL_CATALOG_CHUNK};
+use crate::event::store::SKILL_CATALOG_CHUNK;
 use crate::event::{EventPayload, EventStore, StoredEvent};
 use crate::tool::ToolResultEnvelope;
 
@@ -16,28 +16,34 @@ use super::common::{
     optional_positive_usize,
 };
 
+mod page;
+mod preview;
+mod receipts;
+
 const MAX_RESULT_BYTES: usize = 8_000;
 const MAX_EVENT_BYTES: usize = 600;
-const RESULT_METADATA_BYTES: usize = 512;
 const DEFAULT_LIMIT: usize = 20;
+const MAX_TERMS: usize = 8;
+const MAX_TERM_BYTES: usize = 160;
 
 pub(crate) fn query_session_definition() -> crate::tool::ToolDefinition {
     crate::tool::ToolDefinition {
         name: "query_session".to_string(),
-        description: "Find recent Session events in chronological order. When has_more, pass next_before as before for older events. Check scan_complete for scan limits.".to_string(),
+        description: "Look up missing evidence in this Session, including compacted history. Search for distinctive phrases or omit search to browse recent messages. For a final decision, check later user messages without the old keywords if needed. Page with next_before or apply each resume entry separately. An incomplete scan can miss evidence.".to_string(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "search": { "type": "string", "description": "Text to search for in event content" },
-                "kind": { "type": "string", "description": "Filter by event kind" },
-                "conversation": { "type": "string", "description": "Filter by Agent address" },
-                "before": { "type": "integer", "minimum": 0, "description": "Only events with ID below this value (exclusive)" },
-                "after": { "type": "integer", "minimum": 0, "description": "Only events with ID above this value (exclusive)" },
-                "from_turn": { "type": "integer", "minimum": 0, "description": "Start from N turns ago (0 = most recent)" },
-                "to_turn": { "type": "integer", "minimum": 0, "description": "Up to N turns ago (inclusive)" },
-                "limit": { "type": "integer", "minimum": 1, "description": "Max events to return (default 20)" },
-                "skip_rolled_back": { "type": "boolean", "description": "Skip events in rolled-back turns (default: true)", "default": true }
+                "search": { "type": ["string","array"], "items":{"type":"string"}, "minItems":1,"maxItems":MAX_TERMS, "description": "One case-insensitive phrase or up to 8 alternatives (160 encoded bytes each). Group independent lookups in one array." },
+                "view":{"type":"string","enum":["dialogue","user","assistant","agent","tools"],"description":"Default dialogue searches human and assistant text. Use user for human input, agent for incoming Agent messages, tools for calls and receipts."},
+                "event_id": { "type": "integer", "minimum": 1, "description": "Read the original by returned event_id. Omit search." },
+                "offset": { "type": "integer", "minimum": 0, "description": "With event_id, use the excerpt's offset, next_offset to continue, or 0 for the beginning (UTF-8 bytes)." },
+                "kind": { "type": "string", "description": "Diagnostics only. Exact event type such as tool.result or model.response, instead of view." },
+                "conversation": { "type": "string", "description": "Agent address owning the history. Defaults to the current Agent." },
+                "before": { "type": "integer", "minimum": 0, "description": "Older than this event ID. Use next_before to page back." },
+                "after": { "type": "integer", "minimum": 0, "description": "Newer than this event ID." },
+                "limit": { "type": "integer", "minimum": 1, "description": "Maximum items across phrases (default 20)." },
+                "skip_rolled_back": { "type": "boolean", "default": true }
             }
         }),
         read_only: true,
@@ -48,54 +54,47 @@ pub(crate) fn query_session_definition() -> crate::tool::ToolDefinition {
 pub(crate) fn query_session(
     args: &Value,
     events_path: &Path,
+    agent: &str,
+    history_before: Option<u64>,
+    current_input: Option<u64>,
     limits: WorkspaceIoLimits,
     cancelled: &FileCancellation<'_>,
 ) -> ToolResultEnvelope {
-    let filters = match QueryFilters::new(args) {
+    let filters = match QueryFilters::new(args, agent, history_before) {
         Ok(filters) => filters,
         Err(error) => return error,
     };
-    match run_query(filters, events_path, limits, cancelled) {
-        Ok(matches) => matches.render(),
+    match run_query(&filters, current_input, events_path, limits, cancelled) {
+        Ok(matches) => matches.render(&filters),
         Err(crate::Error::Io(error)) => file_read_error(Path::new("Session journal"), error),
-        Err(e) => ToolResultEnvelope::error(
-            format!("query_session failed: {e}"),
-            format!("error querying session: {e}"),
-        ),
+        Err(e) => ToolResultEnvelope::error("query_session failed", e.to_string()),
     }
 }
 
 fn run_query(
-    filters: QueryFilters<'_>,
+    filters: &QueryFilters<'_>,
+    current_input: Option<u64>,
     events_path: &Path,
     limits: WorkspaceIoLimits,
     cancelled: &FileCancellation<'_>,
-) -> Result<Matches, crate::error::Error> {
+) -> Result<page::Matches, crate::error::Error> {
     ensure_active(cancelled)?;
+    let mut result = page::Matches::new(filters);
     if filters
         .before
         .is_some_and(|id| id <= filters.after.saturating_add(1))
     {
-        return Ok(Matches::default());
+        return Ok(result);
     }
     let deadline = ScanDeadline::new(limits.scan_timeout_ms);
     let mut entries_left = limits.scan_entries;
-    let history = if filters.skip_rolled_back || filters.conversation.is_some() {
-        EventStore::query_history_marks(events_path, filters.conversation.is_some())?
-    } else {
-        HistoryMarks::default()
-    };
+    let history = EventStore::query_history_marks(events_path, filters.kind.is_some())?;
     let visibility = RewindVisibility::new(&history.controls);
-    let check_visibility = filters.skip_rolled_back && !history.controls.is_empty();
-    let mut result = Matches::default();
-    // Relative Turn numbers count from the visible head, even on later pages.
-    let relative_turns = filters.from_turn != 0 || filters.to_turn.is_some();
-    let start = if relative_turns { None } else { filters.before };
+    let mut receipts = receipts::Receipts::default();
     let mut last_scanned = None;
-    let mut turns = RelativeTurns::default();
-
-    EventStore::visit_committed_before(events_path, start, |event| {
-        if event.id <= filters.after {
+    EventStore::visit_committed_before(events_path, filters.before, |event| {
+        // Only resolve the names of pending receipts beyond the requested lower bound.
+        if event.id <= filters.after && receipts.is_empty() {
             return Ok(false);
         }
         if let Err(error) = deadline
@@ -105,290 +104,188 @@ fn run_query(
             if !is_io_limit(&error) {
                 return Err(error.into());
             }
-            result.scan_limit = Some(error.to_string());
-            result.next_before = last_scanned;
+            result.interrupt(error.to_string(), last_scanned);
             return Ok(false);
         }
-        let in_range = filters.before.is_none_or(|id| event.id < id);
-        let previous = last_scanned;
-        if in_range {
+        let owner = event_owner_with(&event, |turn| {
+            history.turn_owners.get(&turn).map(String::as_str)
+        });
+        if filters.in_conversation(&event.payload, owner)
+            && (!filters.skip_rolled_back || visibility.includes(&event, owner))
+            && event.payload.kind_name() != SKILL_CATALOG_CHUNK
+        {
+            // A keyword in the caller's current question must not crowd out its answer.
+            if Some(event.id) == current_input
+                && filters.kind.is_none()
+                && !filters.terms.is_empty()
+                && filters.accepts(View::User)
+                && let EventPayload::MessageUser { text, .. } = &event.payload
+            {
+                result.note_current_input(event.id, text, filters);
+            } else {
+                receipts.observe(&event, filters, &mut result);
+            }
+        }
+        if receipts.is_empty() {
             last_scanned = Some(event.id);
         }
-        let owner = if check_visibility || filters.conversation.is_some() {
-            event_owner_with(&event, |turn| {
-                history.turn_owners.get(&turn).map(String::as_str)
-            })
-        } else {
-            None
-        };
-        if check_visibility && !visibility.includes(&event, owner) {
-            return Ok(true);
-        }
-        if !filters.in_conversation(&event.payload, owner) {
-            return Ok(true);
-        }
-        if relative_turns {
-            // Rewinding the first admitted message leaves its preceding start
-            // visible. That marker alone must not displace the last visible Turn.
-            if check_visibility
-                && let EventPayload::TurnStarted {
-                    conversation, turn, ..
-                } = &event.payload
-                && !turns.open.contains_key(turn)
-                && visibility
-                    .hidden_start(conversation, event.id.saturating_add(1))
-                    .is_some()
-            {
-                return Ok(true);
-            }
-            turns.observe(&event.payload, filters.to_turn);
-        }
-        if in_range
-            && turns.current >= filters.from_turn
-            && filters
-                .to_turn
-                .is_none_or(|maximum| turns.current <= maximum)
-            && filters.matches(&event.payload)
-            && (result.entries.len() == filters.limit || !result.push(&event))
-        {
-            // This match belongs to the next page. Skip only events already consumed.
-            result.next_before = previous;
-            return Ok(false);
-        }
-        Ok(!turns.finished(filters.to_turn))
+        Ok(!result.full())
     })?;
+    receipts.finish(&mut result);
     Ok(result)
 }
 
-#[derive(Default)]
-struct RelativeTurns {
-    open: HashMap<u64, u64>,
-    next: u64,
-    current: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum View {
+    Dialogue,
+    User,
+    Assistant,
+    Agent,
+    Tools,
 }
 
-impl RelativeTurns {
-    fn observe(&mut self, payload: &EventPayload, maximum: Option<u64>) {
-        // Only conversation events establish a Turn. Internal records can carry
-        // unrelated Turn IDs (for example, a Job's originating Turn).
-        let Some(id) = event_turn(payload) else {
-            return;
-        };
-        // Scanning backwards, the latest visible event ranks a Turn even if it
-        // hasn't settled. Other Agents' events can interleave before its start.
-        if let Some(&rank) = self.open.get(&id) {
-            self.current = rank;
-        } else {
-            self.current = self.next;
-            if maximum.is_some_and(|last| self.next > last) {
-                return;
-            }
-            self.open.insert(id, self.next);
-            self.next += 1;
-        }
-        if matches!(payload, EventPayload::TurnStarted { .. }) {
-            self.open.remove(&id);
-        }
-    }
-
-    fn finished(&self, maximum: Option<u64>) -> bool {
-        maximum.is_some_and(|last| self.next > last) && self.open.is_empty()
-    }
+struct Term<'a> {
+    literal: &'a str,
+    pattern: Regex,
 }
 
 struct QueryFilters<'a> {
     kind: Option<&'a str>,
-    conversation: Option<&'a str>,
-    search: Option<String>,
+    conversation: &'a str,
+    view: Option<View>,
+    terms: Vec<Term<'a>>,
+    event_id: Option<u64>,
+    offset: Option<usize>,
     skip_rolled_back: bool,
     before: Option<u64>,
     after: u64,
-    from_turn: u64,
-    to_turn: Option<u64>,
     limit: usize,
 }
 
+fn invalid(reason: impl Into<String>) -> ToolResultEnvelope {
+    ToolResultEnvelope::error("invalid session query", reason)
+}
+
 impl<'a> QueryFilters<'a> {
-    fn new(args: &'a Value) -> Result<Self, ToolResultEnvelope> {
-        for field in ["before", "after", "from_turn", "to_turn"] {
+    fn new(
+        args: &'a Value,
+        agent: &'a str,
+        history_before: Option<u64>,
+    ) -> Result<Self, ToolResultEnvelope> {
+        for field in ["before", "after", "event_id", "offset"] {
             if args.get(field).is_some_and(|value| !value.is_u64()) {
-                return Err(ToolResultEnvelope::error(
-                    "invalid session query bound",
-                    format!("{field} must be a non-negative integer"),
-                ));
+                return Err(invalid(format!("{field} must be a non-negative integer")));
             }
         }
+        let event_id = args["event_id"].as_u64();
+        if event_id == Some(0) || (args.get("offset").is_some() && event_id.is_none()) {
+            return Err(invalid(
+                "pass a positive event_id to read a single message at an offset",
+            ));
+        }
+        if event_id.is_some() && args.get("search").is_some() {
+            return Err(invalid(
+                "omit search with event_id. Use the excerpt's offset to start there.",
+            ));
+        }
+        let mut before = args["before"]
+            .as_u64()
+            .into_iter()
+            .chain(history_before)
+            .min();
+        let mut after = args["after"].as_u64().unwrap_or_default();
+        if let Some(id) = event_id {
+            after = after.max(id - 1);
+            if let Some(end) = id.checked_add(1) {
+                before = Some(before.map_or(end, |b| b.min(end)));
+            }
+        }
+        let kind = args["kind"].as_str();
+        let view = args
+            .get("view")
+            .map(|value| {
+                View::deserialize(value)
+                    .map_err(|_| invalid("choose view: dialogue, user, assistant, agent or tools"))
+            })
+            .transpose()?;
+        if kind.is_some() && view.is_some() {
+            return Err(invalid("use view or an exact kind, not both"));
+        }
+        match kind {
+            Some("user" | "MessageUser") => {
+                return Err(invalid("use view=\"user\" for human messages"));
+            }
+            Some("assistant" | "message.assistant") => {
+                return Err(invalid("use view=\"assistant\" for assistant text"));
+            }
+            Some("agent" | "dialogue" | "tools") => {
+                return Err(invalid("use view for dialogue, agent or tools"));
+            }
+            Some("") => return Err(invalid("omit kind or use an exact event type")),
+            _ => {}
+        }
+        let values = match args.get("search") {
+            None => &[][..],
+            Some(Value::Array(list)) if (1..=MAX_TERMS).contains(&list.len()) => list.as_slice(),
+            Some(v @ Value::String(_)) => std::slice::from_ref(v),
+            _ => {
+                return Err(invalid(
+                    "search takes a phrase or an array of 1 to 8 phrases",
+                ));
+            }
+        };
+        let mut terms: Vec<Term<'_>> = Vec::new();
+        for value in values {
+            let literal = value
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| invalid("use non-empty phrases or omit search to browse"))?;
+            if literal.len() > MAX_TERM_BYTES || value.to_string().len() > MAX_TERM_BYTES + 2 {
+                return Err(invalid(
+                    "use a shorter distinctive phrase (up to 160 encoded bytes)",
+                ));
+            }
+            if terms.iter().any(|t| t.literal == literal) {
+                continue;
+            }
+            let pattern = RegexBuilder::new(&regex::escape(literal))
+                .case_insensitive(true)
+                .build()
+                .map_err(|_| invalid("use a shorter literal search"))?;
+            terms.push(Term { literal, pattern });
+        }
         Ok(Self {
-            kind: args["kind"].as_str(),
-            conversation: args["conversation"].as_str(),
-            search: args["search"].as_str().map(str::to_lowercase),
+            kind,
+            view,
+            terms,
+            event_id,
+            before,
+            after,
+            conversation: args["conversation"].as_str().unwrap_or(agent),
+            offset: args["offset"]
+                .as_u64()
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
             skip_rolled_back: args["skip_rolled_back"].as_bool().unwrap_or(true),
-            before: args["before"].as_u64(),
-            after: args["after"].as_u64().unwrap_or_default(),
-            from_turn: args["from_turn"].as_u64().unwrap_or_default(),
-            to_turn: args["to_turn"].as_u64(),
             limit: optional_positive_usize(args, "limit")?.unwrap_or(DEFAULT_LIMIT),
         })
     }
 
+    fn accepts(&self, view: View) -> bool {
+        self.view == Some(view)
+            || (self.view.is_none() && self.event_id.is_some())
+            || (matches!(self.view, None | Some(View::Dialogue))
+                && matches!(view, View::User | View::Assistant))
+    }
+
     fn in_conversation(&self, payload: &EventPayload, owner: Option<&str>) -> bool {
-        self.conversation.is_none_or(|conversation| match payload {
+        match payload {
             EventPayload::SessionCreated { .. } => {
-                conversation == ConversationAddress::MAIN.as_str()
+                self.conversation == ConversationAddress::MAIN.as_str()
             }
-            // Internal runtime operations affect visibility, but only settlements
-            // belong to the conversation returned by a scoped query.
-            EventPayload::Unknown(_) => payload
-                .completed_turn()
-                .is_some_and(|(agent, _)| agent == conversation),
-            _ => owner == Some(conversation),
-        })
-    }
-
-    fn matches(&self, payload: &EventPayload) -> bool {
-        let kind = payload.kind_name();
-        if kind == SKILL_CATALOG_CHUNK {
-            return false;
-        }
-        self.kind.map_or(
-            !matches!(payload, EventPayload::ContextSkills { .. }),
-            |filter| kind == filter,
-        ) && self.search.as_ref().is_none_or(|query| {
-            let mut encoded = serde_json::to_string(payload).unwrap_or_default();
-            if encoded.is_ascii() {
-                encoded.make_ascii_lowercase();
-                encoded.contains(query)
-            } else {
-                encoded.to_lowercase().contains(query)
-            }
-        })
-    }
-}
-
-#[derive(Default)]
-struct Matches {
-    entries: VecDeque<Value>,
-    size: usize,
-    next_before: Option<u64>,
-    abbreviated: bool,
-    scan_limit: Option<String>,
-}
-
-impl Matches {
-    fn push(&mut self, event: &StoredEvent) -> bool {
-        let (event, bytes) = format_event(event);
-        if self.size + bytes + 1 > MAX_RESULT_BYTES - RESULT_METADATA_BYTES {
-            return false;
-        }
-        self.abbreviated |= event["abbreviated"] == true;
-        self.entries.push_front(event);
-        self.size += bytes + 1;
-        true
-    }
-
-    fn render(self) -> ToolResultEnvelope {
-        let returned = self.entries.len();
-        let truncated = self.next_before.is_some() || self.abbreviated || self.scan_limit.is_some();
-        let output = json!({
-            "events": self.entries,
-            "has_more": self.next_before.is_some(),
-            "next_before": self.next_before,
-            "scan_complete": self.scan_limit.is_none(),
-            "scan_limit": self.scan_limit,
-        });
-        let summary = format!("{returned} events returned");
-        let text = output.to_string();
-        if truncated {
-            ToolResultEnvelope::ok_truncated(summary, text, output)
-        } else {
-            ToolResultEnvelope::ok(summary, text, output)
+            _ => owner == Some(self.conversation),
         }
     }
-}
-
-fn format_event(event: &StoredEvent) -> (Value, usize) {
-    let kind = event.payload.kind_name();
-    let mut body = match serde_json::to_value(&event.payload) {
-        Ok(Value::Object(fields)) => Value::Object(fields),
-        _ => json!({}),
-    };
-    body["id"] = json!(event.id);
-    body["kind"] = json!(kind);
-    let bytes = body.to_string().len();
-    if bytes <= MAX_EVENT_BYTES {
-        return (body, bytes);
-    }
-
-    let kind = if serde_json::to_string(kind).expect("kind is a string").len() <= 256 {
-        kind
-    } else {
-        &kind[..kind.floor_char_boundary(80)]
-    };
-    let mut preview = json!({"id": event.id, "kind": kind, "abbreviated": true});
-    if let Some((address, turn)) = event.payload.completed_turn()
-        && address.len() <= 256
-    {
-        let record = &body["record"];
-        let mut settlement = preview.clone();
-        settlement["record"] = json!({
-            "operation": record["operation"], "address": address, "turn": turn,
-            "status": record["status"]
-        });
-        let bytes = settlement.to_string().len();
-        if bytes <= MAX_EVENT_BYTES {
-            return (settlement, bytes);
-        }
-    }
-    for field in ["turn", "tool_call_id"] {
-        if let Some(value) = body
-            .get(field)
-            .or_else(|| body["record"].get(field))
-            .filter(|value| value.is_u64() || value.as_str().is_some_and(|text| text.len() <= 256))
-        {
-            preview[field] = value.clone();
-            if preview.to_string().len() > MAX_EVENT_BYTES {
-                preview
-                    .as_object_mut()
-                    .expect("event preview is an object")
-                    .remove(field);
-            }
-        }
-    }
-    if matches!(event.payload, EventPayload::MessageUser { .. }) {
-        // Never show an abbreviated input body without its author and recipient.
-        let mut message = preview.clone();
-        message["conversation"] = body["conversation"].take();
-        message["source"] = body["source"].take();
-        let bytes = message.to_string().len();
-        if bytes > MAX_EVENT_BYTES {
-            let bytes = preview.to_string().len();
-            return (preview, bytes);
-        }
-        preview = message;
-    }
-    if let Some((field, content)) = ["text", "model_content", "summary", "content"]
-        .into_iter()
-        .find_map(|field| body[field].as_str().map(|text| (field, text)))
-    {
-        let mut end = content.floor_char_boundary(400);
-        loop {
-            preview[field] = json!(&content[..end]);
-            let bytes = preview.to_string().len();
-            if bytes <= MAX_EVENT_BYTES {
-                return (preview, bytes);
-            }
-            if end == 0 {
-                preview
-                    .as_object_mut()
-                    .expect("event preview is an object")
-                    .remove(field);
-                break;
-            }
-            end = content.floor_char_boundary(end.saturating_sub(bytes - MAX_EVENT_BYTES));
-        }
-    }
-    let bytes = preview.to_string().len();
-    (preview, bytes)
 }
 
 #[cfg(test)]

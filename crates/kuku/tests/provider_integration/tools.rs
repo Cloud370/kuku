@@ -672,7 +672,7 @@ async fn session_approval_controls_command_dispatch_and_returns_the_result_to_an
             assert_eq!(facts["output_preview"].as_str().unwrap().trim(), "approved");
         } else {
             assert_eq!(status, "blocked");
-            assert!(content.contains("host denied tool action"));
+            assert!(content.contains("approval was denied"));
         }
     }
 }

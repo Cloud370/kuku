@@ -20,7 +20,7 @@ use crate::tool::builtin::run_command::ModelOutputAccess;
 use crate::tool::builtin::run_command::output::{
     MAX_FRAME_BYTES, OutputLimits, OutputRead, OutputStream, OutputWriter, read_output,
 };
-use crate::tool::run_js::{MAX_SAFE_INTEGER, contains_unsafe_integer};
+use crate::tool::run_js::{MAX_RECEIPT_PREVIEW_BYTES, MAX_SAFE_INTEGER, contains_unsafe_integer};
 use crate::tool::{ToolFaults, ToolResultEnvelope};
 use crate::{ModelRequest, Result};
 
@@ -329,6 +329,7 @@ async fn capture_tool_result(
         View::Script { inline_bytes } => inline_bytes,
     };
     write_bytes(&mut writer, result.content.as_bytes()).await?;
+    let mut json_preview = String::new();
     let captured = match result.data.take() {
         Some(data) => {
             // The direct model view only receives text. An MCP text prefix
@@ -339,7 +340,7 @@ async fn capture_tool_result(
                 &mut writer,
                 inline_bytes,
                 has_text,
-                script,
+                script.then_some(&mut json_preview),
                 retain_inline,
             )
             .await?
@@ -367,9 +368,28 @@ async fn capture_tool_result(
         let error = if result.status == ToolStatus::Ok {
             String::new()
         } else {
-            result.content[..result.content.floor_char_boundary(2048)].to_owned()
+            result.content[..result
+                .content
+                .floor_char_boundary(MAX_RECEIPT_PREVIEW_BYTES)]
+                .to_owned()
         };
+        // The script consumes data or an output reference. Keep a separate
+        // bounded display prefix even when the adapter supplied both text and
+        // structured data, or the payload was too large to pass to the VM.
         let text_bytes = result.content.len();
+        let mut preview = if has_text {
+            result.content[..result
+                .content
+                .floor_char_boundary(MAX_RECEIPT_PREVIEW_BYTES)]
+                .to_owned()
+        } else {
+            json_preview
+        };
+        truncate(&mut preview, output.limits.max_preview_bytes);
+        if preview.len() < text_bytes || (preview.len() as u64) < metadata.stored_bytes {
+            facts["model_content_truncated"] = true.into();
+        }
+        facts["model_content"] = preview.into();
         let data = captured.inline.or_else(|| {
             (!has_data
                 && text_bytes <= inline_bytes
@@ -378,6 +398,9 @@ async fn capture_tool_result(
             .then_some(Value::String(result.content))
         });
         let truncated = !complete || data.is_none();
+        if has_data && data.is_none() {
+            facts["data_truncated"] = true.into();
+        }
         if captured.unsafe_integer {
             facts["hint"] = INTEGER_HINT.into();
         }
@@ -504,9 +527,20 @@ async fn capture_json(
     writer: &mut OutputWriter,
     inline_bytes: usize,
     has_text: bool,
-    script: bool,
+    mut script_preview: Option<&mut String>,
     retain_inline: bool,
 ) -> Result<JsonCapture> {
+    let script = script_preview.is_some();
+    // JSON-only results can be streamed. Reuse the encoder's first frame,
+    // which may end in the middle of a UTF-8 character.
+    let mut observe_prefix = |bytes: &[u8]| {
+        if !has_text && let Some(preview) = script_preview.take() {
+            let prefix = &bytes[..bytes.len().min(MAX_RECEIPT_PREVIEW_BYTES)];
+            if let Some(chunk) = prefix.utf8_chunks().next() {
+                preview.push_str(chunk.valid());
+            }
+        }
+    };
     // A single frame can be delivered after the encoding task has returned,
     // even when the inline budget is smaller.
     let (data, bytes, unsafe_integer) = tokio::task::spawn_blocking(move || {
@@ -523,6 +557,7 @@ async fn capture_json(
         write_bytes(writer, STRUCTURED_HEADER).await?;
     }
     if let Some(bytes) = bytes {
+        observe_prefix(&bytes);
         if retain {
             write_bytes(writer, &bytes).await?;
         }
@@ -546,6 +581,7 @@ async fn capture_json(
             let _ = finish.send(stream_json(data, sender));
         })?;
     while let Some(frame) = receiver.recv().await {
+        observe_prefix(&frame);
         write_bytes(writer, &frame).await?;
         if writer.quota_truncated() {
             break;

@@ -84,7 +84,9 @@ pub(super) fn propose(
     });
     // A torn append must expose an open proposal before any native replay
     // item can reference a call. No partial batch is eligible for submission.
-    session.commit_tool_facts(address, execution, turn, proposals.chain(response))?;
+    // Every history lookup sees the same prefix, before any sibling proposal or replay.
+    let history_before =
+        session.commit_tool_facts(address, execution, turn, proposals.chain(response))?;
     pending.tools.rounds += 1;
     pending
         .admitted_tool_call_ids
@@ -103,6 +105,7 @@ pub(super) fn propose(
             }
             let display = display_summary(&call.name, &call.args, None);
             let mut queued = QueuedToolCall::new(call, display);
+            queued.history_before = history_before;
             queued.origin = origin;
             queued.wrapped = wrapped;
             queued

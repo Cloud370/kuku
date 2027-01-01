@@ -1,6 +1,7 @@
 mod authorization;
 mod cancellation;
 mod lifecycle;
+mod run_js;
 mod streaming;
 
 use std::sync::Arc;

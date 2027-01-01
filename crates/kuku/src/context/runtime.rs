@@ -50,7 +50,6 @@ pub(crate) struct FrozenSegment {
     pub(crate) capabilities: ProviderCapabilities,
     pub(crate) route_selectors: RouteSelectors,
     pub(crate) behavior: String,
-    pub(crate) identity_slot: usize,
     pub(crate) policy_date: Option<String>,
     pub(crate) workspace: String,
     pub(crate) memory: Arc<Vec<crate::memory::MemoryDocument>>,
@@ -93,12 +92,14 @@ pub(crate) enum MessageOrigin {
     Delivery,
     InputChannel,
     RuntimeSettings,
+    AgentBehavior,
     Response,
     ToolResults,
     Memory,
     ProjectInstructions,
     Runtime,
     ToolDirectory,
+    /// Origin of a permission notice already admitted to a frozen journal prefix.
     PermissionMode,
     Checkpoint,
 }

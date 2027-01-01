@@ -87,7 +87,7 @@ fn handoff_and_checkpoint_keep_channels_next_to_surviving_user_messages() {
     let segment = Arc::new(snapshot_fixture().0);
     let task = OwnedRequestBase::new(
         Arc::clone(&segment),
-        model_history(&messages, 5),
+        model_history(&messages),
         &messages[9].message,
         None,
         9,
@@ -120,7 +120,7 @@ fn handoff_and_checkpoint_keep_channels_next_to_surviving_user_messages() {
         &HashSet::from([2, 3, 7, 9]),
         messages.len(),
     );
-    let request = commit.compacted_request(&task, 5);
+    let request = commit.compacted_request(&task);
     check(&commit.messages[1..]);
     assert_eq!(commit.checkpointed_messages, 4);
     assert_eq!(request.current_user_index(), 6);

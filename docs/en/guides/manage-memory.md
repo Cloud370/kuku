@@ -13,7 +13,7 @@ Memory carries lasting preferences and project findings across Sessions. In an o
 
 ## Check what was saved
 
-1. **Give a lasting instruction during ordinary work:** For example, “Always include the median in benchmark reports for this project.” Once written, the transcript immediately shows the saved text and scope.
+1. **Give a lasting instruction during ordinary work.** “Include the median in the next few reports” applies to this conversation. To carry the rule forward, say “Remember to include the median in benchmark reports in every new conversation for this project.” Once saved, the transcript shows the text and scope.
 2. **Inspect the source in Activity:** Open **Activity** to review saved changes and pending suggestions. Details list the supplying Agent, Session and Turn, source excerpt, and referenced file (manual notes may have no recorded source).
 3. **Review or undo:** In **Activity**, press `U` to undo a saved change, `A` to accept a suggestion, or `D` to reject it; check the impact and press `Enter` to confirm, or `Esc` to go back. If an entry shows **Suggestion expired**, press `D` to reject it or `R` to reload the current state.
 4. **Verify what was supplied:** Open a new conversation in the same workspace, send a task, switch to **Supplied to `<agent>`** for that Agent, and press `V` to view the exact Markdown supplied to the model. A stale entry may still show its old text in the details pane even when the model received only a file path reference.

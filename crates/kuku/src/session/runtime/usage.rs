@@ -411,7 +411,7 @@ impl Session {
         execution: u64,
         turn: u64,
         payloads: impl IntoIterator<Item = EventPayload>,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         let mut state = self.inner.state.lock().unwrap();
         self.executing_turn(&state, address, execution, turn)?;
         // A response and its proposals can share a barrier. Permission events
@@ -427,7 +427,7 @@ impl Session {
             return Err(Error::ExecutionNotActive(execution));
         }
         self.append_execution_facts(&mut state, |_| Ok(payloads))
-            .map(drop)
+            .map(|events| events.first().map(|event| event.id))
     }
 
     fn require_tool_result_owner(

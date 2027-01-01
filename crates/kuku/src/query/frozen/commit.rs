@@ -65,7 +65,7 @@ fn context_batch(
             "endpoint_hash":context.segment.endpoint_hash,
             "capabilities":context.segment.capabilities,"route_selectors":context.segment.route_selectors,
             "system_prompt":context.segment.system_prompt,"prelude":context.segment.prelude,"tools":context.segment.tools,"catalog":context.segment.catalog,
-            "behavior":context.segment.behavior,"identity_slot":context.segment.identity_slot,
+            "behavior":context.segment.behavior,
             "policy_date":context.segment.policy_date,"workspace":context.segment.workspace,
             "memory":context.segment.memory, "memory_unavailable":context.segment.memory_unavailable, "memory_reused":context.memory_reused,
             "checkpoint_files":context.segment.checkpoint_files,

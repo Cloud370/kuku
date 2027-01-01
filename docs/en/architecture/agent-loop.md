@@ -25,7 +25,7 @@ Every decision must reside with the component that can verify its facts directly
 - **Dual identity verification**: Batch commits cover only the current batch's proposals, and approvals cover only the prepared actions seen by the user; verify both identities before resuming.
 - **Unified call rules**: Tool discovery describes the callable interface at the current usage point. Direct calls and scripts share target preparation, resource admission, and dispatch rules; waiting on a human consumes no file or output I/O budget.
 - **Committed requests define seen facts**: Both live execution and reopen determine what the model saw from committed model requests. Changing request limits alone does not alter the admitted prefix; Provider adapters adapt tool declarations before freezing a new prefix.
-- **Shared runtime foundation**: Default and application Harnesses use the exact same SDK operations and share [Prompt assembly and Provider adaptation](prompt-assembly.md), native Skills, tools, JavaScript, and Jobs; [package discovery](overview.md#extension-points) contributes Skills only. ACP v1 integration stays at the outer `kuku-acp` Host boundary (see [Module contracts](module-contracts.md#acp-transport) · [ACP reference](../reference/acp.md)).
+- **Shared runtime foundation**: Default and application Harnesses use the exact same SDK operations and share [Prompt assembly and Provider adaptation](prompt-assembly.md), native Skills, tools, JavaScript, and Jobs; [package discovery](overview.md#extension-points) contributes Skills only. ACP integration stays at the outer `kuku-acp` Host boundary (see [Module contracts](module-contracts.md#acp-transport) · [ACP reference](../reference/acp.md)).
 
 ## Decision boundaries
 

@@ -45,5 +45,5 @@
 | `Risk` | Tool risk class (`read`, `edit`, `command`, `execute`, `session`, etc.); maps to `ToolAccess` (`Read`, `Write`, `Execute`) in the SDK |
 | `Permission` | Runtime authorization decision for a prepared action |
 | `MCP` | Model Context Protocol, exposing external tools to a Session over a trusted local stdio server |
-| `ACP` | [Agent Client Protocol](acp.md) v1, for driving kuku from an editor over stdio JSON-RPC or calling external Agents from Rust |
+| `ACP` | [Agent Client Protocol](acp.md) for driving kuku from an editor over stdio JSON-RPC (v1 or v2) or calling external Agents from Rust (v1) |
 | `Wire event` | NDJSON event emitted by the HTTP server to clients |

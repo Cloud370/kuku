@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use crate::conversation::address::ConversationAddress;
 use crate::event::{EventPayload, EventStore};
 use crate::execution::{InstructionDirs, WorkspaceActionReceipt, WorkspaceActionState};
-use crate::permission::DispatchAccess;
+use crate::permission::{DispatchAccess, PermissionReply};
 use crate::query::PermissionRequest;
 use crate::tool::ToolResultEnvelope;
 use crate::tool::run_js::{MAX_SCRIPT_ACTIONS, append_recovery_evidence};
@@ -39,7 +39,7 @@ pub(crate) struct ScriptOwner {
 
 pub(super) struct ScriptWaiter {
     owner: Arc<ScriptOwner>,
-    reply: oneshot::Sender<bool>,
+    reply: oneshot::Sender<PermissionReply>,
 }
 
 /// Temporary, shared by Job and foreground settlement on open. Only interrupted
@@ -421,11 +421,11 @@ impl Session {
         &self,
         request: PermissionRequest,
         owner: &Arc<ScriptOwner>,
-    ) -> Result<bool> {
+    ) -> Result<PermissionReply> {
         let id = request.id.clone();
         let mut reply = match self.register_script_permission(request, owner.clone()) {
             Ok(reply) => reply,
-            Err(Error::ExecutionNotActive(_)) => return Ok(false),
+            Err(Error::ExecutionNotActive(_)) => return Ok(PermissionReply::CANCELLED),
             Err(error) => return Err(error),
         };
         // Check the latched steering flag as well as the inbox. Promotion can
@@ -448,23 +448,23 @@ impl Session {
                 }
             };
             let Some(wake) = wake else {
-                return Ok(reply.await.unwrap_or(false));
+                return Ok(reply.await.unwrap_or(PermissionReply::UNAVAILABLE));
             };
             tokio::select! {
                 biased;
-                result = &mut reply => return Ok(result.unwrap_or(false)),
+                result = &mut reply => return Ok(result.unwrap_or(PermissionReply::UNAVAILABLE)),
                 _ = wake => {}
             }
         }
         self.end_script_permission(&id, "the script stopped before the operation was approved")?;
-        Ok(false)
+        Ok(PermissionReply::CANCELLED)
     }
 
     fn register_script_permission(
         &self,
         request: PermissionRequest,
         owner: Arc<ScriptOwner>,
-    ) -> Result<oneshot::Receiver<bool>> {
+    ) -> Result<oneshot::Receiver<PermissionReply>> {
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if state.script_permissions.len() >= MAX_PENDING_SCRIPT_APPROVALS {
@@ -506,7 +506,7 @@ impl Session {
         address: &str,
         request_id: &str,
         fingerprint: String,
-        allow: bool,
+        decision: PermissionReply,
     ) -> Result<Receipt> {
         let mut replies = self.inner.script_permission_replies.lock().unwrap();
         let Some(waiter) = replies.get(request_id) else {
@@ -522,11 +522,11 @@ impl Session {
                 command_id: command_id.into(),
                 fingerprint,
                 request_id: request_id.into(),
-                allow,
+                reply: decision,
             },
         )?;
         if let Some(reply) = replies.remove(request_id) {
-            let _ = reply.reply.send(allow);
+            let _ = reply.reply.send(decision);
         }
         Ok(state.commands[command_id].1.clone())
     }

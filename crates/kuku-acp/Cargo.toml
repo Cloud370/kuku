@@ -10,6 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
+base64.workspace = true
 kuku = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

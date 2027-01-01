@@ -36,7 +36,8 @@ use commit::commit_context;
 pub(super) struct PreparedContext {
     pub(super) request: OwnedRequestBase,
     pub(super) commit: ContextCommit,
-    measured_tool_image_tokens: u32,
+    /// Last confirmed request's history length, input tokens and tool image allowance.
+    pub(super) measured_prefix: Option<(usize, u32, u32)>,
     pub(super) tool_image_tokens: u32,
 }
 
@@ -45,7 +46,7 @@ impl PreparedContext {
         self.tool_image_tokens = prepared.body.tool_image_count * super::request::IMAGE_TOKENS;
         self.commit.estimated_input_tokens = self.request.with_tool_images(
             self.commit.estimated_input_tokens,
-            self.measured_tool_image_tokens,
+            self.measured_prefix.map_or(0, |(_, _, images)| images),
             self.tool_image_tokens,
         );
     }
@@ -170,22 +171,10 @@ pub(super) async fn prepare(
         None => Cow::Owned(load_catalog(pending)?),
     };
     let current_date = current_date_string();
-    pending
-        .session
-        .inner
-        .options
-        .bind_config_cli(&mut pending.resolved.registry, &catalog)?;
     let mut tools = super::discovery::declarations(&pending.session, &pending.resolved.registry);
     super::provider::render_tool_descriptions(&mut tools, &catalog)?;
     let behavior = super::provider::render_agent_behavior(pending, &tools, &catalog, resolved)?;
-    let current_signature = signature(
-        pending,
-        resolved,
-        &route_selectors,
-        &endpoint_hash,
-        &tools,
-        &behavior,
-    )?;
+    let current_signature = signature(pending, resolved, &route_selectors, &endpoint_hash, &tools)?;
     let new_segment =
         route_changed || previous.is_none_or(|segment| segment.signature != current_signature);
     let workspace_changed =
@@ -238,7 +227,7 @@ pub(super) async fn prepare(
             memory::reset_corrections(entry);
             !matches!(
                 entry.origin,
-                MessageOrigin::Memory | MessageOrigin::ToolDirectory
+                MessageOrigin::Memory | MessageOrigin::ToolDirectory | MessageOrigin::AgentBehavior
             ) && !skill_catalog::is_notice(entry)
                 && !(entry.origin == MessageOrigin::Runtime
                     && date_in_policy
@@ -270,7 +259,6 @@ pub(super) async fn prepare(
         });
     if new_segment {
         let segment = Arc::make_mut(&mut segment);
-        replace_behavior(segment, &behavior)?;
         segment.signature = current_signature;
         segment.configuration = configuration.max(segment.configuration);
         segment.connection = resolved.connection_name.clone();
@@ -316,8 +304,27 @@ pub(super) async fn prepare(
         (!date_already_admitted).then_some(&date_message),
         frozen_head,
     )?;
+    // The initial role belongs to the frozen prelude. A return to that role
+    // still needs a notice if a later override survives in the visible history.
+    if behavior != segment.behavior
+        || messages
+            .iter()
+            .any(|entry| entry.origin == MessageOrigin::AgentBehavior)
+    {
+        let text = segment.catalog.render(
+            "runtime/agent-behavior.md",
+            minijinja::context! { behavior => behavior },
+        )?;
+        append_changed_notice(
+            &mut messages,
+            pending.turn,
+            &CanonicalMessage::user_text(text),
+            MessageOrigin::AgentBehavior,
+            frozen_head,
+        );
+    }
     // Resolve settings for this request, independent of the frozen system and tool prefix.
-    let settings = json!({
+    let mut settings = json!({
         "agent": pending.conversation.as_str(),
         "title": title,
         "model": resolved.model,
@@ -325,6 +332,14 @@ pub(super) async fn prepare(
         "service_tier": resolved.settings.service_tier,
         "host_guidance": pending.session.inner.options.host_guidance.as_deref(),
     });
+    if let Some(guidance) = pending
+        .session
+        .inner
+        .options
+        .config_cli_guidance(&pending.resolved.registry, &segment.catalog)?
+    {
+        settings["config_cli"] = guidance.into();
+    }
     let text = segment.catalog.render(
         "runtime/settings.md",
         minijinja::context! { settings => super::helpers::model_json(&settings) },
@@ -336,13 +351,6 @@ pub(super) async fn prepare(
         MessageOrigin::RuntimeSettings,
         frozen_head,
     );
-    append_permission_mode(
-        pending,
-        &mut messages,
-        &segment.tools,
-        &segment.catalog,
-        frozen_head,
-    )?;
     let mut catalog_changes = Vec::new();
     // A manual checkpoint retains the last admitted directory. Let the next
     // task request announce fresh tools and Skills together.
@@ -379,7 +387,7 @@ pub(super) async fn prepare(
     )?;
     let request = OwnedRequestBase::new(
         Arc::clone(&segment),
-        model_history(&messages, pending.turn),
+        model_history(&messages),
         &messages[current_input].message,
         resolved.max_output_tokens,
         current_input,
@@ -418,8 +426,12 @@ pub(super) async fn prepare(
     Ok(PreparedContext {
         request,
         commit,
-        measured_tool_image_tokens: measured.map_or(0, |(_, _, images)| {
-            images.saturating_mul(super::request::IMAGE_TOKENS)
+        measured_prefix: measured.map(|(head, tokens, images)| {
+            (
+                head,
+                tokens,
+                images.saturating_mul(super::request::IMAGE_TOKENS),
+            )
         }),
         tool_image_tokens: 0,
     })
@@ -520,7 +532,7 @@ async fn initial_segment(
         Some(resolved),
         pending.session.inner.options.model_adapter.is_none(),
     );
-    let (mut assembly, slot, policy_date) = assemble_segment_context(input, &catalog, agent)?;
+    let (mut assembly, policy_date) = assemble_segment_context(input, &catalog, agent)?;
     if let Some(text) = crate::skill::catalog::render_skill_discovery_hint(tools) {
         assembly
             .prelude_messages
@@ -549,7 +561,6 @@ async fn initial_segment(
         behavior: behavior.into(),
         memory: Arc::new(supplied),
         memory_unavailable: unavailable,
-        identity_slot: slot,
         policy_date,
         checkpoint_files: Default::default(),
         checkpoint_files_omitted: false,
@@ -571,7 +582,6 @@ fn signature(
     route_selectors: &RouteSelectors,
     endpoint_hash: &str,
     tools: &[crate::context::ToolSchema],
-    behavior: &str,
 ) -> Result<String> {
     crate::util::json::fingerprint(&(
         resolved.kind.format(),
@@ -588,32 +598,7 @@ fn signature(
         route_selectors,
         &pending.workspace,
         tools,
-        behavior,
     ))
-}
-
-fn replace_behavior(segment: &mut FrozenSegment, behavior: &str) -> Result<()> {
-    if segment.behavior == behavior {
-        return Ok(());
-    }
-    if !segment.behavior.is_empty() {
-        if segment.prelude.get(segment.identity_slot)
-            != Some(&CanonicalMessage::user_text(&segment.behavior))
-        {
-            return Err(Error::InvalidEventStream(
-                "frozen agent instructions do not match their recorded prelude position".into(),
-            ));
-        }
-        segment.prelude.remove(segment.identity_slot);
-    }
-    if !behavior.is_empty() {
-        segment.prelude.insert(
-            segment.identity_slot.min(segment.prelude.len()),
-            CanonicalMessage::user_text(behavior),
-        );
-    }
-    segment.behavior = behavior.into();
-    Ok(())
 }
 
 fn route_differs(
@@ -781,37 +766,6 @@ fn append_dynamic(
     Ok(())
 }
 
-fn append_permission_mode(
-    pending: &TurnState,
-    messages: &mut Vec<AdmittedMessage>,
-    tools: &[crate::context::ToolSchema],
-    catalog: &PromptCatalog,
-    frozen_head: usize,
-) -> Result<()> {
-    use crate::permission::PermissionMode;
-
-    let permission_mode = pending.session.permission_mode();
-    let mode = match permission_mode {
-        PermissionMode::Full => "Full",
-        PermissionMode::Ask => "Ask",
-        PermissionMode::ReadOnly => "Read-only",
-    };
-    let tools: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
-    let text = catalog.renderer().render("runtime/permission-mode.md", minijinja::context! {
-        step => minijinja::context! { permission_mode => minijinja::value::Serde(permission_mode) },
-        tools => minijinja::value::Serde(&tools),
-        mode,
-    })?;
-    append_changed_notice(
-        messages,
-        pending.turn,
-        &CanonicalMessage::user_text(text),
-        MessageOrigin::PermissionMode,
-        frozen_head,
-    );
-    Ok(())
-}
-
 fn prepare_tool_directory(
     pending: &TurnState,
     cursor: &ContextCursor,
@@ -974,7 +928,6 @@ pub(super) fn snapshot_fixture() -> (FrozenSegment, ResolvedProvider, RouteSelec
         capabilities: resolved.capabilities.clone(),
         route_selectors: selectors.clone(),
         behavior: String::new(),
-        identity_slot: 1,
         policy_date: None,
         checkpoint_files: Default::default(),
         checkpoint_files_omitted: false,
@@ -1225,7 +1178,7 @@ mod snapshot_tests {
             "connection":"fixture", "protocol":"openai-chat", "model":"fixture", "endpoint":"https://example.test",
             "endpoint_hash":crate::config::request_url_hash("https://example.test/chat/completions"),
             "capabilities":ProviderCapabilities::default(), "route_selectors":{}, "behavior":"",
-            "identity_slot":0, "workspace":"", "memory":[], "memory_unavailable":[],
+            "workspace":"", "memory":[], "memory_unavailable":[],
             "checkpoint_files": CheckpointFileChanges::default(), "checkpoint_files_omitted":false,
         });
         assert!(serde_json::from_value::<FrozenSegment>(value.clone()).is_ok());

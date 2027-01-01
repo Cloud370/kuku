@@ -344,13 +344,13 @@ impl Session {
                     .map_err(DriveFailure::Cleanup)?;
                 return settle_cancelled();
             }
-            if let Some((request_id, allow)) = reply {
+            if let Some((request_id, decision)) = reply {
                 let waits = {
                     let mut state = self.inner.state.lock().unwrap();
                     std::mem::take(&mut state.agent_mut(address)?.paused_job_waits)
                 };
                 run.restore_job_waits(waits);
-                if let Err(error) = run.reply_permission(&request_id, allow).await {
+                if let Err(error) = run.reply_permission(&request_id, decision).await {
                     run.cleanup(crate::StopSource::Unknown)
                         .await
                         .map_err(DriveFailure::Cleanup)?;

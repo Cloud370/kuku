@@ -75,7 +75,7 @@ pub(super) async fn compact(
         request: task,
         commit: context,
         tool_image_tokens,
-        ..
+        measured_prefix,
     } = selection;
     let (session, execution) = (pending.session.clone(), pending.execution);
     let agent = pending.conversation.as_str().to_owned();
@@ -173,7 +173,7 @@ pub(super) async fn compact(
     // Derive the model view only for a capacity check. The admissions alone
     // survive the summary request, so a failed attempt leaves the task intact.
     loop {
-        let next = candidate.compacted_request(task, pending.turn);
+        let next = candidate.compacted_request(task);
         let tokens = next.estimated_input_tokens(None);
         if fits_tokens(tokens)
             && (!check_body || prepare_candidate(pending, &next, tokens).is_some())
@@ -191,8 +191,10 @@ pub(super) async fn compact(
         } else {
             context_limit
         };
-        let prepare_summary = |mut checkpoint: OwnedRequestBase, prefix| {
-            let estimated_input = checkpoint.estimated_input_tokens(prefix);
+        let prepare_summary = |mut checkpoint: OwnedRequestBase,
+                               prefix: Option<(usize, u32, u32)>| {
+            let estimated_input =
+                checkpoint.estimated_input_tokens(prefix.map(|(head, tokens, _)| (head, tokens)));
             if estimated_input > budget || estimated_input >= max_summary_input {
                 return None;
             }
@@ -202,11 +204,7 @@ pub(super) async fn compact(
             // must independently fit its actual media and reserved output.
             let tokens = checkpoint.with_tool_images(
                 estimated_input,
-                if prefix.is_some() {
-                    *tool_image_tokens
-                } else {
-                    0
-                },
+                prefix.map_or(0, |(_, _, images)| images),
                 prepared.body.tool_image_count * IMAGE_TOKENS,
             );
             if tokens > budget
@@ -222,20 +220,33 @@ pub(super) async fn compact(
                 .is_none_or(|limit| prepared.body.as_bytes().len() <= limit)
                 .then_some(prepared)
         };
-        // Only an unchanged task prefix can carry its Step estimate forward.
-        // The summary excludes project rules and any interrupted manual tail.
-        let prefix = (source_end == task.request().history.len())
-            .then_some((source_end, context.estimated_input_tokens));
-        let warm = if rejected_request.is_none() && prefix.is_none_or(|(_, tokens)| tokens < budget)
-        {
-            let history = context.checkpoint_history(&task.request().history[..source_end]);
-            let prefix = prefix.filter(|(count, _)| *count == history.len());
-            prepare_summary(
-                task.checkpoint_request(history, instruction.clone(), true),
-                prefix,
-            )
-        } else {
+        // Try the complete request first. A large new input can cross the
+        // window even though the previous response and the instruction fit.
+        // Never reuse a token measurement for a shorter history than it covers.
+        let prepare_prefix = |end: usize| {
+            let history = task.request().history;
+            let prefix = if end == history.len() {
+                Some((end, context.estimated_input_tokens, *tool_image_tokens))
+            } else {
+                measured_prefix.filter(|(head, _, _)| *head <= end)
+            };
+            if prefix.is_some_and(|(_, tokens, _)| tokens >= budget) {
+                return None;
+            }
+            let checkpoint =
+                task.checkpoint_request(history[..end].to_vec(), instruction.clone(), true);
+            prepare_summary(checkpoint, prefix)
+        };
+        let warm = if rejected_request.is_some() {
             None
+        } else {
+            prepare_prefix(source_end).or_else(|| {
+                if manual {
+                    return None;
+                }
+                let end = context.settled_prefix(&retained)?;
+                prepare_prefix(end)
+            })
         };
         match warm {
             Some(prepared) => prepared,
@@ -355,7 +366,7 @@ pub(super) async fn compact(
         let text = task.render_checkpoint(&summary_with_files)?;
         candidate.fill_checkpoint(text);
         loop {
-            let next = candidate.compacted_request(task, pending.turn);
+            let next = candidate.compacted_request(task);
             let tokens = next.estimated_input_tokens(None);
             if fits_tokens(tokens)
                 && let Some((body, after_tokens)) = prepare_candidate(pending, &next, tokens)

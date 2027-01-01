@@ -49,7 +49,7 @@ Examples like `read_file({path: "README.md"})` show the tool name and arguments;
 | `list_skills` | — | `offset`, `limit` | `read` |
 | `search_skills` | `query` | `offset`, `limit` | `read` |
 | `use_skill` | `skill_name` | — | `read` |
-| `query_session` | — | `search`, `kind`, `conversation`, `before`, `after`, `from_turn`, `to_turn`, `limit`, `skip_rolled_back` | `read` |
+| `query_session` | — | `search`, `view`, `kind`, `conversation`, `event_id`, `offset`, `before`, `after`, `limit`, `skip_rolled_back` | `read` |
 | `update_memory` | `text`, plus `quote` or `source` | `before`, `scope`, `heading`, `suggest` | `session` |
 
 ### Find and call a tool
@@ -97,7 +97,7 @@ Risk labels describe tool purpose, not read-only status (for example, `list_jobs
 Omit the cursor on the first call and keep filters and view constant across pages. A page may contain fewer than `limit` entries, and the last page may still be full.
 
 - **Text-paged results** (`read_file`, `find_files`, `search_text`, `list_models`): Look for the final standalone `<kuku_page>` line for the next argument or end marker. Tags inside numbered lines belong to the file; quoted paths are JSON strings. Copy structured paths or cursors verbatim. Narrow the scope before concluding if a scan was incomplete.
-- **JSON and QuickJS results**: Check `has_more` and pass the returned cursor back verbatim.
+- **JSON and QuickJS results**: Check `has_more` (`page` for `query_session`) and pass the returned cursor back verbatim.
 
 | Tool | Pass back | Unit |
 |---|---|---|
@@ -168,7 +168,7 @@ Both `find_files.pattern` and `search_text.include` start from `path`: with `pat
 
 - **`view_image`**: Opens workspace PNG or JPEG files under ordinary file-read permissions.
   - **Size and preview**: Source max 32 MiB and 33,554,432 pixels; files up to 1 MiB keep original bytes, while larger images produce a transparent-background preview ≤ 1 MiB reporting both source and view dimensions (source unchanged; Session retains view bytes). `structured.preview` marks conversion; `structured.source` and `structured.view` report width, height, byte count, and MIME type.
-  - **Routes and quotas**: Requires an image-capable model and a route accepting tool images (Chat Completions, Messages, or official OpenAI and DeepSeek Responses endpoints, including ChatGPT subscriptions; some routes accept user attachments only). Requests count user attachments first, then up to 4 distinct recent tool images newest-first within the byte budget. If only metadata arrives, the Agent cannot judge image content.
+  - **Routes and quotas**: Requires an image-capable model and a route accepting tool images (Chat Completions, Messages, or official OpenAI and DeepSeek Responses endpoints, including ChatGPT subscriptions; some routes accept user attachments only). Requests count user attachments first, then up to 4 distinct recent tool images newest-first within the byte budget. If only metadata arrives, the Agent cannot judge image content. A text-only Turn does not by itself evict tool images. Replay uses retained bytes while they remain available and fit the request.
 - **`fetch_url`**: Accepts HTTP(S) URLs up to 8,192 bytes without embedded username or password. Check `structured.status` for HTTP status (including error codes), and read the body with [`read_output`](#retained-tool-output) using `structured.output_ref.id`. Bodies are bounded by both the 50 MiB download cap and available [output quota](sdk.md#limits-and-accounting) (8 MiB per output by default, including storage overhead). Cancellation discards partial downloads.
 - **Skill tools**:
   - `list_skills` browses this Turn's catalog (including [packaged Skills](package-format.md) when enabled); `limit` defaults to 20, max 50. `search_skills` searches names, descriptions, headings, and text; `limit` defaults to 10, max 25. Both start `offset` at 0.
@@ -338,11 +338,12 @@ delegate({to: "reviewer", task: "Review the fix"})
 
 ## Conversation and Ledger Inspection
 
-`query_session` searches earlier [Session events](events.md) (including work summarized by compaction) — for example, `query_session({conversation: "reviewer", kind: "tool.result", limit: 5})` finds that Agent's 5 most recent tool results.
+Use `query_session` for missing evidence from the active Agent's visible history, including compacted messages. Specify `conversation` to look in another Agent's history. The current batch is excluded. Rewound events are hidden unless `skip_rolled_back: false` is explicit.
 
-- **Filters**: `search` matches text case-insensitively; `kind` filters by event type (`"context.skills"` includes Skill catalog records, hidden by default).
-- **Ranges**: `next_before` → `before` (exclusive) pages backward; `after` sets an exclusive lower bound. `from_turn` / `to_turn` count back from `0` (most recent), inclusive; `skip_rolled_back` defaults to `true`.
-- **Ordering and completeness**: `limit` defaults to 20; recent matches take priority and `events` are returned in ascending event ID order. Check `scan_complete` and `scan_limit` for gaps even when `has_more` is `false`. An `abbreviated` event keeps its ID, kind, and available Turn and tool-call identifiers.
+- **Search** with a literal phrase or a list of up to eight phrases, e.g. `{"search":["retry","timeout"],"view":"user"}`. Matching ignores case. Each phrase fits in 160 JSON-encoded bytes excluding quotes. A match in the current human input is referenced separately by `current_input_match`, leaving space for earlier evidence. Each phrase gets a chance to supply evidence. Nearby hits can share an excerpt. The default `dialogue` view covers human and assistant text. Choose `user`, `assistant`, `agent` (incoming Agent messages), or `tools` (calls and receipts). Assistant history includes text that accompanied tool calls and the final answer the Harness delivered. Use `kind` in place of `view` for diagnostics such as `model.response`, which can include undelivered drafts.
+- **Browse** without a search. The newest matching records are selected and displayed in chronological order. To check later corrections, use `{"view":"user","after":29}` without the old keywords. Both ID bounds are exclusive. The default limit is 20.
+- **Read** a returned `event_id` without search terms. `text` is complete and `excerpt` is partial. Start at zero or pass the excerpt's `offset`. Use `next_offset` to continue within the same text. Positions are UTF-8 byte offsets. Keep the same conversation and any explicit event kind. When `metadata_truncated` is true, the preview omits some metadata to leave room for the matching text. You can still search by tool call ID and expand the result by `event_id`.
+- **Coverage** applies to the requested filters. `page: "end"` exhausts matching records, not the contents of each excerpt. For `more`, pass `next_before` as `before`. When phrases progress independently, apply each `resume` entry separately with the other filters unchanged. An `incomplete` scan reports a gap. Continue where possible before concluding that evidence is absent.
 
 ## `update_memory`
 

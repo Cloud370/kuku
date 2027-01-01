@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{EventPayload, StoredEvent};
 use crate::execution::{ModelImage, OutputReference};
+use crate::permission::PermissionReply;
 use crate::{Error, Result};
 
 use super::TurnIndex;
@@ -258,7 +259,8 @@ pub(super) enum Record {
         fingerprint: String,
         address: String,
         request_id: String,
-        allow: bool,
+        #[serde(flatten)]
+        reply: PermissionReply,
     },
     ScriptPermissionWaiting {
         address: String,
@@ -269,7 +271,8 @@ pub(super) enum Record {
         command_id: String,
         fingerprint: String,
         request_id: String,
-        allow: bool,
+        #[serde(flatten)]
+        reply: PermissionReply,
     },
     ScriptPermissionEnded {
         address: String,
@@ -429,7 +432,7 @@ pub(super) struct AgentState {
     pub(super) reply_preview: Option<ReplyPreview>,
     #[serde(skip)]
     pub(super) tool_io: HashMap<String, crate::query::ToolIoPhase>,
-    pub(super) permission_reply: Option<(String, bool)>,
+    pub(super) permission_reply: Option<(String, PermissionReply)>,
     // Only the live Session can still have running Jobs on approval resume.
     #[serde(skip)]
     pub(super) paused_job_waits: crate::query::PausedJobWaits,
@@ -1408,7 +1411,7 @@ impl State {
                 fingerprint,
                 address,
                 request_id,
-                allow,
+                reply,
             } => {
                 let agent = self.agent(&address)?;
                 if agent
@@ -1424,7 +1427,7 @@ impl State {
                 }
                 self.remember(command_id, fingerprint, event_id, address.clone());
                 let agent = self.agent_mut(&address)?;
-                agent.permission_reply = Some((request_id, allow));
+                agent.permission_reply = Some((request_id, reply));
                 agent.snapshot.status = AgentStatus::Idle;
             }
             Record::ScriptPermissionWaiting { request, .. } => {

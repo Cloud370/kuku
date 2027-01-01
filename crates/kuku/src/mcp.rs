@@ -31,11 +31,11 @@ use crate::{
     ToolOutput, ToolSpec, ToolStatus,
 };
 
-const VERSION: &str = "2025-11-25";
+const PREFERRED_VERSION: &str = "2025-11-25";
 const MAX_PAGES: usize = 64;
 const MAX_TOOLS: usize = 128;
 
-/// A host-selected MCP tools server using the 2025-11-25 initialization handshake.
+/// A host-selected MCP tools server supporting stdio protocol 2025-11-25 or 2025-06-18.
 ///
 /// ```no_run
 /// # async fn configure(options: &mut kuku::SessionOptions) -> kuku::Result<()> {
@@ -244,20 +244,23 @@ async fn initialize(
         .request(
             "initialize",
             &json!({
-                "protocolVersion": VERSION, "capabilities": {},
+                "protocolVersion": PREFERRED_VERSION, "capabilities": {},
                 "clientInfo": {"name": "kuku", "version": crate::BUILD_VERSION}
             }),
         )
         .await?
         .result()?;
-    if init["protocolVersion"] != VERSION
-        || !init["capabilities"]["tools"].is_object()
+    if !matches!(
+        init["protocolVersion"].as_str(),
+        Some(PREFERRED_VERSION | "2025-06-18")
+    ) {
+        return Err(io::Error::other("expected MCP protocol 2025-11-25 or 2025-06-18").into());
+    }
+    if !init["capabilities"]["tools"].is_object()
         || !init["serverInfo"]["name"].is_string()
         || !init["serverInfo"]["version"].is_string()
     {
-        return Err(
-            io::Error::other("MCP server must support tools and protocol 2025-11-25").into(),
-        );
+        return Err(io::Error::other("MCP server must advertise tools and server info").into());
     }
     let digest = fingerprint(&(
         target,

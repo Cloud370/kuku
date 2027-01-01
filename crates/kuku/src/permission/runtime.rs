@@ -19,6 +19,52 @@ pub enum PermissionMode {
     ReadOnly,
 }
 
+/// Resolution of a pending tool approval. Pass a bool for an actual decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionReply {
+    pub(crate) allow: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) approval_issue: Option<ApprovalIssue>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ApprovalIssue {
+    Cancelled,
+    Unavailable,
+}
+
+impl From<bool> for PermissionReply {
+    fn from(allow: bool) -> Self {
+        Self {
+            allow,
+            approval_issue: None,
+        }
+    }
+}
+
+impl PermissionReply {
+    /// The approval prompt was dismissed without a decision.
+    pub const CANCELLED: Self = Self {
+        allow: false,
+        approval_issue: Some(ApprovalIssue::Cancelled),
+    };
+    /// The host could not obtain a valid approval decision.
+    pub const UNAVAILABLE: Self = Self {
+        allow: false,
+        approval_issue: Some(ApprovalIssue::Unavailable),
+    };
+
+    pub(crate) fn denial_reason(self) -> Option<&'static str> {
+        match self.approval_issue {
+            Some(ApprovalIssue::Cancelled) => Some("the approval request was cancelled"),
+            Some(ApprovalIssue::Unavailable) => Some("no valid approval response was available"),
+            None if !self.allow => Some("approval was denied"),
+            None => None,
+        }
+    }
+}
+
 /// Final action and trusted provenance presented to an embedding host.
 #[derive(Debug, Clone)]
 pub struct ToolAuthorization {
@@ -131,7 +177,7 @@ pub(crate) fn authorize_action(
     if mode == PermissionMode::ReadOnly && !read_only {
         return Ok(ActionAuthorization::Deny {
             source: "permission_mode",
-            reason: "read-only mode permits reads only",
+            reason: "the workspace is read-only. You can inspect files, but writes and commands are blocked",
         });
     }
     Ok(match authority.authorize(action)? {

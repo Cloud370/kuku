@@ -605,10 +605,7 @@ impl Session {
                     }
                     continue;
                 }
-                CallState::Denied(reason) => ToolResultEnvelope::blocked(
-                    &reason,
-                    format!("The action was not dispatched. {reason}."),
-                ),
+                CallState::Denied(reason) => ToolResultEnvelope::permission_blocked(&reason),
                 CallState::Dispatched(Some(id)) => {
                     let page = EventStore::read_page(self.events_path(), id - 1, 1)?;
                     let receipt = page

@@ -201,6 +201,13 @@ impl ToolResultEnvelope {
         }
     }
 
+    pub(crate) fn permission_blocked(reason: &str) -> Self {
+        Self::blocked(
+            reason,
+            format!("The action was not dispatched because {reason}."),
+        )
+    }
+
     pub(crate) fn blocked(summary: impl Into<String>, model_content: impl Into<String>) -> Self {
         Self {
             status: "blocked".to_string(),

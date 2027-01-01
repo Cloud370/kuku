@@ -12,7 +12,7 @@
 - **加载与冻结内容**：加载 Prompt 目录、Agent 指令、工作区指令文件、[该 Agent 可用 Memory](../how-it-works/memory.md) 与工具定义，渲染系统 Prompt 与前置消息，并连同目录与工具 schema 一并记入 `runtime.context_segment`；切换不同工作目录准备新段时重新读取对应目录。
 - **动态事实留后缀**：内置项目策略不含当前日期，由冻结准备在首次使用及跨天时作为持久运行时消息追加（若自定义项目模板已渲染当日日期，段会记住它，跨天仅追加新通知而不改旧消息；项目文件与 Memory 中的日期不算运行时通知）。静态 Agent 目录省略动态对话计数，Turn 级通知一律留后缀。
 - **Skill 目录快照**：启用 Skill 工具时，初始前置消息含发现指引与完整 [Skill 名称目录](../reference/skill-format.md#运行时快照)；后续目录变化只追加至后缀而不改写前置消息。发现工具读取当前 Turn 固定目录；Skill 能否复用取决于已接纳上下文中的精确正文，而非独立“已加载”标记。
-- **角色与元数据**：仅 `main` 默认获得[协调指引](../../../crates/kuku/prompts/agents/main.md)，无角色工作 Agent 获得通用指引与任务说明，显式指令或 Preset 覆盖默认角色。主角色文件开头两行独立 `---` 间的 YAML 键值会剥离出模型请求，普通 Markdown 分隔线后的指令完整保留；各工具指引（含自定义块）统一用 MiniJinja 条件控制。
+- **角色与元数据**：仅 `main` 默认获得[协调指引](../../../crates/kuku/prompts/agents/main.md)，无角色工作 Agent 获得通用指引与任务说明，显式指令或 Preset 覆盖默认角色。主角色文件开头两行独立 `---` 间的 YAML 键值会剥离出模型请求，普通 Markdown 分隔线后的指令完整保留；各工具指引（含自定义块）统一用 MiniJinja 条件控制。变更 Agent 指令时在当前历史末尾追加替换通知。最新通知覆盖初始角色，也可清空角色。压缩保留当前生效的替换通知。重建前置消息时直接使用所选角色。
 - **执行环境声明**：提供工作区根目录与实际运行工具的进程平台（Linux 附带系统报告的发行版与版本）。先示范直接调用程序与字面参数，再列举少数必须走 Shell 的平台场景；遵循项目运行环境，启动时不探测解释器，也不因 PATH 上存在名称就假定其可用。
 
 ## 项目规则
@@ -30,7 +30,7 @@
 - **跨 Turn 复查与压缩留存**：
   - **跨 Turn 复查**：新 Turn 复查根目录及最近触达的最多 `4` 个目录及其祖先（含上次无规则的目录）；同批写入优先，同目录按请求顺序取最后一次访问；压缩释放的作用域在再次访问时重查。
   - **变更通知**：将目录当前有效来源与内容比对模型最新可见记录，仅在变化时追加替代或移除通知，严格区分“源不可读”与“文件已删”；旧请求保持原样并从日志重放原文。
-  - **压缩优先级**：保留当前根规则与待交付规则，空间允许时保留近期目录完整规则链；承压时先释放较久未访问路径的已交付规则，同路径下优先保近目录而非远祖先；绝不复活过期规则，也不把摘要充当全文。
+  - **压缩优先级**：保留当前根规则与待交付规则，空间允许时保留近期目录完整规则链；承压时先释放较久未访问路径的已交付规则，同路径下优先保近目录而非远祖先；绝不复活过期规则，也不把摘要充当全文。根目录规则即使已删除也保留最新状态，在空间允许时保留近期目录的撤销通知。摘要引用旧指令不会使它重新生效。
 
 ## 准备下一个 Step
 
@@ -62,8 +62,8 @@ flowchart TD
 
 kuku 统一采用 [MiniJinja](https://docs.rs/minijinja/latest/minijinja/syntax/) 作为 `PromptCatalog`（`system.md`、`agents/`、`blocks/`、`runtime/`、`tools/`、`memory/`）的运行时渲染器，内置模板与 Host 覆盖共用同一语法。
 
-- **职责与复用**：Rust 提供结构化事实并决定落位，模板掌握面向模型的措辞、条件与排版。`run_js` 在渲染后的 `tools/run-js.md` 引言后追加可用方法签名（自定义引言不改变脚本可调动作）；命令 schema 与 QuickJS 方法列表共用 `tools/config-cli.md`（Host 提供托管 CLI 时 `invocation` 为 JSON 命令前缀，否则为 `none`）；恢复待审批调用时用已记录目录重建审批时的工具说明。
-- **渲染时机与压缩模板**：模型能力、项目策略、工具指引、委派与工作区权限在输入解析完成后再渲染。[上下文压缩](../how-it-works/sessions.md#模型上下文与压缩)将[摘要生成指令](../../../crates/kuku/prompts/runtime/compaction-instruction.md)与[呈现给 Agent 的检查点](../../../crates/kuku/prompts/runtime/compaction-context.md)分离：先在候选上下文恢复所选 Skill 再生成模型历史做首次容量校验，摘要完成后再校验一次方替换活跃请求；已提交段直接复用记录中的 Prompt。
+- **职责与复用**：Rust 提供结构化事实并决定落位，模板掌握面向模型的措辞、条件与排版。`run_js` 在渲染后的 `tools/run-js.md` 引言后追加可用方法签名（自定义引言不改变脚本可调动作）；Agent 可用 `run_command` 时，最新的 `<kuku_runtime>` 通过 `config_cli` 为直接调用和脚本提供配置操作指引。冻结的 `tools/config-cli.md` 模板通过 `invocation` 接收 Host 当前托管 CLI 的 JSON 命令前缀，不可用时为 `none`。切换启动方式只追加通知，写摘要时也保持工具定义。待审批的命令和脚本仍绑定实际 CLI 调用信息。
+- **渲染时机与压缩模板**：模型能力、项目策略、工具指引与委派在输入解析完成后再渲染。[上下文压缩](../how-it-works/sessions.md#模型上下文与压缩)将[摘要生成指令](../../../crates/kuku/prompts/runtime/compaction-instruction.md)与[呈现给 Agent 的检查点](../../../crates/kuku/prompts/runtime/compaction-context.md)分离：先在候选上下文恢复所选 Skill 再生成模型历史做首次容量校验，摘要完成后再校验一次方替换活跃请求；已提交段直接复用记录中的 Prompt。
 - **选型理由**：MiniJinja 支持字符串加载与渲染工作量限制；Tera 虽支持运行时模板但无需并行维护第二套引擎；Askama 属编译期代码生成，难以兼顾运行时覆盖，故全仓保持单一渲染器（[MiniJinja 环境](https://docs.rs/minijinja/latest/minijinja/struct.Environment.html) · [Tera](https://docs.rs/tera/latest/tera/) · [Askama](https://askama.rs/en/stable/)）。
 
 ### 编写规范
@@ -95,10 +95,8 @@ Never guess what the image contains. Attribute any prior observation that you re
 | `agent.image_input.status` | 机器可读状态原因，如 `supported`、`unconfirmed`、`unsupported_by_model`、`unsupported_on_route`。 |
 | `tools` | 经选择与策略过滤后最终暴露给模型的工具名集合。 |
 | `models` | 自定义上下文组装时传入的模型元数据；普通会话按需通过 `list_models` 查询。 |
-| `step.permission_mode` | 当前 Step 的有效权限模式。 |
-| `host` | 预留给 SDK Host 注入只读扩展值。 |
 
-- **按落位选数据**：系统 Prompt 与前置消息接收段级静态事实（模型、工具、工作区）；Step 级模板可使用权限模式等动态事实，高频变动指引置于 Step 后缀。已注册模型经 `list_models` 查询并在使用时校验，重载配置不改写既有前缀；目录内 Agent Preset 在实例化角色指令时接收名称、配置的连接与模型、工具名及工作区，后续 Step 直接复用，直接传入的 Agent 指令按纯文本插入。
+- **按落位选数据**：系统 Prompt 与前置消息接收段级静态事实（模型、工具、工作区）；Step 级模板按需追加模型设置等变化。工具指引统一说明审批流程，切换权限模式会改变工具执行策略，不会追加模型消息。已注册模型经 `list_models` 查询并在使用时校验，重载配置不改写既有前缀；目录内 Agent Preset 在实例化角色指令时接收名称、配置的连接与模型、工具名及工作区，后续 Step 直接复用，直接传入的 Agent 指令按纯文本插入。
 
 ### 渲染与验收
 

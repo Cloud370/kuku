@@ -358,7 +358,11 @@ async fn dispatch(
         Ok(true) => {}
         Ok(false) => {
             pending.record_tool_denied();
-            return finish_inline(pending, queued, denied_result(DispatchAccess::REVOKED));
+            return finish_inline(
+                pending,
+                queued,
+                ToolResultEnvelope::permission_blocked(DispatchAccess::REVOKED),
+            );
         }
         Err(Error::JobCleanupReviewRequired(job_id)) => {
             return finish_inline(pending, queued, job_review_blocked(&job_id));
@@ -427,6 +431,19 @@ async fn dispatch(
             &queued,
             tx.clone(),
             super::slots::WorkspaceSlot {
+                current_input: if call.name == "query_session" {
+                    pending.context_cursor.as_ref().and_then(|cursor| {
+                        cursor
+                            .admitted
+                            .iter()
+                            .rev()
+                            .take_while(|m| m.turn == pending.turn)
+                            .find(|m| m.origin == crate::context::runtime::MessageOrigin::Input)
+                            .map(|m| m.admitted_at)
+                    })
+                } else {
+                    None
+                },
                 conversation: pending.conversation.clone(),
                 workspace: pending.workspace.clone(),
                 events_path: pending.events_path.clone(),
@@ -481,11 +498,11 @@ pub(super) fn deny(
 ) -> Result<()> {
     append_permission_decision(pending, &queued.tool_call, source, Some(reason))?;
     pending.record_tool_denied();
-    finish_inline(pending, queued, denied_result(reason))
-}
-
-fn denied_result(reason: &str) -> ToolResultEnvelope {
-    ToolResultEnvelope::blocked(reason, format!("The action was not dispatched. {reason}."))
+    finish_inline(
+        pending,
+        queued,
+        ToolResultEnvelope::permission_blocked(reason),
+    )
 }
 
 fn action_workspace<'a>(workspace: &'a Path, call: &'a ToolCall) -> &'a Path {
@@ -856,12 +873,15 @@ fn record_preparation(
     {
         record["binding"] = serde_json::to_value(binding)?;
     }
-    pending.session.commit_tool_facts(
-        agent,
-        pending.execution,
-        pending.turn,
-        [EventPayload::Unknown(record)],
-    )
+    pending
+        .session
+        .commit_tool_facts(
+            agent,
+            pending.execution,
+            pending.turn,
+            [EventPayload::Unknown(record)],
+        )
+        .map(drop)
 }
 
 fn start_inline(pending: &mut TurnState, queued: &mut QueuedToolCall) {

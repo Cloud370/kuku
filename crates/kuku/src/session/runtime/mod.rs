@@ -52,7 +52,7 @@ use crate::context::runtime::ContextCursor;
 use crate::event::store::JournalSummary;
 use crate::event::{EventStore, StoredEvent};
 use crate::execution::OutputReference;
-use crate::permission::PermissionMode;
+use crate::permission::{PermissionMode, PermissionReply};
 use crate::{Error, Result};
 
 pub use crate::tool::builtin::run_command::output::{
@@ -1077,9 +1077,10 @@ impl Session {
         command_id: &str,
         address: &str,
         request_id: &str,
-        allow: bool,
+        reply: impl Into<PermissionReply>,
     ) -> Result<Receipt> {
-        let digest = receipts::permission_fingerprint(command_id, address, request_id, allow)?;
+        let reply = reply.into();
+        let digest = receipts::permission_fingerprint(command_id, address, request_id, reply)?;
         let mut state = self.inner.state.lock().unwrap();
         ensure_open(&state)?;
         if let Some(receipt) = state.retry(command_id, &digest)? {
@@ -1091,7 +1092,7 @@ impl Session {
                 return Err(Error::PermissionRequestNotPending(request_id.into()));
             }
             return self.reply_script_permission(
-                &mut state, command_id, address, request_id, digest, allow,
+                &mut state, command_id, address, request_id, digest, reply,
             );
         }
         if agent.snapshot.status != AgentStatus::Waiting
@@ -1110,7 +1111,7 @@ impl Session {
                 fingerprint: digest,
                 address: address.into(),
                 request_id: request_id.into(),
-                allow,
+                reply,
             },
         )?;
         self.schedule_locked(&mut state, address)?;

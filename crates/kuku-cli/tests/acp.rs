@@ -16,8 +16,10 @@ mod common;
 mod decisions;
 #[path = "acp/peer.rs"]
 mod peer;
+#[path = "acp/v2.rs"]
+mod v2;
 
-use peer::{Peer, configure, mock, results, tool};
+use peer::{Peer, assert_output, configure, mock, results, tool};
 
 fn option<'a>(result: &'a Value, category: &str) -> &'a Value {
     let option = result["configOptions"]
@@ -43,6 +45,17 @@ fn messages(peer: &Peer, session: &Value, kind: &str) -> String {
             Some(update["content"]["text"].as_str().unwrap())
         })
         .collect()
+}
+
+fn assert_shared_tool_guidance(body: &Value) {
+    let messages = body["messages"].to_string();
+    assert_eq!(
+        messages
+            .matches("The runtime checks each call and handles approvals.")
+            .count(),
+        1
+    );
+    assert!(!messages.contains("<kuku_permission_mode>"));
 }
 
 #[tokio::test]
@@ -152,8 +165,20 @@ async fn options_and_configuration_survive_load_and_resume_with_the_request_pref
     let mut client = Peer::start(root, &[]).await;
     let resumed = client.call("session/resume", setup).await;
     assert_eq!(resumed["configOptions"], changed["configOptions"]);
-    assert!(client.updates.is_empty());
+    assert!(client.updates.iter().all(|params| {
+        &params["sessionId"] == session && params["update"]["sessionUpdate"] == "usage_update"
+    }));
     assert_eq!(history.hits_async().await, 1);
+    let faster = client
+        .call(
+            "session/set_config_option",
+            json!({
+                "sessionId":session, "configId":"service_tier", "value":"ultrafast"
+            }),
+        )
+        .await;
+    assert_eq!(option(&faster, "speed")["currentValue"], "ultrafast");
+    assert_eq!(option(&faster, "thought_level")["currentValue"], "high");
     client.prompt(session, "Continue this conversation").await;
     assert_eq!(client.response().await["stopReason"], "end_turn");
     assert_eq!(
@@ -170,8 +195,10 @@ async fn options_and_configuration_survive_load_and_resume_with_the_request_pref
     for body in &requests {
         assert_eq!(body["model"], "second");
         assert_eq!(body["reasoning_effort"], "high");
-        assert_eq!(body["service_tier"], "priority");
+        assert_shared_tool_guidance(body);
     }
+    assert_eq!(first["service_tier"], "priority");
+    assert_eq!(next["service_tier"], "ultrafast");
     assert_eq!(first["tools"], next["tools"]);
     let prefix = first["messages"].as_array().unwrap();
     let continued = next["messages"].as_array().unwrap();
@@ -224,13 +251,13 @@ async fn ask_checks_real_writes_and_cancellation_invalidates_a_pending_approval(
     mock(
         &server,
         path,
-        |r| results(r).len() == 2,
+        |r| results(r).len() == 2 && common::capture_http_request(r),
         json!({"content":"Done"}),
     )
     .await;
 
     let mut client = Peer::start(root, &[]).await;
-    for choice in ["reject_once", "cancel", "allow_once"] {
+    for choice in ["reject_once", "dismiss", "invalid", "cancel", "allow_once"] {
         let new = client
             .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
             .await;
@@ -238,7 +265,12 @@ async fn ask_checks_real_writes_and_cancellation_invalidates_a_pending_approval(
         client.prompt(session, "Read and update answer.txt").await;
         let permission = client.permission(session, "answer.txt").await;
         let call = &permission["params"]["toolCall"];
+        assert_eq!(call["kind"], "edit");
         assert_eq!(call["rawInput"]["content"], "approved");
+        assert_eq!(
+            call["locations"][0]["path"],
+            json!(file.canonicalize().unwrap())
+        );
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
             "initial on-disk content"
@@ -246,39 +278,77 @@ async fn ask_checks_real_writes_and_cancellation_invalidates_a_pending_approval(
         if choice == "cancel" {
             client.cancel(session).await;
             assert_eq!(client.response().await["stopReason"], "cancelled");
-            assert!(
-                client.updates.iter().any(|params| {
-                    let update = &params["update"];
-                    update["sessionUpdate"] == "tool_call_update"
-                        && update["toolCallId"] == call["toolCallId"]
-                        && update["status"] == "failed"
-                }),
-                "{:?}",
-                client.updates
-            );
-            client.select(&permission, "allow_once").await;
-            client.call("session/options", json!({"cwd":cwd})).await;
         } else {
             // A cancellation notification for another Session must not stop this one.
             client.cancel(&json!("other-session")).await;
-            client.select(&permission, choice).await;
-            assert_eq!(client.response().await["stopReason"], "end_turn");
-            let status = if choice == "allow_once" {
-                "completed"
-            } else {
-                "failed"
+            let expected = match choice {
+                "dismiss" => {
+                    client
+                        .reply(&permission, json!({"outcome":{"outcome":"cancelled"}}))
+                        .await;
+                    "approval request was cancelled"
+                }
+                "invalid" => {
+                    client
+                        .reply(
+                            &permission,
+                            json!({"outcome":{"outcome":"selected","optionId":"unknown"}}),
+                        )
+                        .await;
+                    "no valid approval response was available"
+                }
+                _ => {
+                    client.select(&permission, choice).await;
+                    if choice == "reject_once" {
+                        "approval was denied"
+                    } else {
+                        "answer.txt"
+                    }
+                }
             };
-            assert!(
-                client.updates.iter().any(|params| {
-                    let update = &params["update"];
-                    &params["sessionId"] == session
-                        && update["sessionUpdate"] == "tool_call_update"
-                        && update["toolCallId"] == call["toolCallId"]
-                        && update["status"] == status
-                }),
-                "{:?}",
-                client.updates
-            );
+            assert_eq!(client.response().await["stopReason"], "end_turn");
+            let requests = common::take_http_requests(path);
+            let last = requests[0]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .unwrap();
+            assert!(last["content"].to_string().contains(expected), "{last}");
+        }
+        let (read, result) = client.tool_pair(session, "read", "completed");
+        assert_eq!(read["rawInput"]["path"], "answer.txt");
+        assert_eq!(read["locations"][0]["path"], call["locations"][0]["path"]);
+        assert_output(result, "initial on-disk content");
+        let status = if choice == "allow_once" {
+            "completed"
+        } else {
+            "failed"
+        };
+        let (write, result) = client.tool_pair(session, "edit", status);
+        assert_eq!(write["toolCallId"], call["toolCallId"]);
+        assert_eq!(write["rawInput"]["content"], "approved");
+        assert_eq!(write["locations"][0]["path"], call["locations"][0]["path"]);
+        let diff = result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["type"] == "diff");
+        if choice == "allow_once" {
+            let change = diff.expect("approved overwrite");
+            assert_eq!(change["path"], call["locations"][0]["path"]);
+            assert_eq!(change["oldText"], "initial on-disk content");
+            assert_eq!(change["newText"], "approved");
+        } else {
+            assert!(diff.is_none(), "{result}");
+            if choice == "reject_once" {
+                assert_output(result, "denied");
+            }
+        }
+        if choice == "cancel" {
+            client.select(&permission, "allow_once").await;
+            client.call("session/options", json!({"cwd":cwd})).await;
         }
         let expected = if choice == "allow_once" {
             "approved"
@@ -300,7 +370,7 @@ async fn read_only_client_can_continue_after_a_bad_frame_without_granting_a_writ
     mock(
         &server,
         path,
-        |r| results(r).is_empty(),
+        |r| results(r).is_empty() && common::capture_http_request(r),
         tool(
             "new",
             "write_file",
@@ -311,7 +381,7 @@ async fn read_only_client_can_continue_after_a_bad_frame_without_granting_a_writ
     mock(
         &server,
         path,
-        |r| results(r).len() == 1,
+        |r| results(r).len() == 1 && common::capture_http_request(r),
         json!({"content":"write was blocked"}),
     )
     .await;
@@ -328,17 +398,28 @@ async fn read_only_client_can_continue_after_a_bad_frame_without_granting_a_writ
     let session = client
         .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
         .await;
+    client
+        .send_line(&format!("{}{{}}\n", " ".repeat(8 * 1024 * 1024 + 1)))
+        .await;
+    assert_eq!(client.receive().await["error"]["code"], -32700);
     client.prompt(&session["sessionId"], "Save this file").await;
     assert_eq!(client.response().await["stopReason"], "end_turn");
-    assert!(
-        client
-            .updates
-            .iter()
-            .any(|p| p["update"]["sessionUpdate"] == "tool_call_update"
-                && p["update"]["status"] == "failed")
-    );
+    let (write, _) = client.tool_pair(&session["sessionId"], "edit", "failed");
+    assert_eq!(write["rawInput"]["content"], "blocked");
     client.close().await;
     assert!(!cwd.join("blocked.txt").exists());
+    let requests = common::take_http_requests(path);
+    assert_shared_tool_guidance(&requests[0]);
+    assert!(
+        !requests[0]["messages"]
+            .to_string()
+            .contains("the workspace is read-only")
+    );
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("the workspace is read-only")
+    );
 }
 
 #[tokio::test]
@@ -462,8 +543,9 @@ async fn stdio_mcp_requires_opt_in_and_approval_for_the_bound_tool() {
         env!("CARGO_MANIFEST_DIR"),
         "/../kuku/tests/mcp_stdio/server.py"
     );
+    // A client-supplied bridge can select 2025-06-18 during MCP initialization.
     let setup = json!({"cwd":cwd,"mcpServers":[{
-        "name":"repo","command":python,"args":["-I","-u",script,"normal","private argv"],
+        "name":"repo","command":python,"args":["-I","-u",script,"negotiate","private argv"],
         "env":[{"name":"MCP_FIXTURE","value":"test-env-secret"}]
     }]});
     let mut client = Peer::start(root, &[]).await;
@@ -501,9 +583,39 @@ async fn stdio_mcp_requires_opt_in_and_approval_for_the_bound_tool() {
     let new = client.call("session/new", setup).await;
     client.prompt(&new["sessionId"], "Echo once").await;
     let request = client.permission(&new["sessionId"], "Second.echo").await;
+    let approval = &request["params"]["toolCall"];
+    assert_eq!(
+        approval["rawInput"]["arguments"],
+        json!({"operation":"echo"})
+    );
     assert!(!cwd.join("calls").exists());
     client.select(&request, "allow_once").await;
     assert_eq!(client.response().await["stopReason"], "end_turn");
+    let (call, result) = client.tool_pair(&new["sessionId"], "other", "completed");
+    assert_eq!(call["toolCallId"], approval["toolCallId"]);
+    assert_eq!(call["title"], "MCP repo.Second.echo");
+    assert_eq!(call["rawInput"], approval["rawInput"]);
+    for update in client
+        .updates
+        .iter()
+        .map(|params| &params["update"])
+        .filter(|update| {
+            update["toolCallId"] == call["toolCallId"] && update.get("rawInput").is_some()
+        })
+    {
+        assert_eq!(update["rawInput"], call["rawInput"]);
+        assert_eq!(update["name"], "mcp__repo__Second.echo");
+        assert_eq!(update["_meta"]["is_mcp_tool_call"], true);
+    }
+    assert_eq!(call["rawInput"]["server"], "repo");
+    assert_eq!(call["rawInput"]["tool"], "Second.echo");
+    assert_eq!(result["rawOutput"]["result"]["isError"], false);
+    assert!(
+        result["content"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("first line")
+    );
     client.close().await;
     assert_eq!(
         fs::read_to_string(cwd.join("calls"))

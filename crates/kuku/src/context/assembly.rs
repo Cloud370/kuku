@@ -168,7 +168,7 @@ pub(crate) fn assemble_segment_context(
     input: ContextInput,
     catalog: &crate::prompt::PromptCatalog,
     agent: minijinja::Value,
-) -> Result<(ContextAssembly, usize, Option<String>)> {
+) -> Result<(ContextAssembly, Option<String>)> {
     let renderer = catalog.renderer();
     let facts = segment_facts(&input, agent);
     let (project_policy_text, policy_date) =
@@ -244,7 +244,6 @@ pub(crate) fn assemble_segment_context(
             }
         }
     }
-    let identity_slot = prelude.len();
     if !input.agent_instructions.is_empty() {
         prelude.push(CanonicalMessage::user_text(input.agent_instructions));
     }
@@ -293,7 +292,6 @@ pub(crate) fn assemble_segment_context(
             memory_sources,
             runtime_context,
         },
-        identity_slot,
         policy_date,
     ))
 }

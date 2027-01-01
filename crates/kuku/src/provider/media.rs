@@ -121,11 +121,15 @@ pub(super) fn attach_tool_images(
     let mut available = limit.saturating_sub(json_bytes(body));
     let mut attached = HashSet::new();
     let mut chat_insertions = Vec::new();
+    // Expired outputs and repeated views must not cause an unbounded number
+    // of file reads when a long history is replayed.
+    let mut recent = HashSet::new();
     for (target, image) in images.into_iter().rev() {
-        if attached.len() == MAX_IMAGES_PER_REQUEST {
+        if recent.len() == MAX_IMAGES_PER_REQUEST {
             break;
         }
-        if attached.contains(&image.output.id) || image.output.bytes > MAX_MODEL_IMAGE_BYTES as u64
+        if !recent.insert(image.output.id.clone())
+            || image.output.bytes > MAX_MODEL_IMAGE_BYTES as u64
         {
             continue;
         }
@@ -314,6 +318,44 @@ mod tests {
         json_bytes,
     };
     use crate::execution::{ImageMime, InputImage, ModelImage, OutputReference};
+
+    #[test]
+    fn long_history_only_probes_the_four_most_recent_distinct_tool_images() {
+        let ids = ["expired", "old", "one", "two", "three", "four", "four"];
+        let mut body =
+            json!({"input":ids.map(|id|json!({"type":"function_call_output","output":id}))});
+        let images = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                (
+                    ToolImageTarget::Item(i),
+                    ModelImage {
+                        mime: ImageMime::Png,
+                        output: OutputReference {
+                            id: (*id).into(),
+                            offset: 0,
+                            bytes: 4,
+                        },
+                    },
+                )
+            })
+            .collect();
+        let mut probes = Vec::new();
+        let attached = attach_tool_images(
+            ImageWire::Responses,
+            &mut body,
+            images,
+            usize::MAX,
+            &mut |image| {
+                probes.push(image.output.id.clone());
+                Err(crate::Error::OutputUnavailable(image.output.id.clone()))
+            },
+            None,
+        );
+        assert!(attached.is_empty());
+        assert_eq!(probes, ["four", "three", "two", "one"]);
+    }
 
     #[test]
     fn newest_image_uses_the_exact_remaining_request_budget() {

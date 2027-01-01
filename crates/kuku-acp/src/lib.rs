@@ -1,4 +1,4 @@
-//! ACP v1 over stdio. Use [serve] as a local Agent, or [client] to call another Agent.
+//! ACP over stdio. Use [serve] for v1 or v2, or [client] to call a v1 Agent.
 mod agent;
 pub mod client;
 mod mcp;

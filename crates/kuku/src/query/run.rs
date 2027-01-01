@@ -319,7 +319,11 @@ impl TurnWorker {
         self.cancel_queued(source).and(drained).and(accounting)
     }
 
-    pub(crate) async fn reply_permission(&mut self, request_id: &str, allow: bool) -> Result<()> {
+    pub(crate) async fn reply_permission(
+        &mut self,
+        request_id: &str,
+        reply: crate::permission::PermissionReply,
+    ) -> Result<()> {
         self.pending_approval()?
             .filter(|(_, request)| request.id == request_id)
             .ok_or_else(|| Error::PermissionRequestNotPending(request_id.to_owned()))?;
@@ -333,15 +337,15 @@ impl TurnWorker {
             .queue
             .pop_front()
             .expect("validated the queued action");
-        if allow {
+        if let Some(reason) = reply.denial_reason() {
+            super::runtime_tools::deny(&mut self.work, queued, "host", reason)?;
+        } else {
             let grant = queued
                 .approval
                 .take()
                 .expect("validated the permission request");
             super::runtime_tools::advance(&mut self.work, queued, &mut self.batch, Some(&grant))
                 .await?;
-        } else {
-            super::runtime_tools::deny(&mut self.work, queued, "host", "host denied tool action")?;
         }
         self.phase = WorkerPhase::Ready;
         Ok(())

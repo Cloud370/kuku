@@ -48,7 +48,7 @@ pub(super) fn message_definition() -> ToolDefinition {
         json!({
             "type":"object","additionalProperties":false,
             "properties":{
-                "to":{"type":"string"},
+                "to":{"type":"string","description":"Exact Agent address returned by delegate or list_agents."},
                 "message":{"type":"string"},
                 "wake":{"type":"boolean","description":"Defaults true and wakes an idle recipient. False queues the message for a later turn without interrupting work."},
                 "values":values::handoff_schema()

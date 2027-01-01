@@ -192,6 +192,7 @@ async fn respond(
 }
 ```
 
+- 布尔值表示批准或拒绝。审批已取消时传入 `kuku::permission::PermissionReply::CANCELLED`，无法取得有效答复时传入 `UNAVAILABLE`。这两种情况均不会执行操作。
 - **适用范围**：上述流程同样适用于重开后恢复的顶层待审批请求；[脚本内操作](../how-it-works/permissions.md#run_js-与后台-job)须在脚本或 Job 运行期间检查待决请求，同一 Turn 可多次请求审批。
 - **丢包恢复**：未收到响应时先查 `reply_permission_receipt`（重放已保存决定仅返回原回执，不启动 worker）；若执行未自动恢复，核对[恢复与副作用](../how-it-works/permissions.md#恢复与副作用)后在可安全继续时调用 `advance`。
 
@@ -328,7 +329,9 @@ __proto__ then constructor prototype
 
 ### 接入 MCP stdio 服务
 
-使用支持 MCP 工具且经由 stdio 通信的[可信本地服务](../how-it-works/permissions.md#mcp-服务)（协议版本 `2025-11-25`）。试用仓库内置的[离线测试服务](../../../crates/kuku/tests/mcp_stdio/server.py)时，安装 Python 3、替换下方检出路径，并将代码插入 `Session::open` 之前（`options` 声明为可变）：
+使用支持 MCP 工具且经由 stdio 通信的[可信本地服务](../how-it-works/permissions.md#mcp-服务)。初始化时，kuku 请求 `2025-11-25`，也接受服务端选择的 `2025-06-18`。服务端返回其他协议版本时，工具发现失败。
+
+试用仓库内置的[离线测试服务](../../../crates/kuku/tests/mcp_stdio/server.py)时，安装 Python 3、替换下方检出路径，并将代码插入 `Session::open` 之前（`options` 声明为可变）：
 
 ```rust
 let script = "/path/to/kuku/crates/kuku/tests/mcp_stdio/server.py";

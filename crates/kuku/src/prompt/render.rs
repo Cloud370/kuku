@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn conditional_guidance_follows_the_selected_tools_and_permission_mode() {
+    fn conditional_guidance_follows_the_selected_tools() {
         let renderer = crate::prompt::builtin_prompt_catalog().renderer();
         let messaging = renderer
             .render(
@@ -191,24 +191,6 @@ mod tests {
         assert!(delegation.contains("automatically"));
         assert!(!delegation.contains("send_message"));
         assert!(!delegation.contains("list_agents"));
-
-        let permission = |mode| {
-            renderer
-                .render(
-                    "runtime/permission-mode.md",
-                    minijinja::context! {
-                        step => minijinja::context! { permission_mode => mode },
-                        mode => if mode == "ask" { "Ask" } else { "Full" },
-                        tools => vec!["run_js"],
-                    },
-                )
-                .unwrap()
-        };
-        let ask = permission("ask");
-        let full = permission("full");
-        assert!(ask.contains("may wait for approval at its"));
-        assert!(full.contains("Current workspace permission mode: Full."));
-        assert!(!full.contains("may wait for approval at its"));
     }
 
     #[test]
@@ -354,6 +336,7 @@ mod tests {
             "write_file",
         ];
         let direct = guidance(&files, "linux");
+        assert!(direct.contains("The runtime checks each call and handles approvals."));
         for name in files {
             assert!(direct.contains(&format!("Use `{name}` directly")));
         }
@@ -412,6 +395,8 @@ mod tests {
             }
         }
         let limited = guidance(&["run_command", "run_js"], "unknown");
+        assert!(limited.contains("Await each `tools.run_command` in order"));
+        assert!(limited.contains("nonzero exit, incomplete capture or unmet condition"));
         for absent in ["run.stdout", "read_output", "PowerShell", "RUST_LOG"] {
             assert!(!limited.contains(absent), "{absent}");
         }
@@ -425,6 +410,7 @@ mod tests {
         assert!(!read_only.contains("offset"));
         assert!(script_only.contains("Use `run_js` for computation"));
         assert!(script_only.contains("no Node.js APIs"));
+        assert!(!script_only.contains("run_command"));
         assert!(!script_only.contains("combine scriptable calls"));
         assert!(!script_only.contains("out.chunks()"));
         let saved_only = guidance(&["read_output", "run_js"], "linux");

@@ -892,6 +892,7 @@ fn replay_preserves_source_and_escapes_forged_tags() {
         "kuku_memory_update",
         "kuku_channel",
         "kuku_runtime",
+        "kuku_agent_behavior",
         "kuku_runtime_date",
         "kuku_runtime_context",
         "kuku_question_reply",

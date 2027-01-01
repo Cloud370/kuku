@@ -15,13 +15,13 @@ use crate::tool::{ToolDefinition, ToolResultEnvelope};
 
 use super::directories::{ScriptDirectories, file_access};
 use super::{
-    ScriptOperation, WorkspaceScriptActionFacts, WorkspaceScriptActionStatus, WorkspaceScriptLimits,
+    MAX_ACTION_FACT_BYTES, ScriptOperation, WorkspaceScriptActionFacts,
+    WorkspaceScriptActionStatus, WorkspaceScriptLimits,
 };
 
-const MAX_ACTION_FACT_BYTES: usize = 8192;
 const MAX_WRITTEN_PREVIEW_BYTES: usize = 1024;
-const MAX_ACTION_SUMMARY_BYTES: usize = 512;
-const MAX_SCRIPT_FACT_BYTES: usize = 640 * 1024;
+pub(super) const MAX_ACTION_SUMMARY_BYTES: usize = 512;
+pub(super) const MAX_SCRIPT_FACT_BYTES: usize = 640 * 1024;
 // Even the longest public MCP name (199 bytes) fits with identity and status.
 const MIN_ACTION_RECORD_BYTES: usize = 320;
 
@@ -74,6 +74,7 @@ pub(crate) struct ScriptExecution {
     stopped: OnceLock<StopReason>,
     cancelling: Arc<Notify>,
     facts: Mutex<BTreeMap<usize, WorkspaceScriptActionFacts>>,
+    read_details: Mutex<BTreeMap<String, Value>>,
     directories: Mutex<ScriptDirectories>,
     staged_observations: Mutex<BTreeMap<String, ExecutorObservation>>,
     observations: Mutex<Vec<ExecutorObservation>>,
@@ -119,6 +120,7 @@ impl ScriptExecution {
             accepted: AtomicUsize::new(0),
             cancelling: Arc::new(Notify::new()),
             facts: Mutex::new(BTreeMap::new()),
+            read_details: Mutex::default(),
             directories: Mutex::default(),
             staged_observations: Mutex::new(BTreeMap::new()),
             observations: Mutex::new(Vec::new()),
@@ -217,6 +219,49 @@ impl ScriptExecution {
             self.stop();
         }
         result
+    }
+
+    // Keep host-only details out of the VM reply and model recovery evidence.
+    pub(crate) fn observe_read(&self, call: &ScriptCall, details: Value) {
+        self.read_details
+            .lock()
+            .unwrap()
+            .insert(call.id.clone(), details);
+    }
+
+    pub(super) fn bound_facts(&self, actions: &mut [WorkspaceScriptActionFacts]) {
+        // Only spend space left after all mandatory action facts are selected.
+        let mut remaining = bound_action_facts(actions);
+        let mut reads = std::mem::take(&mut *self.read_details.lock().unwrap());
+        if reads.is_empty() {
+            return;
+        }
+        for action in actions {
+            let Some(Value::Object(mut details)) = reads.remove(&action.id) else {
+                continue;
+            };
+            let Some(result) = action.result.as_object_mut() else {
+                continue;
+            };
+            // A merged range is not the first page's request or complete text.
+            if result.contains_key("pages") {
+                details.remove("arguments");
+                details.insert("model_content_truncated".into(), true.into());
+            }
+            let Ok(original) = bounded_json(result, MAX_ACTION_FACT_BYTES) else {
+                continue;
+            };
+            let room = remaining.min(MAX_ACTION_FACT_BYTES - original.len());
+            let encoded = bounded_json(&details, room).or_else(|_| {
+                details.remove("model_content");
+                details.insert("model_content_truncated".into(), true.into());
+                bounded_json(&details, room)
+            });
+            if let Ok(bytes) = encoded {
+                remaining -= bytes.len();
+                result.extend(details);
+            }
+        }
     }
 
     pub(crate) fn observe_file(
@@ -349,6 +394,8 @@ fn bounded_fact(structured: Option<&Value>, written: Option<(usize, String)>) ->
                         "raw_text"
                             | "raw_text_after"
                             | "model_content"
+                            | "model_content_truncated"
+                            | "data_truncated"
                             | "segments"
                             | "inline_pipes"
                             | "content"
@@ -442,7 +489,7 @@ fn selected_facts(structured: &Value) -> Value {
     facts
 }
 
-pub(super) fn bound_action_facts(actions: &mut [WorkspaceScriptActionFacts]) {
+pub(super) fn bound_action_facts(actions: &mut [WorkspaceScriptActionFacts]) -> usize {
     let mut available_bytes = MAX_SCRIPT_FACT_BYTES - actions.len() * MIN_ACTION_RECORD_BYTES;
     for action in actions {
         let limit = available_bytes + MIN_ACTION_RECORD_BYTES;
@@ -457,6 +504,7 @@ pub(super) fn bound_action_facts(actions: &mut [WorkspaceScriptActionFacts]) {
         });
         available_bytes = limit - bytes.len();
     }
+    available_bytes
 }
 
 fn merge_output_read(

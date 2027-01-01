@@ -157,7 +157,13 @@ fn edit_file_with_evidence(
         "change": change,
         "content_hash": content_hash_after,
     });
-    if evidence.is_model() {
+    // A script that observed only a fragment must not acquire the full file
+    // through an edit. A small, fully observed file can supply a verified diff.
+    if evidence.is_model()
+        || (edited.len() <= crate::tool::run_js::MAX_ACTION_FACT_BYTES
+            && matches!(evidence.find(&resolved.path, true, &current_hash),
+            WriteSnapshotLookup::Found(snapshot) if snapshot.content_hash == current_hash))
+    {
         mutation_preview(&edited, &mut fields);
     }
     let summary = format!(

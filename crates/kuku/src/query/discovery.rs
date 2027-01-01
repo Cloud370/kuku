@@ -124,6 +124,11 @@ pub(super) fn fingerprint(
     if let Some(adapter) = session.tool_adapters.get(&tool.name) {
         return Ok(adapter.fingerprint.clone());
     }
+    // Host changes are appended as runtime notices. A pending approval must
+    // still detect a different launcher, build or data directory.
+    if tool.name == "run_command" {
+        return fingerprint(&(tool, session.inner.options.config_cli_invocation()));
+    }
     if tool.name == "run_js" {
         let handles: Vec<_> = registry
             .iter()
@@ -131,6 +136,9 @@ pub(super) fn fingerprint(
             .filter(|tool| tool.spec.scriptable)
             .map(|tool| &tool.fingerprint)
             .collect();
+        if registry.iter().any(|tool| tool.name == "run_command") {
+            return fingerprint(&(tool, handles, session.inner.options.config_cli_invocation()));
+        }
         if !handles.is_empty() {
             return fingerprint(&(tool, handles));
         }
@@ -358,4 +366,36 @@ fn search_in<'a>(
         page.to_string(),
         page,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn command_approval_tracks_the_launcher_only_when_the_command_is_available() {
+        let root = tempfile::tempdir().unwrap();
+        let mut options =
+            crate::SessionOptions::new(root.path(), root.path(), crate::config::test_config());
+        let command = crate::tool::registry::run_command_definition();
+        let script = crate::tool::run_js::definition();
+        let tools = [command.clone(), script.clone()];
+        let bindings = |session: &Session| {
+            [
+                fingerprint(session, &tools, &command).unwrap(),
+                fingerprint(session, &tools, &script).unwrap(),
+                fingerprint(session, std::slice::from_ref(&script), &script).unwrap(),
+            ]
+        };
+        let standalone = Session::open(options.clone()).await.unwrap();
+        let before = bindings(&standalone);
+        standalone.close().await.unwrap();
+        options.managed_cli = Some(root.path().join("kuku"));
+        let managed = Session::open(options).await.unwrap();
+        let after = bindings(&managed);
+        managed.close().await.unwrap();
+        assert_ne!(before[0], after[0]);
+        assert_ne!(before[1], after[1]);
+        assert_eq!(before[2], after[2]);
+    }
 }

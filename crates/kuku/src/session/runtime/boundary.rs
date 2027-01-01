@@ -20,7 +20,7 @@ pub(super) struct TurnWork {
     pub(super) resume_input_turn: Option<u64>,
     pub(super) sources: Arc<[InputSource]>,
     pub(super) feedback_before_wait: bool,
-    pub(super) reply: Option<(String, bool)>,
+    pub(super) reply: Option<(String, crate::permission::PermissionReply)>,
     pub(super) execution: u64,
     pub(super) turn: u64,
     pub(super) skills: Vec<String>,
