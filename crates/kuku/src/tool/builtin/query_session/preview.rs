@@ -69,7 +69,7 @@ pub(super) fn project(event: &StoredEvent, f: &QueryFilters<'_>) -> Vec<Hit> {
 }
 
 pub(super) fn fragments(
-    base: Value,
+    mut base: Value,
     text: &str,
     also: Option<&str>,
     f: &QueryFilters<'_>,
@@ -87,7 +87,51 @@ pub(super) fn fragments(
             ranges.push((term, 0..0));
         }
     }
+    if ranges.is_empty() {
+        return hits;
+    }
     ranges.sort_by_key(|(_, r)| r.start);
+    // Receipts acquire the tool name later in the reverse scan. Allow for
+    // the longest public MCP name, including its server and separators.
+    let limit = if base["role"] == "tool_result" {
+        item_limit(f) - (199 + r#","tool":"""#.len())
+    } else {
+        item_limit(f)
+    };
+    let cursors = format!(
+        r#","excerpt":"","offset":{0},"next_offset":{0}"#,
+        text.len()
+    )
+    .len();
+    let hit_bytes = ranges
+        .iter()
+        .map(|(_, span)| text[span.clone()].chars().map(encoded_len).sum::<usize>())
+        .max()
+        .unwrap_or_default();
+    // Reserve at least one JSON-escaped character even on offset reads.
+    // Search still sees the original provider ID. A partial ID is unusable.
+    let budget = limit.saturating_sub(cursors + hit_bytes.max(6));
+    let mut meta = base.to_string().len();
+    if meta > budget {
+        base["metadata_truncated"] = true.into();
+        let fields = base.as_object_mut().expect("history metadata object");
+        fields.remove("tool_call_id");
+        fields.remove("source");
+        meta = base.to_string().len();
+        if meta > budget {
+            base.as_object_mut().unwrap().retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "event_id"
+                        | "role"
+                        | "result_event_id"
+                        | "source_truncated"
+                        | "metadata_truncated"
+                )
+            });
+            meta = base.to_string().len();
+        }
+    }
     for (term, range) in ranges {
         if let Some((span, item)) = &last
             && span.start <= range.start
@@ -99,7 +143,7 @@ pub(super) fn fragments(
             });
             continue;
         }
-        let (span, item) = excerpt(base.clone(), text, range, f);
+        let (span, item) = excerpt(base.clone(), limit - meta, cursors, text, range, f);
         hits.push(Hit {
             term,
             item: item.clone(),
@@ -179,13 +223,13 @@ fn take_bytes(chars: impl Iterator<Item = char>, mut budget: usize) -> usize {
 
 fn excerpt(
     mut item: Value,
+    available: usize,
+    cursors: usize,
     text: &str,
     hit: Range<usize>,
     f: &QueryFilters<'_>,
 ) -> (Range<usize>, Value) {
-    let limit = item_limit(f);
-    let meta = item.to_string().len();
-    let room = limit.saturating_sub(meta + 10);
+    let room = available.saturating_sub(10);
     if f.offset.unwrap_or(0) == 0
         && text.len() <= room
         && take_bytes(text.chars(), room) == text.len()
@@ -193,13 +237,7 @@ fn excerpt(
         item["text"] = json!(text);
         return (0..text.len(), item);
     }
-    let room = limit.saturating_sub(
-        meta + format!(
-            r#","excerpt":"","offset":{0},"next_offset":{0}"#,
-            text.len()
-        )
-        .len(),
-    );
+    let room = available - cursors;
     let mut start = f.offset.map_or_else(
         || {
             let cost = text[hit.clone()].chars().map(encoded_len).sum::<usize>();

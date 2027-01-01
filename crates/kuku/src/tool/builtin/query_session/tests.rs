@@ -836,6 +836,52 @@ fn tool_call(id: &str, tool: &str) -> EventPayload {
 }
 
 #[test]
+fn long_call_ids_remain_searchable_without_crowding_out_matches_or_stalling_reads() {
+    for size in [1024, 7400, 8200] {
+        let dir = tempdir().unwrap();
+        let id = format!("{}-unique-tail", "t".repeat(size));
+        let text = format!("needle{}", "证据".repeat(3000));
+        let receipt = EventPayload::ToolResult {
+            turn: 1,
+            ts: ts("t"),
+            conversation: "main".into(),
+            tool_call_id: id.clone(),
+            status: "ok".into(),
+            summary: "needle".into(),
+            model_content: text.clone(),
+            truncated: false,
+            structured: None,
+        };
+        let path = write_events(dir.path(), &[tool_call(&id, "read_file"), receipt]);
+        let page = |args: Value| query_session(&args, &path).structured.unwrap();
+        let search = page(json!({"view":"tools","search":"unique-tail"}));
+        let items = search["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for item in items {
+            assert!(item.to_string().len() <= MAX_EVENT_BYTES);
+            assert_eq!(item["metadata_truncated"], true);
+            assert!(item.get("tool_call_id").is_none());
+        }
+        assert_eq!(items[0]["result_event_id"], 2);
+        assert!(items[1]["excerpt"].as_str().unwrap().starts_with("needle"));
+
+        let mut recovered = String::new();
+        loop {
+            let result = page(json!({"event_id":2,"offset":recovered.len()}));
+            let row = &result["items"][0];
+            let chunk = row["excerpt"].as_str().unwrap();
+            assert!(!chunk.is_empty());
+            recovered.push_str(chunk);
+            if row.get("next_offset").is_none() {
+                break;
+            }
+            assert_eq!(row["next_offset"], recovered.len());
+        }
+        assert_eq!(recovered, text);
+    }
+}
+
+#[test]
 fn speaker_views_search_only_authored_text() {
     use crate::InputSource;
     let dir = tempdir().unwrap();
