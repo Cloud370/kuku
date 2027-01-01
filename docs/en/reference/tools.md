@@ -49,7 +49,7 @@ Examples like `read_file({path: "README.md"})` show the tool name and arguments;
 | `list_skills` | — | `offset`, `limit` | `read` |
 | `search_skills` | `query` | `offset`, `limit` | `read` |
 | `use_skill` | `skill_name` | — | `read` |
-| `query_session` | — | `search`, `kind`, `conversation`, `before`, `after`, `from_turn`, `to_turn`, `limit`, `skip_rolled_back` | `read` |
+| `query_session` | — | `search`, `kind`, `conversation`, `event_id`, `offset`, `before`, `after`, `from_turn`, `to_turn`, `limit`, `skip_rolled_back` | `read` |
 | `update_memory` | `text`, plus `quote` or `source` | `before`, `scope`, `heading`, `suggest` | `session` |
 
 ### Find and call a tool
@@ -341,6 +341,7 @@ delegate({to: "reviewer", task: "Review the fix"})
 `query_session` searches earlier [Session events](events.md) (including work summarized by compaction) — for example, `query_session({conversation: "reviewer", kind: "tool.result", limit: 5})` finds that Agent's 5 most recent tool results.
 
 - **Filters**: `search` matches text case-insensitively; `kind` filters by event type (`"context.skills"` includes Skill catalog records, hidden by default).
+- When a search matches a previewable text field, the excerpt shows the first match with nearby context. To expand it, repeat the search with `event_id` set to the result’s `id`. Add `offset: 0` to read from the start. To continue within that event, pass its `next_offset` as `offset` with the same filters. Offsets count UTF-8 bytes in the original field. Visibility and rewind rules still apply.
 - **Ranges**: `next_before` → `before` (exclusive) pages backward; `after` sets an exclusive lower bound. `from_turn` / `to_turn` count back from `0` (most recent), inclusive; `skip_rolled_back` defaults to `true`.
 - **Ordering and completeness**: `limit` defaults to 20; recent matches take priority and `events` are returned in ascending event ID order. Check `scan_complete` and `scan_limit` for gaps even when `has_more` is `false`. An `abbreviated` event keeps its ID, kind, and available Turn and tool-call identifiers.
 

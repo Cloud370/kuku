@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
+use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
 use crate::WorkspaceIoLimits;
@@ -16,6 +17,8 @@ use super::common::{
     optional_positive_usize,
 };
 
+mod preview;
+
 const MAX_RESULT_BYTES: usize = 8_000;
 const MAX_EVENT_BYTES: usize = 600;
 const RESULT_METADATA_BYTES: usize = 512;
@@ -24,12 +27,14 @@ const DEFAULT_LIMIT: usize = 20;
 pub(crate) fn query_session_definition() -> crate::tool::ToolDefinition {
     crate::tool::ToolDefinition {
         name: "query_session".to_string(),
-        description: "Find recent Session events in chronological order. When has_more, pass next_before as before for older events. Check scan_complete for scan limits.".to_string(),
+        description: "Search Session history, including compacted turns. Expand an excerpt with event_id and the same search. Use next_offset as offset for more text, next_before as before for older events. Check scan_complete for gaps.".to_string(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "search": { "type": "string", "description": "Text to search for in event content" },
+                "search": { "type": "string", "description": "Case-insensitive literal. Excerpts show the first text match." },
+                "event_id": { "type": "integer", "minimum": 1, "description": "Read one visible event by id." },
+                "offset": { "type": "integer", "minimum": 0, "description": "UTF-8 byte offset within that event's text. Use 0 for the beginning." },
                 "kind": { "type": "string", "description": "Filter by event kind" },
                 "conversation": { "type": "string", "description": "Filter by Agent address" },
                 "before": { "type": "integer", "minimum": 0, "description": "Only events with ID below this value (exclusive)" },
@@ -148,8 +153,8 @@ fn run_query(
             && filters
                 .to_turn
                 .is_none_or(|maximum| turns.current <= maximum)
-            && filters.matches(&event.payload)
-            && (result.entries.len() == filters.limit || !result.push(&event))
+            && filters.includes_kind(event.payload.kind_name())
+            && !result.push(&event, &filters)
         {
             // This match belongs to the next page. Skip only events already consumed.
             result.next_before = previous;
@@ -199,7 +204,9 @@ impl RelativeTurns {
 struct QueryFilters<'a> {
     kind: Option<&'a str>,
     conversation: Option<&'a str>,
-    search: Option<String>,
+    search: Option<Regex>,
+    event_id: Option<u64>,
+    offset: Option<usize>,
     skip_rolled_back: bool,
     before: Option<u64>,
     after: u64,
@@ -210,7 +217,14 @@ struct QueryFilters<'a> {
 
 impl<'a> QueryFilters<'a> {
     fn new(args: &'a Value) -> Result<Self, ToolResultEnvelope> {
-        for field in ["before", "after", "from_turn", "to_turn"] {
+        for field in [
+            "before",
+            "after",
+            "from_turn",
+            "to_turn",
+            "event_id",
+            "offset",
+        ] {
             if args.get(field).is_some_and(|value| !value.is_u64()) {
                 return Err(ToolResultEnvelope::error(
                     "invalid session query bound",
@@ -218,13 +232,45 @@ impl<'a> QueryFilters<'a> {
                 ));
             }
         }
+        let event_id = args["event_id"].as_u64();
+        if event_id == Some(0) || (args.get("offset").is_some() && event_id.is_none()) {
+            return Err(ToolResultEnvelope::error(
+                "invalid session event selection",
+                "pass a positive event_id to read a single event at an offset",
+            ));
+        }
+        // Intersect with existing bounds so exact reads use the same visibility and scan rules.
+        let mut before = args["before"].as_u64();
+        let mut after = args["after"].as_u64().unwrap_or_default();
+        if let Some(id) = event_id {
+            after = after.max(id - 1);
+            if let Some(end) = id.checked_add(1) {
+                before = Some(before.map_or(end, |b| b.min(end)));
+            }
+        }
+        let search = args["search"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                RegexBuilder::new(&regex::escape(s))
+                    .case_insensitive(true)
+                    .build()
+            })
+            .transpose()
+            .map_err(|_| {
+                ToolResultEnvelope::error("invalid search", "use a shorter literal search")
+            })?;
         Ok(Self {
             kind: args["kind"].as_str(),
             conversation: args["conversation"].as_str(),
-            search: args["search"].as_str().map(str::to_lowercase),
+            search,
+            event_id,
+            offset: args["offset"]
+                .as_u64()
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
             skip_rolled_back: args["skip_rolled_back"].as_bool().unwrap_or(true),
-            before: args["before"].as_u64(),
-            after: args["after"].as_u64().unwrap_or_default(),
+            before,
+            after,
             from_turn: args["from_turn"].as_u64().unwrap_or_default(),
             to_turn: args["to_turn"].as_u64(),
             limit: optional_positive_usize(args, "limit")?.unwrap_or(DEFAULT_LIMIT),
@@ -245,23 +291,12 @@ impl<'a> QueryFilters<'a> {
         })
     }
 
-    fn matches(&self, payload: &EventPayload) -> bool {
-        let kind = payload.kind_name();
+    fn includes_kind(&self, kind: &str) -> bool {
         if kind == SKILL_CATALOG_CHUNK {
             return false;
         }
-        self.kind.map_or(
-            !matches!(payload, EventPayload::ContextSkills { .. }),
-            |filter| kind == filter,
-        ) && self.search.as_ref().is_none_or(|query| {
-            let mut encoded = serde_json::to_string(payload).unwrap_or_default();
-            if encoded.is_ascii() {
-                encoded.make_ascii_lowercase();
-                encoded.contains(query)
-            } else {
-                encoded.to_lowercase().contains(query)
-            }
-        })
+        self.kind
+            .map_or(kind != "context.skills", |filter| kind == filter)
     }
 }
 
@@ -275,9 +310,13 @@ struct Matches {
 }
 
 impl Matches {
-    fn push(&mut self, event: &StoredEvent) -> bool {
-        let (event, bytes) = format_event(event);
-        if self.size + bytes + 1 > MAX_RESULT_BYTES - RESULT_METADATA_BYTES {
+    fn push(&mut self, event: &StoredEvent, filters: &QueryFilters<'_>) -> bool {
+        let Some((event, bytes)) = preview::format_event(event, filters) else {
+            return true;
+        };
+        if self.entries.len() == filters.limit
+            || self.size + bytes + 1 > MAX_RESULT_BYTES - RESULT_METADATA_BYTES
+        {
             return false;
         }
         self.abbreviated |= event["abbreviated"] == true;
@@ -304,91 +343,6 @@ impl Matches {
             ToolResultEnvelope::ok(summary, text, output)
         }
     }
-}
-
-fn format_event(event: &StoredEvent) -> (Value, usize) {
-    let kind = event.payload.kind_name();
-    let mut body = match serde_json::to_value(&event.payload) {
-        Ok(Value::Object(fields)) => Value::Object(fields),
-        _ => json!({}),
-    };
-    body["id"] = json!(event.id);
-    body["kind"] = json!(kind);
-    let bytes = body.to_string().len();
-    if bytes <= MAX_EVENT_BYTES {
-        return (body, bytes);
-    }
-
-    let kind = if serde_json::to_string(kind).expect("kind is a string").len() <= 256 {
-        kind
-    } else {
-        &kind[..kind.floor_char_boundary(80)]
-    };
-    let mut preview = json!({"id": event.id, "kind": kind, "abbreviated": true});
-    if let Some((address, turn)) = event.payload.completed_turn()
-        && address.len() <= 256
-    {
-        let record = &body["record"];
-        let mut settlement = preview.clone();
-        settlement["record"] = json!({
-            "operation": record["operation"], "address": address, "turn": turn,
-            "status": record["status"]
-        });
-        let bytes = settlement.to_string().len();
-        if bytes <= MAX_EVENT_BYTES {
-            return (settlement, bytes);
-        }
-    }
-    for field in ["turn", "tool_call_id"] {
-        if let Some(value) = body
-            .get(field)
-            .or_else(|| body["record"].get(field))
-            .filter(|value| value.is_u64() || value.as_str().is_some_and(|text| text.len() <= 256))
-        {
-            preview[field] = value.clone();
-            if preview.to_string().len() > MAX_EVENT_BYTES {
-                preview
-                    .as_object_mut()
-                    .expect("event preview is an object")
-                    .remove(field);
-            }
-        }
-    }
-    if matches!(event.payload, EventPayload::MessageUser { .. }) {
-        // Never show an abbreviated input body without its author and recipient.
-        let mut message = preview.clone();
-        message["conversation"] = body["conversation"].take();
-        message["source"] = body["source"].take();
-        let bytes = message.to_string().len();
-        if bytes > MAX_EVENT_BYTES {
-            let bytes = preview.to_string().len();
-            return (preview, bytes);
-        }
-        preview = message;
-    }
-    if let Some((field, content)) = ["text", "model_content", "summary", "content"]
-        .into_iter()
-        .find_map(|field| body[field].as_str().map(|text| (field, text)))
-    {
-        let mut end = content.floor_char_boundary(400);
-        loop {
-            preview[field] = json!(&content[..end]);
-            let bytes = preview.to_string().len();
-            if bytes <= MAX_EVENT_BYTES {
-                return (preview, bytes);
-            }
-            if end == 0 {
-                preview
-                    .as_object_mut()
-                    .expect("event preview is an object")
-                    .remove(field);
-                break;
-            }
-            end = content.floor_char_boundary(end.saturating_sub(bytes - MAX_EVENT_BYTES));
-        }
-    }
-    let bytes = preview.to_string().len();
-    (preview, bytes)
 }
 
 #[cfg(test)]

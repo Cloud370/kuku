@@ -714,3 +714,166 @@ fn query_session_filters_after_event_id() {
     assert!(!result.model_content.contains("first"));
     assert!(result.model_content.contains("second"));
 }
+
+#[test]
+fn excerpt_tracks_the_first_literal_hit_in_original_utf8_bytes() {
+    let dir = tempdir().unwrap();
+    let needle = "Ä[.]*\n\"中文\"\\";
+    let text = format!(
+        "{}{needle} 首次😊 {}{needle} 第二次",
+        "无关K".repeat(400),
+        "后文".repeat(200)
+    );
+    let path = write_events(dir.path(), &[message_user(1, &text)]);
+    let result = query_session(&json!({"search":needle.to_lowercase()}), &path);
+    let page = result.structured.unwrap();
+    let event = &page["events"][0];
+    let start = event["offset"].as_u64().unwrap() as usize;
+    let end = event["next_offset"].as_u64().unwrap() as usize;
+    assert_eq!(event["text"], &text[start..end]);
+    assert!(text[start..end].contains(&format!("{needle} 首次😊")));
+    assert!(start > 0);
+    assert_eq!(event["total_bytes"], text.len());
+    assert_eq!(event["source"]["kind"], "user");
+    assert_eq!(event["conversation"], "main");
+    assert!(event.to_string().len() <= MAX_EVENT_BYTES);
+    assert_eq!(page["has_more"], false);
+    assert!(result.truncated);
+}
+
+#[test]
+fn event_read_expands_and_pages_across_escaped_text_without_gaps() {
+    let dir = tempdir().unwrap();
+    let text = format!(
+        "{}needle{}",
+        "字\u{0000}\"\\\r\t".repeat(2000),
+        "正文🙂\n".repeat(1500)
+    );
+    let path = write_events(
+        dir.path(),
+        &[message_user(1, &text), message_user(2, "other")],
+    );
+    let first = query_session(&json!({"search":"needle"}), &path)
+        .structured
+        .unwrap();
+    let preview = &first["events"][0];
+    assert!(preview["text"].as_str().unwrap().contains("needle"));
+    assert!(preview.to_string().len() <= MAX_EVENT_BYTES);
+    let mut args = json!({"search":"needle","event_id":preview["id"]});
+    let expanded = query_session(&args, &path).structured.unwrap();
+    let part = &expanded["events"][0];
+    assert!(part["text"].as_str().unwrap().contains("needle"));
+    assert!(part.to_string().len() > MAX_EVENT_BYTES);
+    let mut read = String::new();
+    loop {
+        args["offset"] = json!(read.len());
+        let result = query_session(&args, &path);
+        assert!(result.model_content.len() <= MAX_RESULT_BYTES);
+        let page = result.structured.unwrap();
+        let event = &page["events"][0];
+        assert_eq!(event["id"], 1);
+        assert_eq!(event["offset"], read.len());
+        let chunk = event["text"].as_str().unwrap();
+        assert!(!chunk.is_empty());
+        read.push_str(chunk);
+        if event.get("next_offset").is_none() {
+            break;
+        }
+        assert_eq!(event["next_offset"], read.len());
+    }
+    assert_eq!(read, text);
+}
+
+#[test]
+fn exact_read_returns_a_whole_event_or_uses_spare_space_before_a_late_hit() {
+    let dir = tempdir().unwrap();
+    let short = format!("{}receipt", "中文".repeat(200));
+    let long = format!("{}receipt", "中文".repeat(2000));
+    let path = write_events(
+        dir.path(),
+        &[message_user(1, &short), message_user(2, &long)],
+    );
+
+    let result = query_session(&json!({"event_id":1,"search":"receipt"}), &path);
+    assert!(!result.truncated);
+    let page = result.structured.unwrap();
+    assert_eq!(page["events"][0]["text"], short);
+    assert!(page["events"][0].get("abbreviated").is_none());
+
+    let result = query_session(&json!({"event_id":2,"search":"receipt"}), &path);
+    assert!(result.truncated);
+    assert!(result.model_content.len() <= MAX_RESULT_BYTES);
+    let page = result.structured.unwrap();
+    let event = &page["events"][0];
+    let start = event["offset"].as_u64().unwrap() as usize;
+    assert!(long.len() - start > 6000);
+    assert_eq!(event["text"], &long[start..]);
+    assert!(event.get("next_offset").is_none());
+}
+
+#[test]
+fn tool_result_uses_the_matching_field_and_preserves_call_id() {
+    let dir = tempdir().unwrap();
+    let path = write_events(
+        dir.path(),
+        &[EventPayload::ToolResult {
+            turn: 1,
+            ts: ts("t"),
+            conversation: "main".into(),
+            tool_call_id: "call-7".into(),
+            status: "ok".into(),
+            model_content: "many other rows ".repeat(300),
+            summary: format!("{}receipt 108", "summary ".repeat(300)),
+            truncated: false,
+            structured: None,
+        }],
+    );
+    let page = query_session(&json!({"search":"RECEIPT"}), &path)
+        .structured
+        .unwrap();
+    let event = &page["events"][0];
+    assert_eq!(event["tool_call_id"], "call-7");
+    assert!(event["summary"].as_str().unwrap().ends_with("receipt 108"));
+    assert!(event.get("next_offset").is_none());
+}
+
+#[test]
+fn exact_read_respects_visibility_and_rejects_an_unbound_offset() {
+    let dir = tempdir().unwrap();
+    let path = write_events(
+        dir.path(),
+        &[
+            message_user(1, "before"),
+            message_user(2, &"sensitive".repeat(800)),
+            EventPayload::Unknown(json!({"kind":"runtime.operation","ts":"t","record":{
+                "operation":"message_rewind","address":"main","target_event_id":2,"target_turn":2
+            }})),
+        ],
+    );
+    for args in [
+        json!({"event_id":2,"offset":32}),
+        json!({"event_id":1,"after":1}),
+        json!({"event_id":1,"conversation":"other"}),
+        json!({"event_id":1,"kind":"model.response"}),
+    ] {
+        assert_eq!(
+            query_session(&args, &path).structured.unwrap()["events"],
+            json!([])
+        );
+    }
+    for args in [
+        json!({"event_id":0}),
+        json!({"offset":0}),
+        json!({"event_id":1,"offset":-1}),
+    ] {
+        assert_ne!(query_session(&args, &path).status, "ok");
+    }
+    let page = query_session(
+        &json!({"event_id":2,"offset":4,"skip_rolled_back":false}),
+        &path,
+    )
+    .structured
+    .unwrap();
+    assert_eq!(page["events"][0]["offset"], 4);
+    assert_eq!(page["events"][0]["text"], &"sensitive".repeat(800)[4..]);
+}

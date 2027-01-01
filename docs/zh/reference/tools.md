@@ -49,7 +49,7 @@
 | `list_skills` | — | `offset`、`limit` | `read` |
 | `search_skills` | `query` | `offset`、`limit` | `read` |
 | `use_skill` | `skill_name` | — | `read` |
-| `query_session` | — | `search`、`kind`、`conversation`、`before`、`after`、`from_turn`、`to_turn`、`limit`、`skip_rolled_back` | `read` |
+| `query_session` | — | `search`、`kind`、`conversation`、`event_id`、`offset`、`before`、`after`、`from_turn`、`to_turn`、`limit`、`skip_rolled_back` | `read` |
 | `update_memory` | `text`，以及 `quote` 或 `source` | `before`、`scope`、`heading`、`suggest` | `session` |
 
 ### 查找和调用工具
@@ -341,6 +341,7 @@ delegate({to: "reviewer", task: "复核修复结果"})
 `query_session` 检索更早的 [Session 事件](events.md)（含压缩已汇总的工作），例如 `query_session({conversation: "reviewer", kind: "tool.result", limit: 5})` 查找该 Agent 最近 5 条工具结果。
 
 - **筛选**：`search` 不区分大小写匹配文本；`kind` 按事件类型过滤，指定 `"context.skills"` 可包含默认隐藏的 Skill 目录记录。
+- 搜索命中可预览的文本字段时，摘录优先展示首次命中及其上下文。保留搜索条件，传入结果的 `id` 作为 `event_id` 可以展开该条记录。加 `offset: 0` 可从头读取。要续读同一条记录，将它的 `next_offset` 作为 `offset`，其余条件不变。偏移按原字段的 UTF-8 字节计算，仍遵守事件可见性与回退规则。
 - **范围**：`next_before` → `before`（排他）向更早翻页，`after` 为排他下界；`from_turn` / `to_turn` 从最近一轮 `0` 倒数（双闭区间）；`skip_rolled_back` 默认 `true`。
 - **排序与完整性**：`limit` 默认 20，优先保留近期匹配并按事件 ID 升序返回 `events`。即便 `has_more` 为 `false`，仍需检查 `scan_complete` 与 `scan_limit` 判断有无缺口。`abbreviated` 事件保留 ID、类型及可用的 Turn 与工具调用标识。
 
