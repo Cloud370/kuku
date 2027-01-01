@@ -107,6 +107,14 @@ impl Peer {
     }
 
     pub async fn with_capabilities(root: &Path, args: &[&str], capabilities: Value) -> Self {
+        Self::negotiated(root, args, capabilities, 1).await
+    }
+
+    pub async fn v2(root: &Path) -> Self {
+        Self::negotiated(root, &[], json!({"elicitation":{"form":{}}}), 2).await
+    }
+
+    async fn negotiated(root: &Path, args: &[&str], capabilities: Value, version: u8) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_kuku-cli"))
             .current_dir(root)
             .env_clear()
@@ -135,6 +143,14 @@ impl Peer {
             id: 0,
             updates: vec![],
         };
+        if version == 2 {
+            let init=peer.call("initialize",json!({"protocolVersion":2,"info":{"name":"fixture","version":"1"},"capabilities":capabilities})).await;
+            assert_eq!(init["protocolVersion"], 2);
+            assert!(init["capabilities"]["session"]["options"].is_object());
+            assert!(init["capabilities"]["session"]["mcp"].is_null());
+            assert!(init.get("agentCapabilities").is_none());
+            return peer;
+        }
         let init = peer
             .call(
                 "initialize",
@@ -179,6 +195,29 @@ impl Peer {
         self.id += 1;
         self.send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))
             .await;
+    }
+
+    pub async fn until_update(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
+        timeout(SESSION_EVENT_TIMEOUT, async {
+            loop {
+                let line = self
+                    .output
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("unexpected ACP EOF");
+                let mut frame: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(frame["method"], "session/update", "{frame}");
+                let params = frame["params"].take();
+                let found = matches(&params["update"]);
+                self.updates.push(params);
+                if found {
+                    return self.updates.last().unwrap()["update"].clone();
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing update: {:?}", self.updates))
     }
 
     pub async fn wait_for_job(&mut self) {

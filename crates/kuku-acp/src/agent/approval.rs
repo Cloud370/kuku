@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::{Peer, command_id};
 use crate::updates::{Updates, permission_call};
 
-pub(super) fn params(session: &Session, approval: &PendingApproval) -> Value {
+pub(super) fn params(session: &Session, approval: &PendingApproval, v2: bool) -> Value {
     let request = &approval.request;
     let agent = request.conversation.as_str();
     let mut title = format!("[{agent}] {}: {}", request.tool, request.summary);
@@ -26,15 +26,21 @@ pub(super) fn params(session: &Session, approval: &PendingApproval) -> Value {
         title.push_str(&format!(" in {}", cwd.display()));
     }
     let mut call = permission_call(request, approval.kind == ApprovalKind::Script);
-    call["title"] = title.into();
-    json!({
+    call["title"] = title.clone().into();
+    let mut params = json!({
         "sessionId":session.id(),
-        "toolCall":call,
         "options":[
             {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
             {"optionId":"reject_once","name":"Reject once","kind":"reject_once"}
         ]
-    })
+    });
+    if v2 {
+        params["subject"] = json!({"type":"tool_call","toolCall":call});
+        params["title"] = title.into();
+    } else {
+        params["toolCall"] = call;
+    }
+    params
 }
 
 pub(super) fn decision(response: &Value) -> PermissionReply {
@@ -66,6 +72,22 @@ impl Scripts {
         updates: &mut Updates,
         event: &Observation,
     ) -> Vec<Value> {
+        if let Some(frames) = self.control(session, event, false) {
+            return frames;
+        }
+        updates
+            .live(event)
+            .into_iter()
+            .map(|update| Peer::notification(session.id(), update))
+            .collect()
+    }
+
+    pub(super) fn control(
+        &self,
+        session: &Session,
+        event: &Observation,
+        v2: bool,
+    ) -> Option<Vec<Value>> {
         if let Observation::Committed(event) = event
             && let EventPayload::Unknown(value) = &event.payload
             && value["kind"] == "runtime.operation"
@@ -80,10 +102,10 @@ impl Scripts {
                         .into_iter()
                         .find(|a| a.kind == ApprovalKind::Script && id == &a.request.id)
                     else {
-                        return vec![];
+                        return Some(vec![]);
                     };
                     let callback = command_id();
-                    let params = params(session, &approval);
+                    let params = params(session, &approval, v2);
                     self.0.lock().unwrap().insert(
                         callback.clone(),
                         Pending {
@@ -91,9 +113,9 @@ impl Scripts {
                             request: approval.request.id,
                         },
                     );
-                    return vec![
+                    return Some(vec![
                         json!({"jsonrpc":"2.0","id":callback,"method":"session/request_permission","params":params}),
-                    ];
+                    ]);
                 }
                 Some("script_permission_ended") => {
                     let mut pending = self.0.lock().unwrap();
@@ -101,17 +123,17 @@ impl Scripts {
                         (record["request_id"] == action.request).then(|| id.clone())
                     }) {
                         pending.remove(&id);
-                        return vec![cancel(&id)];
+                        return Some(vec![cancel(&id)]);
                     }
                 }
                 _ => {}
             }
         }
-        updates
-            .live(event)
-            .into_iter()
-            .map(|update| Peer::notification(session.id(), update))
-            .collect()
+        None
+    }
+
+    pub(super) fn pending(&self, id: &str) -> bool {
+        self.0.lock().unwrap().contains_key(id)
     }
 
     pub(super) fn reply(
@@ -153,6 +175,6 @@ impl Scripts {
     }
 }
 
-fn cancel(id: &str) -> Value {
+pub(super) fn cancel(id: &str) -> Value {
     json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id}})
 }

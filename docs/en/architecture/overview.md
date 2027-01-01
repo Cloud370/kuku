@@ -13,7 +13,7 @@ The SDK owns runtime facts, event persistence, context reconstruction, Provider 
 | `crates/kuku-client/` | Shared Rust HTTP/NDJSON client used by CLI and TUI |
 | `crates/kuku-tui/` | Interactive terminal interface (primary interactive client) |
 | `crates/kuku-server/` | HTTP Server holding opened Sessions and observation streams on behalf of product clients |
-| `crates/kuku-acp/` | ACP v1 Host adapter (stdio JSON-RPC server and remote Agent client) |
+| `crates/kuku-acp/` | ACP Host adapter (stdio JSON-RPC server and remote Agent client) |
 | `apps/kuku/` | Unified release binary assembly entry point |
 | `apps/web/` | Browser development preview and protocol fixture client |
 
@@ -50,7 +50,7 @@ crates/kuku/src/
 |---|---|
 | `kuku` and `kuku run` | TUI and script commands share `kuku-client`; each terminal independently owns its draft, focus, and scroll position |
 | `kuku server` | Long-lived HTTP process holding opened Sessions so client disconnects do not interrupt execution; serves commands, snapshots, history, observation, and retained output endpoints |
-| `kuku acp` | Exposes sessions, permissions, and progress over stdio to ACP v1 clients such as editors via `kuku-acp` (see [ACP reference](../reference/acp.md)) |
+| `kuku acp` | Exposes sessions, permissions, and progress over stdio to ACP v1 and v2 clients such as editors via `kuku-acp` (see [ACP reference](../reference/acp.md)) |
 | Rust embedding | Applications call the public `Session` SDK directly and supply their own configuration, authorization policy, and observation strategy |
 
 - **Managed local service**: Each resolved user data directory maps to a single managed local service instance.

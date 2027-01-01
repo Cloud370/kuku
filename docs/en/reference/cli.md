@@ -41,7 +41,7 @@ With `kuku run`, place all options before the prompt — all remaining arguments
 | `kuku prompts ...` | Inspect or export Prompt assets |
 | `kuku agents ...` | List or inspect Agent presets |
 | `kuku skills ...` | List or inspect Skills |
-| `kuku acp [--read-only] [--allow-mcp]` | [Serve an ACP v1 client](acp.md) over local stdio |
+| `kuku acp [--read-only] [--allow-mcp]` | [Serve ACP v1 and v2 clients](acp.md) over local stdio |
 | `kuku server ...` | Run an explicit HTTP server |
 | `kuku server status` | Inspect service identity and current activity |
 | `kuku server restart` | Restart the managed local service when idle |

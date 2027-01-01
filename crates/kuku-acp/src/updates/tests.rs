@@ -370,3 +370,20 @@ fn a_promoted_script_keeps_its_children_across_prompts_and_settles_once() {
     assert!(updates.event(&job, false).is_empty());
     assert!(updates.event(&finished, false).is_empty());
 }
+
+#[test]
+fn job_wake_reports_only_the_public_reply() {
+    for (source, expected) in [
+        (InputSource::Job("job-1".into()), true),
+        (InputSource::Host("host".into()), false),
+        (InputSource::Agent("other".into()), false),
+    ] {
+        let mut updates = Updates {
+            v2: true,
+            ..Updates::default()
+        };
+        assert!(updates.event(&input(source, "private"), true).is_empty());
+        let batch = updates.event(&response(4, "main", "summary"), true);
+        assert_eq!(!batch.is_empty(), expected);
+    }
+}

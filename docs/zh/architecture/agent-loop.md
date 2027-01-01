@@ -25,7 +25,7 @@ Server、ACP 与嵌入式 Host 共用同一套 SDK；[交互客户端](interacti
 - **双重身份校验**：批次提交仅覆盖本批提议，批准仅覆盖用户见过的已准备动作；恢复前须双双核验身份。
 - **调用规则统一**：工具发现描述当前使用点的可调用接口；直调与脚本共用目标准备、资源准入与派发规则；等待人工不消耗文件或输出读取的 I/O 预算。
 - **已见事实以提交为准**：运行中与重开均以已提交模型请求判定模型已见结果；仅调整请求限额不改变已接纳前缀；冻结新前缀前由 Provider 适配器完成工具声明的协议适配。
-- **共享运行时底座**：默认 Harness 与应用 Harness 使用完全相同的 SDK 操作，共享 [Prompt 装配与 Provider 适配](prompt-assembly.md)、原生 Skill、工具、JavaScript 与 Job；[包发现](overview.md#扩展点归属)只贡献 Skill。ACP v1 接入留在外围 `kuku-acp` Host 边界（见[模块契约](module-contracts.md#acp-传输) · [ACP 参考](../reference/acp.md)）。
+- **共享运行时底座**：默认 Harness 与应用 Harness 使用完全相同的 SDK 操作，共享 [Prompt 装配与 Provider 适配](prompt-assembly.md)、原生 Skill、工具、JavaScript 与 Job；[包发现](overview.md#扩展点归属)只贡献 Skill。ACP 接入留在外围 `kuku-acp` Host 边界（见[模块契约](module-contracts.md#acp-传输) · [ACP 参考](../reference/acp.md)）。
 
 ## 决策边界
 

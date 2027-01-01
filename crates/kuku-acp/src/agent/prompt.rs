@@ -107,7 +107,11 @@ impl Prompt {
         Ok(())
     }
 
-    async fn cancel_execution(&self, agent: &str, execution_id: u64) -> Result<(), Fault> {
+    pub(super) async fn cancel_execution(
+        &self,
+        agent: &str,
+        execution_id: u64,
+    ) -> Result<(), Fault> {
         match self
             .session
             .cancel_execution(
@@ -243,7 +247,7 @@ impl Prompt {
         observer: &mut kuku::SessionObserver,
         updates: &mut Updates,
     ) -> Result<bool, Fault> {
-        let answer = self.answer_wait();
+        let answer = self.answer_wait(false);
         tokio::pin!(answer);
         loop {
             tokio::select! {
@@ -257,7 +261,7 @@ impl Prompt {
         }
     }
 
-    async fn answer_wait(&self) -> Result<bool, Fault> {
+    pub(super) async fn answer_wait(&self, v2: bool) -> Result<bool, Fault> {
         match self.session.foreground_wait(MAIN)? {
             Some(ForegroundWait::Wake(wake)) => Ok(self.session.wake_input(&wake)?),
             Some(ForegroundWait::Permission(approval)) => {
@@ -269,7 +273,7 @@ impl Prompt {
                 let response = self
                     .request(
                         "session/request_permission",
-                        approval::params(&self.session, &approval),
+                        approval::params(&self.session, &approval, v2),
                     )
                     .await?;
                 let request = approval.request;

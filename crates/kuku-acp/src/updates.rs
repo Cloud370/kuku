@@ -5,6 +5,7 @@ mod files;
 mod script;
 mod tool;
 mod usage;
+pub(crate) use tool::command_line;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ const CHUNK_BYTES: usize = 16 * 1024;
 #[derive(Default)]
 pub(crate) struct Updates {
     pub(crate) cursor: u64,
+    pub(crate) v2: bool,
     pub(crate) unsent: std::vec::IntoIter<Value>,
     // A broadcast can arrive after the observer has drained a newer journal page.
     closed_at: u64,
@@ -166,10 +168,12 @@ impl Updates {
             return Vec::new();
         }
         if let EventPayload::MessageUser { source, turn, .. } = &event.payload {
-            let interactive = matches!(
-                source,
-                InputSource::User | InputSource::QuestionReply { .. }
-            ) || self.audience == Some((*turn, true));
+            let interactive = self.v2 && matches!(source, InputSource::Job(_))
+                || matches!(
+                    source,
+                    InputSource::User | InputSource::QuestionReply { .. }
+                )
+                || self.audience == Some((*turn, true));
             self.audience = Some((*turn, interactive));
         }
         let mut updates = self.project(event, replay);
@@ -215,6 +219,10 @@ impl Updates {
                     .as_ref()
                     .map_or("", |reply| reply.text.as_str());
                 return self.finish(event.id, text, id);
+            }
+            EventPayload::TurnCancelled { .. } if self.v2 => {
+                self.reset(event.id);
+                return self.calls.cancel_pending();
             }
             EventPayload::TurnStarted { .. } | EventPayload::TurnCancelled { .. } => {
                 self.calls.clear();

@@ -36,6 +36,20 @@ impl Calls {
         !self.jobs.is_empty()
     }
 
+    pub(super) fn cancel_pending(&mut self) -> Vec<Value> {
+        let cancelled = self
+            .pending
+            .keys()
+            .map(|id| {
+                json!({
+                    "sessionUpdate":"tool_call_update","toolCallId":id,"status":"cancelled"
+                })
+            })
+            .collect();
+        self.clear();
+        cancelled
+    }
+
     pub(super) fn clear(&mut self) {
         for id in self.pending.keys() {
             self.scripts.forget(id);

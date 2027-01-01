@@ -41,7 +41,7 @@ TUI 与 `kuku run` 均通过 kuku 服务执行；本地客户端按数据目录�
 | `kuku prompts ...` | 查看或导出 Prompt 资产 |
 | `kuku agents ...` | 列出或查看 Agent 预设 |
 | `kuku skills ...` | 列出或查看 Skill |
-| `kuku acp [--read-only] [--allow-mcp]` | 通过本地 stdio [服务 ACP v1 客户端](acp.md) |
+| `kuku acp [--read-only] [--allow-mcp]` | 通过本地 stdio [服务 ACP v1 和 v2 客户端](acp.md) |
 | `kuku server ...` | 显式运行 HTTP 服务 |
 | `kuku server status` | 查看服务身份与当前活动 |
 | `kuku server restart` | 空闲时重启本地受管服务 |

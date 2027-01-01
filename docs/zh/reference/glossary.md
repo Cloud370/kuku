@@ -45,5 +45,5 @@
 | `Risk` | 工具风险类别（`read`、`edit`、`command`、`execute`、`session` 等）；在 SDK 中对应 `ToolAccess`（`Read`、`Write`、`Execute`） |
 | `Permission` | 运行时对已准备操作作出的授权决定 |
 | `MCP` | Model Context Protocol，通过受信任本地 stdio 服务向 Session 暴露外部工具的协议 |
-| `ACP` | [Agent Client Protocol](acp.md) v1，用于在编辑器中以 stdio JSON-RPC 驱动 kuku 或从 Rust 调用外部 Agent |
+| `ACP` | [Agent Client Protocol](acp.md)，编辑器可通过 stdio JSON-RPC 使用 v1 或 v2 驱动 kuku，Rust 客户端通过 v1 调用外部 Agent |
 | `Wire event` | HTTP 服务面向客户端发出的 NDJSON 事件 |

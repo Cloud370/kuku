@@ -16,6 +16,8 @@ mod common;
 mod decisions;
 #[path = "acp/peer.rs"]
 mod peer;
+#[path = "acp/v2.rs"]
+mod v2;
 
 use peer::{Peer, assert_output, configure, mock, results, tool};
 

@@ -13,7 +13,7 @@
 | `agent/` | Agent 预设定义、加载与注册表 | `config/`、`prompt/`、发现机制 | 调度委派工作 |
 | `context/` | 消息重放、来源溯源与回滚规划 | `event/`、`conversation/`、`prompt/`、`config/` | Provider 调用、权限决策 |
 | `provider/` | 模型 API 线路协议转换 | 规范消息、工具 schema、`config/` | Session 状态、事件存储、权限判断 |
-| `kuku-acp`（Host） | ACP v1 会话、stdio 帧边界、客户端回调与远端进程生命周期 | 公开 SDK、Host 配置 | 接管 Turn 调度、凭客户端名推定权限、转交本地授权 |
+| `kuku-acp`（Host） | ACP 会话、stdio 帧边界、客户端回调与远端进程生命周期 | 公开 SDK、Host 配置 | 接管 Turn 调度、凭客户端名推定权限、转交本地授权 |
 | `mcp` | 按需 stdio 连接、工具发现与调用 | SDK 工具适配器与进程清理 | 为 Agent 选工具、批准或重放动作 |
 | `tool/` | 工具定义、注册表、派发、内置实现与 QuickJS 运行时 | `event/`、`conversation/`、共享 context 类型 | Provider 协议、槽位调度策略 |
 | `execution/` | 工作区动作结构化事实、输出引用、图片媒体校验与动作回执类型 | `event/`、`tool::run_js` 类型 | 直接执行进程、读写工作区或裁决权限 |

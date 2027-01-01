@@ -134,7 +134,11 @@ impl Image {
 }
 
 impl Content {
-    pub(super) async fn into_input(self, session: &Session, key: &str) -> Result<Input, Fault> {
+    pub(in crate::agent) async fn into_input(
+        self,
+        session: &Session,
+        key: &str,
+    ) -> Result<Input, Fault> {
         let mut input = Input::new(key, MAIN, self.text);
         if self.images.is_empty() {
             return Ok(input);
@@ -166,7 +170,7 @@ impl Content {
     }
 }
 
-pub(super) fn input_error(error: kuku::Error) -> Fault {
+pub(in crate::agent) fn input_error(error: kuku::Error) -> Fault {
     match error {
         kuku::Error::InvalidArgument(_) => Fault(
             -32602,

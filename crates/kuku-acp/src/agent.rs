@@ -1,7 +1,8 @@
-//! Connection-scoped ACP v1 routing. Only the SDK advances or commits a Turn.
+//! Connection-scoped ACP routing. Only the SDK advances or commits a Turn.
 mod approval;
 mod prompt;
 mod setup;
+mod v2;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -21,7 +22,7 @@ use tokio::time::timeout;
 
 use self::prompt::content;
 pub(crate) use self::prompt::content::replay_image;
-use crate::{options, updates::Updates, wire};
+use crate::{updates::Updates, wire};
 
 const MAIN: &str = "main";
 const MISSING: Fault = Fault(-32002, "Session not found");
@@ -116,6 +117,7 @@ struct Open {
     updates: Option<Projection>,
     scripts: approval::Scripts,
     active: Option<Active>,
+    driver: Option<v2::Handle>,
 }
 // A background job can outlive the ACP request. Hand the same cursor back
 // to the next prompt only after the idle observer has finished its last batch.
@@ -185,6 +187,14 @@ impl Callback {
         receive
     }
 
+    fn pending(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(key, _)| key == id)
+    }
+
     fn take(&self, id: &Value) -> Option<oneshot::Sender<Value>> {
         self.0
             .lock()
@@ -215,6 +225,8 @@ struct Host {
     agent: Arc<Agent>,
     peer: Peer,
     forms: bool,
+    v2: bool,
+    channel: Option<String>,
 }
 
 struct Setup {
@@ -227,7 +239,6 @@ type PromptResult = io::Result<(String, Response, Box<Updates>)>;
 
 struct Connection {
     host: Host,
-    channel: Option<String>,
     setup: JoinSet<Setup>,
     reserved: HashSet<String>,
     sessions: HashMap<String, Open>,
@@ -247,10 +258,11 @@ pub async fn serve(
         capacity: Default::default(),
         peer: Peer(tx),
         forms: false,
+        v2: false,
+        channel: None,
     };
     let mut conn = Connection {
         host,
-        channel: None,
         sessions: HashMap::new(),
         prompts: JoinSet::new(),
         setup: JoinSet::new(),
@@ -283,6 +295,9 @@ impl Connection {
         self.prompts.shutdown().await;
         self.setup.shutdown().await;
         for (_, entry) in self.sessions.drain() {
+            if let Some(driver) = entry.driver {
+                driver.abort().await;
+            }
             // Aborting the task bypasses Prompt::stop. Only withdraw this
             // connection's unadmitted delivery. An earlier Turn may still
             // be waiting for a decision when the Session is reopened.
@@ -325,13 +340,18 @@ impl Connection {
                         if let Some(sid) = reserved {
                             self.reserved.remove(&sid);
                         }
+                        let mut ready = None;
                         let result = result.map(|(value, opened)| {
-                            if let Some(open) = opened {
+                            if let Some(mut open) = opened {
+                                ready = open.driver.as_mut().and_then(|driver| driver.ready.take());
                                 self.sessions.insert(open.session.id().to_owned(), open);
                             }
                             value
                         });
                         self.host.peer.respond(&request, result).await.map_err(disconnected)?;
+                        if let Some(ready) = ready {
+                            let _ = ready.send(());
+                        }
                     }
                     frame = &mut read => match frame {
                         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -376,6 +396,13 @@ impl Connection {
                     let _ = reply.send(frame);
                 } else if let Some(id) = id.as_str() {
                     for open in self.sessions.values() {
+                        if let Some(driver) = &open.driver {
+                            if driver.reply.pending(id) || open.scripts.pending(id) {
+                                driver.decision(frame).await.map_err(disconnected)?;
+                                break;
+                            }
+                            continue;
+                        }
                         if open.active.as_ref().is_some_and(|a| a.closing.is_some()) {
                             continue;
                         }
@@ -393,10 +420,10 @@ impl Connection {
             };
             let params = &frame["params"];
             if id.is_null() {
-                self.notify(method, params);
+                self.notify(method, params).await;
                 continue;
             }
-            let result = match self.dispatch(method, params, id) {
+            let result = match self.dispatch(method, params, id).await {
                 Ok(None) => continue,
                 Ok(Some(v)) => Ok(v),
                 Err(err) => Err(err),
@@ -409,7 +436,27 @@ impl Connection {
         }
     }
 
-    fn notify(&mut self, method: &str, params: &Value) {
+    async fn notify(&mut self, method: &str, params: &Value) {
+        if self.host.v2 {
+            match method {
+                "session/cancel" => {
+                    if let Some(driver) = params["sessionId"]
+                        .as_str()
+                        .and_then(|sid| self.sessions.get(sid))
+                        .and_then(|s| s.driver.as_ref())
+                    {
+                        driver.cancel(None).await;
+                    }
+                }
+                "$/cancel_request" if !params["requestId"].is_null() => {
+                    for driver in self.sessions.values().filter_map(|s| s.driver.as_ref()) {
+                        driver.cancel(Some(params["requestId"].clone())).await;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match method {
             "session/cancel" => {
                 if let Some(active) = params["sessionId"]
@@ -431,23 +478,31 @@ impl Connection {
         }
     }
 
-    fn dispatch(
+    async fn dispatch(
         &mut self,
         method: &str,
         params: &Value,
         id: &Value,
     ) -> Result<Option<Value>, Fault> {
         if method == "initialize" {
-            if self.channel.is_some() || params["protocolVersion"].as_u64().is_none_or(|n| n == 0) {
+            if self.host.channel.is_some()
+                || params["protocolVersion"].as_u64().is_none_or(|n| n == 0)
+            {
                 return Err(INVALID);
             }
-            self.channel = Some(
-                params["clientInfo"]["name"]
+            self.host.v2 = params["protocolVersion"].as_u64() >= Some(2);
+            let info = if self.host.v2 { "info" } else { "clientInfo" };
+            self.host.channel = Some(
+                params[info]["name"]
                     .as_str()
                     .filter(|name| Input::validate_channel(name).is_ok())
                     .unwrap_or("ACP")
                     .to_owned(),
             );
+            if self.host.v2 {
+                self.host.forms = params["capabilities"]["elicitation"]["form"].is_object();
+                return Ok(Some(v2::initialize(&self.host.agent)));
+            }
             self.host.forms = params["clientCapabilities"]["elicitation"]["form"].is_object();
             return Ok(Some(json!({
                 "protocolVersion":1,"agentInfo":{"name":"kuku","title":"kuku","version":kuku::BUILD_VERSION},
@@ -460,9 +515,38 @@ impl Connection {
             })));
         }
         let channel = self
+            .host
             .channel
             .clone()
             .ok_or(Fault(-32600, "Initialize before opening a session"))?;
+        if self.host.v2 {
+            match method {
+                "session/load" => return Err(Fault(-32601, "Use session/resume with replayFrom")),
+                "session/resume"
+                    if !params["replayFrom"].is_null()
+                        && params["replayFrom"]["type"] != "start" =>
+                {
+                    return Err(INVALID);
+                }
+                "session/resume" => {
+                    if let Some(open) = self.sessions.get(field(params, "sessionId")?) {
+                        self.host.synchronize(open, params, id).await?;
+                        return Ok(None);
+                    }
+                }
+                "session/prompt" | "terminal/cancel" | "tool_call/cancel" => {
+                    let sid = field(params, "sessionId")?;
+                    let driver = self
+                        .sessions
+                        .get(sid)
+                        .and_then(|o| o.driver.as_ref())
+                        .ok_or(MISSING)?;
+                    driver.request(method, params, id).await?;
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
         let result = match method {
             "session/new" | "session/load" | "session/resume" | "session/options"
             | "session/list" => return self.start_setup(method, params, id),
@@ -489,12 +573,12 @@ impl Connection {
                 }
                 let config = self.host.config(open.session.default_model());
                 let current = open.session.agent(MAIN)?.config;
-                let selected = setup::apply(&config, &current, params)?;
+                let selected = setup::apply(&config, &current, params, self.host.v2)?;
                 if selected != current {
                     open.session
                         .configure_agent(&command_id(), MAIN, selected.clone())?;
                 }
-                json!({"configOptions":options::config_options(&config,&selected)})
+                self.host.options(&config, &selected)
             }
             "session/prompt" => {
                 let sid = field(params, "sessionId")?.to_owned();
@@ -542,6 +626,9 @@ impl Connection {
         let request = id.clone();
         let peer = self.host.peer.clone();
         self.setup.spawn(async move {
+            if let Some(driver) = open.driver {
+                driver.close().await;
+            }
             if let Some(projection) = open.updates {
                 let _ = projection.resume().await;
             }

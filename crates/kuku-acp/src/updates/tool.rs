@@ -144,7 +144,7 @@ fn mcp_name(name: &str) -> Option<(&str, &str)> {
 
 // Display only. The native invocation has no implicit shell. A string keeps
 // clients from trimming or dropping array entries, including empty arguments.
-fn command_line(args: &Value, windows: bool) -> Option<String> {
+pub(crate) fn command_line(args: &Value, windows: bool) -> Option<String> {
     let program = args["program"].as_str().filter(|s| !s.trim().is_empty())?;
     let argv = match args.get("args") {
         None => &[][..],

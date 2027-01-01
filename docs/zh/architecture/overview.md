@@ -13,7 +13,7 @@ SDK 负责运行时事实、事件持久化、上下文重建、Provider 调用�
 | `crates/kuku-client/` | 共享 Rust HTTP/NDJSON 客户端（供 CLI 与 TUI 共用） |
 | `crates/kuku-tui/` | 终端交互界面（主交互客户端） |
 | `crates/kuku-server/` | HTTP Server，代表产品客户端持有已打开的 Session 与观察流 |
-| `crates/kuku-acp/` | ACP v1 Host 适配层（stdio JSON-RPC 服务端与远端 Agent 客户端） |
+| `crates/kuku-acp/` | ACP Host 适配层（stdio JSON-RPC 服务端与远端 Agent 客户端） |
 | `apps/kuku/` | 统一发布二进制组装入口 |
 | `apps/web/` | 浏览器开发预览与协议夹具客户端 |
 
@@ -50,7 +50,7 @@ crates/kuku/src/
 |---|---|
 | `kuku` 与 `kuku run` | TUI 与脚本命令共用 `kuku-client`；终端侧独立持有草稿、焦点与滚动位置 |
 | `kuku server` | 常驻 HTTP 进程持有已打开的 Session，客户端断开不影响执行；提供命令、快照、历史、观察与保留输出接口 |
-| `kuku acp` | 经 `kuku-acp` 通过 stdio 向编辑器等 ACP v1 客户端暴露会话、权限与进度（详见 [ACP 参考](../reference/acp.md)） |
+| `kuku acp` | 经 `kuku-acp` 通过 stdio 向编辑器等 ACP v1 和 v2 客户端暴露会话、权限与进度（详见 [ACP 参考](../reference/acp.md)） |
 | Rust 嵌入 | 应用直接调用公开 `Session` SDK，自行提供配置、授权策略与观察方案 |
 
 - **受管本地服务**：每个解析后的数据目录对应唯一一个受管本地服务实例。
