@@ -63,17 +63,12 @@ async fn authorized_image_replays_from_retained_bytes_after_reopen() {
     let (facts, bodies) = replay_authorized_image("/workspace-media", &png).await;
     assert_eq!(facts["preview"], false);
     let wire_image = format!("data:image/png;base64,{PNG}");
-    for (index, body) in bodies.iter().enumerate() {
-        let output = authorized_output(body);
-        if index < 2 {
-            assert_eq!(
-                output[1],
-                json!({"type":"input_image", "image_url":wire_image})
-            );
-            assert_eq!(1, body.to_string().matches("data:image/").count());
-        } else {
-            assert!(output.is_string());
-        }
+    for body in &bodies {
+        assert_eq!(
+            authorized_output(body)[1],
+            json!({"type":"input_image", "image_url":wire_image})
+        );
+        assert_eq!(1, body.to_string().matches("data:image/").count());
     }
 }
 
@@ -264,20 +259,11 @@ async fn replay_authorized_image(base: &str, png: &[u8]) -> (Value, Vec<Value>) 
             serde_json::to_vec(&before["tools"]).unwrap()
                 == serde_json::to_vec(&after["tools"]).unwrap()
         );
-        let mut expected = before["input"].as_array().unwrap().clone();
-        if turn == 3 {
-            // On the third Turn only the tool image leaves the replay window.
-            let item = expected
-                .iter_mut()
-                .find(|item| is_authorized_result(item))
-                .unwrap();
-            item["output"] = item["output"][0]["text"].clone();
-            assert!(item["output"].is_string());
-        }
+        let expected = before["input"].as_array().unwrap();
         let actual = after["input"].as_array().unwrap();
         assert!(actual.len() > expected.len());
         assert!(
-            serde_json::to_vec(&expected).unwrap()
+            serde_json::to_vec(expected).unwrap()
                 == serde_json::to_vec(&actual[..expected.len()]).unwrap(),
             "unexpected change to the Responses input prefix on Turn {turn}"
         );

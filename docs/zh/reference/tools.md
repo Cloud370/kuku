@@ -168,7 +168,7 @@ return "data" in reply ? reply.data : reply;
 
 - **`view_image`**：按普通文件读取权限打开工作区内的 PNG 或 JPEG。
   - **尺寸与预览**：原图上限 32 MiB 且不超过 33,554,432 像素；1 MiB 以内保留原字节，更大图片生成不超过 1 MiB 的透明背景预览并同时报告原图与预览尺寸（原文件不变，Session 保留视图字节）。`structured.preview` 标识是否经转换，`structured.source` 与 `structured.view` 报告宽高、字节数与 MIME 类型。
-  - **路由与配额**：需模型支持图像且路由接受工具图片（Chat Completions、Messages，以及 OpenAI 和 DeepSeek 官方 Responses 端点，含 ChatGPT 订阅；部分路由仅接受用户附件）。每次请求先计入用户附件，再按从新到旧附带最多 4 张不同工具图片（受字节预算约束）；若仅收到元数据，Agent 无法判断画面内容。
+  - **路由与配额**：需模型支持图像且路由接受工具图片（Chat Completions、Messages，以及 OpenAI 和 DeepSeek 官方 Responses 端点，含 ChatGPT 订阅；部分路由仅接受用户附件）。每次请求先计入用户附件，再按从新到旧附带最多 4 张不同工具图片（受字节预算约束）；若仅收到元数据，Agent 无法判断画面内容。单纯增加文字回合不会移除工具图片。只要保留的图片字节仍可读取且请求预算允许，就继续回放。
 - **`fetch_url`**：接受不含用户名和密码、最长 8,192 字节的 HTTP(S) URL。通过 `structured.status` 检查 HTTP 状态码（含错误码），用 `structured.output_ref.id` 配合 [`read_output`](#保留的工具输出) 读取正文。正文同时受 50 MiB 下载上限与可用[输出配额](sdk.md#限额与用量)约束（默认每份输出 8 MiB，含存储开销）；取消操作会丢弃未完成的下载。
 - **Skill 工具**：
   - `list_skills` 浏览当前 Turn 目录（启用包发现时含[包内 Skill](package-format.md)），`limit` 默认 20、上限 50；`search_skills` 检索名称、描述、标题与正文，`limit` 默认 10、上限 25；两者 `offset` 均从 0 起计。

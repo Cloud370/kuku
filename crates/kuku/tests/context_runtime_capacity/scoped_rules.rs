@@ -37,6 +37,68 @@ async fn propose_reads<'a>(
 }
 
 #[tokio::test]
+async fn a_delivered_removal_still_supersedes_old_text_quoted_in_a_checkpoint() {
+    let server = MockServer::start_async().await;
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut config, path) = options(&server, root.path(), data.path());
+    config.config.handoff.enabled = true;
+    config
+        .config
+        .models
+        .get_mut(&config.config.default_model)
+        .unwrap()
+        .context_window = Some(65_536);
+    let policy = root.path().join("AGENTS.md");
+    fs::write(&policy, "OLD_INSTRUCTION").unwrap();
+    let model = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            // Deliberately echo stale text in both the old replies and the summary.
+            then.status(200)
+                .body(response(json!({"content":"OLD_INSTRUCTION"}), "stop"));
+        })
+        .await;
+    let session = Session::open(config).await.unwrap();
+    session.create_agent("create", "main", agent()).unwrap();
+    send_and_settle(&session, "start", &"evidence ".repeat(700)).await;
+    fs::remove_file(policy).unwrap();
+    send_and_settle(&session, "follow", "Continue.").await;
+    session.compact_command("compact", "main").unwrap();
+    idle(&session, "main").await;
+    send_and_settle(&session, "after", "Continue after compaction.").await;
+    session.close().await.unwrap();
+    model.assert_hits_async(4).await;
+    let bodies = common::take_http_requests(&path);
+    let [first, second, summary, after] = bodies.as_slice() else {
+        panic!("expected four requests")
+    };
+    assert_wire_prefix(first, second);
+    assert_wire_prefix(second, summary);
+    assert!(summary.to_string().contains("Write a checkpoint"));
+    let messages = after["messages"].as_array().unwrap();
+    let checkpoint = messages
+        .iter()
+        .position(|m| m.to_string().contains("<kuku_checkpoint>"))
+        .unwrap();
+    assert!(messages[checkpoint].to_string().contains("OLD_INSTRUCTION"));
+    let rules: Vec<_> = messages
+        .iter()
+        .filter_map(|msg| msg["content"].as_str())
+        .filter(|text| text.starts_with("<kuku_project_instructions "))
+        .collect();
+    assert_eq!(rules.len(), 1);
+    assert!(rules[0].contains(r#"state="removed""#));
+    assert!(
+        messages[checkpoint + 1..]
+            .iter()
+            .any(|m| m["content"] == rules[0])
+    );
+}
+
+#[tokio::test]
 async fn rejected_batch_keeps_unseen_rules_until_delivery_then_reopens_and_rediscovers_cold_scopes()
 {
     const FIRST: &str = "ROOT_BEFORE_REJECTION";
@@ -220,11 +282,11 @@ async fn rejected_batch_keeps_unseen_rules_until_delivery_then_reopens_and_redis
             .count()
     );
     assert!(!update.to_string().contains(THIRD));
-    assert_eq!(update["tools"], warm["tools"]);
+    assert_wire_prefix(refreshed, warm);
     assert!(warm.to_string().contains("Review the completed scan."));
-    assert!(!warm.to_string().contains("RULE_BODY_"));
-    assert!(!warm.to_string().contains(SECOND));
-    assert!(!warm.to_string().contains(THIRD));
+    assert!(warm.to_string().contains("RULE_BODY_"));
+    assert!(warm.to_string().contains(SECOND));
+    assert!(warm.to_string().contains(THIRD));
     config.session_id = Some(session.id().into());
     session.close().await.unwrap();
 
@@ -265,6 +327,13 @@ async fn rejected_batch_keeps_unseen_rules_until_delivery_then_reopens_and_redis
     ] {
         assert!(!before_text.contains(stale), "unexpected rule {stale}");
     }
+    assert!(before["messages"].as_array().unwrap().iter().any(|msg| {
+        msg["content"].as_str().is_some_and(|text| {
+            text.starts_with(&format!(
+                r#"<kuku_project_instructions scope="{removed}" state="removed">"#
+            ))
+        })
+    }));
     for scope in [oldest, scopes[2], scopes[3], scopes[4]] {
         assert_eq!(
             1,
@@ -583,8 +652,8 @@ async fn manual_checkpoint_after_interruption_keeps_the_input_and_only_the_pendi
     assert!(summary.to_string().contains(EARLIER_REPLY));
     assert!(!summary.to_string().contains(ACTIVE));
     assert_eq!(1, resumed.to_string().matches(ACTIVE).count());
-    for request in [summary, resumed] {
-        let text = request.to_string();
-        assert!(!text.contains(ORIGINAL) && !text.contains(INTERRUPTED));
-    }
+    assert!(summary.to_string().contains(ORIGINAL));
+    assert!(!summary.to_string().contains(INTERRUPTED));
+    let text = resumed.to_string();
+    assert!(!text.contains(ORIGINAL) && !text.contains(INTERRUPTED));
 }

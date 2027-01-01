@@ -178,7 +178,79 @@ async fn checkpoint_with_output_ceiling(context_window: u32) {
 }
 
 #[tokio::test]
-async fn measured_prefix_leaves_no_room_for_summary_and_replacement_confirms_read() {
+async fn an_oversized_new_input_reuses_the_last_reply_only_when_that_prefix_still_fits() {
+    for last_input in [88_318, 134_000] {
+        let server = MockServer::start_async().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (mut config, path) = options(&server, workspace.path(), data.path());
+        config.config.handoff.enabled = true;
+        config
+            .config
+            .models
+            .get_mut(&config.config.default_model)
+            .unwrap()
+            .context_window = Some(256_000);
+        let rules = workspace.path().join("AGENTS.md");
+        std::fs::write(&rules, "POLICY_BEFORE").unwrap();
+        let model = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path(&path)
+                    .matches(common::capture_http_request);
+                then.status(200).body(common::openai_sse_response(json!({
+                    "id":"fixture", "model":"context-fixture",
+                    "choices":[{"message":{"content":EARLIER_REPLY},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":last_input,"completion_tokens":10}
+                })));
+            })
+            .await;
+        let session = Session::open(config.clone()).await.unwrap();
+        session.create_agent("create", "main", agent()).unwrap();
+        session
+            .send(Input::new("first", "main", EARLIER.repeat(500)))
+            .unwrap();
+        idle(&session, "main").await;
+        config.session_id = Some(session.id().into());
+        session.close().await.unwrap();
+
+        let session = Session::open(config).await.unwrap();
+        session
+            .set_context_limit("cap", "main", false, std::num::NonZeroU32::new(96_000))
+            .unwrap();
+        std::fs::write(&rules, "POLICY_AFTER").unwrap();
+        let new_input = "pending material ".repeat(1950);
+        session
+            .send(Input::new("second", "main", new_input.clone()))
+            .unwrap();
+        idle(&session, "main").await;
+        session.close().await.unwrap();
+        model.assert_hits_async(3).await;
+        let bodies = common::take_http_requests(&path);
+        let [original, summary, next] = bodies.as_slice() else {
+            panic!("expected three requests")
+        };
+        assert!(summary.to_string().contains("Write a checkpoint"));
+        if last_input < 96_000 {
+            let added = assert_wire_prefix(original, summary);
+            assert!(added.iter().any(|msg| msg["content"] == EARLIER_REPLY));
+            assert!(!summary.to_string().contains("pending material"));
+            assert!(!summary.to_string().contains("POLICY_AFTER"));
+        } else {
+            // The last confirmed measurement beats the deliberately tiny local fixture.
+            assert!(!checkpoint_evidence(summary).is_empty());
+            assert!(summary.get("tools").is_none());
+        }
+        let resumed = next.to_string();
+        assert!(resumed.contains("<kuku_checkpoint>"));
+        assert_eq!(resumed.matches(&new_input).count(), 1);
+        assert_eq!(resumed.matches("POLICY_AFTER").count(), 1);
+        assert!(!resumed.contains("POLICY_BEFORE"));
+    }
+}
+
+#[tokio::test]
+async fn oversized_active_step_uses_the_completed_turn_and_keeps_the_pending_read() {
     let server = MockServer::start_async().await;
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -273,7 +345,13 @@ async fn measured_prefix_leaves_no_room_for_summary_and_replacement_confirms_rea
     }
     let summaries = common::take_http_requests(&path);
     assert_eq!(1, summaries.len());
-    assert!(!checkpoint_evidence(&summaries[0]).is_empty());
+    // The last completed reply fits. Neither the in-progress request nor
+    // its read is summarized, and the write above required the original pair.
+    let summary = &summaries[0];
+    assert!(summary["tools"].is_array());
+    assert!(summary.to_string().contains(EARLIER_REPLY));
+    assert!(!summary.to_string().contains("Update the guide."));
+    assert!(!summary.to_string().contains("original guide"));
     let starts = facts(&events, "runtime.compaction_started", "main");
     let measured = starts[0]["estimated_input_tokens"].as_u64().unwrap();
     assert!((11_700..12_000).contains(&measured));
@@ -1061,7 +1139,14 @@ async fn compaction_summarizes_settled_batches_and_rewind_restores_the_predecess
         assert!(serde_json::to_vec(body).unwrap().len() <= WIRE_LIMIT);
         if last_user(body).is_some_and(|prompt| prompt.starts_with("Write a checkpoint")) {
             let last_result = format!("page-{}", read_steps - 1);
-            assert!(body.to_string().contains(&last_result));
+            // The last unsampled batch follows the checkpoint verbatim.
+            // Earlier settled batches and the exact prior prompt are reused.
+            assert_wire_prefix(task_bodies.last().copied().unwrap(), body);
+            assert!(!body.to_string().contains(&last_result));
+            assert!(
+                body.to_string()
+                    .contains(&format!("page-{}", read_steps - 2))
+            );
             continue;
         }
         task_bodies.push(body);

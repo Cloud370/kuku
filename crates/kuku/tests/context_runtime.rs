@@ -1631,7 +1631,7 @@ async fn history_selects_the_confirmed_memory_prelude_before_another_request() {
 }
 
 #[tokio::test]
-async fn rendered_policy_boundary_survives_behavior_reconfiguration() {
+async fn changing_the_role_appends_a_notice_without_rewriting_a_similar_policy() {
     for (policy, behavior) in [
         ("", "OLD_BEHAVIOR"),
         ("OLD_BEHAVIOR", "OLD_BEHAVIOR"),
@@ -1677,15 +1677,104 @@ async fn rendered_policy_boundary_survives_behavior_reconfiguration() {
         model.assert_hits_async(2).await;
         let bodies = common::take_http_requests(&path);
         let segments = facts(&events, "runtime.context_segment", "main");
-        let slot = 2;
-        assert_eq!("NEW_BEHAVIOR", bodies[1]["messages"][slot + 1]["content"]);
-        if !policy.is_empty() {
-            assert_eq!(policy, bodies[1]["messages"][slot + 2]["content"]);
-        }
-        assert_eq!(2, segments.len());
-        assert_eq!(json!(slot), segments[0]["identity_slot"]);
-        assert_eq!(json!(slot), segments[1]["identity_slot"]);
+        let added = assert_wire_prefix(&bodies[0], &bodies[1]);
+        let notice = added
+            .iter()
+            .find_map(|message| {
+                message["content"]
+                    .as_str()
+                    .filter(|text| text.starts_with("<kuku_agent_behavior>"))
+            })
+            .unwrap();
+        assert!(notice.contains("NEW_BEHAVIOR"));
+        assert_eq!(1, segments.len());
+        assert_eq!(
+            bodies[0].to_string().matches("OLD_BEHAVIOR").count(),
+            usize::from(!behavior.is_empty()) + usize::from(!policy.is_empty())
+        );
     }
+}
+
+#[tokio::test]
+async fn role_changes_survive_reopen_and_compaction_including_clear_and_return_to_initial() {
+    let server = MockServer::start_async().await;
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut options, path) = options(&server, root.path(), data.path());
+    options.config.handoff.enabled = true;
+    options
+        .config
+        .models
+        .get_mut(&options.config.default_model)
+        .unwrap()
+        .context_window = Some(65_536);
+    let model = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path(&path)
+                .matches(common::capture_http_request);
+            then.status(200).body(response(
+                json!({"content":"role exercise complete"}),
+                "stop",
+            ));
+        })
+        .await;
+    let mut config = agent();
+    config.instructions = Some("INITIAL_ROLE".into());
+    let first = Session::open(options.clone()).await.unwrap();
+    first
+        .create_agent("create", "main", config.clone())
+        .unwrap();
+    first
+        .send(Input::new("one", "main", "prior work ".repeat(500)))
+        .unwrap();
+    idle(&first, "main").await;
+    config.instructions = Some("ACTIVE_ROLE".into());
+    first
+        .configure_agent("change", "main", config.clone())
+        .unwrap();
+    first.send(Input::new("two", "main", "follow up")).unwrap();
+    idle(&first, "main").await;
+    options.session_id = Some(first.id().into());
+    first.close().await.unwrap();
+
+    let next = Session::open(options).await.unwrap();
+    next.compact_command("compact", "main").unwrap();
+    idle(&next, "main").await;
+    next.send(Input::new("three", "main", "continue")).unwrap();
+    idle(&next, "main").await;
+    for (id, role) in [("clear", ""), ("return", "INITIAL_ROLE")] {
+        config.instructions = Some(role.into());
+        next.configure_agent(id, "main", config.clone()).unwrap();
+        next.send(Input::new(format!("after-{id}"), "main", "check role"))
+            .unwrap();
+        idle(&next, "main").await;
+    }
+    next.close().await.unwrap();
+    model.assert_hits_async(6).await;
+    let bodies = common::take_http_requests(&path);
+    let [a, b, summary, c, d, e] = bodies.as_slice() else {
+        panic!("expected six requests")
+    };
+    assert_wire_prefix(a, b);
+    assert_wire_prefix(b, summary);
+    assert!(summary.to_string().contains("Write a checkpoint"));
+    for body in [b, summary, c] {
+        assert_eq!(body.to_string().matches("ACTIVE_ROLE").count(), 1);
+    }
+    assert!(c.to_string().contains("<kuku_checkpoint>"));
+    let clear = assert_wire_prefix(c, d);
+    assert!(
+        clear
+            .iter()
+            .any(|msg| msg.to_string().contains("role has been cleared"))
+    );
+    let restored = assert_wire_prefix(d, e);
+    assert!(
+        restored
+            .iter()
+            .any(|msg| msg.to_string().contains("INITIAL_ROLE"))
+    );
 }
 
 #[tokio::test]

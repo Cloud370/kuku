@@ -118,6 +118,7 @@ pub(crate) fn escape_user_tags(text: &str) -> Cow<'_, str> {
             name,
             Some(
                 "kuku_runtime"
+                    | "kuku_agent_behavior"
                     | "kuku_runtime_date"
                     | "kuku_runtime_context"
                     | "kuku_channel"

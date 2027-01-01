@@ -62,6 +62,9 @@ impl ContextCommit {
         let mut open_calls = HashSet::new();
         let mut has_response = false;
         for (index, entry) in self.messages.iter().enumerate() {
+            if index == source_end && !open_calls.is_empty() {
+                return false;
+            }
             for block in &entry.message.blocks {
                 match block {
                     MessageBlock::ToolUse(call) => {
@@ -84,18 +87,23 @@ impl ContextCommit {
         has_response && open_calls.is_empty()
     }
 
-    // Even a current rule can be replaced after this checkpoint. Keep its
-    // text out of both summary paths so it cannot live on in a later summary.
-    pub(in crate::query) fn checkpoint_history(
-        &self,
-        history: &[CanonicalMessage],
-    ) -> Vec<CanonicalMessage> {
-        history
-            .iter()
-            .zip(self.messages.iter())
-            .filter(|(_, entry)| entry.origin != MessageOrigin::ProjectInstructions)
-            .map(|(message, _)| message.clone())
-            .collect()
+    /// A shorter summary can omit pending work only when the successor already
+    /// carries it. Stop at a complete reply or batch, never inside a tool pair.
+    pub(in crate::query) fn settled_prefix(&self, retained: &HashSet<usize>) -> Option<usize> {
+        for (index, entry) in self.messages.iter().enumerate().rev() {
+            if retained.contains(&index) {
+                continue;
+            }
+            match entry.origin {
+                MessageOrigin::Response | MessageOrigin::ToolResults => {
+                    let end = index + 1;
+                    return (end < self.messages.len() && self.can_checkpoint(end)).then_some(end);
+                }
+                MessageOrigin::Input | MessageOrigin::Delivery => return None,
+                _ => {}
+            }
+        }
+        None
     }
 
     pub(in crate::query) fn checkpoint_evidence(
@@ -109,12 +117,14 @@ impl ContextCommit {
             .iter()
             .enumerate()
             .filter(|(index, entry)| {
-                entry.origin != MessageOrigin::ProjectInstructions
-                    && (!retained.contains(index)
-                        || matches!(
-                            entry.origin,
-                            MessageOrigin::Response | MessageOrigin::ToolResults
-                        ))
+                !matches!(
+                    entry.origin,
+                    MessageOrigin::ProjectInstructions | MessageOrigin::AgentBehavior
+                ) && (!retained.contains(index)
+                    || matches!(
+                        entry.origin,
+                        MessageOrigin::Response | MessageOrigin::ToolResults
+                    ))
             })
             .filter_map(|(_, entry)| {
                 if entry.origin == MessageOrigin::Response {
@@ -210,15 +220,21 @@ impl ContextCommit {
         let mut permission_mode = None;
         let mut directory = None;
         let mut settings = None;
+        let mut behavior = None;
         for (index, entry) in self.messages.iter().enumerate().rev() {
             let latest = match entry.origin {
                 MessageOrigin::PermissionMode => &mut permission_mode,
                 MessageOrigin::ToolDirectory => &mut directory,
                 MessageOrigin::RuntimeSettings => &mut settings,
+                MessageOrigin::AgentBehavior => &mut behavior,
                 _ => continue,
             };
             latest.get_or_insert(index);
-            if permission_mode.is_some() && directory.is_some() && settings.is_some() {
+            if permission_mode.is_some()
+                && directory.is_some()
+                && settings.is_some()
+                && behavior.is_some()
+            {
                 break;
             }
         }
@@ -227,6 +243,7 @@ impl ContextCommit {
             permission_mode,
             directory,
             settings,
+            behavior,
         ]
         .into_iter()
         .flatten()
@@ -235,8 +252,10 @@ impl ContextCommit {
         // and catalog deltas against what survives the checkpoint.
         retained.extend((end..self.messages.len()).filter(|&index| {
             let entry = &self.messages[index];
-            entry.origin != MessageOrigin::ProjectInstructions
-                && !super::skill_catalog::is_notice(entry)
+            !matches!(
+                entry.origin,
+                MessageOrigin::ProjectInstructions | MessageOrigin::AgentBehavior
+            ) && !super::skill_catalog::is_notice(entry)
         }));
 
         let recent = retain_pending(
@@ -451,12 +470,8 @@ impl ContextCommit {
         Ok(())
     }
 
-    pub(in crate::query) fn compacted_request(
-        &self,
-        task: &OwnedRequestBase,
-        turn: u64,
-    ) -> OwnedRequestBase {
-        task.with_checkpoint_history(model_history(&self.messages, turn), self.current_input)
+    pub(in crate::query) fn compacted_request(&self, task: &OwnedRequestBase) -> OwnedRequestBase {
+        task.with_checkpoint_history(model_history(&self.messages), self.current_input)
     }
 
     pub(in crate::query) fn fill_checkpoint(&mut self, checkpoint: String) {
@@ -732,7 +747,7 @@ fn a_dependency_reply_keeps_the_unsent_image_required_through_compaction() {
         name: "view_image".into(),
         args: serde_json::json!({"path": "old.png"}),
     })]);
-    let mut result = ToolResult {
+    let result = ToolResult {
         tool_call_id: "old-image".into(),
         status: "ok".into(),
         summary: "old image".into(),
@@ -769,16 +784,15 @@ fn a_dependency_reply_keeps_the_unsent_image_required_through_compaction() {
     context.current_input = index;
     let task = OwnedRequestBase::new(
         Arc::clone(&context.segment),
-        model_history(&context.messages, 3),
+        model_history(&context.messages),
         &context.messages[index].message,
         None,
         index,
     )
     .unwrap();
     context.apply_checkpoint(3, "summary".into(), &HashSet::from([1, 2, 3, 4]), 5);
-    let request = context.compacted_request(&task, 3);
+    let request = context.compacted_request(&task);
     assert_eq!(context.messages[2].message, receipt);
-    result.structured = None;
     let history = request.request().history;
     assert_eq!(history[1], call);
     assert_eq!(history[2].blocks, [MessageBlock::ToolResult(result)]);

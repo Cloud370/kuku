@@ -1,5 +1,5 @@
 <kuku_checkpoint>
-Earlier work is recorded below. Previously delivered replies remain history. Continue only work that is still open or newly requested. More recent messages take precedence. Verify critical details using the supplied evidence references.
+This records past work and delivered replies. Resume only open or new requests. Newer messages take precedence. Follow current roles, rules, permissions and host settings supplied separately. Check key facts against the cited evidence.
 
 {{ checkpoint }}
 </kuku_checkpoint>

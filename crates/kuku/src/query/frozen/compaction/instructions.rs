@@ -29,6 +29,7 @@ impl RecentInstructions {
         let mut recent_slots = RECENT_SCOPES;
         let mut applicable = 0;
         let mut ranked = Vec::new();
+        let mut statuses = Vec::new();
         for (index, entry) in messages.iter().enumerate().skip(first).rev() {
             let Some(notice) = &entry.instructions else {
                 continue;
@@ -43,9 +44,11 @@ impl RecentInstructions {
             if pending {
                 retained.insert(index);
             }
-            if !notice.has_rules() || notice.scope.is_empty() {
+            if notice.scope.is_empty() {
                 continue;
             }
+            // A checkpoint may quote a withdrawn rule. Keep its superseding
+            // status alongside the checkpoint, even after the first delivery.
             if notice.scope == "." {
                 retained.insert(index);
                 continue;
@@ -53,7 +56,9 @@ impl RecentInstructions {
             if pending {
                 // The reverse scan visits every pending notice before the
                 // first delivered one. Even an oversized pending set survives.
-                recent_slots = recent_slots.saturating_sub(1);
+                if notice.has_rules() {
+                    recent_slots = recent_slots.saturating_sub(1);
+                }
                 continue;
             }
 
@@ -61,10 +66,19 @@ impl RecentInstructions {
             // by actual access first, with the nearest applicable scope first.
             // Equal ranks retain the reverse admission order.
             let scope = Path::new(&notice.scope);
-            let priority = match recent_dirs
+            let position = recent_dirs
                 .iter()
-                .position(|dir| Path::new(&dir.path).starts_with(scope))
-            {
+                .position(|dir| Path::new(&dir.path).starts_with(scope));
+            if !notice.has_rules() {
+                // A delivered withdrawal must not evict another directory's
+                // active rules. Release these bounded reminders first.
+                if position.is_some() && statuses.len() < RECENT_SCOPES {
+                    retained.insert(index);
+                    statuses.push(Arc::clone(notice));
+                }
+                continue;
+            }
+            let priority = match position {
                 Some(position) => {
                     applicable += 1;
                     (position, Reverse(scope.components().count()))
@@ -83,6 +97,7 @@ impl RecentInstructions {
             retained.insert(index);
             recent.0.push(Arc::clone(notice));
         }
+        recent.0.extend(statuses);
         recent
     }
 
@@ -105,8 +120,10 @@ impl RecentInstructions {
             })
             .expect("the selected directory rule survives into the candidate");
         messages.remove(index);
-        for dir in Arc::make_mut(&mut candidate.recent_dirs) {
-            dir.set_released(&released.scope, true);
+        if released.has_rules() {
+            for dir in Arc::make_mut(&mut candidate.recent_dirs) {
+                dir.set_released(&released.scope, true);
+            }
         }
         candidate.checkpointed_messages += 1;
         if index < candidate.current_input {
@@ -204,21 +221,21 @@ fn budget_releases_delivered_directories_without_reinstating_superseded_text() {
     candidate.recent_dirs = Arc::new(dirs);
     let task = OwnedRequestBase::new(
         Arc::clone(&candidate.segment),
-        model_history(&candidate.messages, 2),
+        model_history(&candidate.messages),
         &candidate.messages[10].message,
         None,
         10,
     )
     .unwrap();
     candidate.apply_checkpoint(2, "summary".into(), &retained, 11);
-    let mut request = candidate.compacted_request(&task, 2);
+    let mut request = candidate.compacted_request(&task);
     for expected in [
         vec![".", "first", "large", "pending", ""],
         vec![".", "large", "pending", ""],
     ] {
         let before = request.estimated_input_tokens(None);
         assert!(recent.release_lowest_priority(&mut candidate));
-        request = candidate.compacted_request(&task, 2);
+        request = candidate.compacted_request(&task);
         assert!(request.estimated_input_tokens(None) < before);
         let scopes: Vec<_> = candidate
             .messages
