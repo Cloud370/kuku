@@ -19,6 +19,10 @@
 - **Load, resume, and open Turns**: Both `session/load` and `session/resume` require the main Agent's workspace (including any unfinished work) to match `cwd`. If a previous Turn awaits approval, answer it first. If that Turn fails again before the new prompt starts, kuku returns an error and withdraws the queued prompt. Cancelling a queued prompt leaves the original pending approval intact.
 - **Client name and `systemPrompt`**: The client name only marks an input channel change and grants no permissions. `systemPrompt` supports short text guidance in `append` mode for this open only (the 4096-byte allowance includes the text-only question hint; omitting it on the next open clears it). Changes are appended when the model next needs them, leaving the existing request prefix intact.
 
+## Answer a question
+
+Clients that advertise `clientCapabilities.elicitation.form` receive an [`elicitation/create` form](https://agentclientprotocol.com/protocol/v1/elicitation) when a required `ask_user` question blocks progress. Show `message` as the question. Return a listed choice in `answer` or free text in `answer_other`. Both fields are individually optional so either can be used. Nonblank free text takes precedence over a preselected choice. Dismissing the form or submitting no valid answer cancels the waiting execution.
+
 ## Choose a speed
 
 Choose the model first. The `speed` selector lists the service tiers advertised by that model, independently of reasoning effort. Fast sends the advertised `priority` or `fast` value. Ultra Fast sends `ultrafast` only where available. Switching models clears unsupported overrides. Choose Model default to inherit the configured tier.

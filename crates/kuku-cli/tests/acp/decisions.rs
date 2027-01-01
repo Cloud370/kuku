@@ -687,7 +687,7 @@ fn question(required: bool) -> Value {
         "question",
         "ask_user",
         json!({
-            "question":"Which zone?","options":["local","UTC"],"required":required
+            "question":"Which zone?","options":["local","UTC","local"],"required":required
         }),
     )
 }
@@ -727,19 +727,25 @@ async fn optional_question_finishes_after_approval_without_a_form() {
     client.close().await;
 }
 
+fn has_zone_reply(request: &HttpMockRequest) -> bool {
+    // UTC also appears in the original tool arguments.
+    contains(request, r#"\nUTC\n</kuku_question_reply>"#)
+        || contains(request, r#"\ncustom-zone\n</kuku_question_reply>"#)
+}
+
 async fn required_zone_mocks(server: &MockServer) -> (httpmock::Mock<'_>, httpmock::Mock<'_>) {
     let asked = mock(server, PATH, |r| results(r).is_empty(), question(true)).await;
     mock(
         server,
         PATH,
-        |r| result_contains(r, "pending") && !contains(r, "custom-zone"),
+        |r| result_contains(r, "pending") && !has_zone_reply(r),
         json!({"content":"Waiting for a choice"}),
     )
     .await;
     let answered = mock(
         server,
         PATH,
-        |r| contains(r, "custom-zone"),
+        has_zone_reply,
         json!({"content":"Choice recorded"}),
     )
     .await;
@@ -773,7 +779,7 @@ async fn form_after_eof_uses_a_new_callback_for_the_same_question() {
     client
         .reply(
             &pending,
-            json!({"action":"accept","content":{"answer":"custom-zone"}}),
+            json!({"action":"accept","content":{"answer_other":"custom-zone"}}),
         )
         .await;
     assert_eq!(client.response().await["stopReason"], "end_turn");
@@ -784,12 +790,39 @@ async fn form_after_eof_uses_a_new_callback_for_the_same_question() {
 }
 
 #[tokio::test]
-async fn form_answer_continues_the_prompt_and_decline_cancels_it() {
+async fn form_offers_choices_and_free_text_and_only_delivers_valid_answers() {
     let (root, server) = fixture().await;
     let (_, answered) = required_zone_mocks(&server).await;
     let mut client =
         Peer::with_capabilities(root.path(), &[], json!({"elicitation":{"form":{}}})).await;
-    for accept in [true, false] {
+    let cases = [
+        (json!({"action":"accept","content":{"answer":"UTC"}}), true),
+        (
+            json!({"action":"accept","content":{"answer":"local","answer_other":"custom-zone"}}),
+            true,
+        ),
+        (
+            json!({"action":"accept","content":{"answer":"UTC","answer_other":" "}}),
+            true,
+        ),
+        (
+            json!({"action":"accept","content":{"answer":"unlisted"}}),
+            false,
+        ),
+        (
+            json!({"action":"accept","content":{"answer_other":" "}}),
+            false,
+        ),
+        (
+            json!({"action":"decline","content":{"answer":"UTC"}}),
+            false,
+        ),
+        (
+            json!({"action":"cancel","content":{"answer_other":"custom-zone"}}),
+            false,
+        ),
+    ];
+    for (reply, delivered) in cases {
         let session = ask_for_zone(&mut client, root.path(), true).await;
         let form = client.receive().await;
         assert_eq!(form["method"], "elicitation/create", "{form}");
@@ -797,28 +830,26 @@ async fn form_answer_continues_the_prompt_and_decline_cancels_it() {
         assert_eq!(params["sessionId"], session);
         assert_eq!(params["mode"], "form");
         assert_eq!(params["message"], "Which zone?");
-        assert_eq!(
-            params["requestedSchema"]["properties"]["answer"]["type"],
-            "string"
-        );
-        if accept {
-            client
-                .reply(
-                    &form,
-                    json!({"action":"accept","content":{"answer":"custom-zone"}}),
-                )
-                .await;
+        let schema = &params["requestedSchema"];
+        assert!(schema.get("required").is_none());
+        let choice = &schema["properties"]["answer"];
+        assert_eq!(choice["type"], "string");
+        assert_eq!(choice["enum"], json!(["local", "UTC"]));
+        assert!(choice.get("default").is_none());
+        assert!(choice.get("description").is_none());
+        assert_eq!(schema["properties"]["answer_other"]["type"], "string");
+        client.reply(&form, reply).await;
+        if delivered {
             assert_eq!(client.response().await["stopReason"], "end_turn");
             assert!(
                 messages(&client, &session, "agent_message_chunk").ends_with("Choice recorded")
             );
         } else {
-            client.reply(&form, json!({"action":"decline"})).await;
             assert_eq!(client.response().await["stopReason"], "cancelled");
         }
     }
     client.close().await;
-    assert_eq!(answered.hits_async().await, 1);
+    assert_eq!(answered.hits_async().await, 3);
 }
 
 #[tokio::test]
@@ -856,7 +887,7 @@ async fn retried_prompt_can_answer_decline_or_cancel_the_original_question() {
         Peer::with_capabilities(root.path(), &[], json!({"elicitation":{"form":{}}})).await;
     let cases = [
         (
-            Some(json!({"action":"accept","content":{"answer":"custom-zone"}})),
+            Some(json!({"action":"accept","content":{"answer_other":"custom-zone"}})),
             "end_turn",
         ),
         (Some(json!({"action":"decline"})), "cancelled"),

@@ -319,16 +319,32 @@ impl Prompt {
                 "The Session needs an answer from a client with form support",
             ));
         }
+        // A form can offer both a choice and free text. Neither field alone
+        // is required. Keep the first occurrence of each suggested answer.
+        let mut choices = Vec::new();
+        for option in q.options.iter().map(String::as_str) {
+            if !choices.contains(&option) {
+                choices.push(option);
+            }
+        }
         let params = json!({
-            "sessionId":self.session.id(),"mode":"form","message":q.text,
-            "requestedSchema":{"type":"object","required":["answer"],
-                "properties":{"answer":{"type":"string","title":"Answer","description":q.options.join(" / ")}}}
+            "sessionId": self.session.id(), "mode": "form", "message": q.text,
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "answer": {"type":"string", "title":"Answer", "enum":choices},
+                    "answer_other": {"type":"string", "title":"Other answer"}
+                }
+            }
         });
         let reply = self.request("elicitation/create", params).await?;
-        let Some(answer) = reply["content"]["answer"]
+        let content = &reply["content"];
+        // Some clients preselect the first option when rendering a dropdown.
+        let answer = content["answer_other"]
             .as_str()
-            .filter(|s| reply["action"] == "accept" && !s.trim().is_empty())
-        else {
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| content["answer"].as_str().filter(|s| choices.contains(s)));
+        let Some(answer) = answer.filter(|_| reply["action"] == "accept") else {
             // A late decline must never cancel an execution that replaced the one shown.
             if matches!(self.session.foreground_wait(MAIN)?,
                 Some(ForegroundWait::Question { request, .. })

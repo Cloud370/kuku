@@ -19,6 +19,10 @@
 - **加载、恢复与未决 Turn**：`session/load` 与 `session/resume` 均要求主 Agent 工作区（含未完成任务）匹配 `cwd`。若前序 Turn 待审批须先答复；若前序 Turn 在新提问启动前再次失败，kuku 返回错误并撤回排队提问；取消排队提问保留原待审批请求。
 - **客户端名与 `systemPrompt`**：客户端名仅标记输入渠道变化，不授权限。`systemPrompt` 支持 `append` 模式短文本指引且仅对本次打开生效（4096 字节额度含纯文本提问提示，下次省略即清除）；变更在模型下次需要时追加，保持已有请求前缀完整。
 
+## 回答问题
+
+当 `ask_user` 需要等待用户回答时，声明了 `clientCapabilities.elicitation.form` 的客户端会收到 [`elicitation/create` 表单](https://agentclientprotocol.com/protocol/v1/elicitation)。用 `message` 展示问题。用户选择已有选项时用 `answer` 回传，自己填写时用 `answer_other` 回传。两个字段都可以单独填写。若客户端预选了某一项，用户填写的非空文本优先。关闭表单或未提交有效答案会取消正在等待的执行。
+
 ## 选择速度
 
 先选择模型，再按当前模型返回的 `speed` 选项设置速度。Fast 对应模型声明的 `priority` 或 `fast`，Ultra Fast 仅在模型支持 `ultrafast` 时提供。速度和思考强度可独立设置。切换模型时会清除不支持的覆盖值，选择 Model default 可恢复配置中的默认档位。
