@@ -283,7 +283,6 @@ impl<'a> QueryFilters<'a> {
             EventPayload::SessionCreated { .. } => {
                 self.conversation == ConversationAddress::MAIN.as_str()
             }
-            EventPayload::Unknown(_) => self.kind.is_some() && owner == Some(self.conversation),
             _ => owner == Some(self.conversation),
         }
     }

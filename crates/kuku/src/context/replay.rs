@@ -219,7 +219,7 @@ pub(crate) fn render_input(
 }
 
 /// Only a successful settlement establishes what the Harness actually delivered.
-pub(super) fn delivered_answer<'a>(
+pub(crate) fn delivered_answer<'a>(
     payload: &'a EventPayload,
     agent: &str,
 ) -> Option<(u64, &'a str)> {

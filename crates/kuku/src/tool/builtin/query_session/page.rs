@@ -107,9 +107,11 @@ impl Matches {
                     continue;
                 };
                 let phrase = multi.then(|| json!(f.terms[i].literal));
-                let existing = items
-                    .iter()
-                    .position(|row| id(row) == id(item) && row["offset"] == item["offset"]);
+                let existing = items.iter().position(|row| {
+                    id(row) == id(item)
+                        && row["offset"] == item["offset"]
+                        && row["excerpt"] == item["excerpt"]
+                });
                 let added = phrase.as_ref().map_or(0, |s| s.to_string().len() + 14);
                 if let Some(idx) = existing {
                     if added > budget {

@@ -1549,6 +1549,29 @@ async fn next_request_replays_only_delivered_answers_and_keeps_the_admitted_pref
         answers(&third),
         ["Direct answer.", "Edited answer.", "Original answer."]
     );
+    reply
+        .send(Reply::Batch(vec![(
+            "lookup",
+            "query_session",
+            json!({"view":"assistant"}),
+        )]))
+        .unwrap();
+    let (lookup, reply) = next(&mut calls, "main").await;
+    let result = lookup.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["tool_call_id"] == "lookup")
+        .unwrap();
+    let page: serde_json::Value =
+        serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    let retrieved = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["text"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(retrieved, answers(&third));
     reply.send(Reply::Text("Done.")).unwrap();
     assert_eq!(wait(&session, &last).await, completed(third.turn, "Done."));
     session.close().await.unwrap();

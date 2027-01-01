@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 
 use super::{EventPayload, MAX_EVENT_BYTES, MAX_RESULT_BYTES, QueryFilters, StoredEvent, View};
 use crate::InputSource;
+use crate::context::replay::delivered_answer;
+use crate::event::ModelStopReason;
 
 pub(super) struct Hit {
     pub term: usize,
@@ -46,9 +48,20 @@ pub(super) fn project(event: &StoredEvent, f: &QueryFilters<'_>) -> Vec<Hit> {
             }
             fragments(item, text, None, f)
         }
-        EventPayload::ModelResponse { text, .. }
-            if f.accepts(View::Assistant) && !text.trim().is_empty() =>
-        {
+        _ if f.accepts(View::Assistant) => {
+            // Tool steps carry their own commentary. A final model response is
+            // only a candidate: the Harness can replace it or deliver directly.
+            let text = match payload {
+                EventPayload::ModelResponse {
+                    text,
+                    stop_reason: ModelStopReason::ToolUse,
+                    ..
+                } => Some(text.as_str()),
+                _ => delivered_answer(payload, f.conversation).map(|(_, text)| text),
+            };
+            let Some(text) = text.filter(|s| !s.trim().is_empty()) else {
+                return Vec::new();
+            };
             fragments(json!({"event_id":id,"role":"assistant"}), text, None, f)
         }
         _ => Vec::new(),
@@ -200,14 +213,18 @@ fn excerpt(
     );
     let mut end = start + take_bytes(text[start..].chars(), room);
     if f.offset.is_none() && f.event_id.is_none() {
-        // Preserve complete lines when possible. Never trim through the match.
-        if let Some(n) = text[start..hit.start].rfind('\n') {
+        // Trim only partial boundary lines. Nearby corrections belong with
+        // the hit, even when the match itself occupies a line of its own.
+        if start > 0
+            && !text[..start].ends_with('\n')
+            && let Some(n) = text[start..hit.start].find('\n')
+        {
             start += n + 1;
             end = start + take_bytes(text[start..].chars(), room);
         }
         if end < text.len()
             && end >= hit.end
-            && let Some(n) = text[hit.end..end].find('\n')
+            && let Some(n) = text[hit.end..end].rfind('\n')
         {
             end = hit.end + n + 1;
         }

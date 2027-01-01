@@ -862,12 +862,25 @@ fn speaker_views_search_only_authored_text() {
                 turn: 6,
                 ts: ts("t"),
                 request_id: "r".into(),
-                text: "answer".into(),
+                text: "commentary".into(),
                 thinking: Some("Friday".into()),
+                stop_reason: ModelStopReason::ToolUse,
+                input_tokens_total: None,
+                output_tokens_total: None,
+            },
+            EventPayload::ModelResponse {
+                conversation: "main".into(),
+                turn: 6,
+                ts: ts("t"),
+                request_id: "draft".into(),
+                text: "Friday draft".into(),
+                thinking: None,
                 stop_reason: ModelStopReason::EndTurn,
                 input_tokens_total: None,
                 output_tokens_total: None,
             },
+            successful_settlement("main", 6, "answer"),
+            successful_settlement("other", 7, "Friday"),
         ],
     );
     let page = |args: Value| query_session(&args, &p).structured.unwrap();
@@ -887,9 +900,63 @@ fn speaker_views_search_only_authored_text() {
             .unwrap()
             .starts_with("ship")
     );
-    let answer = page(json!({"event_id":6}));
+    assert_eq!(
+        page(json!({"event_id":6}))["items"][0]["text"],
+        "commentary"
+    );
+    assert_eq!(page(json!({"event_id":7}))["items"], json!([]));
+    assert_eq!(
+        page(json!({"kind":"model.response","event_id":7}))["items"][0]["text"],
+        "Friday draft"
+    );
+    let hit = page(json!({"search":"answer","view":"assistant"}));
+    assert_eq!(hit["items"][0]["event_id"], 8);
+    let answer = page(json!({"event_id":8}));
     assert_eq!(answer["items"][0]["text"], "answer");
     assert!(!answer.to_string().contains("Friday"));
+}
+
+#[test]
+fn adjacent_corrections_stay_with_the_match_and_the_returned_cursor() {
+    let dir = tempdir().unwrap();
+    let decision = "发布安排\n周五发布\n更正，先不要发布，等我确认。\n";
+    let text = format!("{decision}{}", "背景材料".repeat(500));
+    let path = write_events(dir.path(), &[message_user(1, &text)]);
+    for args in [
+        json!({"view":"user"}),
+        json!({"search":"周五"}),
+        json!({"search":["发布安排","发布安排\n周五发布","更正"]}),
+    ] {
+        let page = query_session(&args, &path).structured.unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["excerpt"], decision);
+        assert_eq!(items[0]["offset"], 0);
+        assert_eq!(items[0]["next_offset"], decision.len());
+        if args["search"].is_array() {
+            assert_eq!(items[0]["matched"], args["search"]);
+        }
+    }
+}
+
+#[test]
+fn shared_start_does_not_hide_a_phrase_in_a_long_second_line() {
+    let dir = tempdir().unwrap();
+    let text = format!("release\nblocked {}", "details".repeat(300));
+    let path = write_events(dir.path(), &[message_user(1, &text)]);
+    let page = query_session(&json!({"search":["release", "blocked"]}), &path)
+        .structured
+        .unwrap();
+    for phrase in ["release", "blocked"] {
+        assert!(page["items"].as_array().unwrap().iter().any(|row| {
+            row["matched"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|term| term == phrase)
+                && row["excerpt"].as_str().unwrap().contains(phrase)
+        }));
+    }
 }
 
 #[test]
